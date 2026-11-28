@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { managedUploadTracker } from './managed-upload-tracker.js';
 import path from 'node:path';
@@ -5,6 +6,7 @@ import Database from 'better-sqlite3';
 import { openDatabase, closeDatabase, runMigrations } from '../db.js';
 import { resetGeneratedImagePublicationsForRestore } from '../data/generated-image-publication-lifecycle-repository.js';
 import { invalidateNoteDeletionSnapshotsForRestore } from '../data/note-deletion-snapshot-repository.js';
+import { rotateCreationGenerationForRestore } from '../data/creation-operation-repository.js';
 import { disableReleaseNotificationsForRestore } from './release-notification-restore.js';
 import {
   resolveBackupDir,
@@ -447,6 +449,12 @@ export function createBackupService({
    * notification ledger never replays (see release-notification-restore.js).
    * Page deletion Undo opportunities in the restored copy are removed so an
    * older recovery snapshot can never be redeemed against the restored data.
+   * The copy's creation-operation generation is rotated (ID-01), so the
+   * adopted database is a new timeline: receipts in the snapshot survive as
+   * historical evidence, and no ticket or operation issued before the restore
+   * can authorize a creation write against it. The rotation is persisted in
+   * the staged file before it is published, and a failed restore never
+   * touches the live database's generation.
    * The staged file is returned to a single
    * rollback-journal file (WAL checkpointed, sidecars removed) and fsynced.
    * Generated cache directories are not touched.
@@ -458,6 +466,7 @@ export function createBackupService({
       resetGeneratedImagePublicationsForRestore(staged, { now });
       disableReleaseNotificationsForRestore(staged, { now });
       invalidateNoteDeletionSnapshotsForRestore(staged);
+      rotateCreationGenerationForRestore(staged, { randomBytes: crypto.randomBytes });
       staged.pragma('journal_mode = DELETE');
     } finally {
       closeDatabase(staged);

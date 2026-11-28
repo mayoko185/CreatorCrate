@@ -17833,3 +17833,111 @@ html:has(.unified-viewer-dialog > .app-dialog-card:fullscreen) {
 .app-dialog--filters-defaults.calendar-filters-defaults .filters-defaults-recovery > [hidden] {
   display: none;
 }
+
+/* ID-03 — shared creation recovery panel (app dialogs) and native recovery
+   page. Built on the existing notice and button styles; wraps on narrow
+   dialogs so every recovery action stays reachable without overflow. */
+.creation-recovery-panel[hidden],
+.creation-recovery-hint[hidden] {
+  display: none;
+}
+.app-dialog-card > .creation-recovery-panel {
+  margin: 0 var(--space-lg) var(--space-sm);
+}
+.creation-recovery-panel > p,
+.creation-recovery-hint > p {
+  margin: 0 0 var(--space-xs);
+  overflow-wrap: anywhere;
+}
+.creation-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs) var(--space-sm);
+  margin-top: var(--space-sm);
+}
+.creation-recovery-actions > .button {
+  max-width: 100%;
+  white-space: normal;
+}
+.creation-recovery-link {
+  align-self: center;
+}
+.creation-recovery-hint {
+  margin-bottom: var(--space-md);
+}
+.creation-recovery-list {
+  list-style: none;
+  margin: 0 0 var(--space-lg);
+  padding: 0;
+  display: grid;
+  gap: var(--space-sm);
+}
+.creation-recovery-item {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+}
+.creation-recovery-item-summary {
+  min-width: 0;
+  flex: 1 1 18rem;
+}
+.creation-recovery-item-summary > p {
+  margin: 0 0 var(--space-xs);
+  overflow-wrap: anywhere;
+}
+.creation-recovery-item-meta,
+.creation-recovery-item-note {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.creation-recovery-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-xs) var(--space-sm);
+}
+.creation-recovery-close-form {
+  margin: 0;
+}
+/* ID-F2 — native page navigation and the dialog's deliberate selection of
+   one of several earlier unresolved submissions. */
+.creation-recovery-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-sm);
+  margin: 0 0 var(--space-lg);
+}
+.creation-recovery-page-note {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.creation-recovery-candidates {
+  list-style: none;
+  margin: var(--space-xs) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-xs);
+}
+.creation-recovery-candidates > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs) var(--space-sm);
+  min-width: 0;
+}
+.creation-recovery-candidates > li > span {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+.creation-recovery-candidates > li > .button {
+  max-width: 100%;
+  white-space: normal;
+}

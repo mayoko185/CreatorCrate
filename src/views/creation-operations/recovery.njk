@@ -1,0 +1,108 @@
+{% extends "layout.njk" %}
+
+{#
+  ID-03 — native creation recovery page (works without JavaScript).
+  Read-only on GET: it never admits, executes or closes anything. Each
+  eligible operation has a CSRF-protected Close form that names the operation
+  id only; tickets never appear in this page or its URLs.
+  ID-F2 — one bounded page per request in traversal order (needs attention
+  first, newest first); Next page / First page links carry only the
+  non-secret listing position. Only an admitted submission can be resumed,
+  and only to have re-entered values verified against it.
+#}
+{% set page_title = "Creation recovery" %}
+
+{% block body_class %}refined-page creation-recovery-page{% endblock %}
+
+{% macro operationRow(op, operationType, scope, cursor, csrf) %}
+  <li class="creation-recovery-item" data-creation-recovery-operation="{{ op.operationId }}" data-creation-recovery-category="{{ op.category }}">
+    <div class="creation-recovery-item-summary">
+      <p class="creation-recovery-item-state"><strong>{{ op.categoryText }}</strong></p>
+      <p class="creation-recovery-item-meta">
+        Started <time datetime="{{ op.issuedIso }}">{{ op.issuedIso }}</time>{% if op.resolvedIso %} · settled <time datetime="{{ op.resolvedIso }}">{{ op.resolvedIso }}</time>{% endif %}
+      </p>
+      {% if op.category == 'submitted-unresolved' %}
+        <p class="creation-recovery-item-note">CreatorCrate received this submission but has no confirmed result for it yet. To resume it, re-enter its values: CreatorCrate will check them against what it received and creates nothing unless they match.</p>
+      {% elif op.category == 'unused' %}
+        <p class="creation-recovery-item-note">CreatorCrate has not received this submission. The original may still complete; its values are not recorded, so it cannot be resumed. Check again, or cancel it before creating it again.</p>
+      {% elif op.category == 'expired-unused' %}
+        <p class="creation-recovery-item-note">This key expired before it was used and can never run.</p>
+      {% elif op.category == 'historical' %}
+        <p class="creation-recovery-item-note">Recorded before the database was restored. It is kept as evidence and cannot run again.</p>
+      {% endif %}
+      {% if op.recoveryRequired %}
+        <p class="creation-recovery-item-note" data-creation-recovery-required>This submission needs recovery before it can be cancelled.</p>
+      {% endif %}
+      {% if op.result and op.result.state == 'deleted' %}
+        <p class="creation-recovery-item-note">The record this submission created has since been deleted.</p>
+      {% endif %}
+    </div>
+    <div class="creation-recovery-item-actions">
+      {% if op.result and op.result.state == 'available' and op.result.location %}
+        <a class="button button-secondary button-small" href="{{ op.result.location }}" data-creation-recovery-view>View result</a>
+      {% endif %}
+      {% if op.resumeLocation %}
+        <a class="button button-secondary button-small" href="{{ op.resumeLocation }}" data-creation-recovery-resume>Re-enter and verify</a>
+      {% endif %}
+      {% if op.closable %}
+        <form method="post" action="/creation-operations/recovery/close" class="creation-recovery-close-form">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input type="hidden" name="operationType" value="{{ operationType }}">
+          <input type="hidden" name="scope" value="{{ scope }}">
+          <input type="hidden" name="operationId" value="{{ op.operationId }}">
+          {% if cursor %}<input type="hidden" name="cursor" value="{{ cursor }}">{% endif %}
+          <button class="button button-secondary button-small" type="submit" data-creation-recovery-close>Cancel this submission</button>
+        </form>
+      {% endif %}
+    </div>
+  </li>
+{% endmacro %}
+
+{% block content %}
+  <section class="creation-recovery" aria-labelledby="creation-recovery-heading">
+    <header class="creation-recovery-header">
+      <h2 id="creation-recovery-heading">{{ target.label }}{% if target.scopeLabel %} — {{ target.scopeLabel }}{% endif %}</h2>
+      <p class="creation-recovery-description">Submissions you started here and their confirmed outcomes. Checking this page never changes a submission.</p>
+      {% set attentionTotal = counts.accepted + counts.unused %}
+      <p class="creation-recovery-description" data-creation-recovery-counts data-accepted="{{ counts.accepted }}" data-unused="{{ counts.unused }}">
+        {% if attentionTotal == 0 %}Nothing here is waiting for a result.{% elif attentionTotal == 1 %}1 submission needs attention.{% else %}{{ attentionTotal }} submissions need attention.{% endif %}
+        {% if counts.accepted and counts.unused %}({{ counts.accepted }} received, {{ counts.unused }} not received yet){% endif %}
+      </p>
+    </header>
+
+    {% if notice %}
+      <div class="notice notice--{{ notice.tone }}" role="status" data-creation-recovery-notice="{{ notice.operationId or '' }}">
+        <p>{{ notice.text }}</p>
+      </div>
+    {% endif %}
+
+    {% if cursor %}<p class="creation-recovery-page-note" data-creation-recovery-continued>Continued from the previous page.</p>{% endif %}
+
+    {% if needsAttention.length or not cursor %}
+      <h3 class="creation-recovery-section-heading">Needs attention</h3>
+    {% endif %}
+    {% if needsAttention.length %}
+      <ul class="creation-recovery-list" data-creation-recovery-section="attention">
+        {% for op in needsAttention %}{{ operationRow(op, operationType, scope, cursor, _csrf) }}{% endfor %}
+      </ul>
+    {% elif not cursor %}
+      <p class="creation-recovery-empty" data-creation-recovery-empty>Nothing is waiting for a result.</p>
+    {% endif %}
+
+    {% if settled.length %}
+      <h3 class="creation-recovery-section-heading">Recent outcomes</h3>
+      <ul class="creation-recovery-list" data-creation-recovery-section="settled">
+        {% for op in settled %}{{ operationRow(op, operationType, scope, cursor, _csrf) }}{% endfor %}
+      </ul>
+    {% endif %}
+
+    {% if nextLocation or firstLocation %}
+      <nav class="creation-recovery-pagination" aria-label="Submission pages">
+        {% if firstLocation %}<a class="button button-secondary button-small" href="{{ firstLocation }}" data-creation-recovery-first>First page</a>{% endif %}
+        {% if nextLocation %}<a class="button button-secondary button-small" href="{{ nextLocation }}" rel="next" data-creation-recovery-next>Next page</a>{% endif %}
+      </nav>
+    {% endif %}
+
+    <p class="creation-recovery-footer"><a class="button button-secondary" href="{{ selfLocation }}" data-creation-recovery-refresh>Check again</a></p>
+  </section>
+{% endblock %}

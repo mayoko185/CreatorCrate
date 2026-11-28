@@ -70,6 +70,10 @@ import { createSocialPrepRepository } from './data/social-prep-repository.js';
 import { createAssetBrowserPreferenceService } from './services/asset-browser-preference-service.js';
 import { createNoteDeletionSnapshotRepository } from './data/note-deletion-snapshot-repository.js';
 import { createNoteService } from './services/note-service.js';
+import { createCreationOperationRepository } from './data/creation-operation-repository.js';
+import { createCreationOperationService } from './services/creation-operation-service.js';
+import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
+import { createCreationOperationsRouter } from './routes/creation-operations.js';
 import { createBookService } from './services/book-service.js';
 import { createChapterService } from './services/chapter-service.js';
 import { createMarkdownRenderer } from './services/markdown-renderer.js';
@@ -557,6 +561,24 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.bookPagePreviewSettingsService = bookPagePreviewSettingsService;
   app.locals.chapterService = chapterService;
   app.locals.markdownRenderer = markdownRenderer;
+  // ID-01: the creation-operation identity foundation for this graph's
+  // database. Its repository reads the generation from this connection on
+  // every use, so a graph rebuilt around a restored database uses that
+  // database's rotated generation.
+  const creationOperationRepository = createCreationOperationRepository(db);
+  app.locals.creationOperationService = opts.creationOperationService || createCreationOperationService({
+    installationSecret: opts.authState?.csrfPepper,
+    repository: creationOperationRepository,
+    ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
+  });
+  // Only isolated tests register adapters through opts.creationOperationAdapters.
+  app.locals.creationOperationOrchestrator = createCreationOperationOrchestrator({
+    db,
+    repository: creationOperationRepository,
+    service: app.locals.creationOperationService,
+    adapters: opts.creationOperationAdapters || [],
+    applicationLogger,
+  });
 
   const tagService = opts.tagService || createTagService({ tagRepository, applicationLogger });
   const projectTagService = opts.projectTagService || createProjectTagService({
@@ -1100,6 +1122,14 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     res.locals.clockFormat = clockFormatSettingsService.getClockFormat();
     next();
   });
+
+  app.use('/creation-operations', createCreationOperationsRouter({
+    orchestrator: app.locals.creationOperationOrchestrator,
+  }));
+  // Isolated test construction only (ID-02 HTTP contract tests mount their
+  // disposable keyed fixture routes here). Production wiring never supplies
+  // it; real domain integrations add keyed delivery inside their own routers.
+  if (opts.creationOperationIntegrationRouter) app.use(opts.creationOperationIntegrationRouter);
 
   app.use('/', createIndexRouter({
     appName,
