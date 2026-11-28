@@ -66,7 +66,8 @@ async function withPage(page, run) {
     });
 
     const dialog = page.locator('#note-edit-dialog');
-    const editor = dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+    // WP04A-1: Page Detail's Edit Page uses CodeMirror.
+    const editor = dialog.locator('#content-editor .cm-content');
     await page.goto(origin + hostPath);
     visited = true;
     log.navigations.length = 0;
@@ -76,7 +77,7 @@ async function withPage(page, run) {
     await dialog.locator('.notes-workspace-disclosure--move > summary').click();
 
     const t = {
-      app, book, chapter, sameBookChapter, otherBook, otherChapter, resident, project, note, hostPath, movePath, log, dialog, editor, noteService,
+      app, db, origin, book, chapter, sameBookChapter, otherBook, otherChapter, resident, project, note, hostPath, movePath, log, dialog, editor, noteService,
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       close: dialog.getByRole('button', { name: 'Close Edit Page' }),
@@ -450,5 +451,126 @@ test('a direct /notes/:id/edit visit keeps the native move and its redirect', as
     await t.move.click();
     await expect(page).toHaveURL(new RegExp(`/notes/books/${t.otherBook.id}$`));
     expect(t.saved()).toMatchObject({ book_id: t.otherBook.id, chapter_id: null });
+  });
+});
+
+// ── WP04A-F2 (A4-F4): the direct /notes/:id/edit entry's Move destination ──
+// The enhanced direct form moves once (JSON) and then goes where the server
+// said, as its native move always redirected; a dirty draft is put to the
+// user before anything is sent, and a Move never saves the draft.
+async function openDirect(page, t) {
+  await page.goto(`${t.origin}${t.hostPath}/edit`);
+  await expect(t.editor).toBeVisible();
+  await page.locator('.notes-workspace-disclosure--move > summary').click();
+  t.log.navigations.length = 0;
+  t.log.moves.length = 0;
+}
+const revisionsOf = (t) => t.db.prepare('SELECT COUNT(*) AS n FROM note_revisions WHERE note_id = ?').get(t.note.id).n;
+const projectsOf = (t) => t.db.prepare('SELECT project_id FROM note_projects WHERE note_id = ?').all(t.note.id);
+
+test('WP04A-F2 C/D: a clean direct Move goes to the destination Book, or the destination Chapter in another Book', async ({ page }) => {
+  await withPage(page, async (t) => {
+    t.db.prepare('INSERT INTO note_projects (note_id, project_id) VALUES (?, ?)').run(t.note.id, t.project);
+    await openDirect(page, t);
+    await t.choose(`book:${t.otherBook.id}`);
+    await t.move.click();
+    await expect(page).toHaveURL(new RegExp(`/notes/books/${t.otherBook.id}$`));
+    await expect(t.confirmation).toBeHidden();
+    expect(t.log.moves).toHaveLength(1);
+    expect(t.saved()).toMatchObject({ id: t.note.id, book_id: t.otherBook.id, chapter_id: null, title: 'Original Title', content: 'Original body' });
+
+    await openDirect(page, t);
+    await t.choose(`chapter:${t.otherChapter.id}`);
+    await t.move.click();
+    await expect(page).toHaveURL(new RegExp(`/notes/chapters/${t.otherChapter.id}$`));
+    expect(t.log.moves).toHaveLength(1);
+    expect(t.saved()).toMatchObject({ id: t.note.id, chapter_id: t.otherChapter.id, title: 'Original Title', content: 'Original body' });
+    // A Move is not an edit: no revision, the same Connections.
+    expect(revisionsOf(t)).toBe(0);
+    expect(projectsOf(t)).toEqual([{ project_id: t.project }]);
+    expect(t.log.posts.filter((p) => p === t.hostPath)).toEqual([]);
+  });
+});
+
+test('WP04A-F2 E/F: unsaved Markdown — Keep Editing (or Escape) sends nothing; Move and discard moves without saving the draft', async ({ page }) => {
+  await withPage(page, async (t) => {
+    await openDirect(page, t);
+    await t.type(' unsaved');
+    await t.title.fill('Unsaved Title');
+    await t.choose(`book:${t.otherBook.id}`);
+    // F: Keep Editing, reached and chosen by keyboard.
+    await t.move.focus();
+    await page.keyboard.press('Enter');
+    await expect(t.confirmation).toBeVisible();
+    await expect(t.confirmation).toContainText('Move Page and discard changes?');
+    await expect(t.confirmation).toContainText('Moving does not save your title, content or connections.');
+    const keep = t.confirmation.getByRole('button', { name: 'Keep Editing' });
+    await expect(keep).toBeVisible();
+    await keep.focus();
+    await page.keyboard.press('Enter');
+    await expect(t.confirmation).toBeHidden();
+    await expect(t.dialog).toBeVisible();
+    // F: Escape is not a go-ahead either.
+    await t.move.click();
+    await expect(t.confirmation).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(t.confirmation).toBeHidden();
+    await expect(t.dialog).toBeVisible();
+    await page.waitForTimeout(150);
+    expect(t.log.moves).toEqual([]);
+    expect(t.log.navigations).toEqual([]);
+    expect(new URL(page.url()).pathname).toBe(`${t.hostPath}/edit`);
+    await expect(t.title).toHaveValue('Unsaved Title');
+    expect(await t.markdown()).toBe('Original body unsaved');
+    await expect(t.target).toHaveValue(`book:${t.otherBook.id}`);
+    expect(t.saved()).toMatchObject({ chapter_id: t.chapter.id, title: 'Original Title', content: 'Original body' });
+
+    // E: the explicit decision, then exactly one move and the destination.
+    await t.move.click();
+    await expect(t.confirmation).toBeVisible();
+    await t.confirmation.getByRole('button', { name: 'Move and discard' }).click();
+    await expect(page).toHaveURL(new RegExp(`/notes/books/${t.otherBook.id}$`));
+    expect(t.log.moves).toHaveLength(1);
+    expect(t.saved()).toMatchObject({ id: t.note.id, book_id: t.otherBook.id, chapter_id: null, title: 'Original Title', content: 'Original body' });
+    expect(revisionsOf(t)).toBe(0);
+    expect(t.log.posts.filter((p) => p === t.hostPath)).toEqual([]);
+  });
+});
+
+test('WP04A-F2 G: a failed direct Move keeps the draft and the page; a later Move still asks first', async ({ page }) => {
+  await withPage(page, async (t) => {
+    await openDirect(page, t);
+    await t.type(' kept');
+    await t.choose(`book:${t.otherBook.id}`);
+    await page.route((url) => url.pathname === t.movePath, (route) => route.fulfill({
+      status: 422, contentType: 'application/json',
+      body: JSON.stringify({ status: 'error', code: 'MOVE_TARGET_INVALID', message: 'Choose a valid Book or Chapter destination.' }),
+    }), { times: 1 });
+    await t.move.click();
+    await t.confirmation.getByRole('button', { name: 'Move and discard' }).click();
+    await expect(t.notice).toContainText('Choose a valid Book or Chapter destination.');
+    expect(t.log.navigations).toEqual([]);
+    expect(new URL(page.url()).pathname).toBe(`${t.hostPath}/edit`);
+    expect(await t.markdown()).toBe('Original body kept');
+    expect(t.saved()).toMatchObject({ chapter_id: t.chapter.id, content: 'Original body' });
+    // The draft is still unsaved, so the next Move is asked again.
+    await t.move.click();
+    await expect(t.confirmation).toBeVisible();
+    await t.confirmation.getByRole('button', { name: 'Keep Editing' }).click();
+    await expect(t.confirmation).toBeHidden();
+    expect(await t.markdown()).toBe('Original body kept');
+  });
+});
+
+test('WP04A-F2 H: Page Detail’s own Edit Page still moves in place with its draft', async ({ page }) => {
+  await withPage(page, async (t) => {
+    await t.type(' draft');
+    await t.choose(`book:${t.otherBook.id}`);
+    await t.move.click();
+    await expect(t.notice).toContainText('Page moved to Book “Other Book”. Your unsaved edits are still here.');
+    await expect(t.confirmation).toBeHidden();
+    expect(await t.markdown()).toBe('Original body draft');
+    expect(t.saved()).toMatchObject({ book_id: t.otherBook.id, chapter_id: null, content: 'Original body' });
+    await t.kept();
   });
 });

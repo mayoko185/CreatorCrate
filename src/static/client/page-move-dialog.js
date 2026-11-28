@@ -91,6 +91,19 @@ async function refreshAfterMove(ctrl) {
 }
 
 function acknowledged(ctrl, payload) {
+  // WP04A-F2: the direct /notes/:id/edit entry goes to the destination its
+  // move answered, as its native move always did (a redirect there). Nothing
+  // is shown or read here first: the page is being left, and any draft it
+  // held was given up by the user's choice before the move was sent. A
+  // navigation that could not start falls back to the in-place presentation.
+  if (ctrl.navigate) {
+    let leaving = false;
+    try { leaving = ctrl.navigate(payload) === true; } catch { leaving = false; }
+    if (leaving) {
+      ctrl.saved = payload.destination.container;
+      return undefined;
+    }
+  }
   unlock(ctrl);
   ctrl.saved = payload.destination.container;
   showSelected(ctrl, ctrl.saved);
@@ -166,8 +179,12 @@ async function submitMove(ctrl, body) {
 // The caller supplies the host's reads: refresh answers true once installed and false
 // if it failed. Returns what that host needs:
 // adoptTargets for each read of Page Detail, and reset when the dialog closes.
+//
+// WP04A-F2: `confirmMove` (optional) is asked before anything is sent and
+// answers whether to go ahead (true, or a promise of it); `navigate`
+// (optional) replaces the in-place presentation of an acknowledged move.
 export function bindPageMove({
-  dialog, dialogState, refresh, readQuietly, showMoved,
+  dialog, dialogState, refresh, readQuietly, showMoved, confirmMove = null, navigate = null,
 }) {
   const form = dialog.querySelector('#note-move-form');
   const select = dialog.querySelector(MOVE_TARGET_SELECTOR);
@@ -184,6 +201,8 @@ export function bindPageMove({
     refresh,
     readQuietly,
     showMoved,
+    navigate,
+    confirming: false,
     primaryForm: dialogState.form,
     status: dialog.querySelector('[data-dialog-status]'),
     saved: Array.from(select.options).find((option) => option.defaultSelected)?.value ?? select.value,
@@ -198,9 +217,24 @@ export function bindPageMove({
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (ctrl.pending || ctrl.uncertain) return;
+    if (ctrl.pending || ctrl.uncertain || ctrl.confirming) return;
     // Read before the dialog freezes, so the request holds what the user chose.
-    void submitMove(ctrl, new ctrl.window.URLSearchParams(new ctrl.window.FormData(form)));
+    const body = new ctrl.window.URLSearchParams(new ctrl.window.FormData(form));
+    if (!confirmMove) {
+      void submitMove(ctrl, body);
+      return;
+    }
+    // WP04A-F2: the decision comes before the move is sent; anything but a
+    // clear go-ahead (Keep Editing, Escape, a refusal) sends nothing.
+    ctrl.confirming = true;
+    Promise.resolve()
+      .then(() => confirmMove({ opener: ctrl.button }))
+      .catch(() => false)
+      .then((confirmed) => {
+        ctrl.confirming = false;
+        if (confirmed !== true || ctrl.pending || ctrl.uncertain || !form.isConnected) return;
+        void submitMove(ctrl, body);
+      });
   });
 
   return {

@@ -58,7 +58,7 @@ async function withHosts(page, run) {
     });
 
     const dialog = page.locator('#note-create-dialog');
-    const editor = dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+    const editor = dialog.locator('#content-editor .cm-content');
     await run({
       app, db, origin, book, chapter, projectId, log, dialog, editor, noteService,
       title: dialog.locator('[name="title"]'),
@@ -459,8 +459,16 @@ test('a held create keeps its connection and a held refusal returns the draft ed
   });
 });
 
-test('a lost or unreadable response is reported as uncertain and never retried', async ({ page }) => {
+// ID-05 supersession (intentional, ARCHITECTURE.md "Notes creation dialogs
+// (ID-05)"): New Page is keyed, so an uncertain outcome is held by the shared
+// recovery panel (not the dialog's error summary), Create with the unchanged
+// draft resends the original under the same key, and only an authoritative
+// answer settles it. A raw 500 without a typed disposition is never a
+// refusal: the server's keyed route never answers that way, so the earlier
+// "coded refusal" step no longer applies and was removed.
+test('a lost or unreadable response is held as uncertain; retries resend the original only; Check result settles it once', async ({ page }) => {
   await withHosts(page, async (t) => {
+    const panel = t.dialog.locator('[data-creation-recovery]');
     await t.visit(`/notes/chapters/${t.chapter.id}`);
     await t.openDialog(t.trigger);
     await t.title.fill('Uncertain Page');
@@ -472,36 +480,31 @@ test('a lost or unreadable response is reported as uncertain and never retried',
       return route.abort('connectionreset');
     }, { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('Could not confirm whether the Page was created');
+    await expect(panel).toContainText("We couldn't confirm whether your submission was completed.");
     await expect(t.dialog).toBeVisible();
     await expect(t.title).toHaveValue('Uncertain Page');
     await expect(t.create).toBeEnabled();
     await expect(t.feedback).toBeHidden();
-    // The read it offers shows the Page without another POST.
-    await expect.poll(t.mainTitles).toEqual(['Uncertain Page']);
     expect(t.log.posts).toHaveLength(1);
     expect(t.saved()).toEqual(['Uncertain Page']);
 
-    // An answer that is not the application's own.
+    // An answer that is not the application's own: still uncertain.
     await page.route('**/notes', (route) => (route.request().method() === 'POST'
       ? route.fulfill({ status: 200, contentType: 'text/html', body: '<html>Sign in</html>' })
       : route.continue()), { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('Could not confirm whether the Page was created');
+    await expect(panel).toContainText("We couldn't confirm whether your submission was completed.");
     await expect(t.dialog).toBeVisible();
     await expect(page.locator('[data-page-view]')).toHaveCount(0);
+    expect(t.log.posts).toHaveLength(2);
+    expect(new Set(t.log.posts.map((post) => post.headers()['idempotency-key'])).size).toBe(1);
 
-    // A coded refusal wrote nothing, so it is reported as that.
-    await page.route('**/notes', (route) => (route.request().method() === 'POST'
-      ? route.fulfill({
-        status: 500,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'error', code: 'PAGE_OPERATION_FAILED', message: 'The Page could not be created. No changes were made.' }),
-      })
-      : route.continue()), { times: 1 });
-    await t.create.click();
-    await expect(t.summary).toContainText('No changes were made.');
-    await expect(t.create).toBeFocused();
+    // The authoritative status read settles it without another POST.
+    await panel.getByRole('button', { name: 'Check result', exact: true }).click();
+    await expect(t.dialog).toBeHidden();
+    await expect.poll(t.mainTitles).toEqual(['Uncertain Page']);
+    expect(t.log.posts).toHaveLength(2);
+    expect(t.saved()).toEqual(['Uncertain Page']);
     await t.kept();
   });
 });
@@ -589,7 +592,9 @@ test('a refresh landing over a Change order draft leaves that draft alone', asyn
   });
 });
 
-test('direct /notes/new stays a native form that opens the created Page', async ({ page }) => {
+// WP04A-4: the directly visited form creates through the shared creation
+// controller (it was a native form until then) and still opens the Page.
+test('direct /notes/new creates in place and opens the created Page', async ({ page }) => {
   await withHosts(page, async (t) => {
     await page.goto(`${t.origin}/notes/new?chapterId=${t.chapter.id}`);
     await expect(t.dialog).toBeVisible();

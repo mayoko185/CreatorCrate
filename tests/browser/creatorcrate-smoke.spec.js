@@ -561,29 +561,25 @@ test.describe('CreatorCrate development browser smoke', () => {
     await page.goto(`${devServer.baseURL}/notes/new?chapterId=${chapterId}`, { waitUntil: 'domcontentloaded' });
     await exerciseNotesEditor(page);
 
-    expect(getToastUiRequests(diagnostics).length).toBeGreaterThan(0);
+    // WP04B: the one enhanced editor is CodeMirror's lazily loaded module; the
+    // retired Toast UI editor is never requested.
+    expect([...diagnostics.requestedUrls].some((url) => url.includes('notes-editor-codemirror'))).toBe(true);
+    assertNoToastUiRequests(diagnostics);
     expect(getLegacyToastUiRequests(diagnostics)).toEqual([]);
     assertNoBrowserDiagnostics(diagnostics);
   });
 
-  test('round-trips TOAST UI visual breaks through saved Page detail rendering', async ({ page, devServer }) => {
+  // WP04B: the retired Toast UI WYSIWYG editor wrote visual breaks as `<br>`
+  // markup (Shift+Enter). That markup stays in stored Pages; the CodeMirror
+  // source editor sends it exactly as written, and Page detail still renders
+  // it as hard breaks without enabling raw HTML.
+  test('round-trips legacy TOAST UI break markup through saved Page detail rendering', async ({ page, devServer }) => {
     const chapterId = await createBrowserNotesHierarchy(page, devServer.baseURL);
     await page.goto(`${devServer.baseURL}/notes/new?chapterId=${chapterId}`, { waitUntil: 'domcontentloaded' });
 
-    const editor = page.locator('[data-notes-editor-host] .toastui-editor-defaultUI');
-    const surface = editor.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
-    await expect(editor).toBeVisible();
-    await expect(surface).toBeVisible();
-
+    const surface = await notesSourceSurface(page);
     await page.locator('#note-form [name="title"]').fill('TOAST UI Break Round Trip');
-    await surface.click();
-    await page.keyboard.press('Control+A');
-    await page.keyboard.press('Backspace');
-    await page.keyboard.type('before');
-    await page.keyboard.press('Shift+Enter');
-    await page.keyboard.press('Shift+Enter');
-    await page.keyboard.press('Shift+Enter');
-    await page.keyboard.type('after');
+    await replaceNotesSource(page, surface, 'before\n\n<br>\nafter');
 
     const submissions = [];
     const recordSubmission = (request) => {
@@ -624,7 +620,8 @@ test.describe('CreatorCrate development browser smoke', () => {
     await page.goto(`${devServer.baseURL}/notes/${pageId}`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('link', { name: 'Edit Page', exact: true }).click();
     const dialog = page.locator('#note-edit-dialog');
-    await expect(dialog.locator('.toastui-editor-defaultUI')).toBeVisible();
+    // WP04A-1: Page Detail's Edit Page uses the CodeMirror Markdown source editor.
+    await expect(dialog.locator('#content-editor .cm-content')).toBeVisible();
     await dialog.getByRole('button', { name: 'Close Edit Page' }).click();
     await expect(dialog).not.toBeVisible();
     await expect(confirmation).not.toBeVisible();
@@ -645,10 +642,10 @@ test.describe('CreatorCrate development browser smoke', () => {
     await expect(confirmation).not.toBeVisible();
 
     await page.getByRole('link', { name: 'Edit Page', exact: true }).click();
-    const editor = dialog.locator('.toastui-editor-defaultUI');
-    await selectNotesEditorMode(editor.locator('.toastui-editor-mode-switch'), 'Markdown');
-    const markdown = editor.locator('.toastui-editor-md-container .ProseMirror[contenteditable="true"]');
-    await markdown.fill('Unsaved **Markdown**');
+    const markdown = dialog.locator('#content-editor .cm-content');
+    await markdown.click();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.insertText('Unsaved **Markdown**');
     await dialog.getByRole('button', { name: 'Close Edit Page' }).click();
     await expect(confirmation).toBeVisible();
     await confirmation.getByRole('button', { name: 'Discard', exact: true }).click();
@@ -718,11 +715,9 @@ test.describe('CreatorCrate development browser smoke', () => {
     const chapterId = await createBrowserNotesHierarchy(page, devServer.baseURL);
     await page.goto(`${devServer.baseURL}/notes/new?chapterId=${chapterId}`, { waitUntil: 'domcontentloaded' });
 
-    const editor = page.locator('[data-notes-editor-host] .toastui-editor-defaultUI');
-    await expect(editor).toBeVisible();
-    await selectNotesEditorMode(editor.locator('.toastui-editor-mode-switch'), 'Markdown');
+    const surface = await notesSourceSurface(page);
     await page.locator('#note-form [name="title"]').fill('Rendered Code Copy');
-    await editor.locator('.toastui-editor-md-container .ProseMirror[contenteditable="true"]').fill([
+    await replaceNotesSource(page, surface, [
       'Inline `value` remains inline.',
       '',
       '```javascript',
@@ -803,6 +798,17 @@ test.describe('CreatorCrate development browser smoke', () => {
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()
         .then((text) => text.replaceAll('\r\n', '\n')))).toBe(codeText[3]);
 
+      // The Copy control is revealed only by hover or keyboard focus. Reveal
+      // the first one with the pointer, check that it is the hit target at its
+      // centre, then activate it like a user would.
+      await firstCodeBlock.scrollIntoViewIfNeeded();
+      await firstCodeBlock.hover();
+      await expect(copyButtons.nth(0)).toHaveCSS('opacity', '1');
+      await expect(copyButtons.nth(0)).toHaveCSS('pointer-events', 'auto');
+      expect(await copyButtons.nth(0).evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return document.elementFromPoint(x + width / 2, y + height / 2) === button;
+      })).toBe(true);
       await copyButtons.nth(0).click();
       await expect(copyButtons.nth(0)).toHaveText('Copied');
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()
@@ -974,6 +980,7 @@ test.describe('CreatorCrate development browser smoke', () => {
         await assertWorkspaceDimensions(page, { editorRequired: true, actionsRequired: true });
         expect(diagnostics.consoleErrors.filter((message) => message.includes('status of 422'))).toHaveLength(1);
         diagnostics.consoleErrors = diagnostics.consoleErrors.filter((message) => !message.includes('status of 422'));
+        settleExpectedValidationResponse(diagnostics, `/notes/${directPageId}`);
         await page.locator('#note-form [name="title"]').fill('Browser Direct Edit Saved');
         await Promise.all([
           page.waitForURL(new RegExp(`/notes/${directPageId}$`)),
@@ -1024,6 +1031,7 @@ test.describe('CreatorCrate development browser smoke', () => {
         await assertWorkspaceDimensions(page, { editorRequired: true });
         expect(diagnostics.consoleErrors.filter((message) => message.includes('status of 422'))).toHaveLength(1);
         diagnostics.consoleErrors = diagnostics.consoleErrors.filter((message) => !message.includes('status of 422'));
+        settleExpectedValidationResponse(diagnostics, '/notes');
         await page.locator('#note-form [name="title"]').fill('Browser Created Edit Smoke Page');
         await Promise.all([
           page.waitForURL(/\/notes\/\d+$/),
@@ -1057,8 +1065,10 @@ test.describe('CreatorCrate development browser smoke', () => {
     const fallbackContext = await browser.newContext();
     try {
       const fallbackPage = await fallbackContext.newPage();
+      // WP04B: the CodeMirror module is the one enhanced editor; when it cannot
+      // load, the form keeps its native Markdown textarea (no other editor).
       await fallbackPage.route('**/*', (route) => {
-        if (/@toast-ui|toastui/i.test(route.request().url())) return route.abort();
+        if (/notes-editor-codemirror/i.test(route.request().url())) return route.abort();
         return route.continue();
       });
       const response = await fallbackPage.goto(`${devServer.baseURL}/notes/new?chapterId=${chapterId}`, {
@@ -1067,7 +1077,8 @@ test.describe('CreatorCrate development browser smoke', () => {
       expect(response?.status()).toBe(200);
       const fallback = fallbackPage.locator('[data-notes-editor-source]');
       await expect(fallback).toBeVisible();
-      await expect(fallbackPage.locator('[data-notes-editor-host] .toastui-editor-defaultUI')).toHaveCount(0);
+      await expect(fallbackPage.locator('[data-notes-editor-host] .cm-editor')).toHaveCount(0);
+      await expect(fallbackPage.locator('[class*="toastui"], .ProseMirror')).toHaveCount(0);
       const fallbackState = await fallback.evaluate((element) => {
         const box = element.getBoundingClientRect();
         const style = getComputedStyle(element);
@@ -2745,18 +2756,19 @@ async function readProductionEditorAssetPaths() {
   const manifestPath = path.join(PROJECT_ROOT, 'dist', 'client', '.vite', 'manifest.json');
   const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
   const entry = manifest['client/main.js'];
+  // WP04B: the one lazily loaded editor is CodeMirror's module; it brings no
+  // stylesheet chunk of its own (its surface is styled from the module), and
+  // the retired Toast UI chunk and stylesheets are no longer built.
   const dynamicEditorKey = entry.dynamicImports.find((key) => manifest[key]?.isDynamicEntry === true);
   const dynamicEditor = manifest[dynamicEditorKey];
-  const editorStyles = Object.values(manifest).filter(
-    (record) => record.src?.includes('@toast-ui/editor/dist/') && record.file?.endsWith('.css'),
-  );
+  const legacyEditorRecords = Object.entries(manifest).filter(([key, record]) => (
+    /toast-ui|toastui|prosemirror/i.test(`${key} ${record.src || ''} ${record.file || ''}`)
+  ));
 
-  expect(dynamicEditorKey).toBeDefined();
+  expect(dynamicEditorKey).toBe('src/static/client/notes-editor-codemirror.js');
   expect(dynamicEditor).toBeDefined();
-  return new Set([
-    `/vite/${dynamicEditor.file}`,
-    ...editorStyles.map((record) => `/vite/${record.file}`),
-  ]);
+  expect(legacyEditorRecords).toEqual([]);
+  return new Set([`/vite/${dynamicEditor.file}`]);
 }
 
 async function startCreatorCrateServer({ nodeEnv }) {
@@ -2986,6 +2998,18 @@ function assertNoBrowserDiagnostics(diagnostics) {
   expect(diagnostics.consoleErrors, 'unexpected console.error events').toEqual([]);
   expect(diagnostics.failedRequests, 'failed frontend requests').toEqual([]);
   expect(diagnostics.failedResponses, 'non-success frontend responses').toEqual([]);
+}
+
+// The asynchronous Notes forms submit with fetch, so a deliberate validation
+// refusal is also recorded as a non-success frontend response. Settle exactly
+// that one 422 for exactly that submission path; anything else still fails
+// assertNoBrowserDiagnostics.
+function settleExpectedValidationResponse(diagnostics, pathname) {
+  const isExpected = ({ resourceType, status, url }) => (
+    resourceType === 'fetch' && status === 422 && new URL(url).pathname === pathname
+  );
+  expect(diagnostics.failedResponses.filter(isExpected), `one 422 for ${pathname}`).toHaveLength(1);
+  diagnostics.failedResponses = diagnostics.failedResponses.filter((response) => !isExpected(response));
 }
 
 function getToastUiRequests(diagnostics) {
@@ -3237,7 +3261,12 @@ async function createBrowserDirectPage(page, baseURL, bookId, title) {
 }
 
 async function expandPageDialogBookContents(page) {
-  const disclosure = page.locator('details.notes-book-contents-disclosure');
+  // Page Detail's Revision history reuses the disclosure styling outside the
+  // dialog; the Book contents disclosure is the one owned by the open Page
+  // dialog, and it is unique there.
+  const dialog = page.locator('#note-create-dialog[open], #note-edit-dialog[open]');
+  await expect(dialog).toHaveCount(1);
+  const disclosure = dialog.locator('details.notes-book-contents-disclosure');
   const summary = disclosure.locator(':scope > summary');
   const navigator = disclosure.locator('.notes-book-detail-sidebar--embedded .notes-book-nav');
   await expect(disclosure).toHaveCount(1);
@@ -3250,8 +3279,12 @@ async function expandPageDialogBookContents(page) {
   await expect(navigator).toBeVisible();
 }
 
+// WP04B: the Notes editor is the CodeMirror Markdown source editor: one source
+// surface under a CreatorCrate toolbar, no WYSIWYG/Markdown mode switch, no
+// preview and no image controls (the retired Toast UI editor had all three).
 async function exerciseNotesEditor(page) {
-  const editor = page.locator('[data-notes-editor-host] .toastui-editor-defaultUI');
+  const surface = await notesSourceSurface(page);
+  const editor = page.locator('[data-notes-editor-host-wrapper].notes-editor--codemirror');
   await expect(editor).toBeVisible();
   await expect(page.locator('#content')).toBeHidden();
   await expandPageDialogBookContents(page);
@@ -3271,27 +3304,28 @@ async function exerciseNotesEditor(page) {
   await assertWorkspaceDimensions(page, { editorRequired: true });
   await page.setViewportSize({ width: 1280, height: 800 });
 
-  const modeSwitch = editor.locator('.toastui-editor-mode-switch');
-  await expect(modeSwitch).toContainText('WYSIWYG');
-  await expect(modeSwitch).toContainText('Markdown');
-  await expect(modeSwitch.locator('.tab-item.active')).toContainText('WYSIWYG');
+  const toolbar = editor.getByRole('toolbar', { name: 'Markdown formatting' });
+  await expect(toolbar).toBeVisible();
+  await expect(toolbar.getByRole('button', { name: 'Bold', exact: true })).toBeVisible();
+  await expect(page.locator('#note-form .cm-editor')).toHaveCount(1);
+  await expect(editor.locator('[class*="toastui"], .ProseMirror, [class*="preview"]')).toHaveCount(0);
 
   const cssState = await editor.evaluate((element) => {
-    const toolbar = element.querySelector('.toastui-editor-defaultUI-toolbar');
+    const toolbarElement = element.querySelector('.notes-cm-toolbar');
     return {
-      editorBoxSizing: getComputedStyle(element).boxSizing,
-      toolbarDisplay: toolbar ? getComputedStyle(toolbar).display : 'missing',
+      editorDisplay: getComputedStyle(element).display,
+      toolbarDisplay: toolbarElement ? getComputedStyle(toolbarElement).display : 'missing',
     };
   });
-  expect(cssState.editorBoxSizing).toBe('border-box');
+  expect(cssState.editorDisplay).toBe('flex');
   expect(cssState.toolbarDisplay).toBe('flex');
 
-  const imageControls = await editor.locator('.toastui-editor-defaultUI-toolbar button').evaluateAll((buttons) => (
+  const imageControls = await toolbar.locator('button').evaluateAll((buttons) => (
     buttons
       .filter((button) => /\bimage\b|\bupload\b/i.test([
         button.getAttribute('aria-label'),
         button.getAttribute('title'),
-        button.getAttribute('data-tooltip-content'),
+        button.textContent,
         button.className,
       ].filter(Boolean).join(' ')))
       .map((button) => button.outerHTML)
@@ -3299,13 +3333,12 @@ async function exerciseNotesEditor(page) {
   expect(imageControls).toEqual([]);
 
   await page.locator('#note-form [name="title"]').fill('Browser Notes Round Trip');
-  const wysiwygSurface = editor.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
-  await expect(wysiwygSurface).toBeVisible();
-  await replaceNotesEditorText(page, wysiwygSurface, [
-    'WYSIWYG-authored paragraph',
+  await replaceNotesSource(page, surface, [
+    'Source-authored paragraph',
     ...Array.from({ length: 30 }, (_value, index) => `Long content paragraph ${index + 1}`),
   ]);
-  const longContentState = await wysiwygSurface.evaluate((element) => ({
+  // The source scrolls inside the editor, not the page or the dialog.
+  const longContentState = await page.locator('#note-form .cm-scroller').evaluate((element) => ({
     clientHeight: element.clientHeight,
     scrollHeight: element.scrollHeight,
     overflowY: getComputedStyle(element).overflowY,
@@ -3313,17 +3346,9 @@ async function exerciseNotesEditor(page) {
   expect(longContentState.scrollHeight).toBeGreaterThan(longContentState.clientHeight);
   expect(longContentState.overflowY).toMatch(/auto|scroll/);
 
-  await selectNotesEditorMode(modeSwitch, 'Markdown');
-  const markdownSurface = editor.locator('.toastui-editor-md-container .ProseMirror[contenteditable="true"]');
-  await expect(markdownSurface).toBeVisible();
-  await expect(markdownSurface).toContainText('WYSIWYG-authored paragraph');
-  await replaceNotesEditorText(page, markdownSurface, ['WYSIWYG-authored paragraph', '**Bold text**']);
-
-  await selectNotesEditorMode(modeSwitch, 'WYSIWYG');
-  await expect(wysiwygSurface).toContainText('WYSIWYG-authored paragraph');
-  await expect(wysiwygSurface).toContainText('Bold text');
-  await selectNotesEditorMode(modeSwitch, 'Markdown');
-  await expect(markdownSurface).toContainText('**Bold text**');
+  await replaceNotesSource(page, surface, ['Source-authored paragraph', '**Bold text**']);
+  await expect(surface).toContainText('**Bold text**');
+  expect(await notesEditorMarkdown(page)).toBe('Source-authored paragraph\n\n**Bold text**');
 
   const noteSubmissions = [];
   const recordNoteSubmission = (request) => {
@@ -3343,10 +3368,9 @@ async function exerciseNotesEditor(page) {
     ]);
 
     const initialSubmission = new URLSearchParams(noteSubmissions.at(-1));
-    expect(initialSubmission.get('content')).toContain('**Bold text**');
+    expect(initialSubmission.get('content')).toBe('Source-authored paragraph\n\n**Bold text**');
     await expect(page.locator('.notes-content')).toContainText('Bold text');
     await expect(page.locator('.notes-content strong')).toHaveText('Bold text');
-
     await expect(page.getByRole('link', { name: 'Edit Page', exact: true })).toBeVisible();
     await expect(page.locator('.notes-hierarchy')).toHaveCount(0);
     await expect(page.locator('.notes-book-detail-sidebar:not(.notes-book-detail-sidebar--embedded) .notes-book-nav')).toHaveCount(1);
@@ -3403,21 +3427,19 @@ async function exerciseNotesEditor(page) {
 
     const detailPath = new URL(page.url()).pathname;
     await page.goto(`${page.url()}/edit`, { waitUntil: 'domcontentloaded' });
-    await expect(editor).toBeVisible();
+    const editSurface = await notesSourceSurface(page);
     await expandPageDialogBookContents(page);
     await expect(page.locator('.notes-workspace-context')).toHaveAttribute('aria-label', 'Book contents');
     await expect(page.locator('.notes-workspace-context .notes-book-nav')).toHaveCount(1);
     await expect(page.locator('.notes-workspace-context')).not.toContainText('Back to Chapter');
     await expect(page.locator('.notes-workspace-context')).not.toContainText('Back to Book');
     await expect(page.locator('.notes-connections')).toContainText('Connections');
-    await selectNotesEditorMode(modeSwitch, 'Markdown');
-    await expect(markdownSurface).toContainText('**Bold text**');
+    // The saved source comes back exactly as written.
+    await expect(editSurface).toContainText('**Bold text**');
+    expect(await notesEditorMarkdown(page)).toBe('Source-authored paragraph\n\n**Bold text**');
 
-    await selectNotesEditorMode(modeSwitch, 'WYSIWYG');
-    await replaceNotesEditorText(page, wysiwygSurface, ['Edited WYSIWYG paragraph']);
-    await selectNotesEditorMode(modeSwitch, 'Markdown');
-    await replaceNotesEditorText(page, markdownSurface, ['Edited WYSIWYG paragraph', '**Edited bold**']);
-    await expect(markdownSurface).toContainText('**Edited bold**');
+    await replaceNotesSource(page, editSurface, ['Edited source paragraph', '**Edited bold**']);
+    await expect(editSurface).toContainText('**Edited bold**');
 
     await Promise.all([
       page.waitForURL(new RegExp(`${detailPath.replaceAll('/', '\\/')}$`)),
@@ -3425,7 +3447,7 @@ async function exerciseNotesEditor(page) {
     ]);
 
     const editedSubmission = new URLSearchParams(noteSubmissions.at(-1));
-    expect(editedSubmission.get('content')).toContain('**Edited bold**');
+    expect(editedSubmission.get('content')).toBe('Edited source paragraph\n\n**Edited bold**');
     await expect(page.locator('.notes-content')).toContainText('Edited bold');
     await expect(page.locator('.notes-content strong')).toHaveText('Edited bold');
   } finally {
@@ -3443,9 +3465,38 @@ async function assertPageEditWorkspace(page, {
   await expect(page.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   const dialog = page.locator('#note-edit-dialog');
   const editUrl = page.url();
-  await page.locator('#note-form [name="title"]').fill('Unsaved dismissal change');
-  await dialog.locator('[data-dialog-close]').click();
-  await expect(dialog).not.toBeVisible();
+  const pagePath = new URL(cancelHref, editUrl).pathname;
+  const unintendedSaves = [];
+  const recordSave = (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === pagePath) unintendedSaves.push(request.url());
+  };
+  page.on('request', recordSave);
+  try {
+    // A dirty Close asks before anything is given up: Keep Editing returns to
+    // the draft, Discard closes the dialog onto the Page underneath, and
+    // neither answer saves.
+    const close = dialog.locator('[data-dialog-close]');
+    const confirmation = page.locator('#app-confirmation-dialog');
+    await page.locator('#note-form [name="title"]').fill('Unsaved dismissal change');
+    await close.click();
+    await expect(confirmation).toBeVisible();
+    await expect(confirmation).toContainText('Discard changes?');
+    await confirmation.locator('[data-app-dialog-confirmation-cancel]').click();
+    await expect(confirmation).toBeHidden();
+    await expect(dialog).toBeVisible();
+    await expect(page.locator('#note-form [name="title"]')).toHaveValue('Unsaved dismissal change');
+    await close.click();
+    await expect(confirmation).toBeVisible();
+    await confirmation.locator('[data-app-dialog-confirmation-confirm]').click();
+    await expect(confirmation).toBeHidden();
+    await expect(dialog).not.toBeVisible();
+    // The Page underneath is back in the accessibility tree and usable.
+    await expect(page.getByRole('link', { name: 'Edit Page', exact: true })).toBeVisible();
+    await expect(page.locator('main')).toContainText(pageTitle);
+    expect(unintendedSaves).toEqual([]);
+  } finally {
+    page.off('request', recordSave);
+  }
   await page.goto(new URL(cancelHref, editUrl).href, { waitUntil: 'domcontentloaded' });
   await expect(page.locator('h1.app-section-title')).toContainText(pageTitle);
   await page.goto(editUrl, { waitUntil: 'domcontentloaded' });
@@ -3520,7 +3571,7 @@ async function assertWorkspaceDimensions(page, { editorRequired = false, actions
   await expect(dialog.locator('[aria-labelledby="notes-editor-heading"]')).toBeVisible();
   await expect(dialog.locator('.notes-connections')).toBeVisible();
   if (editorRequired) {
-    await expect(dialog.locator('[data-notes-editor-host] .toastui-editor-defaultUI')).toBeVisible();
+    await expect(dialog.locator('.notes-editor--codemirror [data-notes-editor-host] .cm-editor')).toBeVisible();
   }
   const state = await dialog.evaluate((element) => {
     const form = element.querySelector('#note-form');
@@ -3528,7 +3579,7 @@ async function assertWorkspaceDimensions(page, { editorRequired = false, actions
     const context = box('[aria-labelledby="notes-book-contents-heading"]');
     const editor = box('[aria-labelledby="notes-editor-heading"]');
     const connections = box('.notes-connections');
-    const surface = box('.toastui-editor-defaultUI');
+    const surface = box('.notes-editor--codemirror');
     return {
       display: getComputedStyle(form).display,
       direction: getComputedStyle(form).flexDirection,
@@ -3539,8 +3590,9 @@ async function assertWorkspaceDimensions(page, { editorRequired = false, actions
       connectionsBottom: connections.bottom,
       sectionWidths: [context.width, editor.width, connections.width],
       editorHeight: surface.height,
-      toolbarHeight: box('.toastui-editor-defaultUI-toolbar').height,
-      modeSwitchHeight: box('.toastui-editor-mode-switch').height,
+      toolbarHeight: box('.notes-cm-toolbar').height,
+      // WP04B: the CodeMirror source editor has no mode switch.
+      modeSwitches: element.querySelectorAll('[class*="toastui"], [class*="mode-switch"]').length,
       actionsTop: element.querySelector('.notes-workspace-secondary')?.getBoundingClientRect().top,
       documentWidth: document.documentElement.scrollWidth,
       viewportWidth: window.innerWidth,
@@ -3558,7 +3610,7 @@ async function assertWorkspaceDimensions(page, { editorRequired = false, actions
   }
   expect(state.editorHeight).toBeGreaterThanOrEqual(16 * 16);
   expect(state.toolbarHeight).toBeGreaterThan(0);
-  expect(state.modeSwitchHeight).toBeGreaterThan(0);
+  expect(state.modeSwitches).toBe(0);
   expect(state.documentWidth).toBeLessThanOrEqual(state.viewportWidth);
   expect(state.overflowing).toBe(false);
   if (actionsRequired) expect(state.connectionsBottom).toBeLessThanOrEqual(state.actionsTop);
@@ -3568,23 +3620,29 @@ async function assertWorkspaceDimensions(page, { editorRequired = false, actions
   await expect(submit).toBeEnabled();
 }
 
-async function selectNotesEditorMode(modeSwitch, mode) {
-  const tab = modeSwitch.locator('.tab-item').filter({ hasText: mode });
-  await expect(tab).toHaveCount(1);
-  await tab.click();
-  await expect(modeSwitch.locator('.tab-item.active')).toContainText(mode);
+// WP04B: the CodeMirror source surface of the open Notes dialog (in the host's
+// open shadow root), once the editor has mounted over the textarea.
+async function notesSourceSurface(page) {
+  const surface = page.locator('#note-form [data-notes-editor-host] .cm-content[contenteditable="true"]');
+  await expect(surface).toBeVisible();
+  await expect(page.locator('#note-form [data-notes-editor-source]')).toBeHidden();
+  return surface;
 }
 
-async function replaceNotesEditorText(page, surface, lines) {
+function notesEditorMarkdown(page) {
+  return page.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown());
+}
+
+// Replaces the whole source with `text` (or `lines` joined as paragraphs),
+// inserted as one input so no typing aid (bracket closing, list continuation)
+// changes it.
+async function replaceNotesSource(page, surface, textOrLines) {
+  const text = Array.isArray(textOrLines) ? textOrLines.join('\n\n') : textOrLines;
   await surface.click();
   await page.keyboard.press('Control+A');
-  for (const [index, line] of lines.entries()) {
-    if (index > 0) {
-      await page.keyboard.press('Enter');
-      await page.keyboard.press('Enter');
-    }
-    await page.keyboard.type(line);
-  }
+  await page.keyboard.press('Delete');
+  await page.keyboard.insertText(text);
+  expect(await notesEditorMarkdown(page)).toBe(text);
 }
 
 function delay(milliseconds) {

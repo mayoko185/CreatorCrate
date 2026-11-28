@@ -1,4 +1,5 @@
-import { appDialogFeedback, setAppDialogBaseline } from './app-dialogs.js';
+import { appDialogFeedback, closeAppDialogById, enhanceAppDialogs, openAppDialogById, setAppDialogBaseline } from './app-dialogs.js';
+import { enhanceAppConfirmationControls, requestAppConfirmation } from './confirm-dialog.js';
 import {
   adoptBookHierarchySnapshot,
   adoptChapterPageOrder,
@@ -8,18 +9,23 @@ import {
   renderedChapterPageOrderIds,
 } from './dedicated-reorder.js';
 import { bindRecordDelete, readPageDeletionStatus, refusedWithoutWriting } from './dialog-record-delete.js';
-import { syncCreatorCrateDropdownFromNative } from './dropdowns.js';
+import { enhanceDropdowns, syncCreatorCrateDropdownFromNative } from './dropdowns.js';
 import { beginBookDetailDefaultsLiveRefresh, supersedeBookDetailLiveRefresh } from './live-regions.js';
+import { enhanceNoteConnections } from './note-connections.js';
 import {
-  noteDialogDraftSaved,
+  describeNoteDialogSubmission,
+  enhanceNoteDialogUnsavedChanges,
+  noteDialogBodyIsDraft,
+  noteDialogChangedSince,
   noteDialogIsDirty,
+  noteDialogSubmissionSaved,
   readCompleteNoteDialogBaseline,
   readNoteDialogBaseline,
-  readNoteDialogDraft,
+  resetNoteDialogBody,
   resetNoteDialogToBaseline,
   setNoteDialogBaseline,
 } from './note-dialog-dirty.js';
-import { enhanceNotesCodeBlocks } from './notes-editor.js';
+import { enhanceNotesCodeBlocks, enhanceNotesEditor } from './notes-editor.js';
 import { bindPageMove } from './page-move-dialog.js';
 import { enhancePreviewMedia } from './preview.js';
 import { removeStatusRetry, showStatusRetry } from './status-retry.js';
@@ -31,10 +37,15 @@ import { removeStatusRetry, showStatusRetry } from './status-retry.js';
 // what names the Chapter or lists its Pages, or on Page Detail what shows the
 // Page. Everything else on the host (a New Page draft, the other dialogs' drafts)
 // is left alone. The POST is never repeated: a failed refresh offers Retry
-// refresh, which only reads again. A directly visited /chapters/new, /edit,
-// /notes/order, /notes/new or /notes/:id/edit URL renders its form native.
+// refresh, which only reads again. A directly visited /chapters/new, /edit or
+// /notes/order URL renders its form native. WP04A-4: a directly visited
+// /notes/new or /notes/:id/edit is its host page with New Page or Edit Page
+// open, saved in place like any other; with script it goes where its native
+// submission would (the Page) once saved.
 const RETRY_KEY = 'chapterRefreshRetryButton';
 const REFRESHING_MESSAGE = 'Refreshing Book contents…';
+// WP02-F3 (B): nothing was sent, so nothing about the saved Page has changed.
+const NATIVE_SUBMIT_REFUSED_MESSAGE = 'Could not save: this browser cannot send the change from here. Nothing was sent, and your draft is kept here.';
 const NAVIGATOR_SELECTOR = '.notes-book-nav';
 const NAV_CHAPTER_ATTRIBUTE = 'data-book-nav-chapter';
 const BOOK_ORDER_TRIGGER_SELECTOR = '[data-book-detail-toolbar] [data-dialog-open="book-order-dialog"]';
@@ -50,6 +61,12 @@ const PREVIEW_PAGE_CHOICES_SELECTOR = '#book-preview-pages';
 // this host. There is no Page Detail around it, so its reads of /notes/:id
 // adopt only the dialog's own saved values and Move destinations.
 const PROJECT_DETAIL_NOTE_EDITOR_SELECTOR = '[data-project-related-note-editor]';
+// ID-05: where Review changes mounts a created Page's Edit Page dialog on Book
+// and Chapter Detail. As on Project Detail, its reads adopt only the dialog's
+// own saved values and Move destinations (there is no Page Detail around it).
+const CREATION_REVIEW_HOST_ATTRIBUTE = 'data-note-creation-review';
+const EMBEDDED_NOTE_EDITOR_SELECTOR = `${PROJECT_DETAIL_NOTE_EDITOR_SELECTOR}, [${CREATION_REVIEW_HOST_ATTRIBUTE}]`;
+const NOTE_EDIT_DIALOG_ID = 'note-edit-dialog';
 // Dispatched (bubbling) on that dialog once a save or Move is acknowledged.
 export const NOTE_EDIT_COMMITTED_EVENT = 'creatorcrate:note-edit-committed';
 // Dispatched (bubbling) once, after a save whose answer was lost or unconfirmed,
@@ -165,7 +182,9 @@ function focusKey(navigator, active) {
 // and where focus was carry over to the new markup.
 function installNavigators(ctrl, parsed) {
   const { document } = ctrl;
-  const current = [...document.querySelectorAll(NAVIGATOR_SELECTOR)];
+  // ID-05: a mounted creation review editor's navigator is no part of the host.
+  const current = [...document.querySelectorAll(NAVIGATOR_SELECTOR)]
+    .filter((navigator) => !navigator.closest(`[${CREATION_REVIEW_HOST_ATTRIBUTE}]`));
   const next = [...parsed.querySelectorAll(NAVIGATOR_SELECTOR)];
   if (current.length === 0 || current.length !== next.length) throw new Error('Book contents could not be matched.');
   current.forEach((navigator, index) => {
@@ -410,12 +429,36 @@ function showPageTitle(document, title) {
 // The saved values follow every read. A draft stays as typed and is compared with
 // them, so one the server already holds no longer counts as unsaved; a form with
 // no draft shows them.
+//
+// WP02-F1 (F1): with a source-preserving editor the body is judged on its own. A
+// body that is no draft (the saved one, untouched or edited back) shows the newly
+// read one even where the title or connections are a draft, so an old body is
+// never left behind looking like an edit, for a later save to send over a newer
+// one. A body changed since the last saved values stays as typed.
+//
+// WP02-F2 (A): a request whose outcome this read settles (ctrl.awaitingRead,
+// showUnconfirmed) also judges by the draft it captured. A field changed since
+// that request was built (an Undo back to the old saved values included) is a
+// newer draft, kept whatever it equals; a body unchanged since then follows the
+// rules above. Title and connections, and the body, are judged apart. The read
+// also fulfils an outstanding exact write it holds exactly (notes-editor.js).
 function adoptPageBaseline(ctrl, baseline) {
   const { form, submitting } = ctrl.dialogState;
-  const draftHeld = submitting || noteDialogIsDirty(form, readNoteDialogBaseline(form));
+  const previous = readNoteDialogBaseline(form);
+  const since = noteDialogChangedSince(form, ctrl.awaitingRead);
+  ctrl.awaitingRead = null;
+  const draftHeld = submitting || since.body || since.fields || noteDialogIsDirty(form, previous);
+  const bodyHeld = submitting || since.body || noteDialogBodyIsDraft(form, previous);
+  form.__creatorCrateNotesEditor?.fulfilExactWrite?.(baseline.content);
+  // WP02-F3 (A): this read began once every earlier write's outcome was
+  // settled on the server (a newer read supersedes an older one before it can
+  // install), so the source it holds is what those writes left: the draft is
+  // judged against it alone from here.
+  form.__creatorCrateNotesEditor?.settleUnresolvedWrites?.();
   setNoteDialogBaseline(form, baseline);
   ctrl.dialogState.savedValues = baseline;
   if (!draftHeld && noteDialogIsDirty(form, baseline)) resetNoteDialogToBaseline(form);
+  else if (!bodyHeld && noteDialogBodyIsDraft(form, baseline)) resetNoteDialogBody(form, baseline);
 }
 
 function installPageHistory(ctrl, parsed) {
@@ -467,7 +510,7 @@ function installPageDetail(ctrl, parsed) {
 // replaced by another Page's is detached, and its late reads must still adopt
 // only its own state, never fall through to the Page Detail installer.
 function onProjectDetail(ctrl) {
-  ctrl.projectDetail ??= Boolean(ctrl.dialog.closest?.(PROJECT_DETAIL_NOTE_EDITOR_SELECTOR));
+  ctrl.projectDetail ??= Boolean(ctrl.dialog.closest?.(EMBEDDED_NOTE_EDITOR_SELECTOR));
   return ctrl.projectDetail;
 }
 
@@ -509,17 +552,16 @@ function announcePageReconciled(ctrl) {
   }));
 }
 
-// Kept as the unconfirmed save sent it (the form was frozen while it was in
-// flight). Answers what to run once the read after it has installed: an
-// announcement when the saved values read are that draft, and nothing else.
-function reconcilePageSave(ctrl) {
-  if (!onProjectDetail(ctrl)) return null;
-  const draft = readNoteDialogDraft(ctrl.dialogState.form);
-  // What the server stores for it: a title trimmed (note-service.js
-  // normalizeTitle). Nothing else the draft sent is rewritten on save.
-  const sent = draft && { ...draft, title: draft.title.trim() };
+// The unconfirmed save as its own request sent it (WP02-F1: the record its entry
+// list was built with, describeNoteDialogSubmission), not the form as it is now.
+// Answers what to run once the read after it has installed: an announcement when
+// the saved values read are what that request sent (a body it sent matched
+// exactly; a body it left out not compared), and nothing else. A request never
+// sent (its entries could not be built) has no record, and confirms nothing.
+function reconcilePageSave(ctrl, submission) {
+  if (!onProjectDetail(ctrl) || !submission) return null;
   return () => {
-    if (noteDialogDraftSaved(sent, readNoteDialogBaseline(ctrl.dialogState.form))) announcePageReconciled(ctrl);
+    if (noteDialogSubmissionSaved(submission, readNoteDialogBaseline(ctrl.dialogState.form))) announcePageReconciled(ctrl);
   };
 }
 
@@ -570,8 +612,30 @@ function announcePageCreated(ctrl) {
 }
 
 function createdNoteMessage(payload) {
-  const title = payload?.page?.title;
+  const title = createdPageOf(payload)?.title;
   return typeof title === 'string' && title ? `Note “${title}” created.` : 'Note created.';
+}
+
+// ID-05: the created Page a creation answer names. A delivery carries the
+// dialogs' existing `page` field; a result recovered through status, Close or
+// recovery carries only the shared `creation.result` (the Notes adapter's
+// resolved result), which names the same Page. Null unless canonical.
+function createdPageOf(payload) {
+  const page = payload?.page;
+  const resolved = payload?.creation?.result?.state === 'available' ? payload.creation.result.result : null;
+  const source = page && canonicalId(page.id) ? page : resolved;
+  const id = canonicalId(source?.id);
+  if (!id || source.url !== `/notes/${id}`) return null;
+  const ids = (list) => (Array.isArray(list) ? list.map(canonicalId).filter(Boolean) : null);
+  return {
+    id,
+    title: typeof source.title === 'string' ? source.title : '',
+    url: source.url,
+    bookId: canonicalId(source.bookId),
+    chapterId: canonicalId(source.chapterId),
+    projectIds: ids(source.projectIds),
+    assetIds: ids(source.assetIds),
+  };
 }
 
 function orderLinkedItems(list, ids) {
@@ -656,15 +720,22 @@ async function readHostAfterWrite(ctrl) {
   }
 }
 
-async function refreshHost(ctrl, { focusRetry = false, refocus = false, failureMessage = ctrl.refreshFailureMessage } = {}) {
+async function refreshHost(ctrl, {
+  focusRetry = false, refocus = false, failureMessage = ctrl.refreshFailureMessage, retried = false,
+} = {}) {
   if (await readHostAfterWrite(ctrl)) {
     setRefreshNote(ctrl, '');
     if (refocus) openerFor(ctrl)?.focus?.({ preventScroll: true });
+    // ID-05: a Retry refresh that succeeded settles a confirmed creation whose
+    // own refresh had failed (only reads were repeated).
+    if (retried) ctrl.onHostRefreshed?.();
     return true;
   }
   const retry = setRefreshNote(ctrl, failureMessage, ({ wasFocused }) => {
     setRefreshNote(ctrl, REFRESHING_MESSAGE);
-    refreshHost(ctrl, { focusRetry: wasFocused, refocus: wasFocused, failureMessage });
+    refreshHost(ctrl, {
+      focusRetry: wasFocused, refocus: wasFocused, failureMessage, retried: true,
+    });
   });
   if (focusRetry) retry?.focus?.();
   return false;
@@ -740,17 +811,38 @@ function beginOrderCheck(ctrl) {
 
 // Only reads: whatever the write did is already settled on the server, and the
 // draft stays in the dialog for the user to decide.
-function showUnconfirmed(ctrl) {
+// The record of the request just answered, taken so that no later outcome can
+// read it: each request's outcome reads only its own (WP02-F1).
+function takeSubmission(ctrl) {
+  const { submission } = ctrl;
+  ctrl.submission = null;
+  return submission ?? null;
+}
+
+function showUnconfirmed(ctrl, submission = takeSubmission(ctrl)) {
   const errorText = ctrl.dialog.querySelector('[data-dialog-error-text]');
   if (errorText) errorText.textContent = ctrl.unconfirmedMessage;
   const status = ctrl.dialog.querySelector('[data-dialog-status]');
   if (status) status.textContent = '';
   if (ctrl.holdsUnresolved) holdUnresolvedOutcome(ctrl);
+  // WP02-F2 (B): a body this request sent exactly stays owed until something
+  // shows it saved exactly (notes-editor.js holdExactWrite).
+  // WP02-F3 (A): and, whatever the body becomes meanwhile, the server may hold
+  // that body rather than the saved values the form last read, until a read
+  // installs them or a save is confirmed (adoptPageBaseline, onSuccessfulSubmit).
+  if (submission?.contentIncluded === true) {
+    const editor = ctrl.dialogState.form?.__creatorCrateNotesEditor;
+    editor?.holdExactWrite?.(submission.content);
+    editor?.holdUnresolvedWrite?.(submission.content);
+  }
   // A dialog with no host of its own to read (Project Detail's Create Note)
   // keeps the draft and the message, and reads nothing.
   if (!ctrl.installHost) return;
+  // WP02-F2 (A): the read below settles this request, so it judges the form
+  // by the draft this request captured (adoptPageBaseline).
+  ctrl.awaitingRead = submission;
   supersedeBookDetailLiveRefresh(ctrl.document);
-  readHostQuietly(ctrl, ctrl.reconciles?.(ctrl));
+  readHostQuietly(ctrl, ctrl.reconciles?.(ctrl, submission));
 }
 
 // A Chapter that is gone has no detail page left, so it returns to its Book. The
@@ -859,8 +951,14 @@ function createdChapterUrl(payload) {
 }
 
 function createdPageUrl(payload) {
-  const url = payload?.page?.url;
+  const url = createdPageOf(payload)?.url;
   return typeof url === 'string' && /^\/notes\/\d+$/.test(url) ? url : null;
+}
+
+function navigateTo(document, url) {
+  try {
+    document.defaultView?.location?.assign?.(url);
+  } catch { /* The Page exists; its feedback link still leads there. */ }
 }
 
 function newPageHostUrl(form) {
@@ -880,14 +978,92 @@ function syncEditorBeforeSubmit(ctrl) {
     const source = form.querySelector('[data-notes-editor-source]');
     if (source && typeof markdown === 'string') source.value = markdown;
   }, true);
+  // WP02-F1: the Notes editor shapes this request's own entry list (an unchanged
+  // body left out), and what it sent is kept as the request's record, for its
+  // outcome alone to read (takeSubmission).
+  //
+  // WP02-F2 (C): the record is only staged while the request is shaped, and
+  // becomes the request's own (eligible for its outcome, and so for
+  // reconciliation) once its body has been serialized and the request issued
+  // (app-dialogs.js onRequestDispatched). A request that never got that far
+  // (onUndispatchedSubmit) leaves no record, confirms nothing and reads nothing;
+  // its draft, and any outstanding exact write, stay as they are.
+  ctrl.dialogState.prepareRequestData = (entries) => {
+    ctrl.submission = null;
+    ctrl.stagedSubmission = null;
+    ctrl.stagedSubmission = describeNoteDialogSubmission(form, entries);
+  };
+  ctrl.dialogState.onRequestDispatched = () => {
+    ctrl.submission = ctrl.stagedSubmission ?? null;
+    ctrl.stagedSubmission = null;
+  };
+  ctrl.dialogState.onUndispatchedSubmit = () => {
+    ctrl.stagedSubmission = null;
+    ctrl.submission = null;
+    focusAfterNewPageFailure(ctrl);
+  };
+  // WP02-F3 (B): a source-preserving editor's form is never submitted natively
+  // (notes-editor.js refusesNativeSubmission); the binder sends nothing and
+  // says so. Any other Notes form keeps its native fallback.
+  //
+  // WP04A-1-F1: this holds for every dialog migrated to a source-preserving
+  // editor, Page Detail's Edit Page included: the browser's own form encoding
+  // would send an edited LF body as CRLF, so the draft is kept here instead.
+  ctrl.dialogState.refusesNativeSubmit = () => {
+    const editor = form.__creatorCrateNotesEditor;
+    return editor?.refusesNativeSubmission === true ? NATIVE_SUBMIT_REFUSED_MESSAGE : null;
+  };
 }
 
 // A move leaves the dialog and its draft open and updates only the saved location
 // from a read, which also ends the turn of any read begun before it. The way to the
 // destination sits in the page feedback, reached once the dialog's own guard has
 // settled the draft.
+//
+// WP04A-F2: the direct /notes/:id/edit entry (its form data-notes-standalone)
+// keeps the destination contract its native move always had: once the move is
+// acknowledged, the browser goes to the destination the server answered. A
+// move saves nothing of the draft, so a dirty draft is put to the user before
+// anything is sent (Keep Editing sends nothing); the in-place dialogs, Page
+// Detail's own and one opened by Review changes, are unchanged.
+// Direct only while the address is still the /edit entry: once a Save there
+// has replaced it with the Page's own (onSaved), this is Page Detail and its
+// Move stays in place.
+function directMoveOptions(ctrl) {
+  const form = ctrl.dialogState.form;
+  if (!form?.hasAttribute?.('data-notes-standalone')) return {};
+  const { document } = ctrl;
+  const direct = () => {
+    try { return document.defaultView?.location?.pathname === `${ctrl.hostUrl}/edit`; } catch { return false; }
+  };
+  return {
+    confirmMove: ({ opener }) => (direct() && noteDialogIsDirty(form, readNoteDialogBaseline(form))
+      ? requestAppConfirmation(document, {
+        title: 'Move Page and discard changes?',
+        message: 'Moving does not save your title, content or connections. You will go to the Page’s new location, and your unsaved changes will be lost.',
+        confirmLabel: 'Move and discard',
+        cancelLabel: 'Keep Editing',
+        opener,
+      })
+      : true),
+    navigate: (payload) => {
+      const windowObject = document.defaultView;
+      if (!direct() || typeof windowObject?.location?.assign !== 'function') return false;
+      // The draft was given up before the move was sent; a copy of this page
+      // the browser keeps for Back is read again rather than shown frozen.
+      try { resetNoteDialogToBaseline(form); } catch { /* the page is being left */ }
+      windowObject.addEventListener?.('pageshow', (event) => {
+        if (event.persisted) windowObject.location.reload();
+      }, { once: true });
+      windowObject.location.assign(payload.destination.url);
+      return true;
+    },
+  };
+}
+
 function bindPageMoveToHost(ctrl) {
   ctrl.move = bindPageMove({
+    ...directMoveOptions(ctrl),
     dialog: ctrl.dialog,
     dialogState: ctrl.dialogState,
     refresh: (options) => refreshHost(ctrl, options),
@@ -924,6 +1100,9 @@ function bindDialog(document, config) {
   const hostUrl = config.hostUrl(form);
   if (!hostUrl) return;
   dialogState.chapterDialogBound = true;
+  // ID-05: a creation dialog opted into the shared creation controller.
+  const creation = Boolean(config.creationRefresh) && form.hasAttribute('data-creation-operation')
+    && Boolean(dialogState.creation);
 
   const ctrl = {
     document,
@@ -938,7 +1117,7 @@ function bindDialog(document, config) {
     viewAttribute: config.viewAttribute || 'data-chapter-view',
     refreshFailureMessage: config.refreshFailureMessage,
     unconfirmedMessage: config.unconfirmedMessage,
-    holdsUnresolved: Boolean(config.holdsUnresolved),
+    holdsUnresolved: Boolean(config.holdsUnresolved) && !creation,
     reconciles: config.reconciles,
   };
   if (config.role) ctrl.host[config.role] = ctrl;
@@ -966,7 +1145,10 @@ function bindDialog(document, config) {
   };
   dialogState.onFailedSubmit = (payload, response) => {
     if (!refusedWithoutWriting(payload, response)) showUnconfirmed(ctrl);
-    else config.onRefused?.(ctrl, payload);
+    else {
+      takeSubmission(ctrl);
+      config.onRefused?.(ctrl, payload);
+    }
     config.onFailed?.(ctrl);
   };
   config.onBind?.(ctrl);
@@ -981,6 +1163,14 @@ function bindDialog(document, config) {
       config.onFailed?.(ctrl);
       return true;
     }
+    // WP02-F2 (B): a confirmed save that sent the outstanding exact body fulfils it.
+    const submission = takeSubmission(ctrl);
+    const editor = dialogState.form?.__creatorCrateNotesEditor;
+    if (submission?.contentIncluded === true) editor?.fulfilExactWrite?.(submission.content);
+    // WP02-F3 (A): a confirmed save sent the body unless it was exactly every
+    // unresolved write and the saved source, so the server holds that body.
+    editor?.settleUnresolvedWrites?.();
+    ctrl.awaitingRead = null;
     ctrl.pendingTitle = null;
     config.onSaved?.(ctrl, payload);
     // After the binder records the saved values, shows the message and closes
@@ -1003,6 +1193,633 @@ function bindDialog(document, config) {
     if (dialog.open || ctrl.pendingTitle === null) return;
     adoptChapterTitle(ctrl, ctrl.pendingTitle);
   });
+  if (creation) bindCreation(ctrl, config);
+}
+
+// ── ID-05: idempotent Notes creation dialogs ─────────────────────────────
+//
+// Book/Chapter New Page and Project Detail's Create Note opt into the shared
+// creation controller (creation-operation.js, through app-dialogs.js) with
+// data-creation-operation and data-creation-scope (notes/form.njk). The
+// controller owns the operation: its ticket, the immutable submitted intent,
+// exact retries, Check result, the atomic Close and the recovery panel. This
+// module supplies only what the Notes hosts own: the exact editor source in
+// each captured intent, the existing success presentation, the host's own
+// read-only refresh, native-submission refusal and the explicit Review
+// changes handoff to the created Page's existing Edit Page dialog. Its
+// earlier unconfirmed-creation machinery (showUnconfirmed, the unresolved
+// lock and retention of Create Note) is not used by these dialogs.
+const CREATION_NATIVE_REFUSED_UNRESOLVED = 'This browser cannot send the submission from here, so nothing was sent this time. The earlier submission may still have completed: check its result before submitting again. Your draft is kept here.';
+const CREATION_NATIVE_REFUSED_CREATED = 'This browser cannot send the submission from here, so nothing was sent this time. The original submission was created; your newer changes are still here and have not been saved.';
+const CREATION_NATIVE_REFUSED_UNCHECKED = 'This browser cannot send the submission from here, so nothing was sent this time. Earlier submissions here could not be checked, and one may still complete. Your draft is kept here.';
+const REVIEW_OPENING_MESSAGE = 'Opening the created Page to review your newer changes…';
+const REVIEW_FAILED_MESSAGE = 'The created Page could not be opened for review. Your newer changes are still here and have not been saved.';
+const REVIEW_UNAVAILABLE_FEEDBACK = 'The created Page could not be opened for review. Your newer changes are kept and have not been saved: use Review submission to return to them.';
+const REVIEW_HELD_MESSAGE = 'Another Page’s editor still holds an unsettled change. Settle it before reviewing these changes; your newer changes are still here.';
+const REVIEW_EDITOR_RELEASE_DELAY_MS = 1000;
+
+function creationSession(ctrl) {
+  return ctrl.dialogState.creation?.session ?? null;
+}
+
+// Whether the controller still holds an operation of this dialog: being
+// prepared or sent, unresolved, or created beside newer unsaved edits.
+function creationHolds(ctrl) {
+  const session = creationSession(ctrl);
+  if (!session) return false;
+  try {
+    return session.busy() || session.unresolved() || session.retainsDraft();
+  } catch {
+    return true;
+  }
+}
+
+// The captured request's own entry list: the body is the editor's Markdown,
+// exactly and always (a new Page has no stored body to leave unchanged, so the
+// update path's omission rule never applies, an empty body included). It is
+// read from the editor itself, never from a textarea copy that the editor
+// writes only on submit.
+function prepareCreationEntries(form, entries) {
+  const editor = form.__creatorCrateNotesEditor;
+  const name = form.querySelector('[data-notes-editor-source]')?.name;
+  if (!editor || !name || typeof entries?.has !== 'function' || !entries.has(name)) return;
+  if (editor.createsContent === true && typeof editor.prepareSubmission === 'function') {
+    editor.prepareSubmission(entries);
+    return;
+  }
+  entries.set(name, String(editor.getMarkdown?.() ?? entries.get(name) ?? ''));
+}
+
+function createdPageMessage(payload) {
+  const page = createdPageOf(payload);
+  if (typeof payload?.message === 'string' && payload.message && payload.page) return payload.message;
+  return page?.title ? `Page “${page.title}” created.` : 'Page created.';
+}
+
+function createdProjectNoteMessage(payload) {
+  if (typeof payload?.message === 'string' && payload.message && payload.page) return payload.message;
+  return createdNoteMessage(payload);
+}
+
+// The Page and Project a confirmed Create Note names: the created Page (from
+// the delivery or the recovered result) and the Project this form creates for.
+function createdProjectNoteIdentity(ctrl, page) {
+  const projectId = ctrl.dialogState.form.getAttribute('action').match(PROJECT_NOTE_CREATE_ACTION)?.[1];
+  if (!page || !projectId) return null;
+  if (Array.isArray(page.projectIds) && !page.projectIds.includes(projectId)) return null;
+  return { noteId: page.id, projectId };
+}
+
+// Project Detail refreshes its Related Notes from the commit's listener
+// (project-detail-refresh.js), which owns that read and its own retry.
+function announceProjectNoteCreated(ctrl, page) {
+  const identity = createdProjectNoteIdentity(ctrl, page);
+  if (!identity) return;
+  // ID-Notes-F1 (N-F1): a Create Note set aside by the Review changes
+  // handoff (its Edit Page dialog now in the host) announces from that host.
+  const replacedBy = !ctrl.dialog.isConnected && ctrl.reviewing
+    ? ctrl.document.querySelector(PROJECT_DETAIL_NOTE_EDITOR_SELECTOR)
+    : null;
+  const target = ctrl.dialog.isConnected
+    ? ctrl.dialog
+    : ctrl.document.querySelector(`${PROJECT_DETAIL_NOTE_EDITOR_SELECTOR} #${ctrl.dialog.id}`) || replacedBy;
+  if (!target) return;
+  const windowObject = ctrl.document.defaultView || globalThis;
+  target.dispatchEvent(new windowObject.CustomEvent(NOTE_CREATE_COMMITTED_EVENT, {
+    bubbles: true,
+    // The Page as the server names it (numeric id), as the 201 carried it.
+    detail: {
+      ...identity,
+      payload: { page: { ...page, id: Number(page.id) } },
+      ...(target === replacedBy ? { dialogId: ctrl.dialog.id } : {}),
+    },
+  }));
+}
+
+function bindCreation(ctrl, config) {
+  const { dialogState: state } = ctrl;
+  const { form } = state;
+  // No lock, retention or outcome of its own: the controller holds those.
+  state.submitLocked = null;
+  state.retainsDraft = null;
+  state.unresolvedOutcome = false;
+  state.prepareRequestData = (entries) => prepareCreationEntries(form, entries);
+  state.onRequestDispatched = null;
+  state.onUndispatchedSubmit = () => focusAfterNewPageFailure(ctrl);
+  // The recovery panel (role=status) says what is known; the draft stays.
+  state.onUnconfirmedSubmit = () => {};
+  state.onFailedSubmit = () => focusAfterNewPageFailure(ctrl);
+  // Native submission is never a fallback for a creation the controller
+  // still holds: it would be an unkeyed second creation. A source-preserving
+  // editor's form is refused natively anyway (WP02-F3). The message keeps the
+  // earlier submission's uncertainty apart from this attempt.
+  //
+  // ID-Notes-F1 (N-F2): nor before the dialog's recovery discovery has
+  // completed and found nothing unresolved: an empty local record proves
+  // nothing about the server, and a discovery that failed, is pending or
+  // never ran cannot show that no earlier submission may still complete.
+  state.refusesNativeSubmit = () => {
+    if (creationHolds(ctrl)) {
+      return creationSession(ctrl)?.current?.state === 'created'
+        ? CREATION_NATIVE_REFUSED_CREATED
+        : CREATION_NATIVE_REFUSED_UNRESOLVED;
+    }
+    const session = creationSession(ctrl);
+    let allowed = false;
+    try { allowed = !session || session.nativeFallbackAllowed() === true; } catch { allowed = false; }
+    if (!allowed) {
+      let discovery = null;
+      try { discovery = session.discoveryState(); } catch { discovery = null; }
+      return discovery === 'unresolved' ? CREATION_NATIVE_REFUSED_UNRESOLVED : CREATION_NATIVE_REFUSED_UNCHECKED;
+    }
+    return form.__creatorCrateNotesEditor?.refusesNativeSubmission === true ? NATIVE_SUBMIT_REFUSED_MESSAGE : null;
+  };
+  // A confirmed creation, delivered or recovered: the existing presentation,
+  // read from either answer shape. The host refresh is onCreationRefresh's.
+  state.onSuccessfulSubmit = (payload) => {
+    const page = createdPageOf(payload);
+    ctrl.pendingTitle = null;
+    // WP04A-4: the standalone New Page (/notes/new) goes where its native
+    // submission goes, the created Page, once the dialog has closed; its
+    // host is not read again (creationRefresh). Only this ordinary success
+    // path does so: a created original beside newer edits stays here, and so
+    // does one completed by Review changes (ctrl.reviewing), whose Edit Page
+    // dialog on this page now holds the newer draft.
+    ctrl.standaloneDestination = form.hasAttribute?.('data-notes-standalone') && !ctrl.reviewing
+      ? createdPageUrl(payload) : null;
+    Promise.resolve().then(() => {
+      removeStatusRetry(ctrl.host, RETRY_KEY);
+      appDialogFeedback(ctrl.document, config.creationMessage(payload));
+      decorateFeedback(ctrl, page?.url ?? null);
+    });
+    return false;
+  };
+  state.onCreationRefresh = (context) => config.creationRefresh(ctrl, context);
+  state.onCreationReview = (context) => reviewCreatedPage(ctrl, context);
+  state.onCreationDiscard = () => resetNoteDialogToBaseline(form);
+  state.onCreationRetire = () => retireCreationForm(ctrl, config);
+  ctrl.onHostRefreshed = () => {
+    const session = creationSession(ctrl);
+    if (session?.current?.state === 'created' && session.current.hostCompleted === true
+      && !session.busy() && !session.retainsDraft()) session.acknowledge();
+  };
+}
+
+// WP04A-F5 — retiring a completed creation form. The standalone New Page may
+// be rendered holding a draft (a native preparation, validation outcome or
+// replayed copy): its title and body controls carry that draft as their
+// rendered defaults, and its dialog baseline (the binder's saved values)
+// reads them, so the form can recover it while its operation is recovered.
+// Once the creation has completed (ordinary success, Discard newer changes,
+// a Review changes handoff the Edit Page dialog acquired, Create another),
+// that draft is not this form's any more: the form becomes a genuinely new
+// one. Its native association and notice go, every control's rendered
+// default becomes the fresh value (so a reset, a reopen, or this document
+// restored for Back shows nothing of it), the dialog baseline is re-read
+// from those, and the editor and Connections are reset to the server's
+// fresh baseline (a clean editor history). The parent placement (hidden
+// fields) is untouched. Only a form demonstrably holding its fresh
+// baseline counts as retired; otherwise the controller keeps it guarded.
+// A hosted dialog's baseline is already its blank defaults.
+function retireCreationForm(ctrl, config) {
+  const { form } = ctrl.dialogState;
+  if (!form?.hasAttribute?.('data-notes-standalone')) return true;
+  const fresh = readNoteDialogBaseline(form);
+  if (!fresh) return false;
+  form.querySelectorAll('input[data-native-creation-operation]').forEach((node) => node.remove());
+  ctrl.dialog.querySelectorAll('[data-native-creation-notice]').forEach((node) => node.remove());
+  resetNoteDialogToBaseline(form);
+  const source = form.querySelector('[data-notes-editor-source]');
+  if (source && !form.__creatorCrateNotesEditor) source.value = fresh.content;
+  form.querySelectorAll('input, textarea, select').forEach((control) => {
+    if (control.type === 'hidden' || control.type === 'file') return;
+    if (control.type === 'checkbox' || control.type === 'radio') control.defaultChecked = control.checked;
+    else if (control.tagName === 'SELECT') Array.from(control.options).forEach((option) => { option.defaultSelected = option.selected; });
+    else control.defaultValue = control.value;
+  });
+  if (!setAppDialogBaseline(ctrl.document, config.dialogId, config.baseline(form))) return false;
+  const title = form.querySelector('[name="title"]');
+  if ((title && title.value !== fresh.title) || (source && source.defaultValue !== fresh.content)) return false;
+  return noteDialogIsDirty(form, readNoteDialogBaseline(form)) === false;
+}
+
+// ── Review changes: the created Page's existing Edit Page dialog ──
+//
+// After an original whose answer was lost is confirmed created while the
+// dialog holds newer edits, Review changes reads the created Page as it is
+// now (GET /notes/:id, its closed Edit Page dialog with the authoritative
+// baseline) and mounts that dialog in place, with the newer changes applied
+// on top as an unsaved draft: only fields changed since the original
+// submission (the title, the exact Markdown, Connections added or removed),
+// so an independent later edit of the Page is kept. Nothing is saved until
+// the user saves there, through the ordinary update path (revision and
+// source-preservation rules unchanged); closing it asks Discard as for any
+// draft. A changed Note location is not an edit: the Move Page destination is
+// preselected and explained, never submitted. The creation itself is then
+// complete, so the creation dialog is reset (its draft lives in Edit Page).
+
+function creationFields(entries) {
+  const fields = { title: '', content: '', projectIds: [], assetIds: [], targetContainer: null };
+  (entries || []).forEach(([name, value]) => {
+    if (typeof value !== 'string') return;
+    if (name === 'title') fields.title = value;
+    else if (name === 'content') fields.content = value;
+    else if (name === 'targetContainer') fields.targetContainer = value;
+    else if ((name === 'projectIds[]' || name === 'projectIds') && value) fields.projectIds.push(value);
+    else if ((name === 'assetIds[]' || name === 'assetIds') && value) fields.assetIds.push(value);
+  });
+  fields.projectIds = [...new Set(fields.projectIds)].sort();
+  fields.assetIds = [...new Set(fields.assetIds)].sort();
+  return fields;
+}
+
+function setChange(from, to) {
+  return { added: to.filter((id) => !from.includes(id)), removed: from.filter((id) => !to.includes(id)) };
+}
+
+function mergeSet(base, change) {
+  return [...new Set([...base.map(String), ...change.added])].filter((id) => !change.removed.includes(id)).sort();
+}
+
+function reviewChanges(ctrl, op) {
+  const draft = creationFields(ctrl.dialogState.creation?.host?.serialize?.()?.entries);
+  // The original's values when they are still held; after a reload they are
+  // not, and the dialog's untouched baseline is what the edits started from.
+  const rendered = readNoteDialogBaseline(ctrl.dialogState.form) || {};
+  const original = op?.intent?.entries
+    ? creationFields(op.intent.entries)
+    : {
+      title: rendered.title ?? '',
+      content: rendered.content ?? '',
+      projectIds: (rendered.projectIds || []).map(String).sort(),
+      assetIds: (rendered.assetIds || []).map(String).sort(),
+      targetContainer: typeof rendered.targetContainer === 'string' ? rendered.targetContainer : null,
+    };
+  const location = ctrl.dialogState.form.querySelector('#note-location-target');
+  const placementChanged = draft.targetContainer !== null && draft.targetContainer !== original.targetContainer;
+  return {
+    title: draft.title !== original.title ? draft.title : undefined,
+    content: draft.content !== original.content ? draft.content : undefined,
+    projects: setChange(original.projectIds, draft.projectIds),
+    assets: setChange(original.assetIds, draft.assetIds),
+    placement: placementChanged ? draft.targetContainer : undefined,
+    placementLabel: placementChanged
+      ? Array.from(location?.options || []).find((option) => option.value === draft.targetContainer)?.textContent?.trim() || ''
+      : '',
+    assetDetails: ctrl.dialogState.form.querySelector('[data-note-connections]')
+      ?.__creatorCrateNoteConnections?.describeAssets?.(draft.assetIds) || [],
+  };
+}
+
+// The closed Edit Page dialog of exactly this Page, saving in place, with its
+// whole authoritative baseline.
+function reviewSourceFrom(parsed, noteId) {
+  const dialog = parsed.getElementById(NOTE_EDIT_DIALOG_ID);
+  if (!dialog?.matches('dialog[data-app-dialog]') || dialog.hasAttribute('open')) return null;
+  const form = dialog.querySelector('form#note-form[data-dialog-form][data-notes-editor-form][data-note-dialog-dirty]');
+  if (form?.getAttribute('action') !== `/notes/${noteId}`
+    || form.getAttribute('data-dialog-async') !== 'true'
+    || !readCompleteNoteDialogBaseline(form)) return null;
+  return dialog;
+}
+
+// Shows the newer changes in the opened Edit Page dialog, over its saved
+// values (applied after opening, which shows the saved values first).
+function applyReviewChanges(dialog, changes) {
+  const form = dialog.querySelector('[data-notes-editor-form]');
+  const baseline = readNoteDialogBaseline(form);
+  if (!form || !baseline) return;
+  if (changes.title !== undefined) {
+    const title = form.querySelector('[name="title"]');
+    if (title) title.value = changes.title;
+  }
+  if (changes.content !== undefined) form.__creatorCrateNotesEditor?.resetMarkdown?.(changes.content);
+  const connections = form.querySelector('[data-note-connections]')?.__creatorCrateNoteConnections;
+  const touched = [changes.projects, changes.assets].some((change) => change.added.length + change.removed.length > 0);
+  if (connections && touched) {
+    const known = new Set(baseline.assets.map((asset) => String(asset.id)));
+    connections.resetState({
+      projectIds: mergeSet(baseline.projectIds, changes.projects),
+      assetIds: mergeSet(baseline.assetIds, changes.assets),
+      assets: [...baseline.assets, ...changes.assetDetails.filter((asset) => !known.has(String(asset.id)))],
+    });
+  }
+  const document = dialog.ownerDocument;
+  const notice = document.createElement('div');
+  notice.className = 'notice notice--info notes-creation-review-notice';
+  notice.setAttribute('data-note-creation-review-notice', '');
+  const text = document.createElement('p');
+  text.textContent = 'Your newer changes are shown here but have not been saved. Save updates this Page; closing without saving discards them.';
+  notice.append(text);
+  dialog.querySelector('.app-dialog-body')?.prepend(notice);
+  if (changes.placement === undefined) return;
+  const move = dialog.querySelector('#note-move-target');
+  if (!move || move.value === changes.placement
+    || !Array.from(move.options).some((option) => option.value === changes.placement)) return;
+  move.value = changes.placement;
+  syncCreatorCrateDropdownFromNative(move);
+  const disclosure = dialog.querySelector('.notes-workspace-disclosure--move');
+  if (disclosure) disclosure.open = true;
+  const placement = document.createElement('p');
+  placement.setAttribute('data-note-creation-review-placement', '');
+  placement.textContent = `Your newer changes also chose another location${changes.placementLabel ? ` (${changes.placementLabel})` : ''}. Saving does not move the Page: use Move Page to move it there.`;
+  disclosure?.querySelector('.notes-workspace-disclosure-content')?.prepend(placement);
+  text.textContent = `${text.textContent} Moving it is a separate action.`;
+}
+
+function reviewEditorHeld(state) {
+  return Boolean(state) && Boolean(state.open || state.dialog.open || state.submitting
+    || state.submitLocked?.() === true
+    || state.dialog.querySelector('[data-page-move-check-retry]'));
+}
+
+function unmountReviewEditor(dialog) {
+  if (dialog.__creatorCrateReviewReleased) return;
+  dialog.__creatorCrateReviewReleased = true;
+  const editor = dialog.querySelector('[data-notes-editor-form]')?.__creatorCrateNotesEditor;
+  dialog.remove();
+  if (editor?.destroy) (dialog.ownerDocument.defaultView || globalThis).setTimeout(() => editor.destroy(), REVIEW_EDITOR_RELEASE_DELAY_MS);
+}
+
+// Book and Chapter Detail: mounted just ahead of the New Page dialog, its form
+// renamed so that the page's own #note-form stays New Page's. Unmounted once
+// closed and settled. A save or Move made there refreshes the host.
+//
+// ID-Notes-F1 (N-F1): answers the review handoff (reviewCreatedPage): null
+// when it was refused before anything was opened, else the opened dialog with
+// `restore` (removes it again) and `release` (nothing to release here: New
+// Page stays on the page, closed, holding its draft until the handoff ends).
+function mountReviewEditor(ctrl, source, opener, prepare) {
+  const { document } = ctrl;
+  let host = document.querySelector(`[${CREATION_REVIEW_HOST_ATTRIBUTE}]`);
+  const previous = host?.querySelector(`#${NOTE_EDIT_DIALOG_ID}`);
+  if (previous) {
+    if (reviewEditorHeld(previous.__creatorCrateAppDialogState)) return null;
+    unmountReviewEditor(previous);
+  }
+  if (!ctrl.dialog.isConnected) return null;
+  if (!host) {
+    host = document.createElement('div');
+    host.setAttribute(CREATION_REVIEW_HOST_ATTRIBUTE, '');
+    ctrl.dialog.before(host);
+  }
+  const dialog = document.importNode(source, true);
+  const form = dialog.querySelector('form#note-form');
+  form.id = 'note-review-form';
+  dialog.querySelectorAll('[form="note-form"]').forEach((control) => control.setAttribute('form', 'note-review-form'));
+  host.append(dialog);
+  enhanceNotesEditor(dialog);
+  enhanceNoteConnections(dialog);
+  enhanceDropdowns(document);
+  enhanceAppDialogs(document);
+  enhanceChapterDialogs(document);
+  enhanceNoteDialogUnsavedChanges(dialog);
+  enhanceAppConfirmationControls(dialog);
+  // WP04A-F2: on the standalone New Page (/notes/new), an explicit Save
+  // acknowledged for the reviewed Page goes to that Page's own address, as
+  // a standalone Save does; nothing earlier in the handoff navigates, and a
+  // Move (kind 'moved') stays in place like any other move from here.
+  const standalone = ctrl.dialogState.form?.hasAttribute?.('data-notes-standalone') === true;
+  const reviewedUrl = form.getAttribute('action');
+  dialog.addEventListener(NOTE_EDIT_COMMITTED_EVENT, (event) => {
+    const detail = event.detail || {};
+    if (standalone && detail.kind === 'saved' && /^\/notes\/[1-9]\d*$/.test(reviewedUrl || '')
+      && detail.payload?.page?.url === reviewedUrl && `/notes/${detail.noteId}` === reviewedUrl) {
+      navigateTo(document, reviewedUrl);
+      return;
+    }
+    supersedeBookDetailLiveRefresh(document);
+    refreshHost(ctrl);
+  });
+  dialog.addEventListener('close', () => {
+    (document.defaultView || globalThis).setTimeout(() => {
+      if (dialog.isConnected && !reviewEditorHeld(dialog.__creatorCrateAppDialogState)) unmountReviewEditor(dialog);
+    }, 0);
+  });
+  const restore = () => unmountReviewEditor(dialog);
+  if (!openAppDialogById(document, NOTE_EDIT_DIALOG_ID, opener)) {
+    restore();
+    return null;
+  }
+  prepare(dialog);
+  return { dialog, restore, release: () => {} };
+}
+
+// The receiving host, resolved when the handoff is about to mount (a host
+// resolved before the created Page was read may be obsolete by then).
+function reviewMounter(ctrl) {
+  const projectHost = ctrl.dialog.closest?.(PROJECT_DETAIL_NOTE_EDITOR_SELECTOR);
+  if (projectHost) {
+    const editor = projectHost.__creatorCrateProjectRelatedNoteEditor;
+    return {
+      // Only this Create Note is mounted there; the handoff detaches it (kept
+      // whole, never released) while the Edit Page dialog takes its place.
+      ready: () => projectHost.isConnected && typeof editor?.beginReview === 'function'
+        && projectHost.querySelectorAll('dialog').length === 1
+        && projectHost.contains(ctrl.dialog),
+      begin: (source, opener, prepare) => editor.beginReview(source, { opener, prepare, replacing: ctrl.dialog }),
+    };
+  }
+  return {
+    ready: () => ctrl.dialog.isConnected
+      && !reviewEditorHeld(ctrl.document.querySelector(`[${CREATION_REVIEW_HOST_ATTRIBUTE}] #${NOTE_EDIT_DIALOG_ID}`)?.__creatorCrateAppDialogState),
+    begin: (source, opener, prepare) => mountReviewEditor(ctrl, source, opener, prepare),
+  };
+}
+
+function setCreationStatus(ctrl, message) {
+  const status = ctrl.dialog.querySelector('[data-dialog-status]');
+  if (status) status.textContent = message;
+}
+
+function waitForClosed(state) {
+  if (!state.open && !state.dialog.open) return Promise.resolve();
+  const windowObject = state.document.defaultView || globalThis;
+  return new Promise((resolve) => {
+    const done = () => windowObject.setTimeout(resolve, 0);
+    state.dialog.addEventListener('close', done, { once: true });
+    windowObject.setTimeout(resolve, 250);
+  });
+}
+
+function sameIdSet(left, right) {
+  const a = [...new Set((left || []).map(String))].sort();
+  const b = [...new Set((right || []).map(String))].sort();
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+// ID-Notes-F1 (N-F1): stage C, whether the receiving Edit Page dialog now
+// owns the complete newer draft. Not that its read succeeded, nor that it was
+// mounted, nor that an editor promise settled: the dialog is open and bound
+// (its unsaved-changes guard and Save in place), and the form's established
+// draft owners hold exactly the newer values. The Notes editor controller is
+// that owner for the body whether or not its engine has attached yet (an
+// engine starts from it; one that never loads leaves it as the textarea, which
+// saves the same way); the Connections controller for Projects and Assets.
+function reviewDraftAcquired(dialog, changes) {
+  const state = dialog?.__creatorCrateAppDialogState;
+  const form = dialog?.querySelector?.('[data-notes-editor-form]');
+  const editor = form?.__creatorCrateNotesEditor;
+  if (!dialog?.isConnected || !dialog.open || state?.open !== true || state.dialog !== dialog || !form?.isConnected) return false;
+  if (typeof state.beforeClose !== 'function' || state.submitting || state.submitLocked?.() === true) return false;
+  if (!editor || editor.destroyed?.() === true || typeof editor.getMarkdown !== 'function'
+    || typeof editor.resetMarkdown !== 'function') return false;
+  if (!dialog.querySelector('[data-note-creation-review-notice]')) return false;
+  const baseline = readNoteDialogBaseline(form);
+  if (!baseline) return false;
+  if (changes.title !== undefined && form.querySelector('[name="title"]')?.value !== changes.title) return false;
+  if (changes.content !== undefined && String(editor.getMarkdown()) !== changes.content) return false;
+  const touched = [changes.projects, changes.assets].some((change) => change.added.length + change.removed.length > 0);
+  if (touched) {
+    const held = form.querySelector('[data-note-connections]')?.__creatorCrateNoteConnections?.getState?.();
+    if (!held || !sameIdSet(held.projectIds, mergeSet(baseline.projectIds, changes.projects))
+      || !sameIdSet(held.assetIds, mergeSet(baseline.assetIds, changes.assets))) return false;
+  }
+  if (changes.placement !== undefined) {
+    // The Move Page destination is preselected where the Page offers it; a
+    // Page already there, or one offering no such destination, has none to hold.
+    const move = dialog.querySelector('#note-move-target');
+    const offered = Array.from(move?.options || []).some((option) => option.value === changes.placement);
+    if (offered && move.value !== changes.placement) return false;
+  }
+  return true;
+}
+
+// Gives up a receiving dialog that did not acquire the draft. It never owned
+// the user's work (the source still holds the draft), so its unsaved-changes
+// guard is set aside rather than asked (a dialog whose editor never took the
+// body would otherwise look changed and ask to discard): its applied changes
+// are reset, it is closed through the binder (focus, page lock) and then
+// removed, putting back what it replaced.
+async function abandonReview(ctrl, handoff) {
+  const dialog = handoff.dialog;
+  const state = dialog?.__creatorCrateAppDialogState;
+  const form = dialog?.querySelector?.('[data-notes-editor-form]');
+  try { if (form) resetNoteDialogToBaseline(form); } catch { /* removed below */ }
+  if (state) state.beforeClose = null;
+  if (state && (state.open || dialog.open)) {
+    try {
+      if (!closeAppDialogById(ctrl.document, dialog.id)) dialog.close?.();
+    } catch { /* removed below */ }
+    await waitForClosed(state);
+    if (dialog.open) {
+      try { dialog.close(); } catch { /* removed below */ }
+      await waitForClosed(state);
+    }
+  }
+  try { handoff.restore(); } catch { /* the creation dialog is reopened below if it can be */ }
+}
+
+// The source creation dialog back in front, holding its draft (the session
+// retains it, so opening applies no saved values), with what happened.
+function reopenReviewSource(ctrl, opener, message) {
+  let reopened = false;
+  if (ctrl.dialog.isConnected) {
+    try { reopened = openAppDialogById(ctrl.document, ctrl.dialog.id, opener); } catch { reopened = false; }
+  }
+  setCreationStatus(ctrl, message);
+  if (!reopened) appDialogFeedback(ctrl.document, REVIEW_UNAVAILABLE_FEEDBACK, true);
+}
+
+// ID-Notes-F1 (N-F1): Review changes is an ownership handoff that fails safe.
+// The creation session keeps the newer draft (retainsDraft: the operation is
+// created beside newer unsaved edits) until the receiving Edit Page dialog
+// has demonstrably acquired it; only then is the original completed and the
+// source's copy released. A: the newer draft is captured from the source
+// form, which keeps it. B: the created Page is read and validated, the Edit
+// Page dialog mounted, opened and given the changes over its own saved
+// baseline. C: reviewDraftAcquired. Where the host shows one dialog at a time
+// (Project Detail), the source is detached whole meanwhile, never released.
+// A temporary close is never a discard: the session retains the draft across
+// it. Any failure puts the source back with its draft, its created original
+// and Review changes, and sends nothing: no creation, no update.
+async function reviewCreatedPage(ctrl, { op, result } = {}) {
+  const session = creationSession(ctrl);
+  const noteId = createdPageOf({ creation: { result } })?.id;
+  if (!session || !noteId) return undefined;
+  // One handoff at a time: a repeated activation joins the one under way.
+  if (ctrl.reviewing) return ctrl.reviewing;
+  ctrl.reviewing = runReviewHandoff(ctrl, session, op, noteId).finally(() => { ctrl.reviewing = null; });
+  return ctrl.reviewing;
+}
+
+async function runReviewHandoff(ctrl, session, op, noteId) {
+  const stillCurrent = () => session.current === op && op?.state === 'created' && session.retainsDraft() === true;
+  if (!reviewMounter(ctrl).ready()) {
+    setCreationStatus(ctrl, REVIEW_HELD_MESSAGE);
+    return;
+  }
+  setCreationStatus(ctrl, REVIEW_OPENING_MESSAGE);
+  const windowObject = ctrl.document.defaultView || globalThis;
+  let source = null;
+  try {
+    const response = await windowObject.fetch(`/notes/${noteId}`, {
+      method: 'GET',
+      headers: { Accept: 'text/html' },
+      credentials: 'same-origin',
+      redirect: 'error',
+      cache: 'no-store',
+    });
+    const html = response?.ok && /^text\/html\b/i.test(response.headers?.get?.('content-type') || '') ? await response.text() : '';
+    source = html ? reviewSourceFrom(new windowObject.DOMParser().parseFromString(html, 'text/html'), noteId) : null;
+  } catch {
+    source = null;
+  }
+  // Only for the same created original, still beside newer edits.
+  if (!stillCurrent()) {
+    setCreationStatus(ctrl, '');
+    return;
+  }
+  if (!source) {
+    setCreationStatus(ctrl, REVIEW_FAILED_MESSAGE);
+    return;
+  }
+  // The receiving host as it is now; an obsolete one is not used.
+  const mounter = reviewMounter(ctrl);
+  if (!mounter.ready()) {
+    setCreationStatus(ctrl, ctrl.dialog.isConnected ? REVIEW_HELD_MESSAGE : REVIEW_FAILED_MESSAGE);
+    return;
+  }
+  // A: the newer changes as the dialog holds them now (edits made while the
+  // Page loaded included). The source form keeps holding them.
+  const changes = reviewChanges(ctrl, op);
+  const opener = ctrl.document.querySelector(`[data-dialog-open="${ctrl.dialog.id}"]`) || ctrl.fallbackOpener?.() || null;
+  setCreationStatus(ctrl, '');
+  // The source steps aside (closing keeps its whole draft while the session
+  // retains it), since the Edit Page dialog is modal too.
+  const state = ctrl.dialogState;
+  if (state.open || ctrl.dialog.open) {
+    closeAppDialogById(ctrl.document, ctrl.dialog.id);
+    await waitForClosed(state);
+  }
+  if (state.open || ctrl.dialog.open || !stillCurrent()) {
+    if (!state.open && !ctrl.dialog.open) reopenReviewSource(ctrl, opener, stillCurrent() ? REVIEW_FAILED_MESSAGE : '');
+    else setCreationStatus(ctrl, stillCurrent() ? REVIEW_FAILED_MESSAGE : '');
+    return;
+  }
+  // B: mounted, opened and given the newer changes.
+  let handoff = null;
+  try {
+    handoff = mounter.begin(source, opener, (dialog) => applyReviewChanges(dialog, changes)) || null;
+  } catch {
+    handoff = null;
+  }
+  // C: only an acquired draft (and the same created original) completes it.
+  let acquired = false;
+  try { acquired = Boolean(handoff) && reviewDraftAcquired(handoff.dialog, changes) && stillCurrent(); } catch { acquired = false; }
+  if (!acquired) {
+    if (handoff) await abandonReview(ctrl, handoff);
+    reopenReviewSource(ctrl, opener, stillCurrent() ? REVIEW_FAILED_MESSAGE : '');
+    return;
+  }
+  // The Edit Page dialog owns the draft: the creation completes (its existing
+  // success presentation and host refresh), the source's copy is reset, and
+  // whatever the host kept aside for a failure is released.
+  try {
+    await session.discardDraft();
+  } finally {
+    handoff.release();
+  }
 }
 
 export function enhanceChapterDialogs(scope = globalThis.document) {
@@ -1059,7 +1876,17 @@ export function enhanceChapterDialogs(scope = globalThis.document) {
   bindDialog(document, {
     dialogId: 'note-create-dialog',
     hostUrl: newPageHostUrl,
-    baseline: () => ({ title: '', content: '' }),
+    // WP04A-F1: the standalone form (/notes/new and its native re-renders)
+    // may arrive holding a draft the server rendered back (a native outcome,
+    // a preparation, a stale copy). Applying a blank baseline at bind would
+    // erase that draft while its operation is still being recovered, so its
+    // baseline is what it was rendered with; a hosted dialog starts blank.
+    baseline: (form) => (form.hasAttribute?.('data-notes-standalone')
+      ? {
+        title: form.querySelector('[name="title"]')?.defaultValue ?? '',
+        content: form.querySelector('[name="content"]')?.defaultValue ?? '',
+      }
+      : { title: '', content: '' }),
     installHost: (ctrl, parsed) => (ctrl.dialogState.form.querySelector('[name="chapterId"]')
       ? installChapterDetail(ctrl, parsed)
       : installBookDetailPages(ctrl, parsed)),
@@ -1071,6 +1898,19 @@ export function enhanceChapterDialogs(scope = globalThis.document) {
     viewAttribute: 'data-page-view',
     refreshFailureMessage: 'The Page was created, but this page could not refresh.',
     unconfirmedMessage: 'Could not confirm whether the Page was created. It may already exist, so check the Pages listed in Book contents before trying again. Your draft is kept here.',
+    // ID-05: the host's own read-only refresh, retried on its own (Retry
+    // refresh); a creation is never repeated to refresh the page.
+    creationMessage: createdPageMessage,
+    creationRefresh: async (ctrl) => {
+      const destination = ctrl.standaloneDestination;
+      ctrl.standaloneDestination = null;
+      if (destination) {
+        navigateTo(ctrl.document, destination);
+        return { refreshed: true };
+      }
+      supersedeBookDetailLiveRefresh(ctrl.document);
+      return { refreshed: await refreshHost(ctrl) };
+    },
   });
   // Create Note on Project Detail (project-related-note-editor.js): the New Page
   // lifecycle above, with its chosen Note location in the saved values, and no
@@ -1108,6 +1948,14 @@ export function enhanceChapterDialogs(scope = globalThis.document) {
     viewLabel: 'View Note',
     viewAttribute: 'data-page-view',
     onCommitted: announcePageCreated,
+    // ID-05: after the success presentation, Project Detail is told which
+    // Page was created; its listener reads Related Notes (and retries that read).
+    creationMessage: createdProjectNoteMessage,
+    creationRefresh: async (ctrl, context) => {
+      await Promise.resolve();
+      announceProjectNoteCreated(ctrl, createdPageOf({ creation: { result: context?.result } }));
+      return { refreshed: true };
+    },
     unconfirmedMessage: 'Could not confirm whether the Note was created. It may already exist, so check this project’s Related Notes (reload the page if needed) before trying again. Your draft is kept here.',
   });
   bindDialog(document, {
@@ -1140,8 +1988,16 @@ export function enhanceChapterDialogs(scope = globalThis.document) {
         return;
       }
       if (typeof payload?.page?.title === 'string') showPageTitle(ctrl.document, payload.page.title);
+      // WP04A-4: the standalone /notes/:id/edit is Page Detail with this
+      // dialog open; once saved, the address is the Page's own, as after its
+      // native save, without reloading the Page Detail just refreshed.
+      if (ctrl.dialogState.form.hasAttribute?.('data-notes-standalone') && payload?.page?.url === ctrl.hostUrl) {
+        const history = ctrl.document.defaultView?.history;
+        try { history?.replaceState?.(history.state, '', ctrl.hostUrl); } catch { /* the address only */ }
+      }
     },
     onClose: (ctrl) => {
+      ctrl.awaitingRead = null;
       resetNoteDialogToBaseline(ctrl.dialogState.form);
       ctrl.move?.reset();
     },

@@ -70,6 +70,7 @@ import { createSocialPrepRepository } from './data/social-prep-repository.js';
 import { createAssetBrowserPreferenceService } from './services/asset-browser-preference-service.js';
 import { createNoteDeletionSnapshotRepository } from './data/note-deletion-snapshot-repository.js';
 import { createNoteService } from './services/note-service.js';
+import { createNoteCreationAdapters } from './services/note-creation-operations.js';
 import { createCreationOperationRepository } from './data/creation-operation-repository.js';
 import { createCreationOperationService } from './services/creation-operation-service.js';
 import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
@@ -571,12 +572,16 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     repository: creationOperationRepository,
     ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
   });
-  // Only isolated tests register adapters through opts.creationOperationAdapters.
+  // ID-02: transactional orchestration over the same connection. ID-04
+  // registers the production Notes adapters (POST /notes accepts an optional
+  // key; WP04A-3: POST /notes/projects/:projectId requires one); every other creation
+  // path is unkeyed. `opts.creationOperationAdapters` adds isolated test
+  // adapters only.
   app.locals.creationOperationOrchestrator = createCreationOperationOrchestrator({
     db,
     repository: creationOperationRepository,
     service: app.locals.creationOperationService,
-    adapters: opts.creationOperationAdapters || [],
+    adapters: [...createNoteCreationAdapters(), ...(opts.creationOperationAdapters || [])],
     applicationLogger,
   });
 
@@ -1282,6 +1287,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     tagRepository,
     nsfwFilterSettingsService,
     projectImageSettingsService: app.locals.projectImageSettingsService,
+    creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
   }));
 
   app.use(RELEASE_NOTIFICATION_SETTINGS_PATH, createReleaseNotificationSettingsRouter({

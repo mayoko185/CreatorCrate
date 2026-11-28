@@ -4,11 +4,15 @@
           {% if errors.title %}<span class="field-error-message" id="{{ noteTitleId or 'title' }}-error">{{ errors.title }}</span>{% endif %}
         </div>
 
+        {# WP04A-4: the HTML parser drops one newline straight after <textarea>, so a
+           body that begins with a line break is written after one more, which the
+           parser drops instead: the textarea (and a native submission of it) keeps
+           every leading blank line. #}
         <div class="field app-dialog-field {% if errors.content %}field-error{% endif %}" data-dialog-field="content" data-dialog-error-ref="content-error">
           <label id="content-label" for="content">Content</label>
           <div class="notes-editor" data-notes-editor-host-wrapper>
             <div id="content-editor" class="notes-editor-host" data-notes-editor-host aria-labelledby="content-label" aria-describedby="content-help{% if errors.content %} content-error{% endif %}"></div>
-            <textarea id="content" name="content" data-notes-editor-source aria-describedby="content-help{% if errors.content %} content-error{% endif %}"{% if errors.content %} aria-invalid="true"{% endif %}>{{ values.content or '' }}</textarea>
+            <textarea id="content" name="content" data-notes-editor-source aria-describedby="content-help{% if errors.content %} content-error{% endif %}"{% if errors.content %} aria-invalid="true"{% endif %}>{% if values.content is string and (values.content.startsWith('\n') or values.content.startsWith('\r')) %}{{ '\n' }}{% endif %}{{ values.content or '' }}</textarea>
           </div>
           <span class="help-text" id="content-help">Markdown source is stored unchanged.</span>
           {% if errors.content %}<span class="field-error-message" id="content-error">{{ errors.content }}</span>{% endif %}

@@ -201,7 +201,11 @@ describe('/notes/projects/:projectId/order', () => {
   });
 
   it('leaves the existing Project Create Page and Create dialog routes working', async () => {
-    const created = await agent.post(`/notes/projects/${projectId}`).set('Accept', 'application/json').type('form')
+    // WP04A-3: Project Create Page requires a creation key, as its dialog sends.
+    const issued = await agent.post('/creation-operations').set('X-CSRF-Token', csrfToken)
+      .send({ operationType: 'notes.project-note.create', scope: `project:${projectId}` }).expect(201);
+    const created = await agent.post(`/notes/projects/${projectId}`).set('Accept', 'application/json')
+      .set('Idempotency-Key', issued.body.creation.ticket).type('form')
       .send({ _csrf: csrfToken, title: 'Epsilon', targetContainer: `chapter:${chapter.id}` }).expect(201);
     expect((await read(projectId)).body.expectedNoteIds).toEqual([a, b, c, created.body.page.id]);
     await agent.get(`/notes/projects/${projectId}/new`).expect(200);

@@ -11,6 +11,7 @@ import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { ChapterNotFoundError } from '../src/services/chapter-service.js';
 import { createNoteDeletionId } from '../src/services/note-service.js';
+import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -49,7 +50,10 @@ function expectNewNoteDialog(html, open) {
   expect(dialog).toContain('data-dialog-close aria-label="Close New Page"');
   expect(dialog).not.toContain('data-dialog-backdrop-static');
   expect(/<dialog\b[^>]*\sopen(?:\s|>)/.test(dialog)).toBe(open);
-  expect(dialog).toContain(`data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="${open ? 'false' : 'true'}"`);
+  // WP04A-4: the directly visited form (rendered open) saves in place like the
+  // hosted one, and says it is the standalone form.
+  expect(dialog).toContain('data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="true"');
+  expect(/<form id="note-form"[^>]*\sdata-notes-standalone(?:\s|>)/.test(dialog)).toBe(open);
   expect(dialog).toContain('type="application/json" data-note-dialog-baseline>');
   expect(dialog).toContain('class="app-dialog-body project-edit-dialog-body"');
   expect(dialog).toContain('class="app-dialog-footer"');
@@ -88,9 +92,8 @@ function expectEditNoteDialog(html, noteId, open) {
   expect(/<dialog\b[^>]*\sopen(?:\s|>)/.test(dialog)).toBe(open);
   expect(html).toContain('class="notes-page-detail-layout"');
   expect(html).toContain('href="/notes/' + noteId + '/edit" data-dialog-open="note-edit-dialog"');
-  expect(dialog).toContain(open
-    ? 'data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="false" novalidate'
-    : 'data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="Saving Page…" data-dialog-error-message="The Page could not be saved." novalidate');
+  // WP04A-4: the directly visited form (rendered open) saves in place too.
+  expect(dialog).toContain(`data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="Saving Page…" data-dialog-error-message="The Page could not be saved." novalidate${open ? ' data-notes-standalone' : ''} data-notes-editor-engine="codemirror"`);
   expect(dialog).toContain('type="application/json" data-note-dialog-baseline>');
   expect(dialog).toContain('type="submit" form="note-form" data-dialog-submit>Save</button>');
   expect(html.match(/<form\b[^>]*id="note-form"/g)).toHaveLength(1);
@@ -297,7 +300,7 @@ describe('top-level Notes HTTP slice', () => {
     expectNewNoteDialog(direct.text, true);
     expect(direct.text).toContain(`<h1 class="app-section-title">Notes — ${hostTitle}</h1>`);
 
-    const failed = await agent.post('/notes').type('form').send({
+    const failed = await keyedNotesPost(agent).type('form').send({
       _csrf: csrfToken, [containerKey]: String(id), title: ' ', content: '**Keep my draft**',
       projectIds: [String(projectId)], assetIds: [String(assetId)],
     }).expect(422);
@@ -320,7 +323,7 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   describe('POST /notes as JSON for the in-place New Page dialog', () => {
-    const postJson = (body) => agent.post('/notes').set('Accept', 'application/json').type('form')
+    const postJson = (body) => keyedNotesPost(agent).set('Accept', 'application/json').type('form')
       .send({ _csrf: csrfToken, ...body });
     const noteCount = () => app.locals.noteService.listNotes().length;
 
@@ -335,8 +338,10 @@ describe('top-level Notes HTTP slice', () => {
       const saved = app.locals.noteService.getNote(response.body.page.id);
       expect(saved.title).toBe('Dialog Page');
       expect(saved.content).toBe('# Heading\n\n**Body**');
-      expect(response.body).toEqual({
-        status: 'success',
+      // WP04A-4: the keyed contract (status/creation) with the created Page.
+      expect(response.body).toMatchObject({
+        status: 'ok',
+        creation: { disposition: 'committed', replayed: false },
         message: 'Page “Dialog Page” created.',
         page: {
           id: saved.id, title: 'Dialog Page', bookId: book.id, chapterId: chapter.id, url: `/notes/${saved.id}`,
@@ -357,7 +362,7 @@ describe('top-level Notes HTTP slice', () => {
       const { chapter } = createChapterContext(app);
       const before = noteCount();
       const blank = await postJson({ chapterId: String(chapter.id), title: ' ', content: 'kept' }).expect(422);
-      expect(blank.body).toMatchObject({ status: 'error', code: 'VALIDATION', errors: { title: 'Title is required.' } });
+      expect(blank.body).toMatchObject({ status: 'error', code: 'CREATION_REJECTED', errors: { title: 'Title is required.' } });
       const stale = await postJson({
         chapterId: String(chapter.id), title: 'Stale', 'projectIds[]': '999999', 'assetIds[]': '999998',
       }).expect(422);
@@ -374,32 +379,46 @@ describe('top-level Notes HTTP slice', () => {
       expect((await postJson({ chapterId: 'x', title: 'Bad' }).expect(422)).body.code).toBe('PAGE_PARENT_INVALID');
       expect((await postJson({ chapterId: String(chapter.id), bookId: String(book.id), title: 'Both' }).expect(422)).body.code)
         .toBe('PAGE_PARENT_INVALID');
-      expect((await postJson({ chapterId: '999999', title: 'Gone' }).expect(404)).body.code).toBe('CHAPTER_NOT_FOUND');
-      expect((await postJson({ bookId: '999999', title: 'Gone' }).expect(404)).body.code).toBe('BOOK_NOT_FOUND');
+      // WP04A-4: no creation key can be issued for a parent that is gone, and
+      // nothing is created without one.
+      for (const scope of ['chapter:999999', 'book:999999']) {
+        const issued = await agent.post('/creation-operations').set('Accept', 'application/json')
+          .set('X-CSRF-Token', csrfToken).send({ operationType: 'notes.page.create', scope }).expect(404);
+        expect(issued.body.code).toBe('CREATION_SCOPE_NOT_FOUND');
+      }
+      // WP04A-F4: the unkeyed delivery is this test's explicit subject, so it
+      // is sent unkeyed directly (the keyed helper never falls back to it).
+      const postUnkeyed = (body) => agent.post('/notes').set('Accept', 'application/json').type('form')
+        .send({ _csrf: csrfToken, ...body });
+      expect((await postUnkeyed({ chapterId: '999999', title: 'Gone' }).expect(428)).body.code).toBe('CREATION_KEY_REQUIRED');
+      expect((await postUnkeyed({ bookId: '999999', title: 'Gone' }).expect(428)).body.code).toBe('CREATION_KEY_REQUIRED');
       expect(noteCount()).toBe(before);
     });
 
+    // WP04A-4: the keyed path creates through its own transaction-scoped Note
+    // service, so the failure is injected in the database (as WP04A-3 did).
     it('reports a service failure without its details', async () => {
       const { chapter } = createChapterContext(app);
-      const spy = vi.spyOn(app.locals.noteService, 'createNote').mockImplementation(() => {
-        throw new Error('SQLITE secret /private/path');
-      });
+      const before = noteCount();
+      db.exec("CREATE TEMP TRIGGER wp04a4_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'SQLITE secret /private/path'); END");
       try {
         const response = await postJson({ chapterId: String(chapter.id), title: 'Boom' }).expect(500);
-        expect(response.body).toEqual({
+        expect(response.body).toMatchObject({
           status: 'error',
-          code: 'PAGE_OPERATION_FAILED',
-          message: 'The Page could not be created. No changes were made.',
+          code: 'CREATION_NOT_COMMITTED',
+          message: 'The creation did not complete. Retry the same submission.',
         });
+        expect(JSON.stringify(response.body)).not.toMatch(/secret|private|SQLITE/);
       } finally {
-        spy.mockRestore();
+        db.exec('DROP TRIGGER temp.wp04a4_fail');
       }
+      expect(noteCount()).toBe(before);
     });
 
     it('still requires a CSRF token', async () => {
       const { chapter } = createChapterContext(app);
       const before = noteCount();
-      await agent.post('/notes').set('Accept', 'application/json').type('form')
+      await keyedNotesPost(agent).set('Accept', 'application/json').type('form')
         .send({ chapterId: String(chapter.id), title: 'No token' }).expect(403);
       expect(noteCount()).toBe(before);
     });
@@ -410,8 +429,9 @@ describe('top-level Notes HTTP slice', () => {
         const { text } = await agent.get(host).expect(200);
         expect(expectNewNoteDialog(text, false)).toMatch(/<form id="note-form"[^>]*data-dialog-async="true"/);
       }
+      // WP04A-4: and on a direct visit (the standalone form) too.
       const direct = await agent.get('/notes/new').query({ chapterId: chapter.id }).expect(200);
-      expect(expectNewNoteDialog(direct.text, true)).toMatch(/<form id="note-form"[^>]*data-dialog-async="false"/);
+      expect(expectNewNoteDialog(direct.text, true)).toMatch(/<form id="note-form"[^>]*data-dialog-async="true"[^>]*data-notes-standalone/);
     });
   });
 
@@ -525,18 +545,20 @@ describe('top-level Notes HTTP slice', () => {
       expect(app.locals.noteService.getNote(note.id).title).toBe('Guarded');
     });
 
-    it('stays native for an HTML request and renders async only from Page Detail', async () => {
+    // WP04A-4: the directly visited Edit Page (and its re-render) saves in
+    // place with script too; an HTML (native) request still answers natively.
+    it('stays native for an HTML request and renders async on Page Detail and its standalone form', async () => {
       const { chapter } = createChapterContext(app);
       const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Native' });
       const form = (html) => html.match(/<form id="note-form"[^>]*>/)?.[0];
       expect(form((await agent.get(`/notes/${note.id}`).expect(200)).text)).toContain('data-dialog-async="true"');
-      expect(form((await agent.get(`/notes/${note.id}/edit`).expect(200)).text)).toContain('data-dialog-async="false"');
+      expect(form((await agent.get(`/notes/${note.id}/edit`).expect(200)).text)).toMatch(/data-dialog-async="true"[^>]*data-notes-standalone/);
       const saved = await agent.post(`/notes/${note.id}`).type('form')
         .send({ _csrf: csrfToken, title: 'Native saved', content: '' }).expect(302);
       expect(saved.headers.location).toBe(`/notes/${note.id}`);
       const refused = await agent.post(`/notes/${note.id}`).type('form')
         .send({ _csrf: csrfToken, title: '', content: 'Draft' }).expect(422);
-      expect(form(refused.text)).toContain('data-dialog-async="false"');
+      expect(form(refused.text)).toMatch(/data-dialog-async="true"[^>]*data-notes-standalone/);
     });
   });
 
@@ -547,7 +569,7 @@ describe('top-level Notes HTTP slice', () => {
     expectNewNoteDialog(response.text, true);
     expect(response.text).toContain(`<h1 class="app-section-title">Notes — ${chapter.title}</h1>`);
     expect(response.text).toContain('<header class="page-heading">');
-    expect(response.text).toMatch(/<button class="button button-primary" type="submit" form="note-form" data-dialog-submit><span class="project-create-submit-icon" aria-hidden="true">[\s\S]*?<\/span>Create<\/button>/);
+    expect(response.text).toMatch(/<button class="button button-primary" type="submit" form="note-form" data-dialog-submit formaction="\/notes\/new\/prepare" data-native-creation-prepare><span class="project-create-submit-icon" aria-hidden="true">[\s\S]*?<\/span>Create<\/button>/);
     expect(response.text).toContain('data-dialog-close aria-label="Close New Page"');
     expect(response.text).toContain('<form id="note-form" method="post" action="/notes"');
     expect(response.text).toContain(`<input type="hidden" name="chapterId" value="${chapter.id}">`);
@@ -651,7 +673,7 @@ describe('top-level Notes HTTP slice', () => {
     db.prepare(`INSERT INTO managed_assets (id, storage_key, namespace, mime_type, size_bytes, width, height, sha256)
       VALUES ('managed-cover', 'private-cover.png', 'book-covers', 'image/png', 1, 1, 1, ?)`).run('a'.repeat(64));
     for (const projectIds of [[a], [b], [a, b]]) {
-      const response = await agent.post('/notes').type('form').send({
+      const response = await keyedNotesPost(agent).type('form').send({
         _csrf: csrfToken, chapterId: chapter.id, title: '', projectIds,
         assetIds: [aId, retainedId],
       }).expect(422);
@@ -762,7 +784,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(getNewNoteDialog(response.text)).not.toContain('<nav class="notes-page-nav"');
     expect(response.text).toContain(`<input type="hidden" name="chapterId" value="${chapter.id}">`);
     expect(response.text).toContain('data-notes-editor-form');
-    expect(response.text).toMatch(/<button class="button button-primary" type="submit" form="note-form" data-dialog-submit><span class="project-create-submit-icon" aria-hidden="true">[\s\S]*?<\/span>Create<\/button>/);
+    expect(response.text).toMatch(/<button class="button button-primary" type="submit" form="note-form" data-dialog-submit formaction="\/notes\/new\/prepare" data-native-creation-prepare><span class="project-create-submit-icon" aria-hidden="true">[\s\S]*?<\/span>Create<\/button>/);
     expect(response.text).toContain('>Connections</h3>');
     expect(response.text).not.toContain('Move Page');
     expect(response.text).not.toContain('Delete Page');
@@ -935,7 +957,7 @@ describe('top-level Notes HTTP slice', () => {
         expect(capture.forms.at(-1).connections.assets).toEqual([]);
         expect(batch).not.toHaveBeenCalled();
         const body = { _csrf: csrfToken, ...context, title: ' ', projectIds: [projectId], assetIds: [direct, retained] };
-        await agent.post('/notes').type('form').send(body).expect(422);
+        await keyedNotesPost(agent).type('form').send(body).expect(422);
         const check = form => {
           expect(form.connections.assets.map(option => option.value)).toEqual([direct, missing, unsupported, incomplete].map(String));
           expect(form.connections.retained.map(option => option.value)).toEqual([String(retained)]);
@@ -1084,11 +1106,10 @@ describe('top-level Notes HTTP slice', () => {
     const { chapter } = createChapterContext(app);
     const content = '# Heading\n\n**bold** & <tag>\n- item';
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Canonical Note', content })
-      .expect(302);
+      .expect(303);
 
     expect(response.headers.location).toMatch(/^\/notes\/\d+$/);
     const noteId = Number(response.headers.location.replace('/notes/', ''));
@@ -1115,8 +1136,7 @@ describe('top-level Notes HTTP slice', () => {
     });
     const content = '# Direct Book Markdown\n\nBody';
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1126,7 +1146,7 @@ describe('top-level Notes HTTP slice', () => {
         projectIds: [String(firstProjectId), String(secondProjectId)],
         assetIds: [String(firstAssetId), String(secondAssetId)],
       })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(response.headers.location).toBe(`/notes/${noteId}`);
@@ -1148,11 +1168,10 @@ describe('top-level Notes HTTP slice', () => {
     const { chapter } = createChapterContext(app);
     const projectId = insertProject(db, 'Single Project');
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Single project note', content: '', projectIds: String(projectId) })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([projectId]);
@@ -1163,8 +1182,7 @@ describe('top-level Notes HTTP slice', () => {
     const firstProjectId = insertProject(db, 'First Project');
     const secondProjectId = insertProject(db, 'Second Project');
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1173,7 +1191,7 @@ describe('top-level Notes HTTP slice', () => {
         content: '',
         projectIds: [String(firstProjectId), String(secondProjectId)],
       })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([firstProjectId, secondProjectId]);
@@ -1187,11 +1205,10 @@ describe('top-level Notes HTTP slice', () => {
       mimeType: 'text/plain',
     });
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Scalar asset note', content: '', assetIds: String(assetId) })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId)).toMatchObject({
@@ -1213,8 +1230,7 @@ describe('top-level Notes HTTP slice', () => {
       mimeType: 'application/x-krita',
     });
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1224,7 +1240,7 @@ describe('top-level Notes HTTP slice', () => {
         projectIds: String(secondProjectId),
         assetIds: [String(firstAssetId), String(secondAssetId)],
       })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId)).toMatchObject({
@@ -1242,8 +1258,7 @@ describe('top-level Notes HTTP slice', () => {
       mimeType: 'text/plain',
     });
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1252,7 +1267,7 @@ describe('top-level Notes HTTP slice', () => {
         content: '',
         assetIds: [String(assetId), String(assetId)],
       })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId).assetIds).toEqual([assetId]);
@@ -1261,8 +1276,7 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes renders a normal validation response for a nonexistent asset', async () => {
     const { chapter } = createChapterContext(app);
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Missing asset note', content: 'body', assetIds: '999999' })
       .expect(422);
@@ -1293,8 +1307,7 @@ describe('top-level Notes HTTP slice', () => {
       mimeType: 'text/plain',
     });
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1334,8 +1347,7 @@ describe('top-level Notes HTTP slice', () => {
       { type: 'chapter', id: unrelatedChapter.id },
     ]);
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1375,8 +1387,7 @@ describe('top-level Notes HTTP slice', () => {
     const { chapter } = createChapterContext(app);
     const projectId = insertProject(db, 'Duplicate Project');
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1385,7 +1396,7 @@ describe('top-level Notes HTTP slice', () => {
         content: '',
         projectIds: [String(projectId), String(projectId)],
       })
-      .expect(302);
+      .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([projectId]);
@@ -1394,8 +1405,7 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes renders a normal validation response for a nonexistent project', async () => {
     const { chapter } = createChapterContext(app);
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Missing project note', content: 'body', projectIds: '999999' })
       .expect(422);
@@ -1410,8 +1420,7 @@ describe('top-level Notes HTTP slice', () => {
     const { chapter } = createChapterContext(app);
     const availableProjectId = insertProject(db, 'Available Project');
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1435,8 +1444,7 @@ describe('top-level Notes HTTP slice', () => {
     const firstProjectId = insertProject(db, 'Validation First');
     const secondProjectId = insertProject(db, 'Validation Second');
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1459,8 +1467,7 @@ describe('top-level Notes HTTP slice', () => {
     const { chapter } = createChapterContext(app);
     const attemptedContent = 'Attempted **Markdown**\nsecond line';
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: '', content: attemptedContent })
       .expect(422);
@@ -1496,8 +1503,7 @@ describe('top-level Notes HTTP slice', () => {
       { type: 'chapter', id: chapter.id },
     ]);
 
-    const response = await agent
-      .post('/notes')
+    const response = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1542,22 +1548,24 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('POST /notes rejects missing or malformed Chapter IDs and a Chapter removed after rendering', async () => {
-    await agent
-      .post('/notes')
+    await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, title: 'Unfiled', content: '' })
       .expect(404);
-    await agent
-      .post('/notes')
+    await keyedNotesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, chapterId: '01', title: 'Malformed', content: '' })
       .expect(404);
 
     const { book, chapter } = createChapterContext(app);
-    await agent.get('/notes/new').query({ chapterId: chapter.id }).expect(200);
+    // WP04A-4: the form rendered before its Chapter was removed carries the
+    // creation key that Chapter's Page would be created under.
+    // WP04A-F1: the key comes from a native preparation of that form.
+    const form = await agent.post('/notes/new/prepare').type('form')
+      .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: '', content: '' }).expect(200);
+    const formTicket = form.text.match(/name="_creationOperation" value="([^"]+)"/)[1];
 
-    await agent
-      .post('/notes')
+    await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -1570,18 +1578,19 @@ describe('top-level Notes HTTP slice', () => {
 
     app.locals.chapterService.deleteChapter(chapter.id);
 
-    await agent
-      .post('/notes')
+    // The keyed delivery refuses it definitively (nothing written); with its
+    // Chapter gone there is no form to render again.
+    await agent.post('/notes')
       .type('form')
-      .send({ _csrf: csrfToken, chapterId: String(chapter.id), title: 'Removed parent', content: '' })
-      .expect(404);
+      .send({ _csrf: csrfToken, _creationOperation: formTicket, chapterId: String(chapter.id), title: 'Removed parent', content: '' })
+      .expect(422);
+    expect(app.locals.noteService.listNotes()).toHaveLength(0);
   });
 
   it('POST /notes remains CSRF-protected with Chapter context', async () => {
     const { chapter } = createChapterContext(app);
 
-    await agent
-      .post('/notes')
+    await keyedNotesPost(agent)
       .type('form')
       .send({ chapterId: String(chapter.id), title: 'No CSRF', content: '' })
       .expect(403);
@@ -1590,8 +1599,7 @@ describe('top-level Notes HTTP slice', () => {
   it('POST /notes remains CSRF-protected with direct Book context', async () => {
     const book = app.locals.bookService.createBook({ title: 'Protected Direct Book' });
 
-    await agent
-      .post('/notes')
+    await keyedNotesPost(agent)
       .type('form')
       .send({ bookId: String(book.id), title: 'No CSRF', content: '' })
       .expect(403);
@@ -1674,12 +1682,12 @@ describe('top-level Notes HTTP slice', () => {
 
   it('creates, grows, renders, and prunes Revision history through the production HTTP path', async () => {
     const { book, chapter } = createChapterContext(app);
-    const created = await agent.post('/notes').type('form').send({
+    const created = await keyedNotesPost(agent).type('form').send({
       _csrf: csrfToken,
       chapterId: String(chapter.id),
       title: 'Revision zero',
       content: 'Zero',
-    }).expect(302);
+    }).expect(303);
     const noteId = Number(created.headers.location.replace('/notes/', ''));
     const empty = await agent.get(`/notes/${noteId}`).expect(200);
     const emptySidebar = empty.text.slice(
@@ -2028,8 +2036,7 @@ describe('top-level Notes HTTP slice', () => {
 
   it('round-trips a direct Book Page through detail, edit, update, and delete', async () => {
     const book = app.locals.bookService.createBook({ title: 'Direct Round-trip Book' });
-    const createResponse = await agent
-      .post('/notes')
+    const createResponse = await keyedNotesPost(agent)
       .type('form')
       .send({
         _csrf: csrfToken,
@@ -2037,7 +2044,7 @@ describe('top-level Notes HTTP slice', () => {
         title: 'Direct Page Before',
         content: 'Direct content before',
       })
-      .expect(302);
+      .expect(303);
     const noteId = Number(createResponse.headers.location.replace('/notes/', ''));
 
     const detailResponse = await agent.get(`/notes/${noteId}`).expect(200);

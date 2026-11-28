@@ -138,11 +138,12 @@ describe('Notes workspace layout contract', () => {
     expect(hoverCapabilityRules).toMatch(/pre\.notes-code-block-enhanced:hover > \.notes-code-copy,[\s\S]*pre\.notes-code-block-enhanced:focus-within > \.notes-code-copy\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/);
   });
 
-  it('reuses dialog scrollbar declarations only on the four Notes scroll owners', () => {
+  // WP04B: the three Toast UI scroll owners are gone with the editor. The
+  // native source textarea is the one Notes scroll owner styled here;
+  // CodeMirror's own scroller is styled by its theme inside its shadow root
+  // (next test).
+  it('reuses dialog scrollbar declarations only on the native Notes source scroll owner', () => {
     const owners = [
-      '.notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents',
-      '.notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror',
-      '.notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview',
       '.notes-workspace .notes-editor textarea[data-notes-editor-source]',
     ];
     const rules = [...notesCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selectors, body]) => ({
@@ -174,16 +175,20 @@ describe('Notes workspace layout contract', () => {
     }
   });
 
-  it('targets the installed editor internal overflow surfaces rather than the hidden-overflow wrappers', () => {
-    const vendorCss = fs.readFileSync(new URL('../node_modules/@toast-ui/editor/dist/toastui-editor.css', import.meta.url), 'utf8');
-    for (const selector of [
-      '.toastui-editor-ww-container .toastui-editor-contents',
-      '.toastui-editor-md-container .toastui-editor-md-preview',
-      '.ProseMirror',
-    ]) {
-      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      expect(vendorCss).toMatch(new RegExp(`${escaped}\\s*\\{[^}]*overflow(?:-y)?: auto;`));
-    }
+  // WP04B: formerly the installed Toast UI stylesheet's internal overflow
+  // surfaces. The one enhanced editor scrolls inside CodeMirror's own
+  // scroller (its theme, adopted into the host's shadow root) while the
+  // bounded host wrapper hides its overflow; no Toast UI selector remains.
+  it('scrolls inside the CodeMirror editor rather than its hidden-overflow host', () => {
+    const codeMirrorJs = fs.readFileSync(new URL('../src/static/client/notes-editor-codemirror.js', import.meta.url), 'utf8');
+    const theme = codeMirrorJs.slice(codeMirrorJs.indexOf('const notesTheme = EditorView.theme({'));
+    expect(theme).toMatch(/'&': \{\s*height: '100%',/);
+    expect(theme).toMatch(/'\.cm-scroller': \{[^}]*overflow: 'auto',[^}]*scrollbarWidth: 'thin',/);
+    expect(codeMirrorJs).toContain("mount.style.height = '100%';");
+    const hostRule = notesCss.match(/\.notes-editor--codemirror > \.notes-editor-host\s*\{[^}]*\}/)?.[0] || '';
+    expect(hostRule).toContain('overflow: hidden;');
+    expect(hostRule).toContain('min-height: 0;');
+    expect(notesCss).not.toMatch(/toastui|ProseMirror/);
     expect(formTemplate).toContain('<div class="notes-editor" data-notes-editor-host-wrapper>');
     expect(formTemplate).toContain('<textarea id="content" name="content" data-notes-editor-source');
   });
@@ -234,26 +239,23 @@ describe('Notes workspace layout contract', () => {
     expect(notesEditorJs).not.toContain("minHeight: '60vh'");
     expect(notesCss).toContain('--notes-editor-min-height: clamp(24rem, 55vh, 36rem);');
     expect(notesCss.match(/--notes-editor-min-height\s*:/g)).toHaveLength(1);
-    expect(notesEditorJs).toContain("height: 'auto'");
+    // WP04B: the Toast UI editor's own sizing (`height: 'auto'` and its
+    // defaultUI/main/container rules) is gone with it. The CodeMirror
+    // component is a flex column whose host carries the bounded writing
+    // height; the native fallback keeps the shared minimum.
+    expect(notesEditorJs).not.toContain("height: 'auto'");
     const wrapperRule = notesCss.match(/\.notes-workspace \.notes-editor,\s*\.notes-workspace \.notes-editor-host\s*\{[^}]*\}/)?.[0] || '';
     const fallbackRule = notesCss.match(/\.notes-workspace \[data-notes-editor-source\]\s*\{[^}]*\}/)?.[0] || '';
-    const editorRootRule = notesCss.match(/\.notes-workspace \.notes-editor \.toastui-editor-defaultUI\s*\{[^}]*\}/)?.[0] || '';
-    const editorMainRule = notesCss.match(/\.notes-workspace \.notes-editor \.toastui-editor-defaultUI > \.toastui-editor-main\s*\{[^}]*\}/)?.[0] || '';
-    const mainContainerRule = notesCss.match(/\.notes-workspace \.notes-editor \.toastui-editor-main-container\s*\{[^}]*\}/)?.[0] || '';
-    const writingSurfaceRule = notesCss.match(/\.notes-workspace \.notes-editor \.toastui-editor-ww-container,[\s\S]*?\{[^}]*\}/)?.[0] || '';
+    const editorRootRule = notesCss.match(/\.notes-editor--codemirror\s*\{[^}]*\}/)?.[0] || '';
+    const editorHostRule = notesCss.match(/\.notes-editor--codemirror > \.notes-editor-host\s*\{[^}]*\}/)?.[0] || '';
     expect(wrapperRule).not.toContain('min-height');
     expect(fallbackRule).toContain('min-height: var(--notes-editor-min-height);');
     expect(fallbackRule).toContain('width: 100%;');
     expect(fallbackRule).toContain('resize: vertical;');
-    expect(editorRootRule).toContain('min-height: var(--notes-editor-min-height);');
     expect(editorRootRule).toContain('display: flex;');
     expect(editorRootRule).toContain('flex-direction: column;');
-    expect(editorMainRule).toContain('flex: 1 1 auto;');
-    expect(editorMainRule).toContain('min-height: 0;');
-    expect(mainContainerRule).toContain('position: absolute;');
-    expect(mainContainerRule).toContain('inset: 0;');
-    expect(writingSurfaceRule).toContain('height: 100%;');
-    expect(writingSurfaceRule).toContain('.toastui-editor-md-container');
+    expect(editorHostRule).toMatch(/height: max\(\s*calc\(10rem \+ var\(--notes-cm-panels-height, 0px\)\),\s*calc\(clamp\(18rem, 62vh, 40rem\) - var\(--notes-cm-help-height, 0px\)\)\s*\);/);
+    expect(editorHostRule).toContain('min-height: 0;');
     expect(formTemplate).not.toContain('data-notes-editor-source rows=');
     expect(notesCss).toContain('@media (max-width: 1023px)');
     expect(notesCss).toContain('.notes-page-workspace-layout');
@@ -293,7 +295,8 @@ describe('Notes workspace layout contract', () => {
     const moveFormStart = formTemplate.indexOf('<form id="note-move-form"');
     const deleteFormStart = formTemplate.indexOf('<form id="note-delete-form"');
 
-    expect(formTemplate).toContain("{% if noteFormModel.action == 'Edit' %}Save{% else %}");
+    // WP04A-4: a resumed standalone New Page verifies re-entered values.
+    expect(formTemplate).toContain("{% if noteFormModel.action == 'Edit' %}Save{% elif nativeCreation and nativeCreation.verification %}Verify and create{% else %}");
     expect(formTemplate).toContain("{{ icons.icon('plus') }}</span>Create{% endif %}");
     expect(formTemplate).toContain('form="note-form" data-dialog-submit');
     expect(formTemplate).toContain('class="notes-workspace-disclosure notes-workspace-disclosure--move"');

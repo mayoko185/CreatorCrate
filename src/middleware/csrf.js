@@ -194,8 +194,15 @@ function getCookie(req, name) {
 }
 
 /** The browser identity disabled-mode CSRF is bound to, or null before it is issued. */
+// WP04A-4: a visitor secret minted for this very response (the browser's
+// first request) is that visitor's secret for the rest of the request too:
+// this response's CSRF token is already derived from it, and the browser sends
+// it from its next request on. A server-rendered form can then carry an
+// owner-bound identity (a native creation ticket) on a first visit.
+const mintedVisitorSecrets = new WeakMap();
+
 export function readDisabledModeVisitorSecret(req) {
-  return getCookie(req, DISABLED_CSRF_COOKIE);
+  return getCookie(req, DISABLED_CSRF_COOKIE) ?? mintedVisitorSecrets.get(req) ?? null;
 }
 
 /**
@@ -209,6 +216,7 @@ export function createDisabledModeCsrfMiddleware({ cookieSecure, csrfPepper }) {
     let secret = getCookie(req, DISABLED_CSRF_COOKIE);
     if (!secret) {
       secret = generateCsrfSecret();
+      mintedVisitorSecrets.set(req, secret);
       res.cookie(DISABLED_CSRF_COOKIE, secret, {
         httpOnly: true,
         sameSite: 'lax',

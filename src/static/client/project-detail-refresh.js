@@ -707,7 +707,10 @@ export function enhanceProjectDetailRefresh(scope = globalThis.document) {
   // closed without one, send nothing, so nothing refreshes. Only a GET is sent.
   document.addEventListener(NOTE_CREATE_COMMITTED_EVENT, (event) => {
     const dialog = event.target;
-    if (dialog?.id !== NOTE_CREATE_DIALOG_ID || !dialog.closest?.(NOTE_EDITOR_HOST_SELECTOR)) return;
+    // ID-Notes-F1 (N-F1): or from the host itself, for a Create Note that the
+    // Review changes handoff set aside (its Edit Page dialog in its place).
+    const fromHost = dialog?.matches?.(NOTE_EDITOR_HOST_SELECTOR) && event.detail?.dialogId === NOTE_CREATE_DIALOG_ID;
+    if (!fromHost && (dialog?.id !== NOTE_CREATE_DIALOG_ID || !dialog.closest?.(NOTE_EDITOR_HOST_SELECTOR))) return;
     const noteId = String(event.detail?.noteId ?? '');
     const createdFor = String(event.detail?.projectId ?? '');
     if (!CANONICAL_ID.test(noteId) || !CANONICAL_ID.test(createdFor)) return;

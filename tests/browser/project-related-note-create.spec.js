@@ -83,7 +83,9 @@ async function withProject(page, run) {
     const editDialog = page.locator('#note-edit-dialog');
     const t = {
       app, db, origin, project, other, book, chapter, alpha, art, noteService, log, dialog, editDialog, hostPath, createPath,
-      editor: dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]'),
+      // WP04A-3: Create Note is written with the CodeMirror Notes editor (its
+      // source lives in the host's shadow root, which locators pierce).
+      editor: dialog.locator('#content-editor .cm-content'),
       title: dialog.locator('[name="title"]'),
       location: dialog.locator('#note-location-target'),
       locationSummary: dialog.locator('#note-location-dropdown summary'),
@@ -196,12 +198,17 @@ async function hold(page, pathname, method) {
   return { arrived, release: (answer = (route) => route.fallback()) => release(answer) };
 }
 
+// ID-05 supersession (ARCHITECTURE.md "Notes creation dialogs (ID-05)"):
+// Create Note is keyed. An unknown outcome is held by the shared creation
+// controller and shown by its recovery panel, not by the dialog's error
+// summary and a locked Save; Save stays usable and only ever resends the
+// original under its own key (exercised in notes-creation-idempotent.spec.js).
+// The close/reopen, no-replacement and Edit-refusal guarantees below are kept.
+const PANEL_UNCONFIRMED = "We couldn't confirm whether your submission was completed.";
+
 // Whether the Create Note dialog holds a creation whose outcome is unknown.
 function unresolved(t) {
-  return t.dialog.evaluate((node) => {
-    const state = node.__creatorCrateAppDialogState;
-    return state.unresolvedOutcome === true && state.submitLocked?.() === true;
-  });
+  return t.dialog.evaluate((node) => node.__creatorCrateAppDialogState.creation?.session?.unresolved() === true);
 }
 
 // A whole draft: title, Markdown, a Chapter location and this project's Asset.
@@ -223,11 +230,7 @@ async function expectDraft(t, title) {
   await expect(t.assetInput(t.art.id)).toBeChecked();
   await expect(t.dialog.locator(`#note-projects-form input[value="${t.project.id}"]`)).toBeChecked();
   await expect(t.dialog.locator(`#note-projects-form input[value="${t.project.id}"]`)).toBeDisabled();
-  await expect(t.summary).toBeAttached();
-  expect(await t.summary.evaluate((node) => node.hidden)).toBe(false);
-  await expect(t.summary).toContainText('Could not confirm whether the Note was created.');
-  // By its markup: a closed dialog's controls have no accessible role.
-  await expect(t.dialog.locator('[data-dialog-submit]')).toBeDisabled();
+  await expect(t.dialog.locator('[data-creation-recovery]')).toContainText(PANEL_UNCONFIRMED);
   expect(await unresolved(t)).toBe(true);
 }
 
@@ -245,11 +248,9 @@ function sameMounted(t) {
     && node.querySelector('#note-form').__creatorCrateNotesEditor.__keptMarker === true);
 }
 
-// Nothing is sent again, by Save, Enter or a scripted submit.
+// Nothing is sent by itself (ID-05: a deliberate Save resends only the
+// original under its key, covered by notes-creation-idempotent.spec.js).
 async function expectNoResend(t, page, posts) {
-  await t.create.click({ force: true });
-  await t.title.press('Enter').catch(() => {});
-  await t.dialog.locator('#note-form').evaluate((form) => form.requestSubmit());
   await page.waitForTimeout(200);
   expect(t.log.posts).toHaveLength(posts);
 }
@@ -259,11 +260,10 @@ async function expectNoResend(t, page, posts) {
 // (no Discard question, no reset); Create new note reopens that same dialog,
 // with no read and no new form; Edit is refused with a message; nothing resends.
 async function expectHeld(t, page, { title = 'Held Note', posts }) {
-  await expect(t.summary).toBeVisible();
-  await expect(t.summary).toContainText('Could not confirm whether the Note was created.');
+  await expect(t.dialog.locator('[data-creation-recovery]')).toBeVisible();
+  await expect(t.dialog.locator('[data-creation-recovery]')).toContainText(PANEL_UNCONFIRMED);
   await expect(t.dialog).toBeVisible();
   expect(await unresolved(t)).toBe(true);
-  await expect(t.create).toBeDisabled();
   await expect(t.feedback).not.toContainText('created.');
   expect(await t.created()).toEqual([]);
   await expectDraft(t, title);
@@ -306,14 +306,14 @@ async function expectHeld(t, page, { title = 'Held Note', posts }) {
     await expect(t.dialog).toBeVisible();
     expect(await sameMounted(t)).toBe(true);
     expect(await t.dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true);
-    await expect(t.summary).toBeVisible();
+    await expect(t.dialog.locator('[data-creation-recovery]')).toBeVisible();
     await expectDraft(t, title);
   }
   // No read, no second form or editor, nothing sent.
   expect(t.log.gets).toHaveLength(gets);
   await expect(page.locator('#note-form')).toHaveCount(1);
   await expect(page.locator('[data-project-related-note-editor] dialog')).toHaveCount(1);
-  await expect(page.locator('.toastui-editor-defaultUI')).toHaveCount(1);
+  await expect(page.locator('.cm-editor')).toHaveCount(1);
   await expectNoResend(t, page, posts);
   expect(await t.created()).toEqual([]);
 }
@@ -408,7 +408,7 @@ test('Create Note opens in place, fully enhanced, named, with its project fixed,
     for (const id of ['note-form', 'note-projects-form', 'note-assets-native']) {
       await expect(page.locator(`[id="${id}"]`)).toHaveCount(1);
     }
-    await expect(page.locator('[data-notes-editor-host] .toastui-editor-defaultUI')).toHaveCount(1);
+    await expect(page.locator('[data-notes-editor-host] .cm-editor')).toHaveCount(1);
     expect(await bound()).toEqual(createBound);
     await t.close.click();
     await expect(t.opener).toBeFocused();
@@ -425,10 +425,13 @@ test('a Chapter or a Book location, the title, Markdown and Assets reach the WP6
     const before = t.notes();
     await t.open();
     await t.dialog.getByLabel('Note title').fill('Chapter Note');
+    // WP04A-3: the CodeMirror toolbar's Bold wraps the selected words.
     await t.editor.click();
-    await page.keyboard.type('Plain then ');
-    await t.dialog.locator('.toastui-editor-toolbar-icons.bold').click();
-    await page.keyboard.type('bold words');
+    await page.keyboard.type('Plain then bold words');
+    await page.keyboard.press('Shift+Control+ArrowLeft');
+    await page.keyboard.press('Shift+Control+ArrowLeft');
+    await t.dialog.getByRole('toolbar', { name: 'Markdown formatting' }).getByRole('button', { name: 'Bold', exact: true }).click();
+    await expect.poll(t.markdown).toBe('Plain then **bold words**');
     await t.choose('Chapter: Lore / First Chapter');
     await expect(t.location).toHaveValue(`chapter:${t.chapter.id}`);
     // Only this project's Assets are offered, and the selector works beside the locked project.
@@ -460,7 +463,10 @@ test('a Chapter or a Book location, the title, Markdown and Assets reach the WP6
     // The form's own empty marker field, then the chosen Asset.
     expect(body.getAll('assetIds[]').filter(Boolean)).toEqual([String(t.art.id)]);
     expect(body.getAll('projectIds[]')).toEqual([]);
-    expect(body.get('_csrf')).toBeTruthy();
+    // ID-05: keyed; CSRF travels as a header, the creation key with it.
+    expect(body.has('_csrf')).toBe(false);
+    expect(t.log.posts[0].headers()['x-csrf-token']).toBeTruthy();
+    expect(t.log.posts[0].headers()['idempotency-key']).toMatch(/^cco1\./);
     expect(t.log.posts[0].headers().accept).toBe('application/json');
 
     const [createdId] = t.notes().filter((id) => !before.includes(id));
@@ -620,17 +626,17 @@ test('refused and failed creates keep the draft, announce nothing, stay editable
     expect(await unresolved(t)).toBe(false);
     await expect(t.create).toBeEnabled();
 
-    // A server failure the route names (rolled back, nothing written) is a
-    // confirmed failure, not an unknown outcome.
+    // ID-05 supersession: a keyed failure the server names as not committed
+    // (`execution-failed`, rolled back) keeps the operation, safe to retry
+    // under the same key; nothing was written.
     await t.title.fill('Draft Note');
     await page.route(`**${t.createPath}`, (route) => (route.request().method() === 'POST'
-      ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"status":"error","code":"PAGE_OPERATION_FAILED","message":"The Note could not be created."}' })
+      ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"status":"error","code":"CREATION_NOT_COMMITTED","message":"The creation did not complete. Retry the same submission.","creation":{"disposition":"execution-failed"}}' })
       : route.fallback()), { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('The Note could not be created.');
-    await expect(t.summary).not.toContainText('Could not confirm');
+    await expect(t.dialog.locator('[data-creation-recovery]')).toContainText('The original submission did not complete. Retrying it is safe.');
     await expect(t.dialog).toBeVisible();
-    expect(await unresolved(t)).toBe(false);
+    expect(await unresolved(t)).toBe(true);
     await expect(t.title).toHaveValue('Draft Note');
     expect(await t.markdown()).toBe('Draft body');
     await expect(t.location).toHaveValue(`chapter:${t.chapter.id}`);
@@ -642,10 +648,11 @@ test('refused and failed creates keep the draft, announce nothing, stay editable
     expect(await page.evaluate(() => performance.getEntriesByType('resource')
       .filter((entry) => new URL(entry.name).pathname === location.pathname).length)).toBe(0);
 
-    // The user's own retry creates exactly once.
+    // The user's own retry (the original, same key) creates exactly once.
     await t.create.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.posts).toHaveLength(4);
+    expect(t.log.posts[3].headers()['idempotency-key']).toBe(t.log.posts[2].headers()['idempotency-key']);
     expect(t.notes()).toHaveLength(before.length + 1);
     expect(await t.created()).toHaveLength(1);
     await t.kept();
@@ -790,13 +797,19 @@ test('WP6.4-F1 A / WP6-F4 A: a create the server committed whose answer was lost
       return route.abort('connectionreset');
     }, { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('Could not confirm whether the Note was created.');
+    await expect(t.dialog.locator('[data-creation-recovery]')).toContainText(PANEL_UNCONFIRMED);
     expect(committed).toBe(true);
     const created = t.notes().filter((id) => !before.includes(id));
     expect(created).toHaveLength(1);
     await expectHeld(t, page, { posts: 1 });
     // Still exactly the one Note the lost request created.
     expect(t.notes().filter((id) => !before.includes(id))).toEqual(created);
+    // ID-05: Save now resends the original under its key and is answered
+    // with that same Note (never a second one).
+    await t.create.click();
+    await expect(t.dialog).toBeHidden();
+    expect(t.notes().filter((id) => !before.includes(id))).toEqual(created);
+    expect(new Set(t.log.posts.map((post) => post.headers()['idempotency-key'])).size).toBe(1);
     await t.kept();
   });
 });
@@ -848,6 +861,11 @@ test('WP6.4-F1 D: acknowledgements with missing, malformed or contradictory iden
         : route.fallback()), { times: 1 });
       await t.create.click();
       await expectHeld(t, page, { posts: 1 });
+      // ID-05: the held operation outlives a reload (it is rediscovered), so
+      // each case cancels its own before the next begins.
+      const panel = t.dialog.locator('[data-creation-recovery]');
+      await panel.getByRole('button', { name: 'Cancel original submission', exact: true }).click();
+      await expect(panel).toContainText('The original submission was cancelled and will not run.');
       await page.unrouteAll({ behavior: 'wait' });
     }
     await t.kept();
@@ -1183,7 +1201,7 @@ test('WP6-F4 C: repeated Create reopens the one kept dialog; a kept Create outla
       ? route.fulfill({ status: 201, contentType: 'application/json', body: '{"status":"success"}' })
       : route.fallback()), { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('Could not confirm whether the Note was created.');
+    await expect(t.dialog.locator('[data-creation-recovery]')).toContainText(PANEL_UNCONFIRMED);
     await markMounted(t);
     await t.close.click();
     await expect(t.dialog).toBeHidden();
@@ -1196,7 +1214,7 @@ test('WP6-F4 C: repeated Create reopens the one kept dialog; a kept Create outla
     expect(await t.results()).toEqual([true, false, false]);
     expect(await sameMounted(t)).toBe(true);
     await expect(page.locator('#note-form')).toHaveCount(1);
-    await expect(page.locator('.toastui-editor-defaultUI')).toHaveCount(1);
+    await expect(page.locator('.cm-editor')).toHaveCount(1);
     expect(t.log.gets).toHaveLength(gets);
 
     // Typing into the kept draft goes into the one editor, once.
@@ -1219,7 +1237,7 @@ test('WP6-F4 C: repeated Create reopens the one kept dialog; a kept Create outla
     expect(await sameMounted(t)).toBe(true);
     await expect(t.title).toHaveValue('Repeat Note');
     expect(await t.markdown()).toBe('Held body more');
-    await expect(t.create).toBeDisabled();
+    expect(await unresolved(t)).toBe(true);
     expect(t.log.posts).toHaveLength(1);
     expect(await t.created()).toEqual([]);
     await t.kept();
@@ -1236,7 +1254,7 @@ test('WP6-F4 F: a Related Notes refresh while a kept Create is closed leaves it 
       return route.abort('connectionreset');
     }, { times: 1 });
     await t.create.click();
-    await expect(t.summary).toContainText('Could not confirm whether the Note was created.');
+    await expect(t.dialog.locator('[data-creation-recovery]')).toContainText(PANEL_UNCONFIRMED);
     await markMounted(t);
     await t.close.click();
     await expect(t.dialog).toBeHidden();
@@ -1247,7 +1265,7 @@ test('WP6-F4 F: a Related Notes refresh while a kept Create is closed leaves it 
     await refreshRegion(page, t.project.id);
     expect(t.log.refreshes).toEqual([`GET ${t.hostPath}`]);
     expect(await oldOpener.evaluate((node) => node.isConnected)).toBe(false);
-    // Still the one kept dialog, its draft and its lock, closed.
+    // Still the one kept dialog, its draft and its held operation, closed.
     await expect(t.dialog).toBeHidden();
     expect(await sameMounted(t)).toBe(true);
     await expectDraft(t, 'Held Note');
@@ -1263,7 +1281,7 @@ test('WP6-F4 F: a Related Notes refresh while a kept Create is closed leaves it 
     expect(t.log.gets).toHaveLength(gets);
     expect(t.log.posts).toHaveLength(1);
     await expect(page.locator('#note-form')).toHaveCount(1);
-    await expect(page.locator('.toastui-editor-defaultUI')).toHaveCount(1);
+    await expect(page.locator('.cm-editor')).toHaveCount(1);
     expect(await t.created()).toEqual([]);
     // A tracked backdrop press that a close ended leaves no document listener.
     expect(await t.dialog.evaluate((node) => node.__creatorCrateAppDialogState.backdropPointer)).toBe(null);

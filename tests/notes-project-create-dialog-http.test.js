@@ -7,6 +7,7 @@ import { createApp } from '../src/app.js';
 import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
 import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 
 // WP6.3: GET /notes/projects/:projectId/new renders the closed Create Note
 // dialog alone, for Project Detail to mount on demand (WP6.4). It is the shared
@@ -298,8 +299,10 @@ describe('GET /notes/projects/:projectId/new (Project Detail Create Note dialog)
       expect(create).toMatch(/<label for="note-create-title">Page title </);
       expect(create).not.toMatch(/Note contents|Note title|Link this Note/);
 
-      const page = await agent.post('/notes').type('form')
-        .send({ _csrf: csrfToken, title: 'Existing', content: '', bookId: String(lore.id) }).expect(302);
+      // WP04A-4: POST /notes requires its creation key; a keyed native
+      // creation redirects 303.
+      const page = await keyedNotesPost(agent).type('form')
+        .send({ _csrf: csrfToken, title: 'Existing', content: '', bookId: String(lore.id) }).expect(303);
       const noteId = page.headers.location.split('/').pop();
       const { text: edit } = await agent.get(`/notes/${noteId}`).expect(200);
       expect(edit).toContain('notes-book-contents-disclosure');
@@ -319,8 +322,11 @@ describe('GET /notes/projects/:projectId/new (Project Detail Create Note dialog)
     it('creates through the unchanged WP6.2 POST with the fields the dialog submits', async () => {
       const { first } = createBooks();
       const asset = insertAsset(db, projectId, 'one.png');
+      // WP04A-3: keyed, as the dialog's creation controller sends it.
+      const issued = await agent.post('/creation-operations').set('X-CSRF-Token', csrfToken)
+        .send({ operationType: 'notes.project-note.create', scope: `project:${projectId}` }).expect(201);
       const response = await agent.post(`/notes/projects/${projectId}`)
-        .set('Accept', 'application/json').type('form')
+        .set('Accept', 'application/json').set('Idempotency-Key', issued.body.creation.ticket).type('form')
         .send({ _csrf: csrfToken, title: 'From dialog', content: 'Body', targetContainer: `chapter:${first.id}`, assetIds: ['', String(asset)] })
         .expect(201);
       expect(response.body.page).toMatchObject({ chapterId: first.id, projectIds: [projectId], assetIds: [asset] });

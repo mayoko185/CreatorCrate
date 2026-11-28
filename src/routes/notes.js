@@ -20,6 +20,30 @@ import {
   NoteRevisionNotFoundError,
   NoteValidationError,
 } from '../services/note-service.js';
+import {
+  normalizeAssetIds,
+  normalizeProjectIds,
+  parseId,
+  parseMoveTarget,
+  parseProjectPageLocation,
+  resolveHostProjectIds,
+} from '../services/note-creation-input.js';
+import {
+  NOTE_PAGE_CREATE_OPERATION,
+  PROJECT_NOTE_CREATE_OPERATION,
+  notePageCreationScope,
+  projectNoteCreationScope,
+} from '../services/note-creation-operations.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import {
+  CREATION_RECOVERY_PATH,
+  creationDispositionHttp,
+  nativeCreationTicketOperationId,
+  prepareNativeCreationForm,
+  requestCreationOwner,
+  runCreationDelivery,
+  sendCreationDisposition,
+} from './creation-operations.js';
 import { ProjectNotFoundError } from '../services/project-service.js';
 import {
   BookContentIntegrityError,
@@ -82,6 +106,22 @@ function sendChapterFailure(req, res, event, message, error, code = 'CHAPTER_OPE
   return res.status(500).json({
     status: 'error', code, message: `${message} No changes were made.`,
   });
+}
+
+// ID-04 — the existing created-Page JSON fields (read by the Notes dialogs)
+// for a keyed delivery, merged into the shared creation body. A replay shows
+// the original Page as it is now; a deleted original is never replaced.
+function keyedPageCreationPresentation(disposition, presentPage) {
+  if (disposition.disposition === 'committed') {
+    const result = disposition.result;
+    if (result?.state === 'available') return presentPage(result.result, { replayed: disposition.replayed === true });
+    if (result?.state === 'deleted') return { message: 'This Page was created, but it has since been deleted.' };
+    return null;
+  }
+  if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+    return { message: 'Fix the highlighted fields and try again.', errors: disposition.fields };
+  }
+  return null;
 }
 
 function sendChapterValidation(res, err) {
@@ -531,6 +571,9 @@ export function createNotesRouter({
   bookExportService, bookImportOrchestrationService, chapterService, noteService, markdownRenderer,
   projectService, assetRepository, tagRepository, nsfwFilterSettingsService, managedMediaService, managedImageService,
   projectImageSettingsService,
+  // ID-04: the graph's creation orchestrator (keyed POST /notes and POST
+  // /notes/projects/:projectId). Without it only unkeyed creation is served.
+  creationOperationOrchestrator = null,
 } = {}) {
   if (!bookService || typeof bookService.listBooks !== 'function') {
     throw new Error('createNotesRouter requires a bookService dependency.');
@@ -1733,69 +1776,142 @@ export function createNotesRouter({
     }
   });
 
+  // ─── Keyed creation (ID-04) ──────────────────────────────────────────────
+  // Optional-key delivery shared by both Page creation route families. An
+  // unkeyed request runs `legacy()` (the existing behavior) unchanged; a keyed
+  // one goes through the shared orchestration and receipt contract, with the
+  // existing created-Page JSON fields added to the shared body. The created
+  // Page's activity is recorded here, after the first confirmed commit only.
+  function deliverPageCreation(req, res, {
+    operationType, scope, wantsJson, fallbackLocation, presentPage, legacy, nativeRender = null,
+  }) {
+    if (!creationOperationOrchestrator) {
+      if (!extractCreationTicket(req).present) return legacy();
+      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: wantsJson ? null : {} });
+    }
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req, res, operationType, scope,
+      input: separateCreationTransport(req.body || {}),
+      native: wantsJson ? null : { fallbackLocation, ...(nativeRender ? { render: nativeRender } : {}) },
+      presentation: (disposition) => keyedPageCreationPresentation(disposition, presentPage),
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        noteService.recordNoteCreatedActivity(disposition.result.result);
+      },
+      legacy,
+    });
+  }
+
+  // A keyed request whose target cannot even be named: nothing is admitted.
+  function refuseKeyedTarget(req, res, wantsJson, fields) {
+    const extracted = extractCreationTicket(req);
+    const disposition = extracted.error
+      ? { disposition: 'ticket-invalid', code: extracted.error }
+      : { disposition: 'input-invalid', fields };
+    return sendCreationDisposition(req, res, disposition, { native: wantsJson ? null : {} });
+  }
+
   // ─── Project-scoped Page creation (Project Detail, WP6.2) ────────────────
   // The route's Project is authoritative: it is always the Page's one direct
   // Project connection, a submitted project value may only repeat it, and every
   // selected Asset must belong to it. The location is the Move Page-style
-  // `targetContainer` (`book:<id>` | `chapter:<id>`). The host checks and the one
-  // existing createNote() call share a transaction, so a refusal at any point
-  // leaves no Page and no connection behind.
-  const createProjectPageTx = db.transaction((projectId, body) => {
-    const location = parseProjectPageLocation(body);
-    const input = parseNoteInput(body);
-    input.projectIds = resolveHostProjectIds(projectId, body);
-    assertHostProjectAssets(projectId, input.assetIds, assetRepository);
-    return noteService.createNote({ ...location, ...input });
-  });
-
+  // `targetContainer` (`book:<id>` | `chapter:<id>`). ID-04: the host checks
+  // and the Page graph share one transaction inside the Notes service
+  // (noteService.createProjectNote), so a refusal at any point leaves no Page
+  // and no connection behind; the keyed path runs the same service method
+  // inside the creation operation's completion transaction.
+  //
   // POST /notes/projects/:projectId — Create a Page connected to this Project.
-  // Registered before the dynamic Note routes.
+  // Registered before the dynamic Note routes. WP04A-3: the operation type
+  // requires a creation key (note-creation-operations.js), so with the
+  // orchestrator present an unkeyed request is answered 428 and `legacy` runs
+  // only for a route whose Project id cannot be parsed (404, nothing created)
+  // or a router built without an orchestrator.
   router.post('/projects/:projectId', (req, res, next) => {
     const body = req.body || {};
     const wantsJson = req.accepts(['html', 'json']) === 'json';
+    const projectId = parseId(req.params.projectId);
+    const sendProjectNotFound = () => (wantsJson
+      ? res.status(404).json({
+        status: 'error', code: 'PROJECT_NOT_FOUND', message: 'This project is no longer available.',
+      })
+      : next(createNotFound()));
 
-    try {
-      const projectId = parseId(req.params.projectId);
-      const project = projectId === null ? null : projectService.findById(projectId);
-      if (!project) {
-        return wantsJson
-          ? res.status(404).json({
-            status: 'error', code: 'PROJECT_NOT_FOUND', message: 'This project is no longer available.',
-          })
-          : next(createNotFound());
-      }
+    const legacy = () => {
+      try {
+        const project = projectId === null ? null : projectService.findById(projectId);
+        if (!project) return sendProjectNotFound();
 
-      const note = createProjectPageTx(project.id, body);
-      if (wantsJson) {
-        return res.status(201).json({
-          status: 'success',
-          message: `Note “${note.title}” created.`,
-          page: {
-            id: note.id,
-            title: note.title,
-            bookId: note.book_id,
-            chapterId: note.chapter_id,
-            url: `/notes/${note.id}`,
-            projectIds: note.projectIds,
-            assetIds: note.assetIds,
-          },
-          project: { id: project.id, url: `/projects/${project.id}` },
-          values: { title: '', content: '' },
-        });
-      }
-      return res.redirect(`/notes/${note.id}`);
-    } catch (err) {
-      if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
-        return wantsJson ? sendPageUnavailable(res, err) : next(createNotFound());
-      }
-      if (err instanceof NoteValidationError) {
-        if (wantsJson) return sendChapterValidation(res, err);
-        err.status = 422;
+        const location = parseProjectPageLocation(body);
+        const input = parseNoteInput(body);
+        input.projectIds = resolveHostProjectIds(project.id, body);
+        const note = noteService.createProjectNote(project.id, { ...location, ...input });
+        if (wantsJson) {
+          return res.status(201).json({
+            status: 'success',
+            message: `Note “${note.title}” created.`,
+            page: {
+              id: note.id,
+              title: note.title,
+              bookId: note.book_id,
+              chapterId: note.chapter_id,
+              url: `/notes/${note.id}`,
+              projectIds: note.projectIds,
+              assetIds: note.assetIds,
+            },
+            project: { id: project.id, url: `/projects/${project.id}` },
+            values: { title: '', content: '' },
+          });
+        }
+        return res.redirect(`/notes/${note.id}`);
+      } catch (err) {
+        // The Project was removed between the lookup and the write.
+        if (err instanceof ProjectNotFoundError) return sendProjectNotFound();
+        if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
+          return wantsJson ? sendPageUnavailable(res, err) : next(createNotFound());
+        }
+        if (err instanceof NoteValidationError) {
+          if (wantsJson) return sendChapterValidation(res, err);
+          err.status = 422;
+          return next(err);
+        }
+        if (wantsJson) {
+          return sendChapterFailure(req, res, 'note.create_failed', 'The Note could not be created.', err, 'PAGE_OPERATION_FAILED');
+        }
         return next(err);
       }
-      if (wantsJson) {
-        return sendChapterFailure(req, res, 'note.create_failed', 'The Note could not be created.', err, 'PAGE_OPERATION_FAILED');
+    };
+
+    try {
+      if (projectId === null) {
+        if (extractCreationTicket(req).present) {
+          return refuseKeyedTarget(req, res, wantsJson, { projectId: 'This project is not available.' });
+        }
+        return legacy();
       }
+      // A keyed delivery is decided by its receipt, not by the Project's
+      // current state: a committed Note replays even after its Project was
+      // archived or deleted, and an unexecuted one is refused (or created) by
+      // the Notes service inside the completion transaction.
+      return deliverPageCreation(req, res, {
+        operationType: PROJECT_NOTE_CREATE_OPERATION,
+        scope: projectNoteCreationScope(projectId),
+        wantsJson,
+        fallbackLocation: `/projects/${projectId}`,
+        presentPage: (page, { replayed }) => ({
+          message: replayed ? `Note “${page.title}” was already created.` : `Note “${page.title}” created.`,
+          page: {
+            id: page.id, title: page.title, bookId: page.bookId, chapterId: page.chapterId, url: page.url,
+            projectIds: page.projectIds, assetIds: page.assetIds,
+          },
+          project: { id: projectId, url: `/projects/${projectId}` },
+          values: { title: '', content: '' },
+        }),
+        legacy,
+      });
+    } catch (err) {
       return next(err);
     }
   });
@@ -1919,11 +2035,20 @@ export function createNotesRouter({
       return next(createNotFound());
     }
 
+    // WP04A-4: `resumeOperation` (an operation id from the native recovery
+    // page, never a ticket) resumes that earlier submission for verification.
+    const resumeOperationId = typeof query.resumeOperation === 'string' ? query.resumeOperation : null;
+    if (Object.hasOwn(query, 'resumeOperation') && resumeOperationId === null) return next(createNotFound());
+
     try {
       const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
       const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
       const bookContents = bookService.listBookContents(book.id);
-      return await renderNoteCreate(req, res, buildNoteFormModel({
+      const nativeCreation = prepareStandalonePageCreation(req, res, {
+        scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
+        resumeOperationId,
+      });
+      return await renderNoteCreate(req, res, withNativeCreation(nativeCreation, buildNoteFormModel({
         assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
         appName,
         book,
@@ -1940,7 +2065,244 @@ export function createNotesRouter({
         submitUrl: '/notes',
         bookContents,
         navCurrentChapterId: chapter ? chapter.id : null,
-      }));
+      })));
+    } catch (err) {
+      if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
+        return next(createNotFound());
+      }
+      return next(err);
+    }
+  });
+
+  // ─── Standalone New Page creation identity (WP04A-4, WP04A-F1) ───────────
+  // The standalone New Page (/notes/new, the Book or Chapter Detail page with
+  // its New Page dialog rendered open) is the one Notes creation form that can
+  // be submitted without script.
+  //
+  // WP04A-F1: an ordinary visit issues nothing. With script the shared
+  // creation controller owns every submission (its own ticket, after
+  // discovery), so a visit leaves no unused operation behind and no rendered
+  // ticket is ever retired by script. Without script the form's Create is a
+  // deliberate preparation first (`formaction` POST /notes/new/prepare, which
+  // never creates): it shows the entered values again with the form's own
+  // fresh deliver-capable ticket in a hidden `_creationOperation`, and the
+  // next Create sends it to POST /notes.
+  //
+  // Preparation issues only through the exclusive check-and-issue
+  // (orchestrator.issueExclusive, one writer transaction): while this owner
+  // has, for the same parent, an admitted unresolved submission or an issued
+  // and still deliverable one (whose original request may still be
+  // travelling), no ticket is issued. The form says so, keeps the draft, and
+  // links the Submissions page (Check, Cancel, or resume an admitted one for
+  // verification); Create prepares again afterwards. A failed check never
+  // clears issuance.
+  //
+  // Modes: `unprepared` (no ticket; Create prepares), `fresh` (issued for
+  // this render, never sent), `retained` (the original ticket kept after an
+  // outcome that allows retrying it exactly) and `verify` (the
+  // verification-only recovery ticket of a resumed one).
+  const STANDALONE_PREPARE_PATH = '/notes/new/prepare';
+  const STANDALONE_FENCE_NOTICE = 'An earlier New Page submission here is not resolved yet, and it may still create a Page. Review it on the Submissions page (check its result, cancel it, or resume it), then choose Create again.';
+  const STANDALONE_READY_NOTICE = 'This form is ready to create the Page. Check your values, then choose Create.';
+
+  function standaloneRecoveryLocation(scope) {
+    const query = new URLSearchParams({ operationType: NOTE_PAGE_CREATE_OPERATION, scope });
+    return `${CREATION_RECOVERY_PATH}?${query.toString()}`;
+  }
+
+  function prepareStandalonePageCreation(req, res, {
+    scope, resumeOperationId = null, retainedTicket = null, notice = null, fresh = true, prepare = false, readyNotice = null,
+  }) {
+    if (!creationOperationOrchestrator) return null;
+    const recoveryUrl = standaloneRecoveryLocation(scope);
+    // WP04A-F3: `operationId` is the non-secret association of the
+    // operation a rendered ticket names (data-native-creation-operation).
+    // With script, takeover keeps it after removing the ticket field and
+    // recovers that operation's own disposition (app-dialogs.js).
+    const model = (fields) => ({
+      ticket: null, operationId: null, mode: null, verification: false, recoveryUrl, prepareUrl: null, notice, noticeTone: 'warning', ...fields,
+    });
+    res.set('Cache-Control', 'no-store');
+    const context = { orchestrator: creationOperationOrchestrator, req, res, operationType: NOTE_PAGE_CREATE_OPERATION, scope };
+    if (retainedTicket) {
+      const verification = retainedTicket.startsWith('ccr1.');
+      const operationId = nativeCreationTicketOperationId({ ...context, ticket: retainedTicket });
+      return model({ ticket: retainedTicket, operationId, mode: verification ? 'verify' : 'retained', verification });
+    }
+    if (resumeOperationId !== null) {
+      const prepared = prepareNativeCreationForm({ ...context, resumeOperationId });
+      if (prepared.ok) {
+        return model({
+          ticket: prepared.ticket, operationId: prepared.operationId, mode: 'verify', verification: true, noticeTone: 'info',
+          notice: notice || 'Re-enter the original submission. CreatorCrate checks the values against what it received, and creates nothing unless they match.',
+        });
+      }
+      // WP04A-F3: a resume that issues no ticket still names its operation.
+      const association = /^[0-9a-f]{32}$/.test(resumeOperationId) ? resumeOperationId : null;
+      if (prepared.unverifiable) {
+        return model({ operationId: association, notice: 'The original submission may still complete. Its values are not recorded, so it cannot be resumed here. Check it or cancel it on the Submissions page.' });
+      }
+      const outcome = prepared.disposition?.disposition;
+      return model({
+        operationId: association,
+        notice: outcome === 'committed'
+          ? 'That submission was already created. Open it from the Submissions page.'
+          : 'That submission cannot be resumed here. Its outcome is shown on the Submissions page.',
+      });
+    }
+    if (!fresh) return model({});
+    const unprepared = (fields = {}) => model({ mode: 'unprepared', prepareUrl: STANDALONE_PREPARE_PATH, ...fields });
+    // An ordinary visit: nothing is issued until a native Create prepares.
+    if (!prepare) return unprepared();
+    const prepared = prepareNativeCreationForm({ ...context, exclusive: true });
+    if (prepared.ok) {
+      return model({
+        ticket: prepared.ticket, operationId: prepared.operationId, mode: 'fresh',
+        ...(readyNotice ? { notice: notice ? `${notice} ${readyNotice}` : readyNotice, noticeTone: notice ? 'warning' : 'info' } : {}),
+      });
+    }
+    if (prepared.unresolved) return unprepared({ notice: STANDALONE_FENCE_NOTICE });
+    const { message } = creationDispositionHttp(prepared.disposition, { purpose: 'issue' });
+    return unprepared({ notice: `This form cannot create a Page right now: ${message}` });
+  }
+
+  function withNativeCreation(nativeCreation, formModel) {
+    return nativeCreation ? { ...formModel, nativeCreation } : formModel;
+  }
+
+  // How a native (non-JSON) keyed POST /notes outcome other than a confirmed
+  // creation is shown: the standalone form again, with the submitted draft,
+  // field messages, what happened, and the ticket that outcome allows:
+  //   retained — nothing was created and the same submission may still be
+  //     sent exactly (unused ticket after a malformed request, an accepted
+  //     one rolled back, busy, still processing, unknown, or values that do
+  //     not match what the original bound);
+  //   fresh — this submission ended without creating anything (a definitive
+  //     refusal, a confirmed cancellation, an unused key that expired), so a
+  //     corrected or repeated draft is a new intentional creation;
+  //   none — no ticket the form could use (missing, invalid, for another
+  //     target, from another database timeline): the Submissions page
+  //     resolves it first.
+  const NATIVE_PAGE_TICKET_POLICY = Object.freeze({
+    'input-invalid': 'retained',
+    'execution-failed': 'retained',
+    contention: 'retained',
+    processing: 'retained',
+    'outcome-unknown': 'retained',
+    'payload-mismatch': 'retained',
+    unverified: 'retained',
+    'recovery-required': 'retained',
+    rejected: 'fresh',
+    closed: 'fresh',
+    expired: 'fresh',
+  });
+  const NATIVE_PAGE_MESSAGES = Object.freeze({
+    'input-invalid': 'The Page was not created because the submission could not be accepted as sent. Correct it and create again.',
+    'execution-failed': 'The Page was not created. Your values are kept here; Create again to retry the same submission.',
+    contention: 'CreatorCrate was busy, so nothing was changed. Create again to retry the same submission.',
+    processing: 'This submission is still being processed. Create again shortly to check it, or review it on the Submissions page.',
+    'outcome-unknown': 'Could not confirm whether the Page was created. Create again to retry the same submission, or review it on the Submissions page.',
+    'payload-mismatch': 'This form was already submitted with different values, so nothing new was created. Restore the values you submitted, or review that submission on the Submissions page before creating another Page.',
+    unverified: 'CreatorCrate has not received the original submission yet, so these values were not checked. Review it on the Submissions page.',
+    'recovery-required': 'This submission needs recovery. Review it on the Submissions page.',
+    closed: 'That submission was cancelled, so it did not run and nothing was created. Create submits your values as a new Page.',
+    expired: 'This form expired before it was sent, so nothing was created. Create submits your values as a new Page.',
+    'key-required': 'This form was sent without its creation key, so nothing was created. Review earlier submissions on the Submissions page, then open New Page again.',
+  });
+
+  function nativePageCreationRender(req, res, { body, hasChapterId, chapterId, bookId, scope, submittedTicket }) {
+    return (disposition, { status, message }) => {
+      const kind = disposition.disposition;
+      let chapter;
+      let book;
+      try {
+        chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
+        book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
+      } catch (err) {
+        if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return undefined;
+        throw err;
+      }
+      // WP04A-F1: a `fresh` outcome prepares the next form through the same
+      // exclusive check-and-issue as a native Create on an unprepared form.
+      const policy = NATIVE_PAGE_TICKET_POLICY[kind] ?? 'none';
+      const text = kind === 'rejected'
+        ? (disposition.message || 'The Page was not created. Correct it and create again.')
+        : (NATIVE_PAGE_MESSAGES[kind] || message || 'The Page was not created.');
+      const fields = disposition.fields && typeof disposition.fields === 'object' ? disposition.fields : {};
+      const nativeCreation = prepareStandalonePageCreation(req, res, {
+        scope,
+        retainedTicket: policy === 'retained' ? submittedTicket : null,
+        fresh: policy === 'fresh',
+        prepare: policy === 'fresh',
+        notice: text,
+      }) ?? { ticket: null, mode: null, verification: false, recoveryUrl: null, prepareUrl: null, notice: text, noticeTone: 'warning' };
+      // The outcome is what the user is told first, even where a fresh
+      // form could not be issued (the fence's or issuance's own words follow).
+      if (nativeCreation.notice !== text) nativeCreation.notice = `${text} ${nativeCreation.notice}`;
+      return renderStandaloneDraft(req, res, {
+        body, hasChapterId, chapterId, bookId, book, chapter, nativeCreation, errors: fields, status,
+      });
+    };
+  }
+
+  // The standalone New Page shown again with a submitted draft (a native
+  // outcome, or a native preparation): the values exactly as received.
+  function renderStandaloneDraft(req, res, {
+    body, hasChapterId, chapterId, bookId, book, chapter, nativeCreation, errors, status = 200,
+  }) {
+    const bookContents = bookService.listBookContents(book.id);
+    const values = buildFormValues(body, {
+      chapterId: hasChapterId ? chapterId : undefined,
+      bookId: hasChapterId ? undefined : bookId,
+    });
+    return renderNoteCreate(req, res, withNativeCreation(nativeCreation, buildNoteFormModel({
+      assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+      appName,
+      book,
+      chapter,
+      note: null,
+      values,
+      baselineValues: emptyFormValues({
+        chapterId: hasChapterId ? chapterId : undefined,
+        bookId: hasChapterId ? undefined : bookId,
+      }),
+      projects: listProjectOptions(projectService),
+      selectedAssets: listSelectedAssetOptions(assetRepository, values.assetIds),
+      errors,
+      action: 'Create',
+      submitUrl: '/notes',
+      bookContents,
+      navCurrentChapterId: chapter ? chapter.id : null,
+    })), status);
+  }
+
+  // POST /notes/new/prepare — WP04A-F1: the deliberate native preparation of
+  // the standalone New Page (its Create's `formaction` while the form holds
+  // no ticket; script removes it). Never creates, never delivers: it shows
+  // the submitted draft again with either the form's own fresh ticket
+  // (exclusive check-and-issue) or, while an earlier submission for this
+  // parent could still create, the Submissions page and no ticket.
+  router.post('/new/prepare', async (req, res, next) => {
+    const body = req.body || {};
+    const hasChapterId = Object.hasOwn(body, 'chapterId');
+    const hasBookId = Object.hasOwn(body, 'bookId');
+    const chapterId = hasChapterId ? parseId(body.chapterId) : null;
+    const bookId = hasBookId ? parseId(body.bookId) : null;
+    if (hasChapterId === hasBookId || (hasChapterId && chapterId === null) || (hasBookId && bookId === null)) {
+      return next(createNotFound());
+    }
+    try {
+      const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
+      const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
+      const nativeCreation = prepareStandalonePageCreation(req, res, {
+        scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
+        prepare: true,
+        readyNotice: STANDALONE_READY_NOTICE,
+      });
+      if (!nativeCreation) return next(createNotFound());
+      return await renderStandaloneDraft(req, res, {
+        body, hasChapterId, chapterId, bookId, book, chapter, nativeCreation, errors: {},
+      });
     } catch (err) {
       if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
         return next(createNotFound());
@@ -1950,6 +2312,13 @@ export function createNotesRouter({
   });
 
   // POST /notes — Create a note with independent project and asset associations.
+  // ID-04: a creation key makes this delivery idempotent (operation
+  // `notes.page.create`, scope = the submitted Book or Chapter). WP04A-4: the
+  // key is required (note-creation-operations.js); with the orchestrator
+  // present an unkeyed request is answered 428 and creates nothing, and the
+  // unkeyed behavior below runs only for a router built without one. A native
+  // (non-JSON) outcome other than a confirmed creation renders the standalone
+  // form again (nativePageCreationRender).
   router.post('/', async (req, res, next) => {
     const body = req.body || {};
     const hasChapterId = Object.hasOwn(body, 'chapterId');
@@ -1959,6 +2328,11 @@ export function createNotesRouter({
     const bookId = hasBookId ? parseId(body.bookId) : null;
     if (hasChapterId === hasBookId
       || (hasChapterId && chapterId === null) || (hasBookId && bookId === null)) {
+      if (extractCreationTicket(req).present) {
+        return refuseKeyedTarget(req, res, wantsJson, {
+          [hasChapterId ? 'chapterId' : 'bookId']: 'This Page needs one valid Book or Chapter.',
+        });
+      }
       if (wantsJson) {
         return res.status(422).json({
           status: 'error', code: 'PAGE_PARENT_INVALID', message: 'This Page needs one valid Book or Chapter.',
@@ -1967,6 +2341,38 @@ export function createNotesRouter({
       return next(createNotFound());
     }
 
+    try {
+      const scope = notePageCreationScope(hasChapterId ? { chapterId } : { bookId });
+      const extracted = extractCreationTicket(req);
+      return await deliverPageCreation(req, res, {
+        operationType: NOTE_PAGE_CREATE_OPERATION,
+        scope,
+        wantsJson,
+        fallbackLocation: hasChapterId ? `/notes/chapters/${chapterId}` : `/notes/books/${bookId}`,
+        nativeRender: nativePageCreationRender(req, res, {
+          body, hasChapterId, chapterId, bookId, scope,
+          submittedTicket: extracted.present && !extracted.error ? extracted.ticket : null,
+        }),
+        presentPage: (page, { replayed }) => ({
+          message: replayed ? `Page “${page.title}” was already created.` : `Page “${page.title}” created.`,
+          page: {
+            id: page.id, title: page.title, bookId: page.bookId, chapterId: page.chapterId, url: page.url,
+          },
+          values: { title: '', content: '' },
+        }),
+        legacy: () => createPageUnkeyed(req, res, next, {
+          body, hasChapterId, hasBookId, wantsJson, chapterId, bookId,
+        }),
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // The existing (unkeyed) POST /notes behavior, unchanged.
+  async function createPageUnkeyed(req, res, next, {
+    body, hasChapterId, hasBookId, wantsJson, chapterId, bookId,
+  }) {
     try {
       const note = noteService.createNote({
         ...(hasChapterId ? { chapterId } : { bookId }),
@@ -2043,7 +2449,7 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }
 
   // POST /notes/:id/move - move a Page to another Book or Chapter.
   // Registered before the dynamic Note routes.
@@ -2281,7 +2687,21 @@ export function createNotesRouter({
       hierarchy = loadNoteHierarchy({
         noteService, chapterService, bookService, id,
       });
-      const note = noteService.updateNote(id, parseNoteInput(body));
+      const input = parseNoteUpdateInput(body);
+      // WP04A-4: a native (non-JSON) submission's body is what the browser's
+      // own form encoding made of a textarea: CR LF line endings. (The one
+      // leading newline the HTML parser drops is restored by the template, so
+      // a missing leading line is the user's edit.) A body that differs from
+      // the saved source only in its line endings is that saved source
+      // unchanged, so it is left out exactly as an enhanced form leaves an
+      // unchanged body out, and the stored bytes (legacy CR LF, lone CR or
+      // mixed endings included) stay as they are. The saved source read here
+      // is the authority, never a claim of the form's.
+      if (!wantsJson && Object.hasOwn(input, 'content')
+        && nativeBodyUnchanged(body.content, hierarchy.note.content)) {
+        delete input.content;
+      }
+      const note = noteService.updateNote(id, input);
       if (!note) {
         return wantsJson ? sendPageUnavailable(res) : next(createNotFound());
       }
@@ -2309,7 +2729,10 @@ export function createNotesRouter({
         if (wantsJson) return sendChapterValidation(res, err);
         try {
           return await renderNoteDetail(res, hierarchy, {
-            values: buildFormValues(body),
+            // A body left unsent is the saved one, shown again as it is.
+            values: Object.hasOwn(body, 'content')
+              ? buildFormValues(body)
+              : { ...buildFormValues(body), content: hierarchy.note.content },
             errors: err.errors || { general: err.message },
             open: true, status: 422,
           });
@@ -2542,6 +2965,29 @@ function parseNoteInput(body) {
   return input;
 }
 
+// WP02: an Edit Page form whose body is unchanged sends no `content`
+// (notes-markdown-source.js), so the saved Markdown stays exactly as persisted,
+// line endings and whitespace included. Only a submitted `content` replaces it.
+function parseNoteUpdateInput(body) {
+  const input = parseNoteInput(body);
+  if (!Object.hasOwn(body, 'content')) delete input.content;
+  return input;
+}
+
+// WP04A-4: whether a body a native form submitted is the stored source as a
+// browser's textarea round trip leaves it: only its line endings may differ.
+// WP04A-F2: the textarea template already writes one extra newline before a
+// body that starts with a line break (writing-fields.njk), so every leading
+// blank line survives the round trip. A submitted body missing one is a
+// deliberate edit (removing a leading blank line, or emptying a newline-only
+// body) and is never taken for the unchanged source.
+function nativeBodyUnchanged(submitted, stored) {
+  if (typeof submitted !== 'string' || typeof stored !== 'string') return false;
+  if (submitted === stored) return true;
+  const lineEndings = /\r\n?/g;
+  return submitted.replace(lineEndings, '\n') === stored.replace(lineEndings, '\n');
+}
+
 function emptyFormValues({ chapterId = undefined, bookId = undefined } = {}) {
   return { title: '', content: '', projectIds: [], assetIds: [], chapterId, bookId };
 }
@@ -2584,43 +3030,6 @@ function moveDestinationLabel(target, { bookService, chapterService }) {
   if (target.kind === 'book') return `Book “${bookService.getBook(target.id).title}”`;
   const chapter = chapterService.getChapter(target.id);
   return `Chapter “${bookService.getBook(chapter.book_id).title} / ${chapter.title}”`;
-}
-
-function parseMoveTarget(body) {
-  if (typeof body.targetContainer === 'string') {
-    const match = /^(book|chapter):(.+)$/.exec(body.targetContainer);
-    const id = match ? parseId(match[2]) : null;
-    if (!match || id === null) {
-      throw new NoteValidationError({
-        targetContainer: 'targetContainer must identify a valid Book or Chapter.',
-      });
-    }
-    return { kind: match[1], id };
-  }
-
-  if (Object.hasOwn(body, 'targetChapterId')) {
-    const id = parseId(body.targetChapterId);
-    if (id === null) {
-      throw new NoteValidationError({
-        targetChapterId: 'targetChapterId must be a canonical positive integer.',
-      });
-    }
-    return { kind: 'chapter', id };
-  }
-
-  if (Object.hasOwn(body, 'targetBookId')) {
-    const id = parseId(body.targetBookId);
-    if (id === null) {
-      throw new NoteValidationError({
-        targetBookId: 'targetBookId must be a canonical positive integer.',
-      });
-    }
-    return { kind: 'book', id };
-  }
-
-  throw new NoteValidationError({
-    targetContainer: 'Choose a Book or Chapter destination.',
-  });
 }
 
 // A Related Notes reorder body: `expectedNoteIds` and `orderedNoteIds`, each an
@@ -2674,81 +3083,6 @@ function relatedOrderResponse(project, notes) {
     expectedNoteIds: ordered.map((note) => note.id),
     saveUrl: `/notes/projects/${project.id}/order`,
   };
-}
-
-// The Project Detail Create Page location: one required Move Page-style
-// `targetContainer`. Any other parent identifier submitted alongside it must
-// name the same place; a Chapter's Book is otherwise derived by createNote().
-function parseProjectPageLocation(body) {
-  if (typeof body.targetContainer !== 'string' || body.targetContainer === '') {
-    throw new NoteValidationError({ targetContainer: 'Choose a Book or Chapter for this Note.' });
-  }
-  const target = parseMoveTarget({ targetContainer: body.targetContainer });
-  // Parser-built objects (`bookId[toString]=1`) and nested structures cannot
-  // be coerced safely, so they are refused before parseId(); plain values and
-  // flat repeats keep their existing contradiction handling below.
-  const isPlain = (value) => value === null || typeof value !== 'object';
-  const claims = (keys) => keys
-    .filter((key) => Object.hasOwn(body, key))
-    .map((key) => {
-      const value = body[key];
-      if (!isPlain(value) && !(Array.isArray(value) && value.every(isPlain))) {
-        throw new NoteValidationError({ [key]: `${key} must be a canonical positive integer.` });
-      }
-      return { key, id: parseId(value) };
-    });
-  const contradiction = (key) => new NoteValidationError({
-    [key]: 'This does not match the chosen Note location.',
-  });
-  const bookClaims = claims(['bookId', 'targetBookId']);
-  const chapterClaims = claims(['chapterId', 'targetChapterId']);
-
-  if (target.kind === 'book') {
-    if (chapterClaims.length > 0) throw contradiction(chapterClaims[0].key);
-    const mismatch = bookClaims.find((claim) => claim.id !== target.id);
-    if (mismatch) throw contradiction(mismatch.key);
-    return { bookId: target.id };
-  }
-
-  const chapterMismatch = chapterClaims.find((claim) => claim.id !== target.id);
-  if (chapterMismatch) throw contradiction(chapterMismatch.key);
-  let bookId;
-  for (const claim of bookClaims) {
-    if (claim.id === null || (bookId !== undefined && claim.id !== bookId)) throw contradiction(claim.key);
-    bookId = claim.id;
-  }
-  // A submitted Book is passed through, so createNote() refuses a Chapter
-  // that lives in another Book (BOOK_CHAPTER_MISMATCH).
-  return bookId === undefined ? { chapterId: target.id } : { chapterId: target.id, bookId };
-}
-
-// The host Project is the Page's one direct Project connection. A submitted
-// `projectId`/`projectIds` may repeat it but never replace or add to it.
-function resolveHostProjectIds(projectId, body) {
-  const submitted = [
-    ...(Object.hasOwn(body, 'projectId') ? normalizeProjectIds(body.projectId) : []),
-    ...(Object.hasOwn(body, 'projectIds') ? normalizeProjectIds(body.projectIds) : []),
-  ];
-  if (submitted.some((id) => id !== projectId)) {
-    throw new NoteValidationError({
-      projectIds: 'This Note is created for this project; another project cannot be chosen here.',
-    });
-  }
-  return [projectId];
-}
-
-// Every selected Asset must be one of the host Project's own. IDs that are not
-// well-formed or not indexed are left to createNote()'s existing validation;
-// missing files and archived Projects stay eligible, as everywhere in Notes.
-function assertHostProjectAssets(projectId, assetIds, assetRepository) {
-  if (!Array.isArray(assetIds) || assetIds.length === 0) return;
-  if (!assetIds.every((id) => Number.isSafeInteger(id) && id > 0)) return;
-  const foreign = assetRepository.findByIds(assetIds).find((asset) => asset.project_id !== projectId);
-  if (foreign) {
-    throw new NoteValidationError({
-      assetIds: `Asset ${foreign.id} does not belong to this project.`,
-    });
-  }
 }
 
 function listProjectOptions(projectService) {
@@ -2908,42 +3242,6 @@ function handlePickerError(err, res, next) {
     return res.status(400).json({ status: 'error', message: 'Invalid cursor.' });
   }
   return next(err);
-}
-
-function normalizeProjectIds(raw) {
-  const values = raw === undefined ? [] : (Array.isArray(raw) ? raw : [raw]);
-  return values.map(normalizeProjectId);
-}
-
-function normalizeAssetIds(raw) {
-  const values = raw === undefined ? [] : (Array.isArray(raw) ? raw : [raw]);
-  return values
-    .filter((value) => value !== '')
-    .map(normalizeAssetId);
-}
-
-function normalizeProjectId(value) {
-  if (typeof value === 'number') return value;
-  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return value;
-
-  const id = Number(value);
-  return Number.isSafeInteger(id) && String(id) === value ? id : value;
-}
-
-function normalizeAssetId(value) {
-  if (typeof value === 'number') return value;
-  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return value;
-
-  const id = Number(value);
-  return Number.isSafeInteger(id) && String(id) === value ? id : value;
-}
-
-function parseId(value) {
-  const id = Number.parseInt(value, 10);
-  if (!Number.isInteger(id) || id < 1 || String(id) !== value) {
-    return null;
-  }
-  return id;
 }
 
 function createNotFound() {

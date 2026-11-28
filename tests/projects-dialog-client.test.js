@@ -6550,3 +6550,139 @@ describe('Release Edit async dialog submission', () => {
     expect(page.current.textContent).toBe('x');
   });
 });
+
+// WP02-F2 (C): the binder tells a request it issued from one it never could.
+describe('App dialog request dispatch ownership', () => {
+  function openWithHooks({ undispatched = true } = {}) {
+    const page = makeDialogPage();
+    page.region.appendChild(page.trigger);
+    enhanceAppDialogs(page.document);
+    page.document.dispatch('click', { target: page.trigger });
+    const state = page.dialog.__creatorCrateAppDialogState;
+    const calls = [];
+    state.prepareRequestData = () => calls.push('prepared');
+    state.onRequestDispatched = () => calls.push('dispatched');
+    state.onUnconfirmedSubmit = () => calls.push('unconfirmed');
+    if (undispatched) state.onUndispatchedSubmit = () => calls.push('undispatched');
+    return { page, state, calls };
+  }
+
+  it.each([
+    ['URLSearchParams construction', (page) => {
+      page.windowObject.URLSearchParams = function Failing() { throw new Error('injected'); };
+    }],
+    ['FormData construction', (page) => {
+      page.windowObject.FormData = function Failing() { throw new Error('injected'); };
+    }],
+    ['a synchronous fetch throw', (page) => {
+      page.windowObject.fetch.mockImplementation(() => { throw new TypeError('injected'); });
+    }],
+  ])('a request that fails before dispatch (%s) is reported as undispatched, never unconfirmed', async (_name, inject) => {
+    const { page, state, calls } = openWithHooks();
+    inject(page);
+    page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(calls.filter((call) => call !== 'prepared')).toEqual(['undispatched']);
+    expect(state.submitting).toBe(false);
+    expect(page.dialog.open).toBe(true);
+    expect(page.save.disabled).toBe(false);
+  });
+
+  it('request shaping that throws is undispatched; a later normal request is dispatched once', async () => {
+    const { page, state, calls } = openWithHooks();
+    state.prepareRequestData = () => { calls.push('prepared'); throw new Error('injected'); };
+    page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(calls).toEqual(['prepared', 'undispatched']);
+    expect(page.windowObject.fetch).not.toHaveBeenCalled();
+
+    calls.length = 0;
+    state.prepareRequestData = () => calls.push('prepared');
+    page.windowObject.fetch.mockResolvedValue({ ok: true, json: async () => ({ status: 'success', values: {} }) });
+    page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(calls).toEqual(['prepared', 'dispatched']);
+    expect(page.windowObject.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a dispatched request whose answer is lost stays unconfirmed', async () => {
+    const { page, calls } = openWithHooks();
+    page.windowObject.fetch.mockRejectedValue(new TypeError('connection reset'));
+    page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(calls).toEqual(['prepared', 'dispatched', 'unconfirmed']);
+  });
+
+  it('a dialog without the undispatched hook keeps its existing unconfirmed report', async () => {
+    const { page, calls } = openWithHooks({ undispatched: false });
+    page.windowObject.URLSearchParams = function Failing() { throw new Error('injected'); };
+    page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(calls).toEqual(['prepared', 'unconfirmed']);
+  });
+});
+
+// WP02-F3 (B): a host may refuse the native fallback (no fetch) for a form it
+// cannot submit faithfully; without that hook, the native submission goes ahead.
+describe('App dialog native fallback refusal', () => {
+  function openWithoutFetch() {
+    const page = makeDialogPage();
+    page.region.appendChild(page.trigger);
+    enhanceAppDialogs(page.document);
+    page.document.dispatch('click', { target: page.trigger });
+    const state = page.dialog.__creatorCrateAppDialogState;
+    const fetch = page.windowObject.fetch;
+    page.windowObject.fetch = undefined;
+    const calls = [];
+    state.prepareRequestData = () => calls.push('prepared');
+    state.onRequestDispatched = () => calls.push('dispatched');
+    state.onUnconfirmedSubmit = () => calls.push('unconfirmed');
+    state.onUndispatchedSubmit = () => calls.push('undispatched');
+    state.onFailedSubmit = () => calls.push('failed');
+    return { page, state, calls, fetch };
+  }
+  const REFUSAL = 'Could not save: nothing was sent.';
+
+  it('a refusing host cancels the native submission, sends nothing and says so', async () => {
+    const { page, state, calls, fetch } = openWithoutFetch();
+    state.refusesNativeSubmit = () => REFUSAL;
+    const event = page.form.dispatch('submit', { submitter: page.save });
+    await flush();
+    expect(event.defaultPrevented).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    expect(page.dialog.open).toBe(true);
+    expect(state.submitting).toBe(false);
+    expect(page.dialog.querySelector('[data-dialog-error-text]').textContent).toBe(REFUSAL);
+    expect(page.dialog.querySelector('[data-dialog-status]').textContent).toBe(REFUSAL);
+    expect(page.save.disabled).toBe(false);
+
+    // fetch is back: the next Save is the ordinary request, its error cleared.
+    page.windowObject.fetch = fetch;
+    fetch.mockResolvedValue({ ok: true, json: async () => ({ status: 'success', values: {} }) });
+    expect(page.form.dispatch('submit', { submitter: page.save }).defaultPrevented).toBe(true);
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['prepared', 'dispatched']);
+  });
+
+  it('a submission already canceled is left alone, and a host answering null keeps the native fallback', async () => {
+    const { page, state } = openWithoutFetch();
+    const asked = vi.fn(() => REFUSAL);
+    state.refusesNativeSubmit = asked;
+    // An earlier listener canceled it (this fixture runs listeners in order).
+    page.form.dispatch('submit', { submitter: page.save, defaultPrevented: true });
+    expect(asked).not.toHaveBeenCalled();
+    expect(page.dialog.querySelector('[data-dialog-status]').textContent).not.toBe(REFUSAL);
+
+    const other = openWithoutFetch();
+    other.state.refusesNativeSubmit = () => null;
+    expect(other.page.form.dispatch('submit', { submitter: other.page.save }).defaultPrevented).toBe(false);
+  });
+
+  it('a dialog without the hook keeps its native fallback unchanged', () => {
+    const { page, fetch } = openWithoutFetch();
+    expect(page.form.dispatch('submit', { submitter: page.save }).defaultPrevented).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

@@ -78,17 +78,32 @@ function mountedNoteId(state) {
   return state.form?.getAttribute('action')?.split('/').pop() ?? null;
 }
 
+// ID-05: a Create Note whose operation the shared creation controller still
+// holds (being sent, unconfirmed, or created beside newer unsaved edits).
+function creationHeld(state) {
+  try {
+    const session = state?.creation?.session;
+    return Boolean(session) && (session.busy() === true || session.retainsDraft() === true);
+  } catch {
+    return false;
+  }
+}
+
 // Open, saving, or holding an outcome only it can show: a Delete in flight or
-// unresolved, or a Move that could not be confirmed.
+// unresolved, a Move that could not be confirmed, or (ID-05) a creation the
+// controller still holds.
 function editorHeld(state) {
   return Boolean(state) && Boolean(state.open || state.dialog.open || state.submitting
     || state.submitLocked?.() === true
+    || creationHeld(state)
     || state.dialog.querySelector('[data-page-move-check-retry]'));
 }
 
-// A Create Note kept with its unresolved outcome (WP6-F4): reopened, never replaced.
+// A Create Note kept with its unresolved outcome (WP6-F4; ID-05: as the shared
+// controller holds it): reopened with its draft, never replaced.
 function unresolvedCreate(state) {
-  return state?.dialog?.id === CREATE_DIALOG_ID && state.unresolvedOutcome === true && !state.submitting;
+  return state?.dialog?.id === CREATE_DIALOG_ID && !state.submitting
+    && (state.unresolvedOutcome === true || creationHeld(state));
 }
 
 function heldMessage(state, wanted) {
@@ -128,8 +143,12 @@ function setBusy(trigger, busy) {
   else trigger?.removeAttribute('aria-busy');
 }
 
-// Toast UI relays its toolbar out on a 200 ms throttle when the dialog closes or
-// leaves the page, and that late update fails on an editor already destroyed.
+// A removed dialog's editor is released a second after its markup goes. The
+// delay was first a grace for the retired Toast UI editor's late toolbar
+// update; WP04A-3 kept it unchanged for CodeMirror, and its qualified
+// lifecycle (a load resolving within it is refused by the editor's own
+// initialization guard, notes-editor.js initializationCurrent) is exercised
+// as it stands, so WP04B keeps it too.
 const EDITOR_RELEASE_DELAY_MS = 1000;
 
 // Only what mounting added goes: the markup now, and the editor's own document
@@ -141,12 +160,24 @@ function unmount(dialog) {
 }
 
 function mount(ctrl, source, trigger) {
-  const { document } = ctrl;
   const previous = mountedDialog(ctrl);
   if (previous) unmount(previous);
+  const dialog = install(ctrl, source);
+  if (!openAppDialogById(ctrl.document, source.id, trigger)) {
+    unmount(dialog);
+    return false;
+  }
+  return true;
+}
+
+// The dialog read from `source`, in the host and enhanced, not yet open.
+function install(ctrl, source) {
+  const { document } = ctrl;
   const dialog = document.importNode(source, true);
   ctrl.host.append(dialog);
   // As the page bootstrap runs them; the guard replaces the binder's close check.
+  // WP04A-3: Create Note, like Edit Page, is written with the CodeMirror Notes
+  // editor (its form declares it, notes/form.njk); WP04B: the only one.
   enhanceNotesEditor(dialog);
   enhanceNoteConnections(dialog);
   // Dropdowns delegate from the scope they were enhanced with: the document, as
@@ -156,11 +187,57 @@ function mount(ctrl, source, trigger) {
   enhanceChapterDialogs(document);
   enhanceNoteDialogUnsavedChanges(dialog);
   enhanceAppConfirmationControls(dialog);
-  if (!openAppDialogById(document, source.id, trigger)) {
-    unmount(dialog);
-    return false;
+  return dialog;
+}
+
+// ID-Notes-F1 (N-F1): the Review changes handoff (chapter-dialogs.js
+// reviewCreatedPage). The Create Note it replaces (`replacing`: this host's
+// mounted dialog, closed, its newer draft retained by the creation session)
+// is detached whole, not released: its form, editor and draft stay intact off
+// the page while the Edit Page dialog read for the created Page takes its
+// place (one dialog at a time, sharing #note-form and its ids). Answers null,
+// with nothing changed, when refused or when that dialog cannot open (the
+// Create Note is put back); else the opened dialog, `prepare(dialog)` having
+// run after opening (which shows its saved values first), with
+// `restore()` (removes it and puts the Create Note back) and `release()`
+// (releases the Create Note once the caller confirmed the handoff).
+function beginReview(ctrl, source, { opener = null, prepare = null, replacing = null } = {}) {
+  if (!ctrl.host.isConnected) return null;
+  const mounted = mountedDialog(ctrl);
+  const held = mounted?.__creatorCrateAppDialogState;
+  if (replacing) {
+    // Only the Create Note this host still shows, set aside while closed.
+    if (mounted !== replacing || held?.open || mounted.open || held?.submitting) return null;
+  } else if (editorHeld(held)) {
+    return null;
   }
-  return true;
+  abortLoad(ctrl);
+  let setAside = null;
+  if (replacing) {
+    setAside = replacing;
+    replacing.remove();
+  } else if (mounted) {
+    unmount(mounted);
+  }
+  const dialog = install(ctrl, source);
+  let settled = false;
+  const restore = () => {
+    if (settled) return;
+    settled = true;
+    if (dialog.isConnected) unmount(dialog);
+    if (setAside && ctrl.host.isConnected && !mountedDialog(ctrl)) ctrl.host.append(setAside);
+  };
+  const release = () => {
+    if (settled) return;
+    settled = true;
+    if (setAside) unmount(setAside);
+  };
+  if (!openAppDialogById(ctrl.document, source.id, opener?.nodeType === 1 ? opener : null)) {
+    restore();
+    return null;
+  }
+  prepare?.(dialog);
+  return { dialog, restore, release };
 }
 
 // Focus stays on the control that was used, so trying again is one more press.
@@ -361,6 +438,11 @@ export function enhanceProjectRelatedNoteEditor(scope = globalThis.document) {
   // The controller stays reachable from its host, as the page's other
   // controllers are, for whatever opens Create Note on this page.
   ctrl.openCreate = (opener = null) => openCreator(ctrl, opener?.nodeType === 1 ? opener : null);
+  // ID-05 (Review changes), ID-Notes-F1 (N-F1): mount an Edit Page dialog read
+  // by the creation review handoff (chapter-dialogs.js) in place of the
+  // Create Note whose newer draft it takes over (beginReview). Refused (null)
+  // while anything else mounted still holds something, as Edit is.
+  ctrl.beginReview = (source, options = {}) => beginReview(ctrl, source, options);
   host.__creatorCrateProjectRelatedNoteEditor = ctrl;
 
   document.addEventListener('click', (event) => {

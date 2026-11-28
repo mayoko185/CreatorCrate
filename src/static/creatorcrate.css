@@ -1076,11 +1076,611 @@
       .notes-editor-host {
         width: 100%;
       }
-      .notes-editor .toastui-editor-defaultUI {
-        width: 100%;
-        border-color: var(--border-strong);
+      /* Notes Editor WP01 pilot: CodeMirror Markdown source editor (Project
+         Detail Edit Note). The toolbar lives here; the editing surface is in
+         the host's shadow root, styled by the editor module itself. */
+      .notes-editor--codemirror {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        background: var(--bg);
+        border: 1px solid var(--border-strong);
         border-radius: var(--radius-md);
+      }
+      .notes-editor--codemirror:has(> .notes-editor-host:focus-within) {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+      .notes-editor--codemirror > .notes-editor-host {
+        /* The open Markdown help strip's height comes out of the editor's;
+           collapsing it gives that height back to the writing area.
+           UX-WP01-F6: a little taller by default (was clamp(16rem, 55vh, 36rem)
+           with a 9rem floor).
+           M3-QA-F1 (E06): the 10rem floor is the source's own: CodeMirror's
+           open panels (Find and replace, Go to line), which sit inside the
+           host, add to it, so open help and an open panel together never
+           squeeze the source to nothing; the dialog's body scrolls instead. */
+        height: max(
+          calc(10rem + var(--notes-cm-panels-height, 0px)),
+          calc(clamp(18rem, 62vh, 40rem) - var(--notes-cm-help-height, 0px))
+        );
+        min-height: 0;
         overflow: hidden;
+        border-radius: 0 0 var(--radius-md) var(--radius-md);
+      }
+      .notes-cm-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-xs);
+        padding: var(--space-xs) var(--space-sm);
+        background: var(--surface-card);
+        border-bottom: 1px solid var(--border);
+        border-radius: var(--radius-md) var(--radius-md) 0 0;
+      }
+      .notes-cm-group {
+        display: flex;
+        align-items: center;
+        gap: 0.125rem;
+      }
+      .notes-cm-group + .notes-cm-group {
+        padding-left: var(--space-xs);
+        border-left: 1px solid var(--border);
+      }
+      .notes-cm-group--end { margin-left: auto; }
+      .notes-cm-button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.125rem;
+        min-width: 2rem;
+        height: 2rem;
+        padding: 0 0.3125rem;
+        color: var(--muted);
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        font: inherit;
+        cursor: pointer;
+      }
+      .notes-cm-icon {
+        width: 1.125rem;
+        height: 1.125rem;
+        flex: none;
+      }
+      .notes-cm-caret {
+        width: 0.75rem;
+        height: 0.75rem;
+        flex: none;
+      }
+      .notes-cm-button:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--surface-hover);
+      }
+      .notes-cm-button:active:not(:disabled) { background: var(--border-strong); }
+      .notes-cm-button[aria-expanded="true"],
+      .notes-cm-button[aria-pressed="true"] {
+        color: var(--text);
+        background: var(--surface-hover);
+        border-color: var(--border-strong);
+      }
+      /* Inline formatting on only part of the selection (UX-WP02-A): outlined,
+         not filled, so it reads as neither on nor off. */
+      .notes-cm-button[aria-pressed="mixed"] {
+        color: var(--text);
+        background: transparent;
+        border-color: var(--border-strong);
+        border-style: dashed;
+      }
+      .notes-cm-button[aria-pressed="mixed"]:hover:not(:disabled) { background: var(--surface-hover); }
+      .notes-cm-button:focus-visible,
+      .notes-cm-menu-item:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 1px;
+      }
+      /* A menu item's ring is drawn within the item (WP03B-2-F1), so wherever
+         the item shows, at a clipping dialog's or menu's edge too, so does all
+         of its ring. */
+      .notes-cm-menu-item:focus-visible { outline-offset: -2px; }
+      .notes-cm-button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .notes-cm-popup-anchor { position: relative; }
+      .notes-cm-popup {
+        position: absolute;
+        top: calc(100% + var(--space-xs));
+        left: 0;
+        z-index: 30;
+        min-width: 11rem;
+        padding: var(--space-xs);
+        background: var(--surface-card);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-lg);
+      }
+      .notes-cm-popup[hidden] { display: none; }
+      .notes-cm-popup--end {
+        left: auto;
+        right: 0;
+      }
+      .notes-cm-popup--menu {
+        display: flex;
+        flex-direction: column;
+        max-height: min(20rem, 60vh);
+        overflow-y: auto;
+      }
+      .notes-cm-menu-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-lg);
+        width: 100%;
+        padding: 0.375rem 0.625rem;
+        color: var(--text);
+        background: transparent;
+        border: 0;
+        border-radius: var(--radius-sm);
+        font: inherit;
+        font-size: 0.875rem;
+        text-align: left;
+        cursor: pointer;
+      }
+      .notes-cm-menu-item:hover,
+      .notes-cm-menu-item:focus { background: var(--surface-hover); }
+      .notes-cm-menu-item--h1 { font-size: 1.125rem; font-weight: 700; }
+      .notes-cm-menu-item--h2 { font-size: 1rem; font-weight: 700; }
+      .notes-cm-menu-item--h3 { font-weight: 700; }
+      /* The heading menu's current level (UX-WP02-B): an accent bar at its
+         start; a level only some selected lines have: a dashed one, as the
+         toolbar's mixed toggles. The text stays where it was. */
+      .notes-cm-menu-item[aria-current="true"],
+      .notes-cm-menu-item[data-notes-state="mixed"] {
+        padding-left: calc(0.625rem - 3px);
+        border-left: 3px solid var(--accent);
+      }
+      .notes-cm-menu-item[data-notes-state="mixed"] { border-left: 3px dashed var(--border-strong); }
+      /* A heading level the menu does not offer (5, 6; UX-WP02-B-F4): read-only
+         context above the levels, not an item. */
+      .notes-cm-menu-note {
+        margin: 0 0 var(--space-xs);
+        padding: 0.25rem 0.625rem 0.375rem;
+        border-bottom: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 0.75rem;
+        white-space: nowrap;
+        cursor: default;
+      }
+      .notes-cm-menu-note[hidden] { display: none; }
+      /* On a narrow screen the note never widens the menu past its levels,
+         which fit there: it wraps to their width instead (UX-WP02-B-F2 E). */
+      @media (max-width: 30rem) {
+        .notes-cm-menu-note {
+          width: 0;
+          min-width: 100%;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+      }
+      /* The Code block menu wider than the room it has (UX-WP02-C-F1): its note
+         wraps to the options' width, as on a narrow screen. */
+      .notes-cm-popup--constrained .notes-cm-menu-note {
+        width: 0;
+        min-width: 100%;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .notes-cm-menu-hint {
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        font-weight: 400;
+      }
+      /* Go to heading (WP03B-1): the note's headings in order, indented by
+         level; a long heading is cut short on one line, never widening the
+         menu past the room it has. */
+      .notes-cm-popup--outline {
+        width: max-content;
+        max-width: min(24rem, calc(100vw - 2rem));
+      }
+      .notes-cm-popup--outline:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+      .notes-cm-popup--outline .notes-cm-menu-note { white-space: normal; }
+      .notes-cm-outline-item { gap: var(--space-md); }
+      .notes-cm-outline-label {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .notes-cm-outline-label--empty { color: var(--muted); font-style: italic; }
+      .notes-cm-outline-item .notes-cm-menu-hint { flex: none; white-space: nowrap; }
+      .notes-cm-outline-item[data-level="1"] { font-weight: 700; }
+      .notes-cm-outline-item[data-level="2"] .notes-cm-outline-label { padding-left: 0.625rem; }
+      .notes-cm-outline-item[data-level="3"] .notes-cm-outline-label { padding-left: 1.25rem; }
+      .notes-cm-outline-item[data-level="4"] .notes-cm-outline-label { padding-left: 1.875rem; }
+      .notes-cm-outline-item[data-level="5"] .notes-cm-outline-label { padding-left: 2.5rem; }
+      .notes-cm-outline-item[data-level="6"] .notes-cm-outline-label { padding-left: 3.125rem; }
+      .notes-cm-menu-item[aria-current="location"] {
+        padding-left: calc(0.625rem - 3px);
+        border-left: 3px solid var(--accent);
+      }
+      .notes-cm-popup--dialog {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-sm);
+        min-width: 12rem;
+        padding: var(--space-sm);
+      }
+      .notes-cm-size-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: var(--space-sm);
+      }
+      .notes-cm-size-field {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-xs);
+        color: var(--muted);
+        font-size: 0.75rem;
+      }
+      .notes-cm-size-field input {
+        width: 100%;
+        min-width: 0;
+      }
+      .notes-cm-insert-table { align-self: flex-end; }
+      /* Table size limits and an invalid size (WP03B-2): wrapped to the
+         fields' width, never widening the form. */
+      .notes-cm-size-hint,
+      .notes-cm-size-error {
+        width: 0;
+        min-width: 100%;
+        margin: 0;
+        font-size: 0.75rem;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+      }
+      .notes-cm-size-hint { color: var(--muted); }
+      .notes-cm-size-error { color: var(--danger); }
+      .notes-cm-size-error[hidden] { display: none; }
+      .notes-cm-size-field input[aria-invalid="true"] { border-color: var(--danger); }
+      /* Edit table (WP03B-2): row edits, then column edits; an edit that
+         cannot apply at the cursor stays listed, muted. */
+      .notes-cm-menu-item--group-start {
+        margin-top: var(--space-xs);
+        border-top: 1px solid var(--border);
+        border-top-left-radius: 0;
+        border-top-right-radius: 0;
+      }
+      .notes-cm-menu-item[aria-disabled="true"] {
+        color: var(--muted);
+        cursor: default;
+      }
+      .notes-cm-popup--table .notes-cm-menu-note { white-space: normal; }
+      .notes-cm-popup--table { min-width: 12rem; max-width: min(18rem, calc(100vw - 2rem)); }
+      .notes-cm-status {
+        margin: 0;
+        padding: 0 var(--space-md);
+        color: var(--muted);
+        font-size: 0.8125rem;
+        line-height: 1.5;
+      }
+      .notes-cm-status:not(:empty) {
+        padding-block: var(--space-xs);
+        border-top: 1px solid var(--border);
+      }
+      /* Toolbar tooltips: CreatorCrate's .asset-tooltip. The editor shows one
+         at a time (.notes-cm-tip--active, never :hover or :focus-visible on
+         their own), opened above the control, kept within the toolbar's
+         width, and hidden while a menu is open. Where the dialog's scrolling
+         would clip it above, it opens below the control within the toolbar
+         and help, or beside it, never over the source. */
+      .notes-cm-toolbar .notes-cm-button.asset-tooltip[data-tooltip]::after {
+        --notes-cm-tip-x: -50%;
+        --notes-cm-tip-y: 0px;
+        --notes-cm-tip-enter: 0.25rem;
+        top: auto;
+        bottom: calc(100% + var(--space-xs));
+        z-index: 31;
+        max-width: min(18rem, 80vw);
+        opacity: 0;
+        transform: translate(var(--notes-cm-tip-x), calc(var(--notes-cm-tip-y) + var(--notes-cm-tip-enter)));
+        /* The outgoing tooltip hides at once; only the incoming one fades in,
+           so no two ever show together. */
+        transition: none;
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--below[data-tooltip]::after {
+        --notes-cm-tip-enter: -0.25rem;
+        top: calc(100% + var(--space-xs));
+        bottom: auto;
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--start[data-tooltip]::after {
+        --notes-cm-tip-x: 0px;
+        left: 0;
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--end[data-tooltip]::after {
+        --notes-cm-tip-x: 0px;
+        left: auto;
+        right: 0;
+      }
+      .notes-cm-toolbar .notes-cm-button:is(.notes-cm-tip--side-start, .notes-cm-tip--side-end)[data-tooltip]::after {
+        --notes-cm-tip-x: 0px;
+        --notes-cm-tip-y: -50%;
+        --notes-cm-tip-enter: 0px;
+        top: 50%;
+        bottom: auto;
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--side-end[data-tooltip]::after {
+        left: calc(100% + var(--space-xs));
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--side-start[data-tooltip]::after {
+        left: auto;
+        right: calc(100% + var(--space-xs));
+      }
+      .notes-cm-toolbar .notes-cm-button.notes-cm-tip--active[data-tooltip]::after {
+        --notes-cm-tip-enter: 0px;
+        opacity: 1;
+        transition: opacity var(--transition-fast), transform var(--transition-fast);
+      }
+      /* M3-QA-F1 (E03): only the active tooltip is laid out. The hidden ones,
+         each centred over its control, reached past the toolbar's end, and
+         their boxes gave the dialog's scrolling body a sideways overflow at
+         320px that a horizontal wheel scrolled, clipping the editor's start.
+         The active one is placed within the toolbar's width, and still fades
+         in, from its hidden style. */
+      .notes-cm-toolbar .notes-cm-button.asset-tooltip[data-tooltip]:not(.notes-cm-tip--active)::after {
+        display: none;
+      }
+      @starting-style {
+        .notes-cm-toolbar .notes-cm-button.notes-cm-tip--active[data-tooltip]::after {
+          --notes-cm-tip-enter: 0.25rem;
+          opacity: 0;
+        }
+        .notes-cm-toolbar .notes-cm-button.notes-cm-tip--active.notes-cm-tip--below[data-tooltip]::after {
+          --notes-cm-tip-enter: -0.25rem;
+        }
+        .notes-cm-toolbar .notes-cm-button.notes-cm-tip--active:is(.notes-cm-tip--side-start, .notes-cm-tip--side-end)[data-tooltip]::after {
+          --notes-cm-tip-enter: 0px;
+        }
+      }
+      .notes-cm-toolbar.notes-cm-toolbar--popup-open .notes-cm-button[data-tooltip]::after {
+        display: none;
+      }
+      /* Markdown help: a compact disclosure strip between the toolbar and the
+         source, part of the editor's frame. A header row (the disclosure,
+         across the full width, with "Keep open" over its end while expanded),
+         then, when open, the current topic across the full width: its name
+         and shortcut beside the topic picker, its description, and its
+         Markdown example. */
+      .notes-cm-help {
+        container-type: inline-size;
+        min-width: 0;
+        color: var(--muted);
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        font-size: 0.8125rem;
+        line-height: 1.4;
+      }
+      /* UX-WP01-F6: the disclosure is the whole row (its highlight and click
+         target span the header); "Keep open" sits over the row's end in the
+         same grid cell, and the disclosure keeps room for it under its text. */
+      .notes-cm-help-header {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        align-items: center;
+      }
+      .notes-cm-help-toggle {
+        display: flex;
+        grid-area: 1 / 1;
+        align-items: center;
+        gap: var(--space-xs);
+        width: 100%;
+        min-width: 0;
+        min-height: 1.75rem;
+        padding: 0.1875rem var(--space-sm);
+        color: var(--muted);
+        background: transparent;
+        border: 0;
+        font: inherit;
+        font-size: 0.75rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        text-align: left;
+        cursor: pointer;
+        transition: color var(--transition-fast), background var(--transition-fast);
+      }
+      .notes-cm-help-toggle:hover {
+        color: var(--text);
+      }
+      .notes-cm-help-header:hover .notes-cm-help-toggle {
+        background: var(--surface-hover);
+      }
+      .notes-cm-help:not(.notes-cm-help--collapsed) .notes-cm-help-toggle {
+        padding-inline-end: 6.5rem;
+      }
+      .notes-cm-help-toggle:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: -2px;
+      }
+      .notes-cm-help-icon,
+      .notes-cm-help-chevron {
+        width: 1rem;
+        height: 1rem;
+        flex: none;
+      }
+      .notes-cm-help-chevron {
+        transition: transform var(--transition-fast);
+      }
+      .notes-cm-help-toggle[aria-expanded="false"] .notes-cm-help-chevron { transform: rotate(-90deg); }
+      .notes-cm-help-keep {
+        display: inline-flex;
+        grid-area: 1 / 1;
+        justify-self: end;
+        position: relative;
+        align-items: center;
+        gap: var(--space-xs);
+        min-height: 1.75rem;
+        padding-inline: var(--space-sm);
+        color: var(--muted);
+        font-size: 0.75rem;
+        cursor: pointer;
+      }
+      .notes-cm-help-keep[hidden] { display: none; }
+      .notes-cm-help-keep:hover { color: var(--text); }
+      .notes-cm-help .notes-cm-help-keep input[type='checkbox'] {
+        border-color: var(--border-strong);
+        cursor: pointer;
+        transition: border-color var(--transition-fast), background var(--transition-fast);
+      }
+      .notes-cm-help-keep:hover input[type='checkbox']:not(:checked) { border-color: var(--muted); }
+      .notes-cm-help-keep input[type='checkbox']:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+      .notes-cm-help-body {
+        padding: 0 var(--space-sm) 0.1875rem;
+      }
+      .notes-cm-help-body[hidden] { display: none; }
+      /* UX-WP01-F6: only the current topic is laid out, so the strip is as
+         tall as the topic shown (no longer its tallest topic); the editor
+         gives or takes the difference. Each topic shares the strip's
+         columns, so the picker sits at the end of the heading's row. */
+      .notes-cm-help-topics {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        column-gap: var(--space-sm);
+        min-width: 0;
+      }
+      .notes-cm-help-topic {
+        display: grid;
+        grid-area: 1 / 1 / 2 / -1;
+        grid-template-columns: subgrid;
+        grid-auto-rows: auto;
+        align-content: start;
+        row-gap: 0.0625rem;
+        min-width: 0;
+      }
+      .notes-cm-help-topic:not([data-current]) { display: none; }
+      /* UX-WP01-F6-F2: while the pointer in the source is held from moving
+         it, a taller topic keeps to the height set inline and scrolls. */
+      .notes-cm-help-topic[data-held] {
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+      }
+      .notes-cm-help-heading {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        align-self: center;
+        gap: var(--space-xs) var(--space-sm);
+        grid-area: 1 / 1;
+        min-width: 0;
+        /* The picker's height, so the heading's row holds the picker beside it. */
+        min-height: 1.5rem;
+        align-content: center;
+        margin: 0;
+      }
+      .notes-cm-help-name {
+        color: var(--text);
+        font-weight: 600;
+      }
+      /* Detail read from the source (a heading's level, a code block's
+         language): one line beside the name, never wrapping onto another. */
+      .notes-cm-help-context {
+        flex: 1 1 0;
+        min-width: 0;
+        overflow: hidden;
+        color: var(--muted);
+        font-size: 0.75rem;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+      .notes-cm-help-context:empty { display: none; }
+      .notes-cm-help-shortcut {
+        padding: 0 0.3125rem;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-sm);
+        font-family: var(--mono);
+        font-size: 0.75rem;
+      }
+      .notes-cm-help-description {
+        grid-area: 2 / 1 / auto / -1;
+        align-self: start;
+        min-width: 0;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      .notes-cm-help-example {
+        display: flex;
+        align-items: baseline;
+        align-self: start;
+        gap: var(--space-sm);
+        grid-area: 3 / 1 / auto / -1;
+        min-width: 0;
+      }
+      .notes-cm-help-example-label {
+        flex: none;
+        font-size: 0.75rem;
+      }
+      .notes-cm-help-code {
+        min-width: 0;
+        margin: 0;
+        padding: 0.0625rem 0.375rem;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      pre.notes-cm-help-code { line-height: 1.35; }
+      /* The topic picker: CreatorCrate's dropdown, sized to its longest topic. */
+      .notes-cm-help .notes-cm-help-picker {
+        grid-area: 1 / 2;
+        align-self: start;
+        justify-self: end;
+        width: auto;
+        max-width: 100%;
+        margin: 0;
+      }
+      .notes-cm-help .notes-cm-help-picker .notes-cm-help-dropdown,
+      .notes-cm-help .notes-cm-help-picker .notes-cm-help-dropdown summary {
+        width: max-content;
+        max-width: 100%;
+      }
+      /* Compact, over the dialog's own dropdown sizing. */
+      .notes-cm-help .notes-cm-help-picker .notes-cm-help-dropdown summary {
+        gap: var(--space-xs);
+        min-height: 1.5rem;
+        padding: 0.0625rem var(--space-sm);
+        font-size: 0.75rem;
+        line-height: 1.25;
+      }
+      .notes-cm-help-picker-prefix {
+        flex: none;
+        color: var(--muted);
+      }
+      .notes-cm-help .notes-cm-help-picker-panel {
+        width: max-content;
+        min-width: 100%;
+        max-width: min(16rem, calc(100vw - 1rem));
+        max-height: 16rem;
+        font-size: 0.8125rem;
+      }
+      @container (max-width: 30rem) {
+        /* Narrow: the picker takes its own row above the topics. */
+        .notes-cm-help-topics { grid-template-columns: minmax(0, 1fr); row-gap: 0.0625rem; }
+        .notes-cm-help .notes-cm-help-picker { grid-area: 1 / 1; justify-self: start; }
+        .notes-cm-help-topic { grid-area: 2 / 1; }
+        .notes-cm-help-heading { grid-area: 1 / 1; min-height: 0; }
+        .notes-cm-help-description { grid-area: 2 / 1; }
+        .notes-cm-help-example { grid-area: 3 / 1; }
       }
       .notes-detail-content { margin: var(--space-xl) 0; }
       .notes-detail-content h2 { margin-top: 0; }
@@ -5278,40 +5878,25 @@
       }
       /* Shared scrollbar visuals; dialog layout stays on .app-dialog-body. */
       .app-dialog-body,
-      .notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror,
-      .notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview,
       .notes-workspace .notes-editor textarea[data-notes-editor-source] {
         scrollbar-color: var(--border-strong) transparent;
         scrollbar-width: thin;
       }
       .app-dialog-body::-webkit-scrollbar,
-      .notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents::-webkit-scrollbar,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror::-webkit-scrollbar,
-      .notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview::-webkit-scrollbar,
       .notes-workspace .notes-editor textarea[data-notes-editor-source]::-webkit-scrollbar {
         width: 0.5rem;
       }
       .app-dialog-body::-webkit-scrollbar-track,
-      .notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents::-webkit-scrollbar-track,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror::-webkit-scrollbar-track,
-      .notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview::-webkit-scrollbar-track,
       .notes-workspace .notes-editor textarea[data-notes-editor-source]::-webkit-scrollbar-track {
         background: transparent;
       }
       .app-dialog-body::-webkit-scrollbar-thumb,
-      .notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents::-webkit-scrollbar-thumb,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror::-webkit-scrollbar-thumb,
-      .notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview::-webkit-scrollbar-thumb,
       .notes-workspace .notes-editor textarea[data-notes-editor-source]::-webkit-scrollbar-thumb {
         background: var(--border-strong);
         border: 2px solid var(--surface-card);
         border-radius: 999px;
       }
       .app-dialog-body::-webkit-scrollbar-thumb:hover,
-      .notes-workspace .notes-editor .toastui-editor-ww-container .toastui-editor-contents::-webkit-scrollbar-thumb:hover,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror::-webkit-scrollbar-thumb:hover,
-      .notes-workspace .notes-editor .toastui-editor-md-container .toastui-editor-md-preview::-webkit-scrollbar-thumb:hover,
       .notes-workspace .notes-editor textarea[data-notes-editor-source]::-webkit-scrollbar-thumb:hover {
         background: var(--muted);
       }
@@ -8782,39 +9367,6 @@
         min-height: var(--notes-editor-min-height);
         resize: vertical;
       }
-      .notes-workspace .notes-editor .toastui-editor-defaultUI {
-        display: flex;
-        flex-direction: column;
-        min-height: var(--notes-editor-min-height);
-        background: var(--surface);
-        border-color: var(--border-strong);
-      }
-      .notes-workspace .notes-editor .toastui-editor-defaultUI > .toastui-editor-main {
-        flex: 1 1 auto;
-        min-height: 0;
-      }
-      .notes-workspace .notes-editor .toastui-editor-main-container {
-        position: absolute;
-        inset: 0;
-      }
-      .notes-workspace .notes-editor .toastui-editor-defaultUI-toolbar,
-      .notes-workspace .notes-editor .toastui-editor-mode-switch {
-        background: var(--surface-card);
-        border-color: var(--border);
-      }
-      .notes-workspace .notes-editor .toastui-editor-ww-container,
-      .notes-workspace .notes-editor .toastui-editor-md-container {
-        height: 100%;
-        background: var(--bg);
-      }
-      .notes-workspace .notes-editor .toastui-editor-contents,
-      .notes-workspace .notes-editor .toastui-editor-md-container .ProseMirror {
-        color: var(--text);
-      }
-      .notes-workspace .notes-editor .toastui-editor-defaultUI:focus-within {
-        outline: 2px solid var(--focus-ring);
-        outline-offset: 2px;
-      }
       .notes-connections-field {
         min-width: 0;
         margin: 0;
@@ -10551,6 +11103,7 @@
 .release-notification-channel-choice input[type='checkbox'],
 .release-no-set-date-field input[type='checkbox'],
 .settings-social-prep-content .checkbox-label input[type='checkbox'],
+.notes-cm-help-keep input[type='checkbox'],
 :where(.refined-page main) .project-tag-choice input[type='checkbox'] {
   appearance: none;
   inline-size: 1rem;
@@ -10567,6 +11120,7 @@
 .release-notification-channel-choice input[type='checkbox']:checked,
 .release-no-set-date-field input[type='checkbox']:checked,
 .settings-social-prep-content .checkbox-label input[type='checkbox']:checked,
+.notes-cm-help-keep input[type='checkbox']:checked,
 :where(.refined-page main) .project-tag-choice input[type='checkbox']:checked {
   border-color: var(--accent);
   background: var(--accent);
@@ -13960,8 +14514,8 @@
   font-size: 0.75rem;
   line-height: 1.4;
 }
-.app-dialog .field input:not([type='checkbox']):not([type='radio'], [type='file']):not(:where(.toastui-editor-defaultUI *, [data-notes-editor-source])),
-.app-dialog .field textarea:not(:where(.toastui-editor-defaultUI *, [data-notes-editor-source])) {
+.app-dialog .field input:not([type='checkbox']):not([type='radio'], [type='file']):not(:where([data-notes-editor-source])),
+.app-dialog .field textarea:not(:where([data-notes-editor-source])) {
   min-height: var(--refined-control-height);
   padding: 0.375rem 0.625rem;
   border: 1px solid var(--border);
@@ -13973,7 +14527,7 @@
   line-height: 1.5;
   transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
-.app-dialog .field textarea:not(:where(.toastui-editor-defaultUI *, [data-notes-editor-source])) {
+.app-dialog .field textarea:not(:where([data-notes-editor-source])) {
   min-height: 4.75rem;
   resize: vertical;
 }
@@ -13988,8 +14542,8 @@
   color: var(--muted);
   opacity: 0.7;
 }
-.app-dialog .field input:not([type='checkbox']):not([type='radio'], [type='file']):not(:where(.toastui-editor-defaultUI *, [data-notes-editor-source])):hover,
-.app-dialog .field textarea:not(:where(.toastui-editor-defaultUI *, [data-notes-editor-source])):hover {
+.app-dialog .field input:not([type='checkbox']):not([type='radio'], [type='file']):not(:where([data-notes-editor-source])):hover,
+.app-dialog .field textarea:not(:where([data-notes-editor-source])):hover {
   border-color: var(--border-strong);
 }
 .app-dialog .field input:focus-visible,
@@ -14586,7 +15140,7 @@ button[aria-disabled="true"] > .project-create-submit-icon {
    The Page form shares the section cards, so these rules only fit its own
    pieces into them: the Book contents card with its attached Expand tab,
    the Connections picker body, and Page actions, which sits outside the
-   form and so lacks the form's section layout. The Toast UI editor and the
+   form and so lacks the form's section layout. The CodeMirror editor and the
    Markdown source keep the workspace editor rules. */
 .app-dialog--refined.project-form-dialog .project-edit-dialog-section[aria-labelledby="notes-book-contents-heading"] {
   padding-bottom: 0;

@@ -65,11 +65,13 @@ async function withPage(page, run) {
     });
 
     const dialog = page.locator('#note-edit-dialog');
-    const editor = dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+    // WP04A-1: Page Detail's Edit Page is the CodeMirror Markdown source editor.
+    const editor = dialog.locator('#content-editor .cm-content');
+    const tool = (name) => dialog.getByRole('toolbar', { name: 'Markdown formatting' }).getByRole('button', { name, exact: true });
     const confirmation = page.locator('#app-confirmation-dialog');
     const trigger = page.locator('.page-heading [data-dialog-open="note-edit-dialog"]');
     await run({
-      app, db, origin, book, chapter, note, alpha, beta, log, dialog, editor, confirmation, trigger, noteService, hostPath,
+      app, db, origin, book, chapter, note, alpha, beta, log, dialog, editor, tool, confirmation, trigger, noteService, hostPath,
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       close: dialog.getByRole('button', { name: 'Close Edit Page' }),
@@ -135,7 +137,7 @@ test('Page Detail saves edited Markdown and connections in place, once, and the 
     await t.editor.click();
     await page.keyboard.press('Control+A');
     await page.keyboard.type('Plain then ');
-    await t.dialog.locator('.toastui-editor-toolbar-icons.bold').click();
+    await t.tool('Bold').click();
     await page.keyboard.type('bold words');
     await t.projectSummary.click();
     await t.projectInput(t.alpha).uncheck();
@@ -170,7 +172,7 @@ test('Page Detail saves edited Markdown and connections in place, once, and the 
     // Reopened: the saved values, and nothing counts as unsaved.
     await t.openDialog();
     await expect(t.title).toHaveValue('Edited Title');
-    await expect(t.editor.locator('strong')).toHaveText('bold words');
+    await expect(t.editor).toHaveText('Plain then **bold words**');
     await expect(t.projectInput(t.beta)).toBeChecked();
     await expect(t.projectInput(t.alpha)).not.toBeChecked();
     await t.close.click();
@@ -182,22 +184,24 @@ test('Page Detail saves edited Markdown and connections in place, once, and the 
   });
 });
 
-test('Markdown mode content reaches the server and saves can follow one another', async ({ page }) => {
+// WP04A-1: CodeMirror edits the Markdown source directly (Toast UI's Markdown
+// mode, which this test chose before, no longer exists on Page Detail).
+test('Markdown source reaches the server and saves can follow one another', async ({ page }) => {
   await withPage(page, async (t) => {
     await t.visit();
     await t.openDialog();
-    await t.dialog.locator('.toastui-editor-mode-switch .tab-item', { hasText: 'Markdown' }).click();
-    const source = t.dialog.locator('.toastui-editor-md-container .ProseMirror[contenteditable="true"]');
-    await source.fill('# Fresh heading');
+    await t.editor.click();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.insertText('# Fresh heading');
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.saved().content).toBe('# Fresh heading');
     await expect(t.body.locator('h1')).toHaveText('Fresh heading');
 
-    // The editor stays in the mode the user chose.
+    // Reopened, the source is shown as saved.
     await t.trigger.click();
-    await expect(source).toBeVisible();
-    await expect(source).toContainText('# Fresh heading');
+    await expect(t.editor).toBeVisible();
+    await expect(t.editor).toHaveText('# Fresh heading');
     await t.title.fill('Second save');
     await page.keyboard.press('Enter');
     await expect(t.dialog).toBeHidden();
@@ -352,7 +356,7 @@ async function attemptPendingEdits(page, t) {
   await page.keyboard.type('LATE');
   await page.keyboard.press('Control+A');
   await page.keyboard.press('Backspace');
-  await clickCenter(t.dialog.locator('.toastui-editor-toolbar-icons.bold'));
+  await clickCenter(t.tool('Bold'));
   await clickCenter(t.projectSummary);
   await page.keyboard.press('Tab');
   await page.keyboard.press('Space');
@@ -749,18 +753,22 @@ test('a newly saved asset becomes retained like any other saved connection', asy
   });
 });
 
-test('direct /notes/:id/edit stays a native form, and returns to a Page Detail that moves in place', async ({ page }) => {
+// WP04A-4: the directly visited form saves in place like Page Detail's own
+// (it was a native form until then): a refusal keeps the dialog and its
+// address; once saved, the address is the Page's own, as after a native save.
+test('direct /notes/:id/edit saves in place, and leaves a Page Detail that moves in place', async ({ page }) => {
   await withPage(page, async (t) => {
     await page.goto(`${t.origin}/notes/${t.note.id}/edit`);
     await expect(t.dialog).toBeVisible();
     await t.title.fill('');
     await t.save.click();
-    await expect(page).toHaveURL(new RegExp(`/notes/${t.note.id}$`));
     await expect(t.dialog.locator('#note-edit-title-error')).toHaveText('Title is required.');
+    await expect(page).toHaveURL(new RegExp(`/notes/${t.note.id}/edit$`));
     await t.title.fill('Native title');
     await t.save.click();
     await expect(page.locator('#notes-detail-content-heading')).toHaveText('Native title');
     await expect(t.dialog).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`/notes/${t.note.id}$`));
     expect(t.saved().title).toBe('Native title');
 
     await t.openDialog();

@@ -28,6 +28,13 @@ import {
   gridSizeIsValid,
   writeGridSize,
 } from './size-preferences.js';
+import {
+  captureFormIntent,
+  creationIntentsEqual,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './creation-operation.js';
 export function enhanceAutoSubmit(scope = globalThis.document) {
   if (!scope || typeof scope.querySelectorAll !== 'function') return 0;
   const controls = scope.querySelectorAll('[data-autosubmit]');
@@ -293,6 +300,11 @@ function appDialogEndBackdropPress(state) {
 // values, and its onClose/onOpen hooks do not run, so the same draft, messages
 // and locks come back when it reopens. Nothing else about closing changes.
 function appDialogRetainsDraft(state) {
+  // ID-03: a creation form also keeps its draft while its operation needs the
+  // user (unconfirmed, newer edits beside a created original, …).
+  try {
+    if (state.creation?.session.retainsDraft() === true) return true;
+  } catch { /* fall through to the host's own answer */ }
   try {
     return state.retainsDraft?.() === true;
   } catch {
@@ -365,6 +377,10 @@ function appDialogClose(state, returnLocation = null) {
 
 function appDialogRequestClose(state, opener = null) {
   if (state.closeRequest) return;
+  // ID-03: a creation whose request is being prepared or sent keeps its
+  // dialog until it settles (the form is frozen meanwhile); afterwards an
+  // unresolved one may be closed and reopened with its draft and recovery.
+  if (state.creation && state.submitting) return;
   if (typeof state.beforeClose !== 'function') {
     appDialogClose(state, appDialogReturnLocation(state));
     return;
@@ -1119,15 +1135,38 @@ function appDialogBindForm(state) {
     const windowObject = state.document?.defaultView || globalThis;
     if (typeof windowObject.fetch !== 'function'
       || typeof windowObject.FormData !== 'function'
-      || typeof windowObject.URLSearchParams !== 'function') return;
+      || typeof windowObject.URLSearchParams !== 'function') {
+      // The native submission goes ahead, unless a host whose fields it cannot
+      // send faithfully refuses it (WP02-F3: notes-editor.js
+      // refusesNativeSubmission). A refusal sends nothing and changes nothing
+      // but the dialog's error, which says why. A submission already canceled
+      // is left to whoever canceled it.
+      if (event.defaultPrevented) return;
+      // ID-Notes-F1 (N-F2): an opted-in creation form is never sent unkeyed
+      // while its session holds an operation that may still complete, or
+      // before its required discovery has shown none (appDialogCreationNativeRefusal).
+      const refusal = state.refusesNativeSubmit?.(event) || appDialogCreationNativeRefusal(state);
+      if (typeof refusal === 'string' && refusal) {
+        event.preventDefault?.();
+        appDialogShowErrors(state, {}, refusal);
+        appDialogStatus(state, refusal, true);
+      }
+      return;
+    }
 
     event.preventDefault?.();
     if (state.submitting || appDialogSubmitLocked(state)) return;
+    if (state.creation) {
+      appDialogSubmitCreation(state);
+      return;
+    }
     // Serialized here, before the form freezes, so the request holds exactly what
     // the user sees; a serialization failure settles as a failed save below.
     const requestBody = new Promise((resolve) => {
       // A form that declares multipart carries files, which URL encoding would lose.
       const formData = new windowObject.FormData(form);
+      // A host may shape this request's own entries (and only these).
+      state.prepareRequestData?.(formData);
       resolve(form.enctype === 'multipart/form-data' ? formData : new windowObject.URLSearchParams(formData));
     });
     state.submitting = true;
@@ -1145,13 +1184,23 @@ function appDialogBindForm(state) {
     const action = form.action || form.getAttribute?.('action');
     const method = String(form.method || form.getAttribute?.('method') || 'POST').toUpperCase();
 
-    requestBody.then((body) => windowObject.fetch(action, {
-      method,
-      body,
-      credentials: 'same-origin',
-      redirect: 'follow',
-      headers: { Accept: 'application/json' },
-    })).then(async (response) => ({ response, payload: await appDialogPayload(response) }))
+    // WP02-F2 (C): whether the request was issued. A body that could not be built
+    // or serialized, or a fetch that threw before returning, sent nothing; a host
+    // may say so (onUndispatchedSubmit) rather than report an unknown outcome.
+    // Once fetch has returned, any later failure may follow a committed write.
+    let dispatched = false;
+    requestBody.then((body) => {
+      const request = windowObject.fetch(action, {
+        method,
+        body,
+        credentials: 'same-origin',
+        redirect: 'follow',
+        headers: { Accept: 'application/json' },
+      });
+      dispatched = true;
+      state.onRequestDispatched?.();
+      return request;
+    }).then(async (response) => ({ response, payload: await appDialogPayload(response) }))
       .then(({ response, payload }) => {
         settle();
         if (response?.ok === false || payload?.status !== 'success') {
@@ -1177,9 +1226,354 @@ function appDialogBindForm(state) {
         appDialogShowErrors(state, {}, `${appDialogSaveErrorMessage(state)} Your selections were kept.`);
         appDialogStatus(state, appDialogNetworkFailureMessage(state), true);
         // The outcome is unknown; a host whose request may have committed reports that.
-        state.onUnconfirmedSubmit?.();
+        // One never issued is no unknown outcome, for a host that tells them apart.
+        if (!dispatched && typeof state.onUndispatchedSubmit === 'function') state.onUndispatchedSubmit();
+        else state.onUnconfirmedSubmit?.();
       });
   });
+}
+
+// ── ID-03: opt-in idempotent creation forms ─────────────────────────────
+//
+// A dialog form opts in with `data-creation-operation="<type>"` and
+// `data-creation-scope="<scope>"` (optionally `data-creation-session`, the
+// session key, default `dialog:<dialog id>`, and `data-creation-discover` to
+// look for earlier unresolved submissions on load). Its submit then goes
+// through the shared creation controller (creation-operation.js): ticket
+// first, then the exact captured request with `Idempotency-Key`, and the
+// shared recovery panel for unconfirmed outcomes. Every other dialog keeps
+// the binder's ordinary submission. Pending-submit protection, the freeze,
+// submitter handling, prepareRequestData, native refusal and the success and
+// failure hooks keep their meaning; creation adds hooks a host may set:
+//   onCreationRefresh({ op, result }) → host refresh after a created original
+//     whose newer edits are kept, and the Refresh retry (resolve
+//     { refreshed: false } to report a failed refresh)
+//   onCreationReview({ op, result })  → Review changes (newer edits)
+//   onCreationDiscard()               → after the binder restores the baseline
+//   onCreationRetire()                → WP04A-F5: after a completed creation,
+//     replace a draft the form was rendered with by its fresh defaults
+//     (true when retired; otherwise the controller keeps the form guarded)
+//   creationAllowsAnother             → offer an explicit Create another
+// The operation itself lives in the window's creation registry, outside this
+// dialog's DOM: a replaced dialog that binds the same session key shows it.
+function appDialogCreationPanel(state) {
+  const existing = state.dialog.querySelector?.('[data-creation-recovery]');
+  if (existing) return existing;
+  const document = state.document;
+  if (typeof document?.createElement !== 'function') return null;
+  const panel = document.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  const status = state.dialog.querySelector?.('[data-dialog-status]');
+  const footer = state.dialog.querySelector?.('.app-dialog-footer');
+  if (status?.parentNode && !state.form?.contains?.(status)) status.parentNode.insertBefore(panel, status);
+  else if (footer?.parentNode) footer.parentNode.insertBefore(panel, footer);
+  else state.dialog.querySelector?.('.app-dialog-card')?.append?.(panel);
+  return panel;
+}
+
+async function appDialogCreationSucceeded(state, payload, response, context, retire = () => {}) {
+  const form = state.form;
+  if (state.onSuccessfulSubmit?.(payload, response) !== true) {
+    // A creation form's baseline stays its blank defaults: the next open is a
+    // new intentional creation, not the record just created (unless the
+    // server supplies the next baseline).
+    if (payload?.values) state.savedValues = payload.values;
+    syncProjectAssetsSizePreferences(state.dialog, state.savedValues);
+    appDialogStatus(state, '');
+    appDialogFeedback(state.document, form?.getAttribute?.('data-dialog-success-message') || payload?.message || appDialogSuccessMessage(state));
+    appDialogClose(state);
+  }
+  // WP04A-F5: the completed form is retired before the host's refresh (which
+  // may leave the page, keeping this document for Back): a form rendered
+  // holding a draft no longer restores it on any later open, reset or
+  // restored document.
+  retire();
+  // The creation is confirmed whatever happens next; only the host's read of
+  // it can fail, and only that is retried.
+  if (!state.onCreationRefresh) return { refreshed: true };
+  try {
+    const refreshed = await state.onCreationRefresh({ ...context, result: payload?.creation?.result ?? null });
+    return refreshed?.refreshed === false ? { refreshed: false } : { refreshed: true };
+  } catch {
+    return { refreshed: false };
+  }
+}
+
+// While its dialog is closed, a session that still needs the user (an
+// unconfirmed original, a failed refresh, an earlier submission recovered
+// after a reload) is announced beside the page feedback, with a control
+// that reopens the dialog. Nothing is shown otherwise.
+function appDialogCreationHint(state) {
+  const { document, dialog } = state;
+  let hint = document.querySelector?.(`[data-creation-hint="${dialog.id}"]`);
+  if (hint || typeof document?.createElement !== 'function') return hint;
+  hint = document.createElement('div');
+  hint.setAttribute('data-creation-hint', dialog.id);
+  hint.setAttribute('role', 'status');
+  hint.setAttribute('hidden', '');
+  const feedback = document.querySelector?.('[data-dialog-feedback]');
+  if (feedback?.parentNode) feedback.parentNode.insertBefore(hint, feedback.nextSibling);
+  else (document.querySelector?.('main') || document.body)?.prepend?.(hint);
+  return hint;
+}
+
+function appDialogRenderCreationHint(state, view) {
+  const hint = appDialogCreationHint(state);
+  if (!hint) return;
+  // ID-Notes-F1: a view about no operation (discovery) is the dialog's alone.
+  const show = view.visible && view.hint !== false && !state.dialog.open;
+  hint.replaceChildren();
+  if (!show) {
+    hint.setAttribute('hidden', '');
+    hint.className = '';
+    return;
+  }
+  hint.removeAttribute('hidden');
+  hint.className = `creation-recovery-hint notice notice--${view.tone}`;
+  const text = state.document.createElement('p');
+  text.textContent = view.messages[0] || '';
+  const open = state.document.createElement('button');
+  open.type = 'button';
+  open.className = 'button button-small button-secondary';
+  open.textContent = 'Review submission';
+  open.setAttribute('data-creation-hint-open', '');
+  open.addEventListener('click', () => appDialogOpen(state, open, false));
+  const row = state.document.createElement('div');
+  row.className = 'creation-recovery-actions';
+  row.append(open);
+  hint.append(text, row);
+}
+
+// ID-Notes-F1 (N-F2): the native fallback of a creation form bound to the
+// shared controller. It sends no creation key, so it is refused whenever the
+// session cannot show that no earlier submission may still complete
+// (session.nativeFallbackAllowed). A host may word it itself first
+// (refusesNativeSubmit). A form outside the controller is not affected.
+const APP_DIALOG_CREATION_NATIVE_REFUSED = 'This browser cannot send the submission from here, so nothing was sent. An earlier submission here could not be checked or is still unresolved, and it may still complete. Your draft is still here.';
+
+function appDialogCreationNativeRefusal(state) {
+  const session = state.creation?.session;
+  if (!session) return null;
+  try {
+    return session.nativeFallbackAllowed() === true ? null : APP_DIALOG_CREATION_NATIVE_REFUSED;
+  } catch {
+    return APP_DIALOG_CREATION_NATIVE_REFUSED;
+  }
+}
+
+const APP_DIALOG_CREATION_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The submission could not be started. Nothing was sent; your draft is still here.',
+  // WP04A-F3: the server refused to start a new operation (CREATION_UNRESOLVED).
+  issuanceUnresolved: 'An earlier submission here is not resolved yet and may still create it, so nothing new was started. Your draft is still here; review the earlier submission first.',
+});
+
+function appDialogBindCreation(state) {
+  const form = state.form;
+  const operationType = form?.getAttribute?.('data-creation-operation');
+  const scope = form?.getAttribute?.('data-creation-scope');
+  if (!operationType || !scope || form.getAttribute?.('data-dialog-async') === 'false') return;
+  const windowObject = state.document?.defaultView || globalThis;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(
+      form.getAttribute?.('data-creation-session') || `dialog:${state.dialog.id}`,
+      { operationType, scope },
+    );
+  } catch {
+    return;
+  }
+  const panel = appDialogCreationPanel(state);
+  const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData, prepare: state.prepareRequestData });
+  // ID-F2: the form's untouched submission (its defaults), so a recovered
+  // operation whose original values are gone can tell newer edits apart
+  // from an untouched form. Re-captured whenever the binder resets the form.
+  let baseline = null;
+  const captureBaseline = () => {
+    try { baseline = serialize(); } catch { baseline = null; }
+  };
+  captureBaseline();
+  const association = appDialogTakeOverNativeForm(state, windowObject);
+  // WP04A-F5: whether the latest success path retired this form (null: no
+  // success path has run). A form the server rendered with a native
+  // association, or a host that renders drafts of its own
+  // (onCreationRetire), is retired only by that host's own answer; any other
+  // form's baseline is already its blank defaults.
+  let retired = null;
+  const retire = () => {
+    try {
+      retired = state.onCreationRetire ? state.onCreationRetire() === true : association === null;
+    } catch {
+      retired = false;
+    }
+  };
+  const host = {
+    serialize,
+    // ID-Notes-F1 (N-F2): a form that looks for earlier submissions
+    // (data-creation-discover) starts no new operation, and sends nothing
+    // natively, until that discovery has completed.
+    requiresDiscovery: form.hasAttribute?.('data-creation-discover') === true,
+    draftDirty: () => {
+      if (!baseline) return true;
+      try {
+        return !creationIntentsEqual(baseline, serialize());
+      } catch {
+        return true;
+      }
+    },
+    csrfToken: () => form.querySelector?.('input[name="_csrf"]')?.value || '',
+    onCreated: async (payload, response, context) => {
+      retired = false;
+      const outcome = await appDialogCreationSucceeded(state, payload, response, context, retire);
+      captureBaseline();
+      return outcome;
+    },
+    formRetired: () => retired === true,
+    refresh: (context) => (state.onCreationRefresh ? state.onCreationRefresh(context) : undefined),
+    get reviewChanges() {
+      return state.onCreationReview ? (context) => state.onCreationReview(context) : null;
+    },
+    get allowCreateAnother() {
+      return state.creationAllowsAnother === true || form.hasAttribute?.('data-creation-allow-another') === true;
+    },
+    resetDraft: () => {
+      appDialogApplyValues(form, state.savedValues || {});
+      appDialogClearErrors(state);
+      state.onCreationDiscard?.();
+      // ID-05: after the host's own reset (its editor and connections, which
+      // the binder cannot reach), so the untouched baseline is what it shows.
+      captureBaseline();
+    },
+    onRejected: (outcome, payload, response) => {
+      const message = outcome?.message || payload?.message || appDialogSaveErrorMessage(state);
+      appDialogShowErrors(state, outcome?.fields || {}, message);
+      appDialogStatus(state, message, true);
+      state.onFailedSubmit?.(payload, response);
+    },
+    onUnresolved: () => {
+      appDialogStatus(state, '');
+      state.onUnconfirmedSubmit?.();
+    },
+    onUndispatched: (reason, detail = null) => {
+      // ID-05: a form may name its own wording for a creation target that no
+      // longer exists (issuance refused with CREATION_SCOPE_NOT_FOUND).
+      const scopeGone = detail?.code === 'CREATION_SCOPE_NOT_FOUND'
+        ? form.getAttribute?.('data-creation-scope-unavailable-message') : null;
+      const message = scopeGone || APP_DIALOG_CREATION_UNDISPATCHED[reason] || APP_DIALOG_CREATION_UNDISPATCHED.issueFailed;
+      appDialogShowErrors(state, {}, message);
+      appDialogStatus(state, message, true);
+      state.onUndispatchedSubmit?.();
+    },
+    render: (view) => {
+      if (state.creation?.host !== host) return;
+      renderCreationRecovery(panel, view, (id) => runCreationAction(session, id));
+      if (view.visible) state.dialog.setAttribute?.('data-creation-state', view.state);
+      else state.dialog.removeAttribute?.('data-creation-state');
+      appDialogRenderCreationHint(state, view);
+    },
+  };
+  state.creation = { session, panel, host };
+  // WP04A-F3: this form's own native operation (or none: a replacement form
+  // without one retires an earlier association's pending answer).
+  if (typeof windowObject.fetch === 'function') session.associate?.(association);
+  session.attach(host);
+  // The page hint follows the dialog's own open/close.
+  state.dialog.addEventListener?.('close', () => appDialogRenderCreationHint(state, session.view()));
+  // A changed draft changes what the recovery panel says (never the operation).
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener?.('input', rerender);
+  form.addEventListener?.('change', rerender);
+  if (form.hasAttribute?.('data-creation-discover') && typeof windowObject.fetch === 'function') {
+    session.discover().catch(() => {});
+  }
+}
+
+// WP04A-4 — a server-rendered creation form that can also be submitted
+// natively (the standalone New Page, routes/notes.js) may carry an operation
+// identity of its own: a hidden `_creationOperation` field marked
+// `data-native-creation-ticket` with its mode. Once script takes the form over
+// (fetch available), every submission is the controller's own, under its own
+// ticket in a header; the field is never part of an intent
+// (creation-operation.js TRANSPORT_FIELDS) and is removed here so nothing can
+// send it.
+//
+// WP04A-F1: the rendered mode is no authority over the operation it names. A
+// `fresh` mark says only that the server issued it for that render; the
+// document may be an older copy (history, a replayed or restored page) whose
+// original was submitted since, and is now accepted, committed or still in
+// flight. So nothing here closes or checks it, and the operation stays in
+// the ledger exactly as it is. An ordinary visit carries no ticket at all
+// (`unprepared`), so a normal enhanced visit leaves nothing to recover. Its
+// Create's native preparation target (`formaction`, POST
+// /notes/new/prepare) is removed too: with script, Create is the
+// controller's.
+//
+// WP04A-F3: the form keeps its association with that operation. The
+// rendered `data-native-creation-operation` (its ticket's operation, or the
+// one it resumes; never the ticket) is returned here before the ticket field
+// goes, and the session reads exactly that operation (owner, type and scope
+// checked) and adopts it whatever its state: still issued or accepted (Check,
+// Cancel, or verification of an admitted one), or already committed (its
+// result shown; Create another only by explicit choice). The generic
+// unresolved listing alone would omit a committed one and let the form look
+// fresh.
+function appDialogTakeOverNativeForm(state, windowObject) {
+  const form = state.form;
+  if (!form || typeof windowObject.fetch !== 'function') return null;
+  const marker = form.querySelector?.('input[data-native-creation-operation]');
+  const rendered = marker?.getAttribute?.('data-native-creation-operation') ?? null;
+  const association = typeof rendered === 'string' && /^[0-9a-f]{32}$/.test(rendered) ? rendered : null;
+  form.querySelector?.('input[name="_creationOperation"][data-native-creation-ticket]')?.remove?.();
+  const scope = state.dialog || form;
+  scope.querySelectorAll?.('[data-native-creation-prepare]')?.forEach?.((control) => {
+    control.removeAttribute?.('formaction');
+    control.removeAttribute?.('data-native-creation-prepare');
+  });
+  return association;
+}
+
+function appDialogSubmitCreation(state) {
+  const { session } = state.creation;
+  state.submitting = true;
+  appDialogClearErrors(state);
+  appDialogStatus(state, appDialogPendingMessage(state));
+  state.form.setAttribute?.('aria-busy', 'true');
+  const restoreSubmitControls = appDialogDisableSubmitControls(state);
+  const restoreFrozenForm = appDialogFreezeForm(state);
+  const settle = () => {
+    state.submitting = false;
+    state.form.removeAttribute?.('aria-busy');
+    restoreSubmitControls();
+    restoreFrozenForm();
+  };
+  // session.submit() captures the intent synchronously, before any await,
+  // so the request holds exactly what the user saw when they pressed Create.
+  let pending;
+  try {
+    pending = session.submit();
+  } catch {
+    pending = Promise.resolve({ kind: 'undispatched', reason: 'serialization-failed' });
+  }
+  Promise.resolve(pending).then((outcome) => {
+    settle();
+    // ID-05: a refusal was shown while the form was still frozen, so its
+    // first invalid field takes focus now that the form is editable again
+    // (as the binder's own refusal path does, after it settles).
+    if (outcome?.kind === 'rejected') state.form?.querySelector?.('[aria-invalid="true"]')?.focus?.({ preventScroll: true });
+    // Nothing was sent: Create keeps focus (it was disabled while frozen).
+    if (outcome?.kind === 'undispatched') {
+      (state.form?.querySelector?.('[aria-invalid="true"]')
+        || state.dialog.querySelector?.('[data-dialog-submit]'))?.focus?.({ preventScroll: true });
+    }
+    // Refused (an unresolved original or an explicit choice is needed): the
+    // recovery panel already says why; the pending status goes.
+    if (outcome?.kind === 'refused' || outcome?.kind === 'terminal' || outcome?.kind === 'unresolved') appDialogStatus(state, '');
+  }, () => settle());
 }
 
 // Move and Delete sit in forms of their own beside the form being saved, and their
@@ -1253,6 +1647,7 @@ function appDialogOpen(state, opener = null, openerAllowsFallback = true, focusF
   }
   state.open = true;
   appDialogBodyLock(state, true);
+  if (state.creation) appDialogRenderCreationHint(state, state.creation.session.view());
   (state.dialog.querySelector?.('[autofocus]')
     || state.dialog.querySelector?.(APP_DIALOG_CLOSE_SELECTOR)
     || appDialogFocusable(state.dialog)[0])?.focus?.({ preventScroll: true });
@@ -1263,6 +1658,7 @@ function appDialogBind(state) {
   markEnhancementBound(state.dialog, 'appDialogBound');
   state.form = state.dialog.querySelector?.(APP_DIALOG_FORM_SELECTOR) || null;
   appDialogBindForm(state);
+  appDialogBindCreation(state);
   appDialogBindLiveAssetBrowserDefault(state);
   state.dialog.addEventListener?.('close', () => {
     // Only a genuine close that has not been finalized completes the
@@ -1460,6 +1856,16 @@ export function enhanceAppDialogs(scope = globalThis.document) {
       onSuccessfulSubmit: null,
       onFailedSubmit: null,
       onUnconfirmedSubmit: null,
+      prepareRequestData: null,
+      onRequestDispatched: null,
+      onUndispatchedSubmit: null,
+      refusesNativeSubmit: null,
+      creation: null,
+      onCreationRefresh: null,
+      onCreationReview: null,
+      onCreationDiscard: null,
+      onCreationRetire: null,
+      creationAllowsAnother: false,
     };
     dialog.__creatorCrateAppDialogState = state;
     appDialogBind(state);
@@ -1484,6 +1890,12 @@ export function enhanceAppDialogs(scope = globalThis.document) {
       const dialog = trigger
         ? document.getElementById?.(trigger.getAttribute?.('data-dialog-open'))
         : null;
+      // ID-03: a creation dialog whose DOM was replaced after load is bound
+      // now; its operation (kept in the window registry) is shown again.
+      if (dialog && !dialog.__creatorCrateAppDialogState && dialog.matches?.(APP_DIALOG_SELECTOR)
+        && dialog.querySelector?.('[data-creation-operation]')) {
+        enhanceAppDialogs(document);
+      }
       const state = dialog?.__creatorCrateAppDialogState;
       if (state) {
         event.preventDefault?.();

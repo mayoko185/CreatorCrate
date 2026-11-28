@@ -106,7 +106,8 @@ async function openEditPage(t, page) {
   await t.visit(origin + hostPath);
   const dialog = page.locator('#note-edit-dialog');
   const trigger = page.locator('.page-heading [data-dialog-open="note-edit-dialog"]');
-  const editor = dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+  // WP04A-1: Page Detail's Edit Page uses CodeMirror.
+  const editor = dialog.locator('#content-editor .cm-content');
   await trigger.click();
   await expect(editor).toBeVisible();
   await dialog.locator('.notes-workspace-disclosure--move > summary').click();

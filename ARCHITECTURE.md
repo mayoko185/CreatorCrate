@@ -1007,6 +1007,1823 @@ removal only: old content may physically remain in free SQLite pages, the WAL an
 existing backups. Managed backup restore removes every opportunity from the staged
 database (§15).
 
+### Idempotent creation foundation (ID-01)
+
+ID-01 adds the persistence and identity foundation for application-wide
+idempotent creation. **No creation route uses it yet**: every current
+creation path keeps its existing behavior until its approved integration
+package. Nothing below describes a domain as protected.
+
+**Pieces.** Migration `049_add_creation_operations.sql` (the
+`creation_operations` ledger, its triggers, and the
+`creation_operation_generation` app_meta record);
+`src/data/creation-operation-repository.js` (guarded ledger primitives,
+`readCreationGeneration`, `rotateCreationGenerationForRestore`);
+`src/services/creation-operation-service.js` (tickets, owners, fingerprints,
+evidence classification). `createApp` exposes one
+`app.locals.creationOperationService` per graph, built around that graph's
+connection, keyed by `authState.csrfPepper`; without a pepper (most test
+fixtures) it reports `isConfigured() === false` and refuses every keyed
+primitive.
+
+**Ledger.** One row per server-issued operation: a compact receipt with
+operation id (128-bit random), database generation, pseudonymous owner key,
+operation type, canonical target scope, state, fingerprint version and keyed
+payload fingerprint, issued/admission-deadline/accepted/resolved/updated
+times (epoch ms), result version with bounded result references (≤ 8
+`{kind, id, key?}`, ≤ 1 KiB, validated on write and on read) and a bounded
+outcome code. It never stores request payloads, Markdown drafts or file
+contents. There are no foreign keys to domain tables, so deleting a created
+entity can neither cascade into its receipt nor make the operation
+executable again.
+
+**States and legal transitions.**
+
+| State | Meaning | Shape |
+|---|---|---|
+| `issued` | ticket issued, nothing admitted or created | no fingerprint, no times beyond issue, no result |
+| `accepted` | payload identity bound, no committed result confirmed | fingerprint + `accepted_at` |
+| `committed` | creation succeeded | fingerprint, `resolved_at`, result refs |
+| `rejected` | authoritative refusal, creation did not commit | fingerprint, `resolved_at`, outcome code |
+| `closed` | durably fenced; no later delivery can start creation | `resolved_at`, outcome code (fingerprint iff it was admitted) |
+
+Only `issued → accepted | closed` and `accepted → committed | rejected |
+closed` exist. CHECK constraints enforce each state's shape; triggers refuse
+any other transition, any change to identity columns, any change to a
+terminal row, any rebinding of a bound fingerprint, inserts that do not start
+`issued`, and deletion of any row that is not `issued`. These hold for any
+SQL, not only the repository. An unused ticket past its deadline is not a
+separate state: it stays `issued`, is never admittable, and may be removed.
+
+*ID-F1 correction.* `operation_id` is explicitly `NOT NULL` (and must be
+text): in an ordinary rowid table SQLite accepts NULL in a `TEXT PRIMARY
+KEY`, and the format CHECK alone passed NULL. An identity is minted once: a
+`BEFORE INSERT` guard (`creation_operations_identity_minted_once`) refuses any
+insert whose `operation_id` already exists. It runs before conflict
+resolution, so `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE` and
+UPSERT (`ON CONFLICT DO NOTHING / DO UPDATE`) all abort instead of deleting
+and recreating a receipt or rewriting it; this does not depend on
+`recursive_triggers` (off in production), which is why the delete guard
+alone could not protect a receipt from REPLACE. A duplicate plain `INSERT`
+now fails with the guard's message rather than the PRIMARY KEY error.
+Fresh issuance, every legal transition and bounded cleanup of expired
+`issued` rows are unchanged. Migration 049 itself was amended (it was
+unreleased and unapplied when corrected).
+
+**Repository and transactions.** Each primitive is one guarded statement
+(plus a read-only classification when it matched nothing), so it is atomic
+alone and joins the caller's transaction without opening its own. Every
+transition is keyed by the full identity (id, generation, owner, type,
+scope) and by the database's *current* generation, read from app_meta inside
+the same statement. Exactly one concurrent `bindPayload` binds an operation;
+others observe `accepted` with `fingerprintMatches`. A caller that combines
+a transition with domain writes (ID-02) must run both in one
+`db.transaction(...).immediate()` so the receipt and the entity commit or
+roll back together; a deferred read-then-write transaction can fail with a
+busy-snapshot error under contention.
+
+**Owners.** With authentication enabled the owner is the authenticated
+operator's stable username (from the session row), never the per-session
+CSRF secret, so signing in again recovers the same operations. With
+authentication disabled it is the existing disabled-mode CSRF visitor cookie;
+a lost or expired cookie is a new owner and never inherits old operations.
+Neither mode falls back to the other, and authentication/CSRF behavior is
+unchanged (`creationOwnerSubject`). The owner key is an HMAC under a derived
+owner key, separated by owner kind; raw identities are not persisted.
+
+**Tickets.** `cco1.<base64url payload>.<base64url HMAC>`; the payload is the
+fixed-order array `[version, installationId, generation, operationId, type,
+scope, admissionDeadline]` and the MAC also covers the owner key, which is
+not disclosed. Verification enforces bounded length (768), canonical
+encoding, supported version, installation, MAC (wrong owner is
+indistinguishable from forgery), type and scope; for `purpose: 'admit'` also
+the current generation and the deadline. `purpose: 'recover'` accepts an
+earlier generation and a passed deadline; `assess` then classifies from the
+ledger: `issued`, `expired`, `accepted`, terminal states, `historical`
+(earlier-generation receipt present here: evidence only), `replaced-timeline`
+(earlier generation, no receipt here: outcome unknowable, never fresh) or
+`missing` (current generation, unexpired, no row: refused). A ticket is not
+authentication, CSRF or authorization; ID-02 and domain integrations enforce
+those.
+
+**Keys.** HKDF-SHA256 over the persistent installation secret
+(`csrfPepper`, auth-enablement.json, outside the database and backups) with a
+distinct `info` per purpose: ticket MAC, owner key, payload fingerprint,
+public installation id. Replacing the pepper changes the installation: all
+earlier tickets, owner keys and fingerprints then fail closed.
+
+**Fingerprints.** `computeFingerprint(type, bytes)` is a keyed, versioned
+(v1) digest bound to the operation type; `fingerprintMatches` recomputes with
+the *stored* version. Inputs must be canonical bytes; `encodeFingerprintFields`
+offers a typed, length-prefixed encoding (absent, exact string, integer,
+boolean, ordered list, sorted set, dynamic-default sentinel, file SHA-256)
+but decides nothing about semantic equivalence. Each domain integration
+defines its own canonical intent.
+
+**Retention.** Admitted and terminal rows are kept indefinitely (enforced by
+trigger). Unused tickets have a seven-day first-admission deadline;
+`deleteExpiredUnadmitted({ now, limit ≤ 500 })` removes only expired
+`issued` rows in one statement, so a concurrent admission either wins (row
+survives as `accepted`) or finds the row gone (`missing`). A removed
+ticket's signed deadline has passed, so it can never become a fresh
+operation. No scheduler calls cleanup; ID-02 calls it opportunistically and
+bounded at ticket issuance. Measured footprint: about 470 bytes per
+receipt including indexes (`test-results/creation-id-01/storage-measurement.json`).
+
+**Result identity (requirements on integrations).** Within one database
+timeline the core creation tables (`projects`, `releases`, `books`,
+`chapters`, `notes`, `assets`, `tags`, category tables) use AUTOINCREMENT, so
+a deleted id is not reallocated; Page deletion Undo re-inserts the same Page
+with its original id, which is the same entity. Tables with a plain
+`INTEGER PRIMARY KEY` (for example `watermarks`, `processing_presets`) can
+reuse the highest deleted id, and so can any AUTOINCREMENT table rebuilt by a
+`CREATE … INSERT SELECT … DROP … RENAME` migration, because the rebuild resets
+`sqlite_sequence` to the surviving maximum. An integration whose ids can be
+reused must record a stable discriminator in the result `key`, and future
+rebuild migrations of receipt-referenced tables must preserve the
+`sqlite_sequence` high-water mark.
+
+**Generation fencing.** The generation identifies a database timeline. It is
+created by the migration, stable across restarts, and rotated only by a
+managed restore (`rotateCreationGenerationForRestore` in
+`prepareStagedRestore`, after migrations and before the staged file is
+published). Triggers refuse deleting it or rotating it to a non-new value.
+Because every write rereads it from the connection's own database, a graph
+built around a restored database uses the new generation, and a replaced
+graph's repository is bound to a closed connection. An operation from an
+earlier generation can never be admitted, resumed, committed, rejected or
+closed; its receipt, if the restored database holds one, is historical
+evidence only. Future durable jobs and filesystem side effects must respect
+the same fencing after restore.
+
+**Reserved for later packages.** ID-02: admission/execution orchestration,
+domain transaction participation, concurrent-execution resolution, status
+and close endpoints, definitive failure classification (a generic 500,
+dropped connection or malformed response is never proof of rejection), and
+opportunistic cleanup. Later packages: domain canonicalization and result
+adapters, the shared client recovery controller, Project directory
+reservations, durable processing jobs and filesystem side-effect recovery,
+backup-creation idempotency.
+
+### Creation orchestration and HTTP contract (ID-02)
+
+ID-02 adds the shared, transaction-aware orchestration and HTTP contract on
+top of the ID-01 ledger, tickets and generation. **It is infrastructure only:
+no production creation route is keyed yet, production wiring registers no
+domain adapter, and Notes, Projects, Releases and every other creation path
+keep their existing behavior.** Nothing below describes a production domain
+as protected.
+
+**Pieces.** `src/services/creation-operation-orchestrator.js` (adapter
+contract, two-step delivery, status, Close, recovery listing);
+`src/middleware/creation-operation-transport.js` (ticket extraction);
+`src/routes/creation-operations.js` (routes, disposition → HTTP mapping,
+`runCreationDelivery` for domain routes). `createApp` builds one
+`app.locals.creationOperationOrchestrator` per graph over the same connection
+and repository instance as `creationOperationService`, with
+`opts.creationOperationAdapters` (empty in production), and mounts
+`/creation-operations` after the maintenance gate, session resolution, CSRF
+and `requireAuth`. `opts.creationOperationIntegrationRouter` exists only for
+isolated test construction (disposable fixture routes); production never
+supplies it. The one ID-01 change is additive: `service.now()` exposes the
+service's validated clock so every orchestration decision uses one time
+source.
+
+**Two durable steps.** A keyed delivery is never one transaction:
+
+1. *Admission* — `BEGIN IMMEDIATE`: verify the current generation; read the
+   owner's row for the ticket's id/generation; type and scope must match the
+   ticket; an `issued` row must still be before its admission deadline and is
+   then bound (`issued → accepted`); an `accepted` or terminal row must carry
+   the same fingerprint (otherwise payload mismatch). `COMMIT`.
+2. *Completion* — `BEGIN IMMEDIATE` again: re-read the row, generation,
+   owner/type/scope and the *stored* fingerprint (compared under the stored
+   fingerprint version); a resolved row returns its receipt; only an
+   `accepted` row runs the adapter's `create`. The whole domain graph and the
+   committed receipt (`recordCommitted`) are written in this one transaction.
+   The response is rendered only after `COMMIT`.
+
+Because admission commits first, the original payload identity survives any
+rollback of step 2, and a different payload can never take over the
+operation.
+
+**Refusal versus rollback versus unknown.** `create` runs inside a nested
+better-sqlite3 transaction (a SAVEPOINT). A `CreationRefusal` whose code the
+adapter declared rolls back exactly the adapter's partial writes and records
+a definitive `rejected` receipt in the same outer transaction (422). Any
+other error, an undeclared code, an invalid result reference or an async
+(thenable) result rolls the whole transaction back (and, since ID-F1, any
+database access the adapter deferred finds its handle revoked; see
+"Transaction-scoped adapter access and admissions (ID-F1)"): the row stays `accepted` and the
+original payload may be retried (500 `CREATION_NOT_COMMITTED`, returned only
+after re-reading the row and finding it still `accepted`). If even that read
+fails, the answer is `outcome-unknown`. A raw 500 is never treated as proof
+that nothing committed: the client asks `/status`.
+
+**Refusal outcomes.** Only the bounded outcome code (`[A-Z][A-Z0-9_]*`, from
+the adapter's declared `refusalCodes`) is persisted. Codes are versioned by
+name: a released code never changes meaning; a new meaning gets a new code.
+The first response carries bounded field feedback (`fields`, ≤ 32 entries,
+≤ 300 characters each) that is never persisted; a replay returns the code, an
+optional generic `describeRefusal` message, `fields: null` and
+`fieldsRetained: false`, because the original field messages were not kept
+and cannot be reconstructed. Corrected content is a new operation with a
+fresh key (the rejected key refuses a different payload).
+
+**Expiry.** First admission and retry differ. Deliveries verify tickets with
+`purpose: 'recover'` (MAC, installation, owner, type, scope) and decide
+eligibility under the writer lock: an `issued` row enforces the seven-day
+deadline; an `accepted` row executes with its original payload after the
+deadline; a `committed` row replays regardless of age; `rejected`/`closed`
+return their state and never execute; an earlier-generation ticket yields
+`historical` (receipt present, read-only) or `replaced-timeline` (unknown
+outcome); a missing row is `expired` (deadline passed) or `missing`, and is
+never recreated. `purpose: 'admit'` is unchanged but is not applied to
+deliveries.
+
+**Concurrency.** The SQLite writer lock is the only serialization; there are
+no process-local busy flags. Matching deliveries can all pass admission; only
+the one that finds the row still `accepted` inside its completion lock
+executes, and the others then read the receipt. `accepted` does not mean
+"executing": it can be waiting, rolled back, interrupted by a crash or
+awaiting a retry, and any matching delivery may complete it. A busy writer
+lock (`SQLITE_BUSY`) yields `contention` (503, `Retry-After: 1`) with the
+same operation id. This is verified with real independent connections in
+worker threads and child processes killed mid-operation.
+
+**Atomic Close.** `POST /creation-operations/close` runs under the same
+writer lock: committed wins (the result is returned, 200); `rejected`/
+`closed` return unchanged; an unexpired `issued` operation, or an `accepted`
+operation of the `database` execution model, is closed (`CLOSED_BY_OWNER`),
+so a delayed delivery sees `closed` before any domain write. An expired
+unused ticket is reported `expired` without a write. Adapters with
+`execution: 'external'` (future filesystem/durable-job packages) are never
+closed generically while `accepted`: they must supply `closeEligibility`
+proving the operation is unexecuted, otherwise Close answers
+`recovery-required` (or `processing`). A status read showing no committed
+result is not cancellation.
+
+**HTTP contract.** All responses are `Cache-Control: no-store`, with JSON
+shape `{ status, code?, message?, creation: { disposition, operationId, … } }`.
+
+| Route | Auth/CSRF | Behavior |
+|---|---|---|
+| `POST /creation-operations` `{ operationType, scope }` (closed schema) | session + CSRF | 201 with `ticket`, `operationId`, `admissionDeadline`, `keyEnforcement`; unregistered type 400, invalid scope 400, unauthorized scope 404; never creates a domain entity; removes ≤ 25 expired unused rows |
+| `GET /creation-operations/status` (ticket in `Idempotency-Key` only) | session | 200 with the authoritative disposition; never admits, binds, executes or changes state |
+| `POST /creation-operations/close` (header or `_creationOperation`) | session + CSRF | atomic fencing as above |
+| `GET /creation-operations?operationType&scope&limit≤50&cursor` | session | one bounded page of the owner's operations for an authorized scope (ID-F2 traversal: admitted unresolved, then unused deliverable, then history; newest first; `nextCursor`, scope `counts`): `unused`, `expired-unused`, `submitted-unresolved`, terminal states, `historical`; no tickets, fingerprints, owner keys or payloads |
+
+Delivery dispositions (domain routes through `runCreationDelivery`): first
+commit 201 (native: 303 to the result's location); committed replay 200 +
+`Idempotency-Replayed: true` (native 303); payload mismatch 409
+`CREATION_PAYLOAD_MISMATCH`; a verification-only recovery ticket on an
+operation with no bound payload 409 `CREATION_ORIGINAL_UNVERIFIED` (ID-F2;
+nothing bound or created); malformed, duplicated or conflicting key 400;
+type or scope mismatch 400 `CREATION_KEY_MISMATCH`; another owner's, forged
+or foreign-installation ticket 404 (concealed); missing key on a `required`
+adapter 428 `CREATION_KEY_REQUIRED`; definitive refusal 422 (a replay adds
+`Idempotency-Replayed`); closed 409; expired unused 410; earlier timeline 410 (corrected in ID-03; ID-02 shipped 409)
+`CREATION_TIMELINE_REPLACED`; contention 503; rolled back 500
+`CREATION_NOT_COMMITTED`; unknown 500 `CREATION_OUTCOME_UNKNOWN`;
+`processing` 202 and `recovery-required` 409 are reserved for specialized
+packages. Status reports every verified classification as 200.
+
+**Owners and authorization.** The owner key is derived from the request
+context only (`creationOwnerSubject`: operator username, or the disabled-mode
+visitor cookie), never from input. Issuance and listing call the adapter's
+`authorizeScope` (`purpose: 'issue'` may refuse an archived parent;
+`'recover'` should not). Result lookup calls `resolveResult` with the request
+context on every replay, status and listing, so existing resource
+authorization applies, and replay never requires creation eligibility.
+
+**Ticket transport.** The `Idempotency-Key` header (bare or sf-string
+quoted) and/or the `_creationOperation` body field (URL-encoded, JSON, or a
+multipart parser's field map); when both are present they must be equal.
+Duplicated values (repeated header lines or fields), non-strings, more than
+768 characters and characters outside base64url/`.` are refused.
+`separateCreationTransport` removes the ticket and `_csrf` before
+canonicalization, so a fresh CSRF token on retry never changes the intent and
+closed JSON schemas validate domain fields only. Multipart routes keep their
+admission and upload-lifetime ordering and pass their collected field map.
+Tickets, fingerprints, owner keys and payloads are never logged; diagnostics
+carry the operation type and error name only.
+
+**Domain adapter contract** (`defineCreationAdapter`). Every callback is
+synchronous: async functions are refused at registration (an early
+diagnostic only) and a thenable result aborts the transaction. The `db`
+every hook receives is a transaction-scoped handle, never the raw
+connection (ID-F1, below). Fields: `operationType`; `execution`
+(`database` | `external`); `keyEnforcement` (`optional` | `required`);
+`refusalCodes`; `parseScope(raw)` → canonical scope or null;
+`authorizeScope({ db, scope, context, purpose })`;
+`canonicalize(input, { scope, context })` → `{ intent, fingerprintFields }`
+using the ID-01 typed encoding (throw `CreationInputError` for malformed
+input, and nothing is admitted); `create({ db, intent, scope, context,
+operationId })` → `{ resultRefs }`, written on the orchestration connection
+only; `resolveResult({ db, resultVersion, resultRefs, scope, context })` →
+`available` | `deleted` | `unauthorized`; optional `resultLocation`,
+`afterFirstCommit` (runs once, only after the delivery that committed;
+failures are logged and never change the outcome), `describeRefusal` and
+`closeEligibility`. `result_version` is the ledger envelope version (1);
+adapters version reference semantics through `kind`.
+
+**Transaction-scoped adapter access and admissions (ID-F1).** Correction of
+two ID-R1 findings: a `create` that returned
+`Promise.resolve().then(() => write())` was rolled back, yet its continuation
+then wrote the graph on the same connection outside any transaction while
+the receipt stayed `accepted` (so a matching retry could create again); and
+the public admission object let a caller change `intent` after its
+fingerprint was bound, so content B committed under A's fingerprint and
+replays of A returned B.
+
+*Scoped handles* (`src/services/creation-execution-scope.js`). Adapters never
+receive the raw connection. `create` gets a **write** handle leased inside
+the completion SAVEPOINT; every other hook (`authorizeScope`,
+`resolveResult`, `describeScope`, `closeEligibility`, `afterFirstCommit`)
+gets a **read** handle (only statements SQLite reports `readonly`) leased
+for that one call. The orchestrator revokes the lease synchronously in a
+`finally` as the hook returns or throws (on commit, refusal, contract
+violation or any error), before the savepoint is released and before any
+microtask, `nextTick`, immediate or timer the adapter scheduled can run.
+After revocation the handle, every statement prepared through it
+(including chained `pluck`/`raw`/`expand`/`bind`), every nested transaction
+function created from it and every open iterator throw
+`CreationExecutionScopeError` (`SCOPE_REVOKED`) and touch nothing. A write
+lease also dies permanently if it observes that its transaction has ended
+(`SCOPE_NO_TRANSACTION`), so it can never serve a later transaction. The
+handle exposes only `prepare`, `transaction`, `inTransaction`, `access` and
+`active`; there is no `exec`, `pragma`, user function, backup or statement
+`.database`, and `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`,
+`PRAGMA`, `ATTACH`, `DETACH` and `VACUUM` are refused, so a handle cannot
+end, escape or reconfigure the transaction. `handle.transaction(fn)` (and its
+`.deferred`/`.immediate`/`.exclusive` aliases) runs nested as a SAVEPOINT and
+refuses a thenable result, so existing repositories constructed over the
+handle (`createTagRepository(handle)`, etc.) work unchanged inside the
+execution and die with it. A refused thenable's eventual settlement is
+logged as `creation.adapter.deferred_settled` (hook, settlement, error
+name/code): it is observed, never executed or treated as an outcome.
+Deferred work the adapter did not return (a bare `setTimeout`,
+`queueMicrotask`) fails in the adapter's own continuation; an uncaught
+`CreationExecutionScopeError` there reaches the process like any other
+uncaught error, which is an adapter defect.
+
+*Trust boundary.* This is a capability discipline for trusted, reviewed
+adapter code, not a sandbox: JavaScript cannot stop an adapter module that
+independently imports or captures an unrestricted connection, or a
+repository or service built on one. The supported contract is therefore:
+**an adapter performs every database write of a creation through the `db`
+handle of that `create` call** (directly, or through repositories/services
+constructed over that handle for that call) and never through a
+module-level, app-graph or captured connection, repository or service; it
+never retains handles or statements beyond the call; and it does no
+database work in deferred continuations. Read hooks follow the same rule
+with their read handles. Code review of each integration enforces this.
+
+*Admissions.* `admit` returns `{ disposition: 'admitted', newlyBound,
+admission }` where `admission` is an opaque frozen handle exposing only
+`operationId`, `operationType` and `scope` (labels, never authoritative).
+The orchestrator keeps the claims, an owned copy of the canonical
+fingerprint bytes, the intent snapshot and the admission's authorization
+context snapshot (below) in a private `WeakMap`. `complete(admission)` accepts only a handle
+minted by that orchestrator (and so bound to its connection and adapter
+registry); anything else (a copy, a prototype child, the pre-F1 object
+shape, a handle from another orchestrator or database) throws
+`CreationAdmissionError` and writes nothing. A handle may be completed again
+after a retryable failure; the ledger still decides (generation, owner,
+type, scope, stored fingerprint, state) under the writer lock. The intent
+snapshot and fingerprint bytes are taken from the same `canonicalize`
+result in the same synchronous step, before any caller code runs again: the
+snapshot is a detached deep copy (plain objects, dense arrays, strings,
+finite numbers, booleans, null, bigint, `Buffer`/`Uint8Array` copied byte
+for byte; class instances, functions, accessors, cycles, `Date` and other
+non-plain values are an adapter contract error before anything is admitted;
+a `"__proto__"` key stays data). Each execution receives a fresh deeply
+frozen copy, so neither the caller's input, the adapter's retained
+structures, nor an earlier attempt's mutation can change what executes. The
+ledger still stores only the keyed fingerprint, never the payload;
+per-domain canonicalization is unchanged.
+
+*Authorization context (ID-F3).* Every orchestrator call captures its
+`context` once, on entry, as a privately owned, immutable snapshot; no hook
+ever receives a caller-owned object. Supported shape: a plain object whose
+`auth` is narrowed to exactly `{ enabled, authenticated, username }`
+(booleans and a bounded string; every other auth field, including the
+session's `csrfSecret`, is not captured), and whose other values are plain
+data (null, booleans, finite numbers, strings, dense arrays, plain or
+null-prototype objects; `undefined` entries are omitted), deep-copied and
+deep-frozen. Functions, class instances (requests, responses, sessions,
+database handles), `Buffer`s, `Date`s, `Map`/`Set`, symbols, accessors,
+cycles and oversized structures throw `CreationContextError` before
+anything is issued or admitted. The caller's objects are only read, never
+frozen. The route passes `{ ...domainContext, auth: res.locals.auth }`; the
+disabled-mode visitor secret is used only to derive the owner key and never
+enters a context. When the snapshot states an authentication-enabled
+operator, that operator must derive exactly the call's `ownerKey`; a
+contradicting context is concealed as `not-found` (nothing binds). For an
+admission, this one snapshot is the context `canonicalize`, `create` (every
+attempt, including retries after rollback), `resolveResult` and
+`afterFirstCommit` see: mutating or replacing the caller's objects after
+`admit`, supplying a context through `complete`, or an adapter hook writing
+to it (it throws) cannot change the identity a later hook sees. It is never
+persisted. The snapshot fixes *who the operation acts for*, not *what that
+identity may do*: domain authorization, target eligibility and the database
+generation are still checked where they always were (`authorizeScope`,
+`create`'s own eligibility checks, the writer-locked ledger reads), and a
+later status, replay, recovery, listing or Close request is authenticated
+and authorized as itself, with its own context, never with an earlier
+admission's snapshot.
+
+*ID-04+ handoff.* (1) Write `create` against `context.db` only; build any
+repository you need inside `create` from that handle (statements prepared at
+construction are fine). (2) Keep `create` fully synchronous; never schedule
+database work. (3) Return plain-data intents from `canonicalize` (convert
+dates, files and rich objects to strings, bytes or plain metadata first);
+mutating `intent` inside `create` throws. (4) Read hooks get read-only
+handles; `afterFirstCommit` cannot write (it runs after COMMIT). (5) Treat
+`admission` as opaque; call `complete` on the orchestrator that admitted it,
+or use `deliver`. External execution models (`execution: 'external'`) keep
+their filesystem/job work outside these handles and still need
+`closeEligibility`.
+
+**Stable result identity (R3).** A replay must never return an unrelated
+entity. Each adapter records a discriminator in the ref `key` that it can
+check on resolution (the ID-02 fixture stores the creating operation id on
+the entity) and reports `deleted` when the id is gone or now belongs to a
+different entity. This is verified with a deliberately reused `INTEGER
+PRIMARY KEY`. A deleted result is recognized as a prior creation: no
+recreation, no link. Adapters for tables whose ids can be reused (a plain
+`INTEGER PRIMARY KEY`, or an AUTOINCREMENT table after a rebuild migration)
+must persist such a discriminator, and future rebuild migrations of
+receipt-referenced tables must preserve `sqlite_sequence`. Production
+adapters define theirs when they integrate.
+
+**Restore.** Admission, completion and Close each compare the ticket's
+generation with the current generation inside their writer transaction. A
+rotation between admission and completion fences the write; an admission made
+before a restore cannot execute afterward (since ID-F1 a rebuilt graph
+refuses the replaced graph's admission handles outright); a graph bound to the replaced
+connection fails closed (`outcome-unknown`, no write). Included historical
+committed receipts stay readable (`historical`, with the authorized result);
+missing ones are `replaced-timeline`. The maintenance gate is unchanged.
+
+**Compatibility and cutover.** Per route family: with `keyEnforcement:
+'optional'` an unkeyed request runs the route's existing code path unchanged
+(no key is synthesized, since a server-generated key gives no retry
+continuity), and a keyed request takes the idempotent path. Switching an
+adapter to `'required'` answers unkeyed requests 428. Existing callers keep
+working until their integration packages migrate them. Expired unused rows
+are removed opportunistically at issuance (≤ 25 per call); admitted and
+terminal receipts are never deleted; there is no scheduler.
+
+**ID-03 handoff (client controller).** Obtain a ticket with `POST
+/creation-operations` before dispatching the domain request and persist it
+with the draft. Send it as `Idempotency-Key` (enhanced) or the hidden
+`_creationOperation` field (native) on every retry, with the byte-identical
+intent and any fresh CSRF token. After a lost issuance response, issue again
+(the orphan row expires unused). After a lost delivery response or any 5xx,
+query `/status` and never assume failure. On a 409 payload mismatch, retain
+the original operation identity, resolve its outcome (Check result, exact
+retry of the retained original, or atomic Close), preserve the newer draft
+changes, and require either an authoritative closure or an intentional
+separate creation before the newer draft is created under a new key; a key is
+never minted automatically (see "Recovery by payload availability (ID-F2)").
+On 422 show the first response's fields, or on replay the code and message
+only. Treat a committed answer as the outcome. Use the paginated listing for
+the native recovery view. Tickets are bearer values for their owner: keep
+them out of URLs and logs; the listing returns none, and a client that lost
+its ticket recovers only a verification-only one through `POST
+/creation-operations/recover`.
+
+**Not yet done.** No production adapters, keyed routes, Project reservations, filesystem or durable-job recovery, or
+archive/import/backup idempotency.
+
+### Client creation controller and recovery (ID-03)
+
+ID-03 adds the reusable client controller, the shared recovery interface,
+server-backed identity recovery and the native recovery page. **It is still
+infrastructure only: production wiring registers no domain adapter, so no
+Notes, Projects, Releases, Book, Chapter or other production creation form
+uses it yet.** It is qualified with the disposable ID-02 widget domain
+registered only through isolated test construction.
+
+**Pieces.** `src/static/client/creation-operation.js` (registry, sessions,
+operations, intent, persistence, outcome model, default recovery renderer);
+an opt-in integration in `src/static/client/app-dialogs.js`; server additions
+in `creation-operation-service.js` (`reconstructTicket`),
+`creation-operation-repository.js` (`findOwnedOperationById`,
+`listOwnerScopeUnresolved`), `creation-operation-orchestrator.js` (`recover`,
+`closeById`, unresolved-first listing, presentation hooks) and
+`routes/creation-operations.js` (`POST /recover`, the native recovery page,
+`prepareNativeCreationForm`, the 410 correction);
+`src/views/creation-operations/recovery.njk`; a small block of shared styles
+at the end of `creatorcrate.css`. ID-F2 adds the verification-only recovery
+ticket (`service.recoveryTicket`, `capability` on verified claims), the
+`unverified` admission refusal, the ranked keyset traversal
+(`repository.pageOwnerScopeOperations`, `countOwnerScopeAttention`,
+`encodeRecoveryCursor`/`decodeRecoveryCursor`) and the client's deliberate
+candidate selection.
+
+**Ownership outside replaceable DOM.** One registry per window
+(`window.__creatorCrateCreationOperations`, non-enumerable) owns every
+operation: ticket, operation id, type, scope, the immutable dispatched
+intent, dispatch sequence, latest authoritative outcome and recovery
+metadata. A *session* (keyed, e.g. `dialog:<id>`) is one intentional
+creation flow; a host attaches to it and can be replaced at any time — the
+next host attached to the same key is rendered the same state, and responses
+are delivered to whichever host is attached when they arrive. Hosts own only
+their fields, validation, serialization, editor integration, placement,
+result presentation, refresh and explicit existing-record editing.
+
+**Host adapter contract** (`session.attach(host)`): `serialize()` → intent
+(throws → "could not be prepared", nothing sent); `csrfToken()` (read fresh
+for every request); `onCreated(payload, response, { op, replayed })` → may
+resolve `{ refreshed: false }`; `refresh({ op, result })`;
+`onRejected(outcome, payload, response)`; `onUnresolved(state)`;
+`onUndispatched(reason)`; `resetDraft()`; optional `reviewChanges`,
+`allowCreateAnother`; `render(view)` (or use `renderCreationRecovery`).
+Session API: `submit`, `retryOriginal`, `retryWithCurrentDraft` (ID-F2:
+verification of re-entered values, only once the server reports a bound
+fingerprint), `checkResult`, `closeOriginal`, `discardDraft`,
+`createAnother`, `retryRefresh`, `acknowledge`, `reviewChanges`, `discover`,
+`candidates`, `select(operationId)`, `showMoreCandidates`, `retainsDraft`,
+`draftChanged`, `view`. Optional host `draftDirty()` (ID-F2) tells an
+untouched form from newer edits when no original intent is held to compare. Specialized JSON owners use the
+session directly with `createCreationIntent({ encoding: 'json', json })`;
+they need no DOM dialog.
+
+**Immutable submitted intent.** `createCreationIntent` freezes `{ action,
+method, encoding, entries | json }`: `urlencoded` and `multipart` keep
+ordered `[name, value]` entries (repeated names, explicit empty strings,
+exact strings including LF/CRLF and Unicode, File/Blob values by reference);
+`json` keeps the exact body string. `_csrf` and `_creationOperation` are
+transport and never part of an intent. Every delivery builds a fresh body
+from the retained intent (`creationRequestBody`), never from the DOM or the
+editor; a fresh CSRF token travels as `X-CSRF-Token`. The intent lives in
+memory for the page's lifetime only; after a hard reload it is not
+reconstructed from a ticket or fingerprint, and the recovery rules of
+"Recovery by payload availability (ID-F2)" apply. Retaining File bytes beyond
+the browser's File snapshot is a later multipart package's concern.
+
+**Ticket acquisition and dispatch ordering.** `submit()` captures the intent
+synchronously, then `POST /creation-operations`, then binds the returned
+ticket to that frozen intent, records minimal metadata, and only then
+dispatches the domain request with `Idempotency-Key`. Activation during
+issuance returns the same pending promise (one logical operation). A failed
+or lost issuance dispatches nothing (the orphan expires unused; the next
+attempt issues again). The controller distinguishes issuance failure,
+serialization failure, missing transport (`fetch` absent), not-sent and
+dispatched-with-unknown-outcome; an issued ticket whose delivery never left
+the page is reused by the next activation. Browser storage is never a
+prerequisite.
+
+**Client states** (`CREATION_STATES`, legal edges in `CREATION_TRANSITIONS`;
+client UI states, not ledger states): editing, obtaining-ticket, sending,
+unconfirmed, checking-result, retrying-original, closing-original, created,
+rejected, closed, payload-mismatch, processing, recovery-required,
+expired-unused, deleted-result, replaced-timeline. Mapping of server
+dispositions (`classifyCreationDisposition`): committed → created (result
+`deleted` → deleted-result); historical committed → created (read-only,
+`historical`); historical other / replaced-timeline → replaced-timeline;
+rejected → rejected (field messages only when the first response carried
+them); closed; expired → expired-unused; payload-mismatch; processing;
+recovery-required; issued/accepted/execution-failed/contention/missing →
+unconfirmed (with a specific note); not-found/no-owner/ticket errors →
+recovery-required (identity kept, never a fresh opportunity). A response
+with no typed disposition (raw 5xx, proxy page, rejected fetch) is
+unconfirmed, never terminal. A terminal answer is applied whatever request
+carried it; a non-terminal one only from the operation's latest request, and
+an older request's answer never ends a newer request's wait.
+
+**Behavior.** Normal success runs the host's existing success path and the
+owning session's next Create is a new intentional creation. Definitive
+refusal keeps the draft and shows the first response's fields (a replay
+says the messages are no longer available); the corrected draft is a new
+operation. Unknown result keeps the operation and the draft and offers
+Check result, Retry original submission, Cancel original submission and
+Discard draft; Create with an unchanged draft resends the original, with a
+changed draft it is refused (never a second operation). A known creation
+whose host refresh failed stays created and offers Refresh only (the
+creation is never replayed to refresh UI). A missing transport during
+uncertainty keeps the uncertainty warning and adds "The latest retry could
+not be sent from this browser."
+
+**Changed drafts.** "You have newer unsaved changes. The original submission
+needs to be resolved separately." When the original is then confirmed
+created: "The original submission was created. Your newer changes are still
+here and have not been saved." with View result, Review changes (host hook),
+Discard newer changes (completes the original normally) and, where the host
+allows, Create another (explicit, new key). Newer changes are never saved
+silently to the original result; existing-record update belongs to each
+domain package.
+
+**Atomic Close versus local discard.** Discard draft only resets the form;
+the operation and its recovery stay. Cancel original submission calls
+`POST /creation-operations/close` and waits for the confirmed disposition:
+closed → the current draft may be created intentionally under a new key;
+committed → the existing result is recovered; recovery-required, processing,
+contention or no answer → the original ownership is retained.
+
+**Payload mismatch.** A mismatch can mean the original already succeeded.
+The controller retains the original identity, the retained original intent
+(when it still has one) and the newer draft, resolves the original's outcome
+(Check result, exact Retry original, Cancel original), and requires an
+authoritative closure or an intentional separate creation before the newer
+draft is created; it never mints a replacement key automatically.
+
+**Recovery by payload availability (ID-F2).** ID-R1 showed that a reloaded
+browser could send its *newer* draft under a recovered deliver-capable
+ticket while the original request was still travelling: the newer draft
+bound first and the original was refused. The rule now depends on what is
+actually known:
+
+- *A — original intent still held (same page, host replaced or not).* Retry
+  original resends exactly the retained immutable intent under the original
+  deliver-capable ticket, whether or not the server has bound a fingerprint
+  yet; the current draft stays separate and is never substituted for it.
+- *B — intent lost, fingerprint durably bound (`accepted`).* The client may
+  send re-entered or reselected values for **verification** ("Verify
+  re-entered values"; the panel says the server checks them and refuses
+  anything that is not an exact match). They travel under the
+  verification-only recovery ticket. An exact fingerprint match completes or
+  replays the original (and only then are the values adopted as its
+  intent); a mismatch is refused (409 payload-mismatch) without creating or
+  overwriting anything, the operation and the draft are kept, the refused
+  values are not recorded as the original, and no key is minted.
+- *C — intent lost, nothing bound (`issued`, or unknown).* The absence of a
+  fingerprint does not prove that the original request is absent, so the
+  draft cannot claim the operation: "The original submission may still
+  complete. Its submitted values are no longer available in this browser
+  session." with Check result and Cancel original only. If the original
+  commits first, its result is recovered and unsaved edits are kept (Review
+  changes / Discard newer changes / Create another). If Close wins, a late
+  original cannot commit and the draft may be created intentionally under a
+  fresh key without reloading. An uncertain Close keeps the operation
+  unresolved.
+
+Enforcement is on the server, not only in the UI. `recover` (and native
+resume) return a `ccr1` recovery ticket: the same deterministic claims as the
+original `cco1` ticket under a different MAC label, so neither converts into
+the other. `verifyTicket` reports `capability: 'deliver' | 'verify'` and
+refuses a verify ticket for `purpose: 'admit'`. Under the admission writer
+lock an `issued` row refuses a verify-capability delivery as `unverified`
+(409 `CREATION_ORIGINAL_UNVERIFIED`) **without binding**, so no stale status
+answer, stale client or crafted request can bind an unbound operation through
+recovery, and the genuine original (`cco1`) is unaffected. A bound
+fingerprint is immutable (bind only from `issued`, rebinding refused by
+trigger, completion re-checks it). Status and Close accept either ticket. The
+client tracks `bound` monotonically from authoritative answers and offers
+verification only when it is `true`; a recovered operation with no intent
+uses the host's `draftDirty()` to keep unsaved edits. Native resume
+(`prepareNativeCreationForm` with `resumeOperationId`) resumes only an
+`accepted` operation, for verification (`verification: true`); an `issued`
+one returns `{ ok: false, unverifiable: true }` and the recovery page shows
+it with Check again and Cancel only. Fresh native issuance (no resume) is
+unchanged: its first submission binds normally. An issued row is never
+presented as proof that the user did not press Create. Complete drafts are
+never persisted in browser storage.
+
+**Server-backed recovery (handoff correction).** The listing still returns
+no tickets. `POST /creation-operations/recover` `{ operationType, scope,
+operationId }` (session + CSRF, closed schema, operation id in the body,
+`no-store`) proves ownership from the request's owner key and the row's
+`owner_key`, checks the registered type and authorized scope
+(`authorizeScope` purpose `recover`), and returns the read-only status
+disposition plus — only for a current-generation unexpired unused ticket or
+an admitted unresolved operation — `bound` and a `recoveryTicket`. The ticket
+is derived deterministically from immutable row identity (installation,
+generation, id, type, scope, admission deadline) bound to the owner key, so
+no ticket secret is stored; since ID-F2 it is the **verification-only**
+`ccr1` form (`service.recoveryTicket`), never the deliver-capable original
+(`service.reconstructTicket` remains server-internal). It never issues,
+extends or re-dates anything; expired, terminal and earlier-generation
+operations get status only; another owner's id is concealed as not-found.
+Delivery, status and Close rules are reused unchanged apart from the
+verify-capability admission refusal. Recovery covers storage disabled
+or cleared, native navigation, reload, restart and the same operator
+signing in again (owner = username). With authentication disabled, the owner
+is the browser-bound visitor cookie (approved limitation): clearing cookies
+or another browser is a different owner.
+
+**Bounded discovery traversal (ID-F2).** One listing response is one bounded
+page (`limit` ≤ 50, default 20) of a keyset traversal in rank order —
+0 admitted unresolved (`accepted`, current generation), 1 unused deliverable
+(`issued`, current generation, unexpired), 2 everything else — then
+`issued_at` descending, then `operation_id` ascending as the unique
+tie-breaker, so equal timestamps never skip or repeat rows and neither unused
+tickets nor history can crowd an admitted operation out. `nextCursor` (`c1.`
++ base64url `[rank, issuedAt, operationId]`, non-secret, validated, null on
+the last page) continues after the page's last row; it grants nothing,
+because every page is re-read under the request's own owner, type and scope.
+Each page is one read snapshot; `counts` gives the scope's current totals
+(`accepted`, `unused`). Between pages: an unchanged row is returned exactly
+once; a row that changes rank (resolves, expires) may reappear in its new
+rank; an operation issued after the traversal began sorts before the cursor
+and appears on the next first page. Rows carry `rank` and `closable`. The
+queries use the existing owner-scope index; no migration was added and no
+second ledger exists.
+
+**Browser persistence and privacy.** `localStorage`
+`creatorcrate.creation-operations` = `{ v: 1, ops: [{ id, t, s, k?, d, st }] }`
+(operation id, type, scope, session key, dispatch time, `issued|dispatched`),
+≤ 25 entries, ≤ 30 days, rewritten from a fresh read each time (tabs keep
+each other's entries), removed on a terminal outcome. Never stored: tickets,
+payloads, Markdown, descriptions, file bytes, CSRF tokens or credentials.
+Unavailable storage, quota errors, invalid JSON and corrupted or stale
+entries degrade to "nothing stored". Metadata grants nothing: every
+candidate is resolved through `recover`, and an operation the server does
+not attribute to the current owner is never shown (after sign-out or owner
+change). Drafts stay in memory; full draft restoration after a hard reload
+is not claimed.
+
+**Discovery** (`session.discover()`, opt-in `data-creation-discover`):
+the listing's first page plus this browser's stored entries for the session
+(each resolved with `recover`). ID-F2: exactly one unambiguous unresolved
+operation is adopted (intent unavailable) — the session's own stored one, or
+the single one known, a lone listed admitted one being recovered for that;
+ambiguity is judged on stored entries and admitted operations (scope
+`counts` reveal those beyond the page). Otherwise nothing is attached and
+each operation is offered as a distinct candidate ("Review" per row,
+`select(operationId)`), with Show more paging the listing by cursor and All
+submissions linking the native page. Unused tickets seen only in the listing
+are offered, never adopted. Settled outcomes are reported only for this
+browser's own stored entries. Browser metadata limits never hide a server
+operation: the listing and native page reach all of them.
+
+**App-dialogs integration (opt-in).** A form opts in with
+`data-creation-operation` and `data-creation-scope` (optional
+`data-creation-session`, `data-creation-discover`,
+`data-creation-allow-another`); every other dialog keeps its exact
+submission path. The binder keeps pending-submit protection, the freeze,
+submit-control ownership, `prepareRequestData` (applied when the intent is
+captured), native refusal (the no-fetch path is unchanged), dirty
+confirmation (`beforeClose`) and the success/failure hooks; it adds
+`onCreationRefresh`, `onCreationReview`, `onCreationDiscard` and
+`creationAllowsAnother`. While a request is being prepared or sent the
+dialog cannot close; afterwards an unresolved dialog closes keeping its
+draft (`retainsDraft`) and reopens with its recovery panel. While closed, a
+session that needs the user is announced beside the page feedback with
+Review submission. A creation dialog whose DOM was replaced binds on its
+next activation and re-attaches to its session.
+
+**Native recovery contract.** `GET /creation-operations/recovery?operationType&scope[&cursor]`
+renders one bounded page (20) of the owner's operations in traversal order
+(read-only: it never admits, binds, executes or closes), with the scope's
+attention counts: Needs attention (submitted — not confirmed, with "Re-enter
+and verify" when the adapter has a native form; not received yet, with the
+"may still complete" note and Cancel only), Recent outcomes (created with
+View result when authorized, refused, cancelled, expired, before a database
+restore, deleted result) and a recovery-required note for unclosable admitted
+operations. First page / Next page links (keyboard-reachable, no JavaScript)
+carry only the cursor; an invalid cursor is 400.
+`POST /creation-operations/recovery/close` (CSRF form, operation id and the
+page's cursor only) runs the ordinary atomic Close and redirects 303 back to
+the same page with the disposition name; the page re-reads the ledger.
+Tickets never appear in the page or any URL. Optional adapter presentation
+hooks: `label`, `describeScope`, `nativeFormLocation({ scope, operationId })`.
+`prepareNativeCreationForm(...)` is the hook for future native create forms:
+it issues a deliver-capable ticket while the page renders (before anything
+can be dispatched) for the hidden `_creationOperation` field, or, with
+`resumeOperationId`, resumes only an admitted original for verification
+(ID-F2; unbound ones return `unverifiable`, terminal ones their
+disposition). WP04A-F1 adds `exclusive: true` (`orchestrator.issueExclusive`):
+issuance only while no earlier operation of the same owner, type and scope is
+admitted-unresolved or issued-and-deliverable, checked and issued in one
+writer transaction (`{ ok: false, unresolved: true }` otherwise). WP04A-F3
+makes this a per-type adapter policy: `issuance: 'exclusive'` (default
+`'open'`) routes every `orchestrator.issue` of that type — the shared
+`POST /creation-operations` as well as native preparation — through
+`issueExclusive`, whose refusal `POST /creation-operations` answers as the
+typed **409 `CREATION_UNRESOLVED`** `{ disposition: 'unresolved',
+operationType, scope, counts }` (no ticket, no other owner's data).
+`notes.page.create` declares it; Project Note and the fixture types keep open
+issuance. The Notes CodeMirror native
+submission refusal is unchanged: an operation identity does not make native
+Markdown line-ending conversion acceptable.
+
+**HTTP correction.** Delivery of an earlier-timeline ticket (`historical`,
+`replaced-timeline`) is now **410** `CREATION_TIMELINE_REPLACED` (approved
+contract), distinct from expiry (`CREATION_OPERATION_EXPIRED`) by code; status
+and recover still answer 200. Closed 409, payload mismatch 409, expired 410,
+deleted result = committed with `result.state: 'deleted'` (never a fresh
+creation), unauthorized 404. The client keys on the typed disposition, never
+on the bare status.
+
+**Future domain integration requirements (ID-04+).** Register an adapter
+(stable result discriminator, `resolveResult` authorization, optional
+presentation hooks); key the domain route with `runCreationDelivery`; opt
+the dialog in (or use a session directly for JSON/specialized owners);
+supply `onCreationRefresh` and, where meaningful, `onCreationReview` and
+Create another; native forms call `prepareNativeCreationForm` (render resume forms with
+wording that the server verifies re-entered values); multipart
+forms keep their upload-lifetime ordering and pass File entries in the
+intent; filesystem/processing domains use `execution: 'external'` with
+`closeEligibility`. Not implemented here: any production adapter or route,
+existing-record update from a changed draft, managed upload, Project
+reservations, durable jobs, archive/import/backup idempotency.
+
+### Notes creation integration (ID-04)
+
+ID-04 connects production Notes Page creation to the shared foundation
+(ID-01–ID-03). It supersedes, **for Notes only**, the earlier statements that
+production registers no adapter. **Only the server is keyed:** both Notes
+creation route families accept an *optional* key, no production template or
+dialog sends one yet, and every existing unkeyed caller behaves exactly as
+before. A Notes dialog is protected against duplicate creation only once its
+client is migrated (ID-05; the standalone editor in WP04A-4). *ID-05 has since
+migrated the Book/Chapter New Page and Project Create Note dialogs; see
+"Notes creation dialogs (ID-05)". The route families are still optional.*
+
+**Pieces.** `src/services/note-creation-operations.js` (the two production
+adapters, canonicalization, scoped execution, result resolution);
+`src/services/note-creation-input.js` (the pure Notes creation parsers, moved
+unchanged out of `routes/notes.js` so the unkeyed route and the adapters read
+a submission by the same rules); `noteService.createNote(input, {
+creationOperationId })`, `noteService.createProjectNote(projectId, input, {
+creationOperationId })` and `noteService.recordNoteCreatedActivity(page)`;
+migration `050_add_note_creation_operations.sql` and the note repository's
+`recordCreationOperation`, `isCreationOperationRecorded` and read-only
+`createNoteCreationResultReader`; two optional presentation hooks of
+`runCreationDelivery` (`presentation`, `afterDelivery`). `createApp` registers
+`createNoteCreationAdapters()` ahead of any test adapters and passes the
+graph's orchestrator to `createNotesRouter`.
+
+**Operation types and scopes.**
+
+| Type | Route | Scope (canonical) | Issuance requires |
+|---|---|---|---|
+| `notes.page.create` | `POST /notes` (Book New Page, Chapter New Page, standalone `/notes/new`) | the submitted parent: `book:<id>` (Book-root Page) or `chapter:<id>` | the Book / Chapter exists |
+| `notes.project-note.create` | `POST /notes/projects/:projectId` (Project Detail Create Note) | `project:<id>` from the route path, never from the body | the Project exists (archived Projects stay eligible, as everywhere in Notes) |
+
+A ticket names one type and one scope, so it can never create under another
+parent or Project, and a ticket of one route family can never run on the other
+(400 `CREATION_KEY_MISMATCH`, nothing admitted). For `POST /notes` the route
+derives the scope from the submitted `bookId`/`chapterId` with the existing
+parser; a keyed request without exactly one valid parent is refused as
+`input-invalid` before anything is admitted. For Project Create Note the
+Book/Chapter location (`targetContainer`, with any echoed `bookId`/
+`chapterId`/`targetBookId`/`targetChapterId` that must agree, exactly as
+before) is part of the intent. Status, recovery, listing and Close authorize
+the scope syntactically only (the ledger's owner check still applies), so an
+owner's history stays readable after its parent was archived, emptied or
+deleted; issuance and execution check the current domain.
+
+**Canonical intent and exact source.** Fingerprints use the ID-01 typed
+encoding (never `JSON.stringify`). `notes.page.create`: placement kind,
+parent id, title, content, `projectIds` set, `assetIds` set.
+`notes.project-note.create`: host Project, placement kind, `bookId`
+(echoed or null), `chapterId` (or null), title, content, `assetIds` set.
+- *Exact strings.* Title and Markdown are fingerprinted exactly as submitted
+  and stored exactly as the domain stores them: leading/trailing blank lines,
+  LF, CRLF and lone CR as received, tabs, trailing spaces, fence indentation,
+  Unicode (no normalization form applied) and HTML-like text. Any byte
+  difference is a different submission (409 payload mismatch).
+- *Documented equivalences* (the domain treats them identically):
+  omitted `content` = `''` (creation creates an empty Page; this is not the
+  update path, where omission means "unchanged"); Project/Asset IDs are
+  unordered, de-duplicated sets (the junction tables keep no order), and empty
+  asset placeholders are dropped as before; for Project Create Note an omitted
+  host = a repeated host, and an echoed Book that agrees with the location is
+  recorded as such (it can change the outcome: `BOOK_CHAPTER_MISMATCH`).
+- *Not an equivalence:* the title identity is the submitted string; the
+  domain's trim applies to what it stores, so `" A "` and `"A"` are two
+  submissions.
+- *Refused before admission* (`input-invalid`, ticket stays unused): repeated
+  scalar fields, non-text title/content/location values, a missing title,
+  ill-formed UTF-16 (a lone surrogate would silently become U+FFFD in SQLite),
+  non-canonical IDs and contradictory placement or host claims.
+- *Excluded:* `_csrf`, `_creationOperation`, the `Idempotency-Key` header and
+  any field the domain ignores.
+
+**Transaction-scoped execution.** `create` constructs the existing note,
+project, asset, chapter, book and book-contents repositories and a Note
+service over the write handle of that call (about 4–5 ms per keyed creation;
+measured) — never the app-graph `noteService`, whose repositories capture the
+unrestricted connection. That service has no logger, no revision settings and
+no deletion-snapshot repository. Every write — the Note row (append
+`sort_order`), the Book-root `book_contents` entry or Chapter order, the
+Project/Asset connections and the `note_creation_operations` identity row —
+runs in nested SAVEPOINTs inside the orchestrator's completion transaction and
+commits atomically with the committed receipt. Creation writes no revision and
+no Related Notes rank (a new Note follows the Project's ranked Notes in
+hierarchy order, as before). Domain eligibility is re-checked there:
+`NoteValidationError` → `NOTE_INVALID` (with the first response's field
+messages) or `BOOK_CHAPTER_MISMATCH`; `BOOK_NOT_FOUND`; `CHAPTER_NOT_FOUND`;
+`PROJECT_NOT_FOUND` (declared refusal codes; the savepoint undoes every
+partial write before the rejected receipt). Any other failure rolls the whole
+transaction back and leaves the operation `accepted` with its fingerprint for
+an exact retry.
+
+*Project Create Note service boundary.* The route-owned transaction of WP6.2
+moved into `noteService.createProjectNote`: one immediate transaction checks
+that the host Project exists, that a submitted `projectIds` only repeats the
+host, that every selected Asset belongs to the host, and then calls the
+service's public `createNote` once. The unkeyed route keeps its parsing,
+lookups, responses and refusals; the keyed adapter calls the same method over
+its scoped handle.
+
+**Stable result identity (R3).** `result_refs = [{ kind: 'note', id, key:
+operationId }]`. Migration 050 adds `note_creation_operations (note_id PK →
+notes ON DELETE CASCADE, operation_id UNIQUE)`, immutable by trigger, written
+only by keyed creation. A receipt resolves to its Page only while that row
+pairs the Page id with the receipt's own operation id; numeric id alone,
+title, Markdown and timestamps are never trusted. So a Page that later takes a
+reused id (a rebuild migration's reset `sqlite_sequence`, or another
+timeline) is reported as the original result `deleted`, never returned.
+Deleting the Page (or its Book/Chapter) cascades the row away; Page deletion
+Undo captures it in the deletion graph (`creationOperationId`, omitted when
+absent so every other graph is unchanged) and re-inserts it with the Page's
+original id, so a legitimately restored Page resolves again; ordinary editing
+never touches it. A snapshot taken before ID-04 restores unchanged. Future
+rebuild migrations of `notes` must keep this table and its rows.
+
+**Authorization and replay.** The owner, ticket, type and scope rules of
+ID-02/F2/F3 are unchanged. Notes have no per-resource visibility beyond the
+authenticated operator (or disabled-mode visitor) that owns the receipt, so a
+committed result is available to its owner while it exists, including after
+its Project or Book was archived or its Project deleted; another owner's
+operation is concealed (404). Replay never re-runs creation eligibility and
+never writes: no extra `book_contents` row, no reordering, no connection, no
+revision, no placement re-evaluation (the append position is computed once,
+inside the committing execution).
+
+**Activity.** The unkeyed paths log `note.created` as before (the Project
+path still from inside its transaction, via the one `createNote` call). The
+keyed execution logs nothing; `runCreationDelivery`'s `afterDelivery` hook
+records the same `note.created` activity through
+`noteService.recordNoteCreatedActivity` only for a delivery that itself
+committed (`committed` with `replayed: false`, result available). Replays,
+status, recovery, listing and Close never log creation. This is best-effort
+diagnostic/activity logging after COMMIT; no activity outbox exists.
+
+**HTTP contract.** The shared delivery contract applies to keyed requests
+(201 first commit / 200 + `Idempotency-Replayed` replay / 409 mismatch,
+closed, unverified / 410 expired or earlier timeline / 422 refusal / 500
+not committed / 503 busy), with JSON body `status: 'ok' | 'error'` and
+`creation`. `presentation` adds the fields the Notes dialogs already read:
+`message` (`Page “…” created.` / `… was already created.`; `Note …` for
+Project Create Note), `page` (`id`, `title`, `bookId`, `chapterId`, `url`,
+plus `projectIds`/`assetIds` for Project Create Note), `project`, `values`,
+and `errors` with the first response's field messages on 422/400. Native
+keyed delivery (`_creationOperation`) redirects 303 to `/notes/:id` (the
+parent's page when the result was deleted). Unkeyed requests keep `status:
+'success'`, 201/302 and every existing refusal shape. Keys are never minted
+for unkeyed requests and `keyEnforcement` stays `optional` (WP04A-3 made
+`notes.project-note.create` `required`; see "Project Create Note on
+CodeMirror (WP04A-3)").
+
+**Native and CodeMirror boundaries.** The server accepts the existing native
+input contract (URL-encoded, `content` as received). Nothing about native
+textarea line-ending conversion changed: an operation identity does not make
+it acceptable, and the CodeMirror dialogs' native-submission refusal stays.
+No production template carries `_creationOperation` and no adapter declares
+`nativeFormLocation` yet.
+
+**ID-05 handoff (dialogs).** Opt the New Page (Book, Chapter) and Project
+Create Note dialogs into the ID-03 controller with `data-creation-operation`
+= the type above and `data-creation-scope` = `book:<id>` / `chapter:<id>` /
+`project:<id>` (the scope must be the parent the dialog submits to); the
+intent is the dialog's exact submitted entries, so serialize the CodeMirror
+source exactly (as the WP04A-2 dialogs already do) and keep it immutable for
+retries. On success read `page` from the body as today and keep the blank
+baseline; supply `onCreationRefresh` (refresh the host's contents/Related
+Notes), `onCreationReview`, and Create another where the dialog allows it.
+Treat `creation.result.state === 'deleted'` as "created, since deleted".
+Rejected first responses carry `errors` (and `creation.fields`); replays carry
+only the code and message. The WP04A-2 duplicate-Chapter-Page
+characterization stays a characterization until then. Mandatory keys
+(`keyEnforcement: 'required'`) are a later cutover per route family, after
+every caller of that family sends one.
+
+**WP04A-4 handoff (standalone editor).** `/notes/new` posts to `POST /notes`
+(`notes.page.create`, scope of its fixed parent). Its exact-source transport
+decision is WP04A-4's: either an enhanced submission with the immutable
+source and `Idempotency-Key`, or a native form issued through
+`prepareNativeCreationForm` with the hidden `_creationOperation` (and, for
+resume, verification wording and a `nativeFormLocation` hook); native
+submission must still not be used where the browser would rewrite line
+endings. *Resolved in WP04A-4: both, kept distinct (enhanced exact source
+with script; a native ticket without — since WP04A-F1 issued by a deliberate,
+exclusive native preparation, not by every render), see "Standalone Notes
+forms on CodeMirror (WP04A-4)".*
+
+### Notes creation dialogs (ID-05)
+
+ID-05 puts the three in-place Notes creation dialogs on the shared creation
+controller (ID-03) against the ID-04 adapters. It resolves the WP04A-2
+lost-response duplicate (a second Create after a lost answer made a second
+Page). **Standalone `/notes/new` (and its validation render) is unchanged and
+unprotected** until WP04A-4.
+
+| Dialog | Host | Operation | Scope (from the server model) | Editor |
+|---|---|---|---|---|
+| New Page | Book Detail | `notes.page.create` | `book:<id>` | CodeMirror |
+| New Page | Chapter Detail | `notes.page.create` | `chapter:<id>` | CodeMirror |
+| Create Note | Project Detail (mounted on demand) | `notes.project-note.create` | `project:<id>` (`lockedProject`); the chosen Book/Chapter location is part of the intent | CodeMirror (WP04A-3) |
+
+**Ownership.** `notes/form.njk` opts the async create forms in
+(`data-creation-operation`, `data-creation-scope`, session `notes:<scope>`,
+`data-creation-discover`, `data-creation-allow-another`,
+`data-creation-scope-unavailable-message`). `app-dialogs.js` binds the
+session; `chapter-dialogs.js` (`bindCreation`) supplies the Notes host
+hooks. The controller owns the ticket, the frozen intent, exact retries,
+Check result, atomic Close and the recovery panel; the earlier
+unconfirmed-creation machinery of these two dialogs (`showUnconfirmed`, the
+Create Note unresolved lock and retention, the speculative host read) is not
+used for them, so there is one unresolved-result owner and one retry path.
+Project Detail's host (`project-related-note-editor.js`) treats a Create
+Note the controller still holds (`busy`/`retainsDraft`) as held: it is
+reopened with its draft, never replaced, and Edit is refused meanwhile.
+
+**Exact source capture.** `prepareRequestData` → `prepareCreationEntries`
+writes the editor's Markdown into the captured entries (CodeMirror through
+`prepareSubmission` with `createsContent`, so an empty body is sent as `''`;
+since WP04A-3 all three dialogs are CodeMirror, and the `getMarkdown()`
+branch remains only for a form without that declaration), never a stale
+textarea, synchronously before ticket issuance. Ticket issuance is not a submission: nothing of the
+update path's exact-write/unresolved-write bookkeeping is touched. Every
+retry resends the retained intent; editing the dialog afterwards never
+changes it.
+
+**Results.** Success (delivery, replay, or a result recovered by status,
+Close or recovery) is presented by `createdPageOf(payload)`, which reads the
+delivery's `page` or, failing that, the shared `creation.result` — no second
+POST is ever made for presentation. Feedback, View Page/View Note and the
+host refresh are the existing ones. `onCreationRefresh` is Book/Chapter's
+read-only `refreshHost` (reported to the controller; a later successful
+page-level Retry refresh acknowledges the creation) and, for Project Detail,
+the `NOTE_CREATE_COMMITTED_EVENT` whose listener owns the Related Notes read
+and its retry. A creation is never repeated to refresh.
+
+**Refusals.** Durable refusals (422 `NOTE_INVALID` …) show the first
+response's field messages and focus the first invalid field; the corrected
+draft is a new operation. A refusal before admission (`input-invalid`, e.g.
+Create Note without a location) is shown as a refusal and the unused issued
+operation is fenced with an atomic Close (controller fix, below); only a
+confirmed Close lets a corrected draft start a new operation. An issuance
+refused because the parent is gone (`CREATION_SCOPE_NOT_FOUND`) keeps the
+dialog's own "This Chapter/Book/Project is no longer available." wording.
+
+**Changed drafts and Review changes.** When an original confirmed created
+sits beside newer edits, Review changes reads the created Page as it is now
+(`GET /notes/:id`, its closed Edit Page dialog with the authoritative
+baseline) and mounts that dialog in place — Book/Chapter in a
+`[data-note-creation-review]` host just ahead of New Page (its form renamed
+`note-review-form`, its navigator excluded from host refreshes, unmounted
+once closed and settled), Project Detail through its one-at-a-time host. The
+newer changes are applied over the baseline three-way: only fields changed
+since the original submission (title, exact Markdown, Connections
+added/removed; the original intent, or the dialog's rendered defaults after
+a reload), so independent later edits stay. Nothing is saved until the
+user's explicit Save through the ordinary update path (revisions and source
+preservation unchanged); closing asks Discard as for any draft. A changed
+Note location is not an edit: Move Page's destination is preselected and
+explained, never submitted.
+
+**Review changes is a failure-safe ownership handoff (ID-Notes-F1, N-F1).**
+The creation session keeps the newer draft (`retainsDraft`: created beside
+newer unsaved edits) until the receiving Edit Page dialog has demonstrably
+acquired it; only then is the original completed (`discardDraft`: the
+source's copy is reset, the existing success presentation and host refresh
+run) and what the host set aside released. `reviewCreatedPage` →
+`runReviewHandoff` in `chapter-dialogs.js`:
+
+1. *Prepare.* The newer title, exact Markdown, Connections and placement
+   are captured from the source form, which keeps holding them; the
+   original committed operation stays the session's.
+2. *Prepare the receiver.* The created Page is read (`GET /notes/:id`; an
+   answer that fails, is not OK, is not HTML, or lacks the closed Edit Page
+   dialog of exactly that Page with its complete saved baseline is a
+   failure), the receiving host is resolved again (an obsolete one —
+   detached, or no longer showing this Create Note — is refused), the
+   source steps aside (a temporary close: the session retains the draft, so
+   the binder neither resets it nor runs `onClose`), and the Edit Page
+   dialog is mounted, opened and given the changes over its own baseline.
+   On Project Detail, whose host shows one Notes form at a time (shared
+   `#note-form` ids), `beginReview` *detaches* the Create Note whole — form,
+   editor (CodeMirror since WP04A-3: the same view, history and selection
+   are put back on a failed handoff) and draft intact off the page — instead
+   of releasing it,
+   and answers `{ dialog, restore, release }` (or `null`, with nothing
+   changed, when refused or when the dialog cannot open).
+3. *Confirm acquisition* (`reviewDraftAcquired`). Not a successful read, a
+   mount, or a settled editor promise: the receiving dialog is connected,
+   open and bound (its unsaved-changes guard and Save in place, not
+   submitting or locked); its Notes editor controller — the established
+   owner of the body whether or not the CodeMirror engine has attached (the
+   engine starts from it; a textarea left by an engine that never loads
+   saves the same way) — holds exactly the newer Markdown; the title field
+   holds the newer title; the Connections controller holds the merged
+   Project/Asset sets; the Move destination holds the newer placement where
+   the Page offers it; and the review notice is shown.
+
+Any failure (a refused mount, a failed or unreadable read, missing markup,
+an obsolete host, an editor that cannot own the body, a dialog that cannot
+open) gives the receiving dialog up — its guard set aside, since it never
+owned the user's work, then closed through the binder and removed — puts the
+Create Note back (Project Detail) and reopens the source with its whole
+draft, its created original and Review changes, saying the Page could not be
+opened for review. Nothing is sent: no creation, no update. A repeated
+activation joins the handoff under way (one read, one dialog), and a delayed
+answer for a session that moved on does nothing. Drafts stay in memory only.
+When the Create Note is the one set aside, Project Detail's Related Notes are
+told of the completed creation from the host itself
+(`NOTE_CREATE_COMMITTED_EVENT` with `detail.dialogId`,
+`project-detail-refresh.js`).
+
+**Native boundaries.** Book/Chapter keep refusing native submission (before,
+during and after editor load, and after load failure). Any creation dialog
+refuses native submission while the controller holds an operation, with a
+message that separates "nothing was sent this time" from "the earlier
+submission may still have completed".
+
+**Recovery discovery is a state (ID-Notes-F1, N-F2).** The absence of
+operations in this browser's metadata proves nothing about the server, and a
+failed listing is not an empty one. Each session's discovery
+(`session.discoveryState()`, `CREATION_DISCOVERY_STATES`) is
+`not-performed`; `pending`; `unavailable` (a listing or recover read not
+sent, failed, not OK, malformed or unrecognized: nothing from that attempt is
+adopted, offered or forgotten, and it can be run again — the panel's *Check
+for earlier submissions*, `retryDiscovery`); `unresolved` (completed, and an
+unresolved operation is known: adopted, offered as a candidate, or counted
+beyond the listing page read — a first page without an adopted operation is
+not proof of none, and an issued server-only operation may still have its
+original in flight); or `complete` (completed, none known). Only the
+server's own not-found drops a stored entry; a candidate whose recover read
+fails stays offered, and a listing page that cannot be read keeps its
+cursor. A form with `data-creation-discover` declares
+`host.requiresDiscovery`:
+
+- *Enhanced path.* No new operation (Create, Create another) starts before
+  discovery has completed. A Create pressed while discovery is pending (or
+  never ran, which starts it) waits for it — nothing is sent meanwhile — and
+  is then decided again from what it found, with the intent captured at the
+  press; one pressed while it is unavailable is refused, the draft kept, with
+  the retry offered. Work on the current operation (retry, Check, Close,
+  verification) is never gated.
+- *Offered operations fence new creation (ID-Notes-F2).* A discovery that
+  completed successfully is not clearance to start another operation: an
+  issued server-side row does not show that its form was never submitted.
+  While discovery offers any earlier unresolved operation — issued or
+  accepted, found in this browser's metadata or only on the server (metadata
+  cleared, storage unavailable), selected or not, listed on the page read or
+  only counted or behind its cursor — ordinary Create and Create another are
+  refused in the shared decision (`decide` / `discoveryGate`, reason
+  `unresolved-candidates`; an unused ticket of the session's own is not sent
+  either). No ticket is issued and no domain POST is sent, the editable draft
+  is kept, and the compact recovery panel adds "Resolve the earlier
+  submission before creating another." beside the candidates. Resolving them
+  stays available: candidate selection (listed beside a settled current
+  operation too), Show more (which re-reads the first page when operations
+  are counted but not reachable by a cursor), Check result, exact retry,
+  verification of re-entered values, Cancel original submission, Review
+  changes and Discard. A committed original is recovered with the newer
+  draft kept unsaved; a confirmed Close fences its late delivery; an
+  uncertain Close keeps it unresolved; resolving one of several leaves the
+  others fencing. Only when nothing is offered does the fence lift, and even
+  then nothing is sent until the user presses Create again. Forms that do not
+  declare `requiresDiscovery` keep the ID-F2 behaviour.
+- *Native fallback.* `session.nativeFallbackAllowed()` is true only when
+  nothing of the session is being sent, unresolved or retained, no
+  non-terminal operation is current, and discovery is `complete`. Otherwise
+  the unkeyed native submission is refused (`app-dialogs.js`
+  `appDialogCreationNativeRefusal`, worded by the Notes host either as
+  "earlier submissions here could not be checked" or as an unresolved
+  earlier submission): the draft stays, nothing is sent, no operation is
+  minted, nothing navigates. A missing `fetch` at bind time leaves discovery
+  `not-performed`, so it is no shortcut. After an original is authoritatively
+  closed or committed, and no other unresolved one is known, an intentional
+  new creation is allowed.
+
+The page hint is not raised for these no-operation states (`view.hint ===
+false`); the dialog says them.
+
+Project Create Note no longer has an unkeyed native fallback (WP04A-3): as a
+CodeMirror form it refuses native submission even with nothing outstanding
+and discovery complete, with the general "nothing was sent" message (an
+unresolved or unchecked earlier submission keeps its own, more specific
+warning). **Remaining legacy limits:** standalone `/notes/new` is still an
+unkeyed caller; a native submission from a page whose scripts never ran (no
+enhanced controller at all) is outside this protection; and the enhanced
+client fence protects only opted-in keyed dialogs — legacy unkeyed callers
+(and any request made outside these dialogs) are not fenced by it.
+
+**Route-family enforcement.** `POST /notes` stays `keyEnforcement:
+'optional'`: standalone New Page (WP04A-4) is unkeyed. `POST
+/notes/projects/:projectId` is `required` since WP04A-3 (see below). No
+unkeyed request is ever given a key. *WP04A-4 keyed the standalone form and
+made `POST /notes` required too.*
+
+### Project Create Note on CodeMirror (WP04A-3)
+
+Project Detail's Related Notes Create Note is the third in-place creation
+dialog on the accepted CodeMirror Notes editor, after Book and Chapter New
+Page. Nothing new was built for it: `notes/form.njk` now declares
+`data-notes-editor-engine="codemirror"` and `data-notes-editor-new-content`
+for every async (in-place) Notes form, and `project-related-note-editor.js`
+asks `enhanceNotesEditor` for `codemirror` for both dialogs it mounts. The
+shared writing fields, toolbar, help, keyboard commands, source capture
+(`prepareCreationEntries` → `prepareSubmission`, body always sent, `''`
+included), creation controller, recovery and Review changes handoff are
+those of the other dialogs. The dialog does not request the Toast UI chunk;
+Toast UI stays for the standalone `/notes/new` and `/notes/:id/edit` forms
+(WP04A-4).
+
+- *Native refusal.* `refusesNativeSubmission` is set when the form is
+  enhanced, so the refusal holds before the engine loads, while it loads,
+  after a failed load (textarea fallback, still sent exactly through
+  `fetch`) and after it initializes. The binder's warning priority is
+  unchanged: an unresolved or unchecked earlier submission is named first.
+- *Review changes.* The handoff is unchanged. With CodeMirror on both sides,
+  a failed acquisition puts back the same detached view (draft, history,
+  selection, placement, Connections), and a successful one releases it once,
+  after the host's existing release delay; a load resolving for a removed
+  form is refused by `initializationCurrent`.
+- *Route family.* The only producer of a form posting to
+  `POST /notes/projects/:projectId` is the closed dialog fragment
+  `GET /notes/projects/:projectId/new`, which Project Detail mounts by script
+  from a `type="button"` control; a no-JavaScript page has no Create Note.
+  Every submission therefore goes through the keyed controller, and
+  `notes.project-note.create` declares `keyEnforcement: 'required'`. An
+  unkeyed request (JSON or native) is answered 428 `CREATION_KEY_REQUIRED`
+  (native: the error page) before any domain work, with nothing created or
+  admitted; an unparseable Project id stays a plain 404. The route's
+  `legacy` handler is reached only then or in a router built without an
+  orchestrator. The WP6.2 HTTP contract is now asserted on the keyed path,
+  whose shared transport answers malformed input 400
+  `CREATION_INPUT_INVALID` and domain refusals 422 `CREATION_REJECTED` with
+  the same field messages. `POST /notes` stays optional.
+- *Remaining standalone work (WP04A-4).* `/notes/new` (and its validation
+  render) and `/notes/:id/edit` keep Toast UI and the unkeyed `POST /notes`
+  path; Toast UI cannot be removed until they move. *Done in WP04A-4; see
+  "Standalone Notes forms on CodeMirror (WP04A-4)".*
+
+**Shared fixes found by this integration** (narrow): `classifyCreationDisposition`
+maps `input-invalid` and the session fences it with Close; a form holding
+only its untouched defaults (`draftDirty() === false`, after Discard draft or
+a replaced host) has no newer changes, so a recovered original completes
+normally instead of offering a Review of an empty draft; app-dialogs
+re-captures that baseline after the host's own reset, focuses the first
+invalid field after a refusal once the form unfreezes, and passes the typed
+issuance refusal code to the host; `note-dialog-dirty.js` closes a
+controller-held creation without the Discard question;
+`note-connections.js` gains a read-only `describeAssets`. ID-Notes-F1 adds,
+in the shared controller, the discovery states and their gate on new
+operations (`discoveryState`, `retryDiscovery`, `nativeFallbackAllowed`, the
+`discover` panel action, unreadable reads as unavailable) — opt-in through
+`host.requiresDiscovery`, so a creation form without `data-creation-discover`
+behaves as before — and, in `app-dialogs.js`, the native-fallback refusal for
+any controller-bound form and the no-hint view flag. ID-Notes-F2 adds the
+offered-operation fence on new creation (same opt-in), the candidate list
+beside a settled current operation, and the first-page re-read in Show more.
+
+### Standalone Notes forms on CodeMirror (WP04A-4)
+
+The last two Notes forms on Toast UI are migrated. `GET /notes/new?bookId=` /
+`?chapterId=` and `GET /notes/:id/edit` are not separate pages: each renders
+its host page (Book Detail, Chapter Detail or Page Detail) with the New Page or
+Edit Page dialog **open** (`noteDialogOpen`), and so do their native
+re-renders. Until WP04A-4 an open dialog was rendered native and unkeyed
+(`data-dialog-async="false"`, Toast UI). Now `notes/form.njk` renders every
+Notes form async (`noteFormAsync = true`), so the open form is the same
+form as the hosted one — CodeMirror (`data-notes-editor-engine`), new content
+for New Page, the shared creation controller with discovery for New Page
+(`data-creation-*`, scope = its fixed hidden parent, session `notes:<scope>`)
+— plus `data-notes-standalone`. Nothing else in the editor, binder or
+controller was duplicated. Neither standalone form requests the Toast UI
+chunk. Toast UI's dependency and code stay (removal is WP04B: no maintained
+form declares it any more).
+
+**With script (the supported exact-source transport).** A standalone form is
+saved in place exactly as its hosted dialog: an enhanced request built from
+the editor's own Markdown (New Page: `prepareCreationEntries`, body always
+sent, `''` included; Edit Page: the WP02 source lifecycle — unchanged body
+omitted, changed body exact, exact-write and unresolved-write ownership,
+reconciliation). No second serialization format was added. After an ordinary
+success it goes where its native submission goes: New Page navigates to the
+created Page (`chapter-dialogs.js` `standaloneDestination`, taken in
+`creationRefresh` instead of reading the host again); Edit Page closes and
+replaces the address with the Page's own (`history.replaceState`, no reload).
+A created original beside newer edits stays on the page with the existing
+View result / Review changes / Discard newer changes / Create another, and a
+creation completed by Review changes (`ctrl.reviewing`) never navigates: the
+Edit Page dialog on that page holds the newer draft (only its explicit,
+acknowledged Save goes to the Page: WP04A-F2, below). A direct Edit Move goes
+to its destination (WP04A-F2, below). Every recovery path is
+the ID-03/ID-05 one. With script but no `fetch`, the form refuses native
+submission like every CodeMirror form (WP02-F3); with a failed or delayed
+editor chunk the textarea is the source and is still sent through the
+enhanced request.
+
+**Without script (native).** The standalone New Page is the one Notes creation
+form that can be submitted natively. WP04A-F1 corrected how it obtains its
+operation identity (A4-F1, A4-F2):
+
+- *An ordinary visit issues nothing.* `GET /notes/new` renders the form with no
+  ticket (`nativeCreation.mode = 'unprepared'`, `Cache-Control: no-store`).
+  Its Create carries `formaction="/notes/new/prepare"`
+  (`data-native-creation-prepare`) and a `<noscript>` note says that, without
+  script, Create first prepares the form. Refreshing, Back, or opening the
+  form in several tabs leaves nothing in the ledger, and a script-enhanced
+  visit never creates an operation it would then have to retire.
+- *Deliberate native preparation.* `POST /notes/new/prepare` (CSRF-protected;
+  never creates, never delivers) shows the submitted draft again, exactly as
+  received (title, Markdown, placement, Project and Asset Connections; no new
+  normalization), with the form's own fresh deliver-capable `cco1` ticket
+  (`mode="fresh"`, notice "This form is ready…"); the next Create sends it to
+  `POST /notes`. A missing or invalid parent is 404 and writes nothing. In
+  auth-disabled mode the owner is the visitor cookie; a cookie minted on the
+  first GET is that visitor's (`readDisabledModeVisitorSecret`, `csrf.js`).
+- *Authoritative issuance clearance.* Preparation — and the fresh key of a
+  `rejected`/`closed`/`expired` re-render — goes through
+  `orchestrator.issueExclusive` (`prepareNativeCreationForm({ exclusive: true })`).
+  For the same owner, `notes.page.create` and parent scope it issues only
+  when no operation is **admitted and unresolved** (`accepted` in the current
+  timeline, also beyond its unused-ticket deadline) and none is **issued and
+  still deliverable** (`issued`, current timeline, before its admission
+  deadline). An issued row is no proof that its form was never sent: its
+  original request may be travelling, so it fences like an admitted one. An
+  unused ticket stops fencing only at its admission deadline, when admission
+  itself refuses it (`bindPayload` → expired). Closed, committed, rejected,
+  expired and replaced-timeline operations do not fence.
+- *Atomic check-and-issue.* The count
+  (`repository.countOwnerScopeAttention`) and the insert (`service.issue`) are
+  one `BEGIN IMMEDIATE` transaction, so two competing preparations cannot
+  both read the same empty state: the second sees the first's row and is
+  withheld. A busy writer lock is `contention`, any other failure
+  `outcome-unknown`; a failed or incomplete look never clears issuance.
+  WP04A-F3 (A4-F1): this is no longer opt-in per caller. The
+  `notes.page.create` adapter declares `issuance: 'exclusive'`, so every
+  ordinary New Page issuance — the enhanced controller's
+  `POST /creation-operations` (Book/Chapter New Page dialogs, the standalone
+  form with script) and native preparation alike — is this one transaction.
+  A client's discovery listing, however recent, is never issuance clearance:
+  an enhanced Create whose cached listing was empty, or whose issuance
+  request was already travelling when K1 was prepared, is refused with the
+  typed `409 CREATION_UNRESOLVED` while K1 can still create. Existing-ticket
+  retry, status, Close and verification-only recovery are not issuance and
+  are not fenced. Project Note and other types keep open issuance.
+- *Native continuation when fenced.* Withheld issuance renders the draft with
+  no ticket, the unprepared Create, and a notice linking the Submissions page
+  (`/creation-operations/recovery?operationType=notes.page.create&scope=…`):
+  Check result, Cancel this submission (atomic Close), or resume an admitted
+  one for verification. After that, Create prepares again. There is no bypass
+  action, nothing is cancelled automatically, and an open form never locks
+  creation beyond its own admission deadline.
+- *Resume.* `notes.page.create` now has `nativeFormLocation`
+  (`/notes/new?<book|chapter>Id=…&resumeOperation=<operation id>`; never a
+  ticket). For an admitted operation the form carries the verification-only
+  `ccr1` ticket (`mode="verify"`, "Verify and create"); re-entered values that
+  match the bound fingerprint complete or replay the original, anything else
+  is refused 409 with nothing bound or created. An unused (unbound) operation
+  cannot be resumed: the form says the original may still complete and offers
+  no key; Check/Cancel are on the Submissions page.
+- *Outcomes.* A native keyed `POST /notes` that commits (or replays) redirects
+  303 to the Page. Every other outcome renders the standalone form again
+  (`sendCreationDisposition`'s new optional `native.render`,
+  `nativePageCreationRender`) with the submitted draft, field messages, a
+  notice, the outcome's status, and the ticket that outcome allows:
+  *retained* (same ticket: `input-invalid` — the unused key stays unused —
+  `execution-failed`, `contention`, `processing`, `outcome-unknown`,
+  `payload-mismatch`, `unverified`, `recovery-required`), *fresh* (a new
+  intentional creation: `rejected`, `closed`, `expired`; still fenced as
+  above) or *none* (`key-required`, invalid/mismatched/foreign/historical
+  tickets: resolve on the Submissions page first). A domain refusal is a
+  durable rejected receipt, so a corrected draft is a new operation; an
+  unchanged retry after a rolled-back accepted execution reuses the original
+  operation and fingerprint. A parent gone by delivery time has no form to
+  render and gets the error page (nothing written).
+- *Bytes.* A native body is what the browser's form encoding sent (CR LF line
+  endings), and that is what is persisted and fingerprinted. The textarea
+  renders a body that starts with a line break after one extra newline
+  (`writing-fields.njk`), so the HTML parser's one dropped newline no longer
+  loses a leading blank line on a re-render.
+
+**Enhanced issuance refusal (WP04A-F3).** The controller
+(`creation-operation.js` `issueTicket`) recognizes only the typed refusal
+(409, `CREATION_UNRESOLVED`, disposition `unresolved`) as `unresolved`; any
+other non-201 is an ordinary issuance failure, and none is ever an
+issuance. On refusal nothing is issued or sent, the draft stays, the host is
+told `issuanceUnresolved` (the dialog's error summary says an earlier
+submission may still create the Page), an operation the form already showed
+(e.g. a recovered created original before Create another) is shown again,
+and discovery is re-read so the earlier operation is offered with Check /
+Cancel / verification. Nothing is retried or sent by itself: even when the
+re-read finds the scope clear, only the user's next Create issues.
+
+**Script taking a native form over (WP04A-F1).** When script takes a
+server-rendered creation form over (`app-dialogs.js`
+`appDialogTakeOverNativeForm`, only with `fetch`), the hidden
+`_creationOperation` field is removed (it was never part of an intent:
+`TRANSPORT_FIELDS`) and so is Create's native preparation target; every
+submission is then the controller's own, under its own ticket, after
+discovery. **Nothing is closed, checked or adopted at startup.** The rendered
+mode is no authority over the operation it names: a `fresh` (or `retained`)
+mark says only what was true when the server rendered it, and the document
+may be an older copy (history, a replayed or restored page) whose original
+was submitted since — accepted, committed, or still in flight. That operation
+stays in the ledger exactly as it is, and discovery (the server's
+owner-scoped listing) finds it like any earlier submission: an unused one is
+offered (Check result / Cancel original submission) and fences Create until
+resolved; a lone admitted one is recovered verification-only (`ccr1`), so only
+the exact original values complete it and changed values are refused
+(payload-mismatch, nothing created, no key minted); a committed one stays a
+committed receipt with its result on the Submissions page. A Close happens
+only when the user chooses Cancel, and the controller acts on its
+authoritative answer: `closed` lets a new creation proceed once no other
+candidate remains; `committed` shows the original's result and keeps the
+newer draft (no second Page); a lost or unknown answer keeps the original's
+ownership and offers recovery again. An ordinary enhanced visit carries no
+ticket, so it adds no candidate and no routine recovery prompt. A draft the
+server rendered back into the standalone form (a native outcome, a
+preparation, a stale copy) is kept through enhanced initialization: the New
+Page binder's baseline for `data-notes-standalone` is the rendered title and
+Markdown (`chapter-dialogs.js`), where it used to apply a blank one at bind and
+erase the draft whose original was being recovered. The
+`host.beforeDiscovery` hook remains generic controller API; the standalone
+form no longer uses it. (WP04A-4's startup Close of a `fresh` ticket is
+retired: it could close an accepted original from a stale document and
+discarded a `committed` Close answer.)
+
+**Native operation association (WP04A-F3, A4-F2).** Discovery's
+unresolved-only listing omits a committed operation, so a replayed prepared
+document whose original had committed (redirect lost) looked fresh and its
+ordinary Create made a second Page. The standalone form now renders a
+non-secret association beside any ticket it carries, and for a resume that
+issues none: an unnamed hidden `input[data-native-creation-operation]` (the
+operation id; `data-native-creation-mode` fresh/retained/verify/none; never
+submitted, never the ticket; a retained ticket's id is taken only from a
+ticket that verifies for the request's owner, type and scope). Takeover reads
+it before removing the ticket field and calls `session.associate(id)`
+(memory only, never browser storage). Discovery then first reads that
+operation itself through the owner/type/scope-checked
+`POST /creation-operations/recover` and adopts it whatever its state, so the
+form keeps its identity:
+- *issued (unbound)*: Check result / Cancel original submission; the current
+  draft cannot claim it (the recovery ticket is `ccr1` and cannot bind);
+- *accepted*: verification-only re-entry under `ccr1`;
+- *committed*: the authoritative result is shown ("This form was already
+  submitted, and its Page was created… not compared…", View result). The
+  rendered draft stays; nothing is updated; no original draft is invented
+  from the saved Page (which may have been edited since). Ordinary Create is
+  refused (`explicit-create-another-required`) and no Dismiss is offered for
+  it; **Create another** is the only way to a separate Page, and its issuance
+  is still fenced by the server. A deleted result, a replaced timeline or a
+  historical commit likewise need Create another;
+- *closed, rejected, expired*: ordinary Create proceeds (through the fence).
+A failed or unreadable specific read makes discovery `unavailable`: the
+draft and the association are kept, new creation stays fenced, and
+"Check for earlier submissions" reads it again (so does a failed listing
+after a successful specific read: nothing from that attempt is adopted).
+A replacement form re-associates (or associates nothing), which retires a
+still-pending read: its answer is ignored and discovery runs again for the
+current association. An ordinary enhanced `GET /notes/new` still issues,
+closes and prompts nothing.
+
+**Form ownership is independent of the presented operation (WP04A-F4,
+A4-F2).** WP04A-R3 showed that the guard above lived only on the operation
+the recovery panel presented (`session.current`): selecting and cancelling
+another offered candidate replaced it, Dismiss of a deleted result cleared
+it, and a not-found answer dropped it, each time leaving an ordinary Create
+that recreated the Page. The shared controller (`creation-operation.js`
+`createCreationSession`) now keeps two things apart:
+- the **form's ownership** (`owner`: the associated operation id and its
+  adopted record, or none when the server answered not-found), settled once
+  the association is read and held in memory only; it alone decides whether
+  an ordinary Create may start anything (`ownerHeld`);
+- the **presented operation** (`current`): whichever operation the user is
+  inspecting or resolving — the form's own, or a selected candidate.
+Lifetime. The ownership holds while its operation is committed (result
+available or deleted), on a replaced timeline, still unresolved, or
+unavailable. It is released only by: a confirmed closed / rejected / expired
+answer for that operation; the host's own completion of it (an unchanged
+draft confirmed created, Discard newer changes, or a Review changes handoff
+the receiving Edit Page acquired) **once that completion actually retired
+the form** (WP04A-F5, below); an explicit Create another (or
+an allowed ordinary Create) that the server actually **issues**; or a
+different (replacement) form taking the session, while the same form bound
+again keeps it. Nothing else changes it: selecting, checking, cancelling or
+seeing another candidate commit; Show more / pagination; generic discovery or
+its re-read after a refusal; Dismiss; Discard draft; Review changes; a
+refused or failed issuance; a delayed answer for a retired association.
+Presentation-only actions. While the ownership holds, no Dismiss is offered
+(and `acknowledge()` on the form's own operation does nothing). A resolved
+other candidate is said as the reviewed one's own outcome ("The earlier
+submission you reviewed was cancelled / was created…"), never as "you can
+submit your current draft", with "This form's own earlier submission still
+needs your decision…", **Back to this form's submission** (the panel
+presents the original again: its result and View result, or its
+unavailability) and Create another. Another candidate that commits while
+being reviewed never runs the host's success path (no navigation, no draft
+reset). `retainsDraft()` holds and the native fallback is refused while the
+ownership holds.
+Unavailable original. The recover read's not-found stays privacy-preserving:
+it does not say whether the id is unknown, another owner's or scope's, or was
+removed by a managed restore (which rotates the generation). For a form
+carrying an association it is no proof of a fresh draft, so the ownership
+stays as a generic unavailable original: "The earlier submission associated
+with this form is no longer available. Review your draft before creating
+another…", Create another and All submissions only — no result, no
+operation identity, nothing claimed about what it did or did not create.
+Restore-generation fencing and recovery authorization are unchanged.
+Explicit separate creation. Create another is the only continuation, and it
+is never implied by Dismiss, selecting / cancelling / checking another
+candidate, a discovery refresh or an ordinary Create. It captures the
+current draft, still needs discovery to have completed with no offered
+candidate, then the server's exclusive issuance, then the keyed delivery.
+If refused (offered candidates, or the server's `CREATION_UNRESOLVED`) the
+ownership, the presented original (or its unavailability) and the draft are
+kept, the blocking operation is offered, and nothing is replayed after it is
+resolved: the next ordinary Create is still refused, and Create another must
+be chosen again. An uncertain issuance keeps the existing uncertainty
+contract.
+
+**Ownership release follows actual form retirement (WP04A-F5, A4-R4 P1).**
+WP04A-R4 showed that a completion released the ownership while the form could
+still bring the original's draft back. The standalone New Page is rendered
+holding a draft (a native preparation, validation outcome or replayed copy):
+its title and body controls carry that draft as their rendered defaults, and
+the binder's saved values (`chapter-dialogs.js` `baseline`, read at bind so
+the draft survives while its operation is recovered) are read from them.
+Review changes then Discard in the receiving Edit, or Discard newer changes
+then Back, completed the original (`hostCompleted`), the guard dropped, and
+the next open re-applied the rendered draft: an ordinary Create recreated A
+(two Pages, one payload fingerprint, zero revisions), even with an empty
+body. The contract is now:
+- *Release needs retirement.* The controller asks the host after its success
+  path (`formRetired`); only a retired form releases the ownership
+  (`ownerHeld`). A host that could not retire its form — or whose success
+  path or retirement answer failed — keeps the completed operation as the
+  form's held original: ordinary Create sends nothing, the draft is retained,
+  and only an explicit Create another (through issuance) continues. While the
+  success path itself runs, the form is not retained, so its close resets as
+  before. A host with no hook has no rendered draft of its own; the binder
+  answers `true` only for a form that carried no native association, else
+  the host's `onCreationRetire` decides.
+- *What retirement is* (`retireCreationForm`, every completion: ordinary
+  success, Discard newer changes, an acquired Review handoff, Create another,
+  a recovered unchanged draft). Before the host refresh (which may leave the
+  page and keep this document for Back), the native association marker and
+  notice are removed; the editor and Connections are reset to the server's
+  fresh baseline (`data-note-dialog-baseline`, blank for a New Page; a new
+  CodeMirror state, so no undo history); every control's rendered default
+  becomes that fresh value (so `form.reset()`, a reopen, or the document
+  restored from the back-forward cache shows nothing of the old draft); and
+  the binder's saved values are re-read from those defaults. The parent
+  placement (hidden fields) is unchanged. It counts as retired only when the
+  form then demonstrably holds its fresh baseline. Hosted Book/Chapter and
+  Project Detail dialogs already reset to blank defaults and are unchanged.
+- *Reusable New Page.* After retirement the dialog is an ordinary fresh form:
+  no recovery decision, ordinary Create through the exclusive issuance.
+  Pressing Create on the blank form is an ordinary new attempt (issued, then
+  refused by validation as on a clean visit) — never a recreation of A.
+- *Review handoff completion.* Unchanged otherwise: a failed handoff leaves
+  the original guarded with the newer draft and Review changes retryable; an
+  acquired one completes and retires the source; a receiving Save updates A
+  (one revision, canonical URL); a receiving Discard updates nothing and
+  leaves the retired, fresh New Page.
+- *Discard and Back.* Discard newer changes retires the form before its
+  navigation, so Back that restores the document from the back-forward cache
+  (`pageshow.persisted`) shows the fresh form with the ownership released; a
+  Back that loads again renders a fresh server form.
+*Limits.* Retirement covers the values this form owns (title, body,
+Connections, native association). Retirement deliberately discards the
+rendered draft only on completion paths whose draft is submitted, explicitly
+discarded or handed to the receiving editor; nothing else clears newer
+unsaved values. Browser form-state restoration of a document loaded again is
+the browser's; it restores what the controls held when left (fresh after
+retirement).
+
+**Existing Page updates.** Edit Page stays an ordinary update (`POST
+/notes/:id`, no creation key, revision rules unchanged). Enhanced saves are
+exact as before. A **native** save (non-JSON) whose body differs from the
+saved source only in its line endings (CR LF, lone CR and LF all compared as
+one line break: `routes/notes.js` `nativeBodyUnchanged`) is treated as the
+saved source unchanged: `content` is left out of the update, exactly as an
+enhanced form omits an unchanged body, so legacy CR LF, lone CR or mixed
+endings are kept byte for byte and a title- or Connections-only native save
+rewrites no body. The authority is the source read in that request, never a
+claim of the form. A genuinely changed native body is stored as received
+(CR LF).
+
+*Blank lines are content (WP04A-F2, A4-F3).* WP04A-4 also treated a submitted
+body missing one leading newline as unchanged, to absorb the newline the HTML
+parser drops straight after `<textarea>`. That equivalence is removed: the
+template already writes one extra newline before a body that starts with a
+line break (`writing-fields.njk`), so the parsed textarea holds every leading
+blank line and an untouched native save sends them all. A submitted body
+with a leading blank line fewer (`"\nbody"` → `"body"`, `"\n\nbody"` →
+`"\nbody"`) or a newline-only body replaced with explicit empty content
+(`"\n"` → `""`) is therefore a deliberate edit and is saved as sent, with
+the ordinary revision; so is an added leading line or removed trailing lines.
+Nothing is trimmed, collapsed or normalized because an unchanged form was
+submitted, and no new source encoding was introduced. *Native limits:* a
+native body can express no line-ending choice (every line break it sends is
+CR LF, so a changed body that was LF or lone CR is stored as CR LF), and a
+native Save is a full-form submission with no stale-body check: a body
+changed elsewhere after the form was rendered is overwritten by the form's
+(older or edited) body unless that body matches the current saved source up
+to line endings. That stale native concurrency limit predates this rollout
+and is unchanged.
+
+*Direct Edit Move (WP04A-F2, A4-F4).* On the direct `/notes/:id/edit` entry
+(its form carries `data-notes-standalone`, and the address is still the
+`/edit` one — after a Save there has replaced it with `/notes/:id`, the page
+is Page Detail and its Move stays in place), Move Page keeps the destination
+contract its native move always had (a redirect to the destination): the
+enhanced Move is sent once (JSON) and, once acknowledged, the browser goes to
+`payload.destination.url`, the destination the server built from the
+committed placement (`/notes/books/:id` for a direct Page, `/notes/chapters/:id`
+for a Chapter, whichever Book it is in) — never one inferred from the form's
+labels. A Move saves nothing of the draft, so when the title, Markdown or
+Connections are unsaved the user is asked **before anything is sent** (the
+shared confirmation dialog: "Move Page and discard changes?", Move and
+discard / Keep Editing; `page-move-dialog.js` `confirmMove`). Keep Editing,
+Escape or any refusal sends nothing and keeps the draft and the chosen
+destination; the go-ahead sends exactly one move, and only its acknowledgment
+navigates (the abandoned draft is reset first; a Back copy of the page is
+read again rather than restored frozen). A refused or failed move keeps the
+page, the dialog and the draft, and the next Move asks again; an unknown
+outcome is settled by the existing read and stays on the page. Page Detail's
+own Edit Page dialog and one opened by Review changes have no
+`data-notes-standalone` and keep moving in place with the draft.
+
+*Standalone Review changes Save (WP04A-F2, A4-F4).* On the standalone New Page
+(`/notes/new`), the receiving Edit Page dialog's explicit Save, once
+acknowledged for the reviewed Page (`payload.page.url` equal to its own
+`/notes/:id`), navigates to that original Page's canonical address
+(`mountReviewEditor`, the same `location.assign` a standalone creation
+uses). Nothing earlier navigates: the recovery, Review changes, the
+receiving read and mount, the draft's acquisition and the creation
+session's release all stay on `/notes/new`. A failed handoff leaves draft B
+in the source with Review changes offered again; a failed Save keeps the
+receiving dialog, its draft and its editor history on the page; a Move from
+the receiving dialog is its own explicit operation and stays in place. The
+Save is an ordinary update of the original (no creation, one revision), so
+Back or reload afterwards creates and updates nothing. Hosted Book/Chapter
+and Project Detail review flows are unchanged (they stay in place).
+
+**`POST /notes` key policy.** Every maintained caller now sends a key: the
+Book/Chapter New Page dialogs and the standalone form through the controller,
+the script-less standalone form through the ticket its native preparation
+issued.
+`notes.page.create` is `keyEnforcement: 'required'`: an unkeyed request is
+answered 428 `CREATION_KEY_REQUIRED` (JSON; native: the standalone form again
+with the draft and no key) before any domain work, nothing is created or
+admitted and no key is synthesized. A parent that cannot be named is refused
+as before (422 `PAGE_PARENT_INVALID` / 404). `createPageUnkeyed` runs only in
+a router built without an orchestrator. Both Notes route families are now
+required.
+
+**Remaining limits.** A native (script-less) user cannot be offered the
+controller's in-page recovery; the Submissions page is their recovery path,
+and a native draft lost with the browser's own error page cannot be put back.
+Native creation takes two Creates (prepare, then create). A prepared native
+form that is abandoned fences further native preparation for that parent
+until it is cancelled on the Submissions page or reaches its admission
+deadline (an issued row cannot be told from a travelling request); the
+enhanced form offers it as an earlier submission. Native edits cannot express
+line-ending changes. The native fence covers one parent; another parent's form
+is a different creation. WP04A-F3: the scoped issuance fence now applies to
+enhanced New Page issuance too, so an abandoned unused enhanced or native
+ticket fences ordinary New Page creation for that parent and owner until it is
+cancelled or reaches its admission deadline (the enhanced form offers it);
+two tabs racing for the same parent get one ticket and one typed refusal.
+The association is carried only by the rendered standalone form: a replayed
+document of another kind, or one stripped of the marker, falls back to the
+listing, which still fences unresolved operations but not a committed one. **Correction package WP04A-F2** addresses A4-F3
+(native leading-blank-line source comparison) and A4-F4 (direct Edit Move
+destination, standalone Review Save navigation), described above; it awaits
+the consolidated independent review. **Correction package WP04A-F3**
+addresses the remaining A4-F1 (cross-mode issuance) and A4-F2 (committed
+native document takeover) defects, described above. WP04A-R3 closed A4-F1
+and found the remaining A4-F2 ownership defects; **correction package
+WP04A-F4** separates the form's ownership from the presented operation
+(described above). WP04A-R4 found that a completion released that ownership
+while the form could still restore its rendered draft; **correction package
+WP04A-F5** makes release follow actual form retirement (described above) and
+awaits its own independent review. **WP04B is not ready to begin** before
+that review qualifies the WP04A-F1 to WP04A-F5 corrections; no Notes form declares or loads Toast UI, and
+`loadToastUiEditor`, the `toastui` engine entry, the dependency and its CSS
+remain until WP04B removes them. *Removed in WP04B; see "Single-engine Notes
+editor (WP04B)".*
+
+### Single-engine Notes editor (WP04B)
+
+After the WP04A correction gates were independently verified and the user
+explicitly accepted the two-step no-script creation workflow, WP04B
+permanently removed the legacy Toast UI editor. **CodeMirror 6
+(`notes-editor-codemirror.js`) is the only enhanced Notes Markdown editor**,
+on all seven Notes surfaces: Project Detail Related Note Edit, Page Detail
+Edit Page, Book Detail and Chapter Detail New Page, Project Detail Create
+Note, and the standalone `/notes/new` and `/notes/:id/edit` forms. It stays a
+single source-only editor (toolbar, highlighting, formatting commands,
+Search and Replace, table editing, heading navigation, Go to line,
+Undo/Redo, help); there is no preview, split or WYSIWYG mode.
+
+**Adapter (`notes-editor.js`).** The Toast UI loader (`loadToastUiEditor`,
+its dynamic `import('@toast-ui/editor')` and the two lazily imported
+stylesheets), its factory (`createToastUiEditor`, WYSIWYG options, toolbar
+item list, image-hook removal), the `toastui` registry entry and the
+`engine = 'toastui'` default are gone, and with them every
+non-source-preserving branch. `enhanceNotesEditor(scope, { loadEditor })`
+mounts every Notes form with CodeMirror, whatever it declares
+(`data-notes-editor-engine="codemirror"` is still rendered by
+`notes/form.njk`; an undeclared, retired or unknown declaration gets
+CodeMirror too), loading the module once per call; a host's own
+`loadEditor` is still told `'codemirror'`. The per-form controller is
+unchanged in shape: `preservesSource` and `refusesNativeSubmission` are now
+always `true`, `prepareSubmission` always applies the WP02 source rule, and
+exact/unresolved write ownership is held for every form. The qualified
+lifecycle guards stay as they were: `initializationCurrent` (connection,
+host ownership, controller identity, not yet bound), the pending-form set,
+attach-after-destroy refusal, and the textarea-first baseline
+(`sourceTextareaFromBaseline`). The hosts (`chapter-dialogs.js` Review
+changes, `project-related-note-editor.js`) no longer pass `engine`. Project
+Detail's one-second editor release delay (`EDITOR_RELEASE_DELAY_MS`) was
+first a grace for Toast UI's late toolbar update; it is kept unchanged
+because the CodeMirror lifecycle was qualified with it (a load resolving
+inside it is refused by `initializationCurrent`).
+
+**Failure behavior (unchanged).** If the CodeMirror module cannot load, or
+the loader answers something that is not its factory, every waiting form
+keeps its visible native Markdown textarea holding the whole source, one
+warning is logged, and no other enhanced editor is tried. The controller
+still refuses a native submission from a script-running page
+(`refusesNativeSubmission`), so a failed initialization never bypasses the
+qualified submission safety; the standalone forms keep their own no-script
+path.
+
+**Native textarea support (retained).** Native textarea support is not
+Toast UI and is kept whole: the `[data-notes-editor-source]` textarea and its
+initial-newline compensation (`writing-fields.njk`), the no-script standalone
+New Page and Edit Page, the two-step native creation (the first **Create**
+— the submit button with `formaction` set to the prepare URL — prepares the
+form and atomically issues its scoped ticket; the second **Create**, or
+**Verify and create** in verification mode, creates), native recovery and
+verification, native line-ending semantics, intentional leading and trailing
+blank lines, and exact stored source when the body is unchanged. Normal
+script-enabled creation remains a single Create action.
+
+**Styles.** The Toast UI rules in `creatorcrate.css` are removed: the
+`.toastui-editor-*` frame, toolbar, mode switch, container and focus rules,
+and the Toast UI and ProseMirror scroll owners in the shared scrollbar
+treatment (the native source textarea keeps it; CodeMirror styles its own
+scroller in its theme). The refined dialog field rules keep excluding the
+Notes source textarea; the dropped `.toastui-editor-defaultUI *` exclusion
+sat inside `:where()`, so their specificity is unchanged.
+
+**Markdown compatibility (retained).** `src/services/markdown-renderer.js`
+is untouched: the `toast_ui_break` inline rule still renders the legacy
+`<br>` break markup stored by the retired WYSIWYG editor (`<br>`, `<br/>`,
+`<br />`, any case) as hard breaks without enabling raw HTML, and keeps it
+literal in code. Sanitization, link handling, code-block enhancement and the
+output contract are unchanged. No migration was added and no stored Markdown
+is rewritten.
+
+**Dependencies.** `@toast-ui/editor@3.2.2` is removed from
+`devDependencies`. The pnpm lockfile (v9, regenerated with the repository's
+pnpm 11.21.0 `install --lockfile-only`, project-local store and cache) loses
+exactly the twelve packages only Toast UI needed: `@toast-ui/editor@3.2.2`,
+`dompurify@2.5.9`, `orderedmap@2.1.1`, `prosemirror-commands@1.7.2`,
+`prosemirror-history@1.5.0`, `prosemirror-inputrules@1.5.1`,
+`prosemirror-keymap@1.2.3`, `prosemirror-model@1.25.11`,
+`prosemirror-state@1.4.4`, `prosemirror-transform@1.12.0`,
+`prosemirror-view@1.42.2` and `rope-sequence@1.3.4`. `w3c-keyname@2.2.8`
+stays (CodeMirror uses it). Nothing was added and no other version changed.
+The installed `node_modules` tree was not modified and still holds the
+orphaned packages until the next `pnpm install`; it also still holds
+`cherry-markdown@0.11.13` and `dompurify@3.5.0` from the rejected Cherry
+Markdown qualification, which appear in neither `package.json` nor the
+lockfile.
+
+**Production build.** The entry has one dynamic import, the CodeMirror
+chunk; the only stylesheet is the main one. No chunk contains a Toast UI,
+ProseMirror, DOMPurify or Cherry module, and no output text names Toast UI.
+Before/after (minified): Toast UI chunk `esm-*.js` 548.10 kB and its
+stylesheets 166.74 kB + 15.39 kB removed; `w3c-keyname` (1.48 kB, formerly
+shared) is now inlined into the CodeMirror chunk (649.25 → 650.68 kB); main
+JS 1,118.68 → 1,117.00 kB; main CSS 434.37 → 431.16 kB.
+
+**Tests.** Obsolete Toast UI assertions were converted to the accepted
+CodeMirror behaviour, keeping their intent: the Related Note Edit check of
+Page Detail's own dialog (now one CodeMirror editor, no other), the adapter
+and source-preservation unit tests (undeclared forms now preserve the
+source and refuse native submission; a failed load tries nothing else), the
+layout contract (CodeMirror's own scroller and bounded host instead of the
+installed Toast UI stylesheet), the build contract (CodeMirror is the one
+dynamic import; no Toast UI record), and the browser smoke, padding,
+delete, idempotent-creation, standalone and source-preservation specs.
+Assertions that Toast UI is absent remain, as do the renderer's legacy
+`<br>` tests.
+
+**Final qualification.** Independent reviews cleared the shared creation
+foundation (ID-R3), Notes creation and ownership (ID-Notes-R3 and WP04A-R6),
+and the single-engine editor rollout (WP04B-R3). User manual verification
+passed through the normal Docker deployment. JavaScript-disabled manual
+testing was outside the acceptance scope. Automated native-path coverage
+remains part of the technical qualification. The retained verification
+record documents focused results and classified historical failures.
+
 ### Application logging
 
 Application logging is a process/application-context concern, not a service-local
@@ -3070,7 +4887,10 @@ contract:
    the lifecycle record set to `restore`/`completed`/`repairRequired`, see
    §12). Every Page deletion Undo opportunity is also removed from the staged
    copy, because the signing pepper lives outside the database and would
-   otherwise revive the snapshots the backup carries. The staged file is
+   otherwise revive the snapshots the backup carries. The staged copy's
+   creation-operation generation is rotated (§8, "Idempotent creation
+   foundation"), so no ticket or operation from before the restore can
+   authorize a creation write against it. The staged file is
    returned to a single rollback-journal file and fsynced. All of this happens before the live database is touched, so a
    failed restore reopens the original with its publication rows and intents
    intact, and the only file that can ever be installed is already reset.

@@ -1,6 +1,7 @@
 import { describeAppConfirmation, requestAppConfirmation } from './confirm-dialog.js';
 import { isEnhancementBound, markEnhancementBound } from './dom.js';
 import { syncCreatorCrateDropdownFromNative } from './dropdowns.js';
+import { markdownBodyUnchanged, normalizeMarkdownLineEndings } from './notes-markdown-source.js';
 
 const NOTE_DIALOG_FORM_SELECTOR = '[data-note-dialog-dirty]';
 const NOTE_DIALOG_BASELINE_SELECTOR = '[data-note-dialog-baseline]';
@@ -99,6 +100,21 @@ export function readNoteDialogDraft(form) {
     content: String(editor?.getMarkdown?.()
       ?? form.querySelector?.('[data-notes-editor-source]')?.value
       ?? ''),
+    // WP02: read from an editor whose Markdown has LF line endings, so a saved
+    // source is compared in its LF form (notes-markdown-source.js) ...
+    ...(editor?.preservesSource === true ? { contentLineEndingsNormalized: true } : {}),
+    // ... unless (WP02-F2 B) this body is an exact write still outstanding: then
+    // only exactly it is saved.
+    ...(editor?.preservesSource === true && (typeof editor.outstandingExactWrite?.() === 'string'
+      || editor.exactBodyRequired?.() === true)
+      ? { contentExact: true }
+      : {}),
+    // ... and (WP02-F3 A) a body that differs from a write whose outcome is
+    // still unknown is a draft whatever the saved values hold: the server may
+    // hold that write instead.
+    ...(editor?.preservesSource === true && editor.bodyUnresolved?.() === true
+      ? { contentUnresolved: true }
+      : {}),
     location: String(form.querySelector?.(NOTE_LOCATION_SELECTOR)?.value ?? ''),
     projectIds: sortedStrings(connections.projectIds),
     assetIds: sortedStrings(connections.assetIds),
@@ -109,7 +125,10 @@ export function readNoteDialogDraft(form) {
 export function noteDialogDraftSaved(draft, baseline) {
   if (!draft || !baseline) return false;
   return draft.title === baseline.title
-    && draft.content === baseline.content
+    && draft.contentUnresolved !== true
+    && (draft.contentLineEndingsNormalized === true && draft.contentExact !== true
+      ? markdownBodyUnchanged(draft.content, baseline.content)
+      : draft.content === baseline.content)
     && (typeof baseline.targetContainer !== 'string' || draft.location === baseline.targetContainer)
     && sameStrings(draft.projectIds, baseline.projectIds)
     && sameStrings(draft.assetIds, baseline.assetIds);
@@ -118,6 +137,78 @@ export function noteDialogDraftSaved(draft, baseline) {
 export function noteDialogIsDirty(form, baseline) {
   if (!form || !baseline) return false;
   return !noteDialogDraftSaved(readNoteDialogDraft(form), baseline);
+}
+
+// WP02-F1: one request as it was actually sent, kept for what may answer it:
+// the draft the form held as it was built (its title, connections, location and
+// editor body) and what its entry list carried for the body (`contentIncluded`,
+// and `content` exactly when it did). `prepareSubmission` is the Notes editor's
+// (notes-editor.js); without one the entry list is read as it is.
+export function describeNoteDialogSubmission(form, entries) {
+  const draft = readNoteDialogDraft(form);
+  if (!draft) return null;
+  const prepared = form.__creatorCrateNotesEditor?.prepareSubmission?.(entries);
+  const name = form.querySelector?.('[data-notes-editor-source]')?.name;
+  const included = prepared
+    ? prepared.contentIncluded === true
+    : Boolean(name) && typeof entries?.has === 'function' && entries.has(name);
+  return included
+    ? { draft, contentIncluded: true, content: String(prepared ? prepared.content : entries.get(name)) }
+    : { draft, contentIncluded: false };
+}
+
+// Whether a read shows that request's fields saved: not the dirty-state
+// comparison above, which may count a body equal in its LF form. A body the
+// request sent must be what the server holds, exactly; a body it left out is no
+// part of its outcome, whatever the server holds now. The title is compared as
+// the server stores it (trimmed, note-service.js normalizeTitle); the
+// connections and location as the guard compares them.
+export function noteDialogSubmissionSaved(submission, baseline) {
+  if (!submission?.draft || !baseline) return false;
+  return noteDialogDraftSaved({
+    ...submission.draft,
+    title: submission.draft.title.trim(),
+    content: submission.contentIncluded === true ? submission.content : baseline.content,
+    contentLineEndingsNormalized: false,
+    contentUnresolved: false,
+  }, baseline);
+}
+
+// WP02-F1 (F1): whether the form's body, alone, is a draft against a baseline.
+// Only a source-preserving editor is asked; for any other, the body follows the
+// whole draft as before (true: kept).
+export function noteDialogBodyIsDraft(form, baseline) {
+  const editor = form?.__creatorCrateNotesEditor;
+  if (editor?.preservesSource !== true || !baseline) return true;
+  // WP02-F2 (B): the editor's own comparison, which holds an outstanding exact
+  // write to its exact source.
+  if (typeof editor.bodyMatches === 'function') return !editor.bodyMatches(baseline.content);
+  return !markdownBodyUnchanged(String(editor.getMarkdown?.() ?? ''), baseline.content);
+}
+
+// WP02-F2 (A): whether the form's draft has changed since a request captured
+// it (describeNoteDialogSubmission), field by field and exactly: what tells a
+// newer local edit (an Undo included) from the draft that request sent, however
+// either compares with a saved baseline. `body` and `fields` answer separately,
+// so a title or connection change and a body change are judged on their own.
+export function noteDialogChangedSince(form, submission) {
+  const sent = submission?.draft;
+  const now = readNoteDialogDraft(form);
+  if (!sent || !now) return { body: false, fields: false };
+  return {
+    body: now.content !== sent.content,
+    fields: now.title !== sent.title
+      || now.location !== sent.location
+      || !sameStrings(now.projectIds, sent.projectIds)
+      || !sameStrings(now.assetIds, sent.assetIds),
+  };
+}
+
+// Shows a baseline's body (in the editor's LF form), leaving every other field.
+export function resetNoteDialogBody(form, baseline) {
+  const editor = form?.__creatorCrateNotesEditor;
+  if (!editor?.resetMarkdown || !baseline) return;
+  editor.resetMarkdown(normalizeMarkdownLineEndings(baseline.content));
 }
 
 function resetNoteDialog(form, baseline) {
@@ -182,6 +273,13 @@ export function enhanceNoteDialogUnsavedChanges(
       // closes without a Discard question only where its whole draft is retained
       // across the close (state.retainsDraft, WP6-F4); elsewhere it stays.
       if (state.submitting) return false;
+      // ID-05: a creation dialog whose operation the shared controller still
+      // holds (unconfirmed, or created beside newer unsaved edits) closes
+      // keeping its whole draft and reopens with its recovery panel; nothing
+      // is discarded, so nothing is asked.
+      try {
+        if (state.creation?.session?.retainsDraft?.() === true) return true;
+      } catch { /* the ordinary guard below decides */ }
       if (state.unresolvedOutcome) return state.retainsDraft?.() === true;
       if (!noteDialogIsDirty(form, readNoteDialogBaseline(form))) return true;
       return requestConfirmation(state.document, {

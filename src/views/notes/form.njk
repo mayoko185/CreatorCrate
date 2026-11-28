@@ -10,10 +10,54 @@
   {% set selectedProjectIds = noteFormModel.selectedProjectIds %}
   {% set selectedAssetIds = noteFormModel.selectedAssetIds %}
   {% set selectedAssets = noteFormModel.selectedAssets %}
-  {# Opened from its host page, New Page or Edit Page saves in place. A directly
-     visited /notes/new or /notes/:id/edit (and its validation render) stays native. #}
-  {% set noteFormAsync = not noteDialogOpen %}
+  {# New Page and Edit Page save in place whenever script runs: opened from
+     their host page, and (WP04A-4) also on a directly visited /notes/new or
+     /notes/:id/edit, which is that same host page with the dialog rendered
+     open (the standalone form), and on its native re-renders. Without script
+     the standalone form submits natively (routes/notes.js). #}
+  {% set noteFormAsync = true %}
+  {% set noteFormStandalone = noteDialogOpen %}
+  {% set nativeCreation = noteFormModel.nativeCreation if noteFormStandalone else none %}
   {% set noteFormIsEdit = noteFormModel.action == 'Edit' %}
+  {# Notes Editor WP04A-1: the Edit Page dialog that saves in place (Page Detail,
+     and Project Detail's Related Notes, which mounts this same render) uses the
+     source-preserving CodeMirror editor. Every other Notes form, the direct
+     /notes/:id/edit form included, keeps its current editor until migrated.
+     WP04A-2: so does the New Page dialog that creates in place (Book Detail and
+     Chapter Detail). WP04A-3: so does Project Detail's Create Note (the form
+     with a Note location), which creates in place too. WP04A-4: so do the
+     standalone /notes/new and /notes/:id/edit forms and their re-renders,
+     the last Notes forms on the legacy editor. A new Page has no
+     stored body to keep, so its form says so (data-notes-editor-new-content):
+     its body is always sent as written. #}
+  {% set noteEditorEngine = 'codemirror' if noteFormAsync else none %}
+  {% set noteEditorNewContent = noteEditorEngine and not noteFormIsEdit %}
+  {# ID-05: the creation dialogs that create in place (Book/Chapter New Page and
+     Project Detail's Create Note) opt into the shared idempotent creation
+     controller. The scope is the parent the server route itself derives:
+     the Book or Chapter of a New Page (its fixed hidden parent field), and the
+     route's Project for Create Note, whose Book/Chapter location belongs to
+     the submitted intent. WP04A-4: the standalone /notes/new form and its
+     re-renders opt in too (same Book or Chapter scope and session); without
+     script they submit natively with the ticket a deliberate native
+     preparation issued (noteFormModel.nativeCreation, WP04A-F1). #}
+  {% set noteCreationOperation = none %}
+  {% set noteCreationScope = none %}
+  {% set noteCreationScopeGoneMessage = 'This Project is no longer available.' if noteFormModel.location else ('This Chapter is no longer available.' if noteFormModel.chapter else 'This Book is no longer available.') %}
+  {% if noteFormAsync and not noteFormIsEdit and noteFormModel.action == 'Create' %}
+    {% if noteFormModel.location %}
+      {% if noteFormModel.lockedProject %}
+        {% set noteCreationOperation = 'notes.project-note.create' %}
+        {% set noteCreationScope = 'project:' ~ noteFormModel.lockedProject.id %}
+      {% endif %}
+    {% elif noteFormModel.chapter %}
+      {% set noteCreationOperation = 'notes.page.create' %}
+      {% set noteCreationScope = 'chapter:' ~ noteFormModel.chapter.id %}
+    {% elif noteFormModel.book %}
+      {% set noteCreationOperation = 'notes.page.create' %}
+      {% set noteCreationScope = 'book:' ~ noteFormModel.book.id %}
+    {% endif %}
+  {% endif %}
   {# Book and Chapter destinations, as Move Page lists them; Project Detail's
      Create Note offers the same ones as its required Note location. #}
   {% set destinationOptions = [] %}
@@ -33,11 +77,39 @@
   {% call noteDialog.render(noteDialogId, noteDialogTitle, noteDialogOpen, '', 'note-form', 'project-form-dialog app-dialog--refined') %}
     <div class="app-dialog-body project-edit-dialog-body">
       <form id="note-form" method="post" action="{{ noteFormModel.submitUrl }}" class="app-dialog-form project-form project-edit-dialog-form notes-form notes-workspace"
-            data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="{{ 'true' if noteFormAsync else 'false' }}"{% if noteFormAsync %} data-dialog-reset-on-close data-dialog-pending-message="{{ 'Saving Page…' if noteFormIsEdit else noteCreatePendingMessage }}" data-dialog-error-message="{{ 'The Page could not be saved.' if noteFormIsEdit else noteCreateErrorMessage }}"{% endif %} novalidate>
+            data-notes-editor-form data-note-dialog-dirty data-dialog-form data-dialog-async="{{ 'true' if noteFormAsync else 'false' }}"{% if noteFormAsync %} data-dialog-reset-on-close data-dialog-pending-message="{{ 'Saving Page…' if noteFormIsEdit else noteCreatePendingMessage }}" data-dialog-error-message="{{ 'The Page could not be saved.' if noteFormIsEdit else noteCreateErrorMessage }}"{% endif %} novalidate{% if noteFormStandalone %} data-notes-standalone{% endif %}{% if noteEditorEngine %} data-notes-editor-engine="{{ noteEditorEngine }}"{% endif %}{% if noteEditorNewContent %} data-notes-editor-new-content{% endif %}{% if noteCreationOperation %} data-creation-operation="{{ noteCreationOperation }}" data-creation-scope="{{ noteCreationScope }}" data-creation-session="notes:{{ noteCreationScope }}" data-creation-discover data-creation-allow-another data-creation-scope-unavailable-message="{{ noteCreationScopeGoneMessage }}"{% endif %}>
         <input type="hidden" name="_csrf" value="{{ _csrf }}">
         <script type="application/json" data-note-dialog-baseline>{{ noteFormModel.dialogBaselineJson | safe }}</script>
         {% if noteFormAsync %}
           <div class="error-summary" role="alert" data-dialog-error hidden><p data-dialog-error-text></p></div>
+        {% endif %}
+        {# WP04A-4: the standalone New Page's own creation identity, used when it
+           is submitted natively (no script). With script the creation controller
+           owns every submission: it removes this field (never closing what it
+           names) and looks for earlier submissions itself. WP04A-F1: an ordinary
+           visit carries no ticket (`unprepared`); without script its Create
+           first prepares the form (POST /notes/new/prepare), which never
+           creates. #}
+        {% if nativeCreation %}
+          {% if nativeCreation.mode == 'unprepared' %}
+            <noscript><div class="notice notice--info" data-native-creation-unprepared><p>Without script, Create first prepares this form and shows it again; choose Create once more to create the Page. Nothing is created until then.</p></div></noscript>
+          {% endif %}
+          {% if nativeCreation.ticket %}
+            <input type="hidden" name="_creationOperation" value="{{ nativeCreation.ticket }}" data-native-creation-ticket="{{ nativeCreation.mode }}">
+          {% endif %}
+          {# WP04A-F3: the operation this rendered form is associated with (its
+             ticket's, or the one it was asked to resume). Unnamed, so never
+             submitted; non-secret. With script, takeover recovers exactly this
+             operation's authoritative disposition before any new creation. #}
+          {% if nativeCreation.operationId %}
+            <input type="hidden" data-native-creation-operation="{{ nativeCreation.operationId }}" data-native-creation-mode="{{ nativeCreation.mode or 'none' }}">
+          {% endif %}
+          {% if nativeCreation.notice %}
+            <div class="notice notice--{{ nativeCreation.noticeTone }}" role="status" data-native-creation-notice="{{ nativeCreation.mode or 'none' }}">
+              <p>{{ nativeCreation.notice }}</p>
+              {% if nativeCreation.recoveryUrl %}<p><a href="{{ nativeCreation.recoveryUrl }}" data-native-creation-recovery>Submissions</a></p>{% endif %}
+            </div>
+          {% endif %}
         {% endif %}
         {# A chosen Note location is the only parent a Create Note form submits. #}
         {% if noteFormModel.action == 'Create' and not noteFormModel.location %}
@@ -155,7 +227,7 @@
     </div>
     <div class="app-dialog-status" data-dialog-status role="status" aria-live="polite"></div>
     <footer class="app-dialog-footer">
-      <button class="button button-primary" type="submit" form="note-form" data-dialog-submit{% if noteLocationUnavailable %} disabled aria-describedby="note-location-unavailable"{% endif %}>{% if noteFormModel.action == 'Edit' %}Save{% else %}<span class="project-create-submit-icon" aria-hidden="true">{{ icons.icon('plus') }}</span>Create{% endif %}</button>
+      <button class="button button-primary" type="submit" form="note-form" data-dialog-submit{% if nativeCreation and nativeCreation.prepareUrl %} formaction="{{ nativeCreation.prepareUrl }}" data-native-creation-prepare{% endif %}{% if noteLocationUnavailable %} disabled aria-describedby="note-location-unavailable"{% endif %}>{% if noteFormModel.action == 'Edit' %}Save{% elif nativeCreation and nativeCreation.verification %}Verify and create{% else %}<span class="project-create-submit-icon" aria-hidden="true">{{ icons.icon('plus') }}</span>Create{% endif %}</button>
     </footer>
   {% endcall %}
 {% endif %}

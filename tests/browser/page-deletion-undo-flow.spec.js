@@ -87,7 +87,8 @@ async function withUndo(page, run) {
         await target.goto(`${origin}/notes/${note.id}`);
         await target.locator('.page-heading [data-dialog-open="note-edit-dialog"]').click();
         const dialog = target.locator('#note-edit-dialog');
-        await expect(dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]')).toBeVisible();
+        // WP04A-1: Page Detail's Edit Page uses CodeMirror.
+        await expect(dialog.locator('#content-editor .cm-content')).toBeVisible();
         await dialog.locator('.notes-workspace-disclosure--delete > summary').click();
         await dialog.locator('button[form="note-delete-form"]').click();
         await target.locator('#app-confirmation-dialog [data-app-dialog-confirmation-confirm]').click();
@@ -870,7 +871,7 @@ test('flow 13d: New Page keeps the same obligation when a newer read fails unrep
     const reads = await scriptParentReads(page, t.chapterPath, { held: [1, 2] });
     const dialog = page.locator('#note-create-dialog');
     await page.locator('.page-heading [data-dialog-open="note-create-dialog"]').click();
-    await expect(dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]')).toBeVisible();
+    await expect(dialog.locator('#content-editor .cm-content')).toBeVisible();
     await dialog.locator('[name="title"]').fill('Page D');
     await dialog.locator('[data-dialog-submit]').first().click();
     await expect(dialog).toBeHidden();

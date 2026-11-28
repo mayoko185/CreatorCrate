@@ -9869,40 +9869,35 @@ function makeNotesEditorFixture(value = '') {
   return { form, host, scope, textarea, textareaAttributes };
 }
 
-function makeToastUiEditorStub() {
+// WP04B: the Notes editor is CodeMirror's factory (notes-editor-codemirror.js),
+// called with the form's target; the retired Toast UI constructor is gone.
+function makeCodeMirrorFactoryStub() {
   const instances = [];
-  class FakeEditor {
-    constructor(options) {
-      this.options = options;
-      this.markdown = '';
-      this.getMarkdownCalls = 0;
-      this.setMarkdownCalls = [];
-      this.removeHookCalls = [];
-      this.destroyCalls = 0;
-      instances.push(this);
-    }
-
-    getMarkdown() {
-      this.getMarkdownCalls += 1;
-      return this.markdown;
-    }
-
-    setMarkdown(markdown, cursorToEnd) {
-      this.markdown = markdown;
-      this.setMarkdownCalls.push([markdown, cursorToEnd]);
-    }
-
-    removeHook(name) {
-      this.removeHookCalls.push(name);
-    }
-
-    destroy() {
-      this.destroyCalls += 1;
-    }
-  }
-
-  FakeEditor.instances = instances;
-  return FakeEditor;
+  const factory = (target) => {
+    const editor = {
+      target,
+      initial: target.textarea.value,
+      markdown: target.textarea.value,
+      getMarkdownCalls: 0,
+      setMarkdownCalls: [],
+      destroyCalls: 0,
+      getMarkdown() {
+        editor.getMarkdownCalls += 1;
+        return editor.markdown;
+      },
+      setMarkdown(markdown, cursorToEnd) {
+        editor.markdown = markdown;
+        editor.setMarkdownCalls.push([markdown, cursorToEnd]);
+      },
+      destroy() {
+        editor.destroyCalls += 1;
+      },
+    };
+    instances.push(editor);
+    return editor;
+  };
+  factory.instances = instances;
+  return factory;
 }
 
 function makeNotesCodeFixture(codeTexts = []) {
@@ -10125,7 +10120,7 @@ describe('Notes rendered code-block enhancement', () => {
 
 describe('Notes editor progressive enhancement', () => {
   it('no-ops when the Notes editor target is absent', () => {
-    const Editor = makeToastUiEditorStub();
+    const Editor = makeCodeMirrorFactoryStub();
     const loader = makeEditorLoader(Editor);
     const scope = {
       querySelectorAll(selector) {
@@ -10139,44 +10134,33 @@ describe('Notes editor progressive enhancement', () => {
     expect(Editor.instances).toHaveLength(0);
   });
 
-  it('starts in WYSIWYG mode with Markdown switching, focused formatting, disabled telemetry, and no image support', async () => {
-    const Editor = makeToastUiEditorStub();
-    const loader = makeEditorLoader(Editor);
+  // WP04B: formerly the Toast UI WYSIWYG options (mode switch, toolbar items,
+  // telemetry, image hook). The one editor is CodeMirror's source-only
+  // factory, whose toolbar and commands are covered by its own suites.
+  it('mounts the CodeMirror factory on the form host from the textarea source, and hides the textarea', async () => {
+    const Editor = makeCodeMirrorFactoryStub();
+    const asked = [];
     const initialMarkdown = '# Existing\n\n**source**';
     const fixture = makeNotesEditorFixture(initialMarkdown);
 
-    expect(enhanceNotesEditor(fixture.scope, loader)).toBe(1);
+    expect(enhanceNotesEditor(fixture.scope, {
+      loadEditor: (engineName) => { asked.push(engineName); return Promise.resolve(Editor); },
+    })).toBe(1);
     await settleNotesEditorImport();
 
+    expect(asked).toEqual(['codemirror']);
     const [editor] = Editor.instances;
-    expect(editor.options.el).toBe(fixture.host);
-    expect(editor.options.initialValue).toBe(initialMarkdown);
-    expect(editor.options.initialEditType).toBe('wysiwyg');
-    expect(editor.options.hideModeSwitch).toBe(false);
-    expect(editor.options.usageStatistics).toBe(false);
-    expect(editor.options.toolbarItems.flat()).toEqual(expect.arrayContaining([
-      'heading',
-      'bold',
-      'italic',
-      'strike',
-      'quote',
-      'ul',
-      'ol',
-      'task',
-      'link',
-      'table',
-      'code',
-      'codeblock',
-    ]));
-    expect(editor.options.toolbarItems.flat()).not.toContain('image');
-    expect(editor.options.hooks).toBeUndefined();
-    expect(editor.removeHookCalls).toEqual(['addImageBlobHook']);
+    expect(editor.target.form).toBe(fixture.form);
+    expect(editor.target.host).toBe(fixture.host);
+    expect(editor.target.textarea).toBe(fixture.textarea);
+    expect(editor.initial).toBe(initialMarkdown);
+    expect(fixture.form.__creatorCrateNotesEditor.preservesSource).toBe(true);
     expect(fixture.textarea.hidden).toBe(true);
     expect(fixture.textareaAttributes.get('hidden')).toBe('');
   });
 
   it('synchronizes one authoritative Markdown value at submit time after re-enhancement', async () => {
-    const Editor = makeToastUiEditorStub();
+    const Editor = makeCodeMirrorFactoryStub();
     const loader = makeEditorLoader(Editor);
     const fixture = makeNotesEditorFixture('initial source');
 
@@ -10193,18 +10177,18 @@ describe('Notes editor progressive enhancement', () => {
     expect(Editor.instances).toHaveLength(1);
 
     const [editor] = Editor.instances;
-    editor.markdown = '## WYSIWYG result\n\n- item';
+    editor.markdown = '## Edited source\n\n- item';
 
     fixture.form.listeners
       .filter((listener) => listener.type === 'submit')
       .forEach((listener) => listener.handler());
 
     expect(editor.getMarkdownCalls).toBe(1);
-    expect(fixture.textarea.value).toBe('## WYSIWYG result\n\n- item');
+    expect(fixture.textarea.value).toBe('## Edited source\n\n- item');
   });
 
   it('exposes live Markdown immediately and applies resets safely before or after async initialization', async () => {
-    const Editor = makeToastUiEditorStub();
+    const Editor = makeCodeMirrorFactoryStub();
     let resolveEditor;
     const fixture = makeNotesEditorFixture('initial source');
     enhanceNotesEditor(fixture.scope, {
@@ -10217,7 +10201,7 @@ describe('Notes editor progressive enhancement', () => {
     await settleNotesEditorImport();
 
     const [editor] = Editor.instances;
-    expect(editor.options.initialValue).toBe('changed before load');
+    expect(editor.initial).toBe('changed before load');
     editor.markdown = 'live editor value';
     expect(fixture.form.__creatorCrateNotesEditor.getMarkdown()).toBe('live editor value');
 

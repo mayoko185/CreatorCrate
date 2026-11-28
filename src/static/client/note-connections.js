@@ -105,6 +105,14 @@ export function enhanceNoteConnections(scope = globalThis.document) {
           assetIds: [...selectedIds()].sort(),
         };
       },
+      // ID-05: what this form knows of the given Assets (id, Project, label,
+      // thumbnail), so a newer creation draft handed to Edit Page keeps them
+      // even where that dialog has not loaded their Project's catalogue. Reads only.
+      describeAssets(ids = []) {
+        return Array.from(ids, (id) => catalogue.get(String(id)))
+          .filter(Boolean)
+          .map((asset) => ({ id: asset.id, projectId: asset.projectId, label: asset.label, thumbnail: asset.thumbnail || null }));
+      },
       resetState(next = {}) {
         generation += 1;
         controller?.abort();

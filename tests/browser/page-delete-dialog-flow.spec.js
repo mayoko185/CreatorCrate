@@ -60,7 +60,10 @@ async function withPage(page, run, { content = 'Saved body', direct = false, ent
     });
 
     const dialog = page.locator('#note-edit-dialog');
-    const editor = dialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+    // WP04A-1: Page Detail's Edit Page uses CodeMirror; WP04A-4 moved the
+    // direct /edit form to it too, and WP04B removed Toast UI, so both
+    // entries are written with the one CodeMirror editor.
+    const editor = dialog.locator('#content-editor .cm-content');
     const confirmation = page.locator('#app-confirmation-dialog');
     await page.goto(origin + hostPath + entry);
     await page.evaluate(() => { window.__pageDeleteDocument = true; });
@@ -365,9 +368,12 @@ test('a Page already deleted elsewhere is reported as gone, not as this deletion
   });
 });
 
-test('a directly visited edit URL stays native, confirmed, and reaches the parent with its notice', async ({ page }) => {
+test('a directly visited edit URL is confirmed and reaches the parent with its notice', async ({ page }) => {
   await withPage(page, async (t) => {
-    await expect(t.form).toHaveAttribute('data-dialog-async', 'false');
+    // WP04A-4/WP04B: every maintained Notes editing form, including the
+    // directly visited standalone /edit form, is an asynchronous dialog form.
+    await expect(t.form).toHaveAttribute('data-notes-standalone', '');
+    await expect(t.form).toHaveAttribute('data-dialog-async', 'true');
     await page.locator('#note-delete-form').evaluate((form) => form.requestSubmit());
     await expect(t.confirmation).toBeVisible();
     expect(t.log.deletes).toBe(0);
@@ -376,6 +382,7 @@ test('a directly visited edit URL stays native, confirmed, and reaches the paren
     await t.confirm.click();
     await expect(page).toHaveURL(new RegExp(`/notes/chapters/${t.chapter.id}$`));
     expect(t.exists()).toBe(false);
+    expect(t.db.prepare('SELECT id FROM notes WHERE id = ?').get(t.sibling.id)).toBeTruthy();
     expect(t.log.deletes).toBe(1);
     await expect(page.locator('[data-page-deletion-undo-alert] [data-page-deletion-undo]')).toBeVisible();
   }, { entry: '/edit' });

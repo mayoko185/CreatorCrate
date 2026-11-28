@@ -10,6 +10,9 @@ import { build } from 'vite';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 
 test('New and Edit Page primary sections have compact overall padding', async ({ page }) => {
+  // Sixteen form/viewport combinations, each with a full disclosure, keyboard
+  // and validation pass, take longer than the suite's default test budget.
+  test.setTimeout(300_000);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-padding-'));
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
@@ -42,10 +45,12 @@ test('New and Edit Page primary sections have compact overall padding', async ({
         await page.goto(base + route);
         const dialog = page.locator('dialog[open]');
         const documentWidths = async state => {
-          const dimensions = await page.evaluate(() => [document.documentElement.clientWidth, document.documentElement.scrollWidth]);
-          expect(dimensions[1]).toBeLessThanOrEqual(dimensions[0]);
+          await expectNoHorizontalOverflow(page, viewport.width, state);
         };
-        await expect(dialog.locator('.toastui-editor-defaultUI')).toBeVisible();
+        // WP04B: the one enhanced editor is CodeMirror (the retired Toast UI
+        // frame this used to wait for is gone).
+        await expect(dialog.locator('.notes-editor--codemirror .cm-content')).toBeVisible();
+        await expect(dialog.locator('[class*="toastui"]')).toHaveCount(0);
         const polishedNavigatorHost = dialog.locator('.notes-workspace-context.notes-book-detail-sidebar.notes-book-detail-sidebar--embedded');
         await expect(polishedNavigatorHost).toHaveCount(1);
         const bookContentsDisclosure = dialog.locator('.notes-book-contents-disclosure');
@@ -93,7 +98,7 @@ test('New and Edit Page primary sections have compact overall padding', async ({
         await expect(bookContentsToggle).toHaveAccessibleName('Expand');
         await expect(bookContentsToggle.getByText('Collapse', { exact: true })).toBeHidden();
         await expect(polishedNavigatorHost).toBeHidden();
-        await expect(dialog.locator('.toastui-editor-defaultUI')).toBeVisible();
+        await expect(dialog.locator('.notes-editor--codemirror')).toBeVisible();
         await expect(dialog.locator('.notes-connections')).toBeVisible();
         await expect(dialog.locator('.app-dialog-footer button')).toBeVisible();
         const collapsedScrollHeight = await dialog.locator('.app-dialog-body').evaluate(node => node.scrollHeight);
@@ -126,7 +131,7 @@ test('New and Edit Page primary sections have compact overall padding', async ({
           const sections = [...n.querySelectorAll('[data-notes-dialog-compact-section]')];
           const bodies = sections.map(section => section.querySelector('.project-edit-dialog-section-body'));
           const actionBody = n.querySelector('.notes-workspace-secondary > .project-edit-dialog-section-body');
-          const editor = n.querySelector('.toastui-editor-defaultUI');
+          const editor = n.querySelector('.notes-editor--codemirror');
           const connections = n.querySelector('.notes-connections');
           const navigator = n.querySelector('.notes-book-detail-sidebar--embedded .notes-book-nav');
           const topLevelPage = n.querySelector('.notes-book-nav-list > .notes-book-nav-page:not(.notes-book-nav-item--current) > .notes-book-nav-page-link');
@@ -225,7 +230,7 @@ test('New and Edit Page primary sections have compact overall padding', async ({
         expect(await bookContentsDisclosure.evaluate(node => node.contains(document.activeElement))).toBe(false);
         await bookContentsToggle.click();
         await expect(bookContentsDisclosure).toHaveAttribute('open', '');
-        const bold = dialog.locator('.toastui-editor-toolbar button.bold');
+        const bold = dialog.getByRole('toolbar', { name: 'Markdown formatting' }).getByRole('button', { name: 'Bold', exact: true });
         await bold.scrollIntoViewIfNeeded();
         await bold.click();
         const navigator = dialog.locator('.notes-book-nav-disclosure').first();
@@ -264,14 +269,34 @@ test('New and Edit Page primary sections have compact overall padding', async ({
         await expect(projects.getByRole('searchbox')).toBeVisible();
         await projects.locator('summary').click();
         await dialog.locator('[name="title"]').fill('');
-        const invalid = page.waitForResponse(response => response.request().method() === 'POST');
-        await dialog.locator('.app-dialog-footer button').click();
+        // Wait for this form's own submission: the POST to the address the
+        // footer submit button actually submits to (its formaction, else its
+        // form's action), not a creation-operation issuance, a background
+        // refresh or any other request.
+        const submit = dialog.locator('.app-dialog-footer button');
+        const submissionUrl = await submit.evaluate(button => (button.hasAttribute('formaction') ? button.formAction : button.form.action));
+        expect(new URL(submissionUrl).pathname).toBe(route.endsWith('/edit') ? route.slice(0, -'/edit'.length) : '/notes');
+        const draftContent = await dialog.locator('#note-form').evaluate(form => form.__creatorCrateNotesEditor.getMarkdown());
+        const invalid = page.waitForResponse(response => response.request().method() === 'POST'
+          && response.url() === submissionUrl
+          && response.request().frame() === page.mainFrame());
+        await submit.click();
         expect((await invalid).status()).toBe(422);
+        // The asynchronous refusal is shown in place: the dialog, its draft and
+        // the Book contents disclosure the user opened all stay as they were.
         await expect(dialog.locator('.field-error-message').filter({ hasText: 'Title is required.' })).toBeVisible();
-        await expect(dialog.locator('.notes-book-contents-disclosure')).not.toHaveAttribute('open', '');
+        await expect(dialog).toBeVisible();
+        await expect(dialog.locator('[name="title"]')).toHaveValue('');
+        expect(await dialog.locator('#note-form').evaluate(form => form.__creatorCrateNotesEditor.getMarkdown())).toBe(draftContent);
+        await expect(bookContentsDisclosure).toHaveAttribute('open', '');
+        await expect(polishedNavigatorHost).toBeVisible();
+        await documentWidths('validation-refused');
+        await bookContentsToggle.click();
+        await expect(bookContentsDisclosure).not.toHaveAttribute('open', '');
         await expect(dialog.locator('.notes-book-detail-sidebar--embedded')).toBeHidden();
-        await dialog.locator('.app-dialog-footer button').scrollIntoViewIfNeeded();
-        await expect(dialog.locator('.app-dialog-footer button')).toBeInViewport();
+        await submit.scrollIntoViewIfNeeded();
+        await expect(submit).toBeInViewport();
+        await expect(submit).toBeEnabled();
       }
     }
     await page.setViewportSize({ width: 375, height: 800 });
@@ -281,15 +306,40 @@ test('New and Edit Page primary sections have compact overall padding', async ({
     const singleDisclosure = page.locator('dialog[open] .notes-book-contents-disclosure');
     for (const state of ['collapsed', 'expanded', 'collapsed-again']) {
       if (state !== 'collapsed') await singleDisclosure.locator(':scope > summary').click();
-      const dimensions = await page.evaluate(() => [document.documentElement.clientWidth, document.documentElement.scrollWidth]);
-      expect(dimensions).toEqual([375, 375]);
+      expect(await singleDisclosure.evaluate(node => node.open)).toBe(state === 'expanded');
+      await expectNoHorizontalOverflow(page, 375, state);
     }
     for (const route of [`/notes/books/${book.id}/chapters/new`, `/notes/chapters/${chapter.id}/edit`]) {
       await page.goto(base + route);
       const chapterDialog = page.locator('dialog[open]');
       await expect(chapterDialog.locator('[data-notes-dialog-compact-section], [data-notes-book-actions-section]')).toHaveCount(0);
-      expect(await chapterDialog.locator('.project-edit-dialog-section-body').first().evaluate(node => getComputedStyle(node).padding))
-        .toBe('12px 16px 16px');
+      // The Chapter section's visible 12px inset comes from its outer card;
+      // the inner body adds none. Measure the inset the content actually gets.
+      const inset = await chapterDialog.locator('.project-edit-dialog-section-body').first().evaluate(body => {
+        const card = body.parentElement;
+        const px = (style, side) => parseFloat(style[`padding${side}`]) || 0;
+        const border = (style, side) => parseFloat(style[`border${side}Width`]) || 0;
+        const cardStyle = getComputedStyle(card);
+        const bodyStyle = getComputedStyle(body);
+        const cardBox = card.getBoundingClientRect();
+        const bodyBox = body.getBoundingClientRect();
+        return {
+          effective: ['Top', 'Right', 'Bottom', 'Left'].map(side => px(cardStyle, side) + px(bodyStyle, side)),
+          measured: {
+            // The card's heading comes first; the top inset sits above it.
+            top: card.firstElementChild.getBoundingClientRect().top - (cardBox.top + border(cardStyle, 'Top')),
+            left: bodyBox.left + px(bodyStyle, 'Left') - (cardBox.left + border(cardStyle, 'Left')),
+            right: (cardBox.right - border(cardStyle, 'Right')) - (bodyBox.right - px(bodyStyle, 'Right')),
+          },
+          bodyHasContent: bodyBox.height > 0 && body.children.length > 0,
+          overflow: body.scrollWidth > body.clientWidth || card.scrollWidth > card.clientWidth,
+        };
+      });
+      expect(inset.effective).toEqual([12, 12, 12, 12]);
+      for (const side of ['top', 'left', 'right']) expect(Math.abs(inset.measured[side] - 12)).toBeLessThanOrEqual(0.5);
+      expect(inset.bodyHasContent).toBe(true);
+      expect(inset.overflow).toBe(false);
+      await expectNoHorizontalOverflow(page, 375, route);
     }
   } finally {
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
@@ -297,3 +347,29 @@ test('New and Edit Page primary sections have compact overall padding', async ({
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// The layout contract at a viewport: the document does not scroll sideways,
+// fills the viewport's width, and the open dialog sits inside the viewport.
+// Chromium can report a scrollWidth below clientWidth when nothing overflows,
+// so the document is not required to equal the viewport exactly.
+async function expectNoHorizontalOverflow(page, viewportWidth, state) {
+  const layout = await page.evaluate(() => {
+    const dialog = document.querySelector('dialog[open]');
+    const box = dialog?.getBoundingClientRect();
+    return {
+      clientWidth: document.documentElement.clientWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollX: window.scrollX,
+      dialog: box ? { left: box.left, right: box.right, width: box.width } : null,
+    };
+  });
+  const context = JSON.stringify({ state, viewportWidth, layout });
+  expect(layout.clientWidth, context).toBe(viewportWidth);
+  expect(layout.scrollWidth, context).toBeLessThanOrEqual(layout.clientWidth);
+  expect(layout.scrollX, context).toBe(0);
+  if (layout.dialog) {
+    expect(layout.dialog.width, context).toBeGreaterThan(0);
+    expect(layout.dialog.left, context).toBeGreaterThanOrEqual(-0.5);
+    expect(layout.dialog.right, context).toBeLessThanOrEqual(layout.clientWidth + 0.5);
+  }
+}

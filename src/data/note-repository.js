@@ -27,6 +27,8 @@ const RELATED_ORDER = `
     related_rank.sort_order ASC,${HIERARCHY_ORDER_TERMS}`;
 const NOTE_COLUMNS_QUALIFIED = COLUMNS.map((c) => `notes.${c}`).join(', ');
 const DEFAULT_REVISION_RETENTION = 10;
+// ID-04: a creation operation id (creation_operations.operation_id).
+const OPERATION_ID = /^[0-9a-f]{32}$/;
 const REVISION_COLUMNS = [
   'id', 'note_id', 'title', 'content', 'project_ids_json', 'asset_ids_json',
   'source_updated_at', 'created_at',
@@ -691,7 +693,29 @@ export function createNoteRepository(db) {
     };
   });
 
-  const restoreDeletedGraphTx = db.transaction(({ note, revisions, projectIds, assetIds }) => {
+  // ─── Keyed creation identity (ID-04, migration 050) ──────────────────────
+  // Prepared on first use, so a repository over a database migrated only up to
+  // an earlier schema (as some migration tests build) still constructs.
+  let creationOperationStatements = null;
+  function creationOperationStmts() {
+    creationOperationStatements ??= {
+      insert: db.prepare('INSERT INTO note_creation_operations (note_id, operation_id) VALUES (?, ?)'),
+      findForNote: db.prepare('SELECT operation_id FROM note_creation_operations WHERE note_id = ?'),
+      findNote: db.prepare('SELECT note_id FROM note_creation_operations WHERE operation_id = ?'),
+    };
+    return creationOperationStatements;
+  }
+
+  function insertCreationOperation(noteId, operationId) {
+    if (!Number.isSafeInteger(noteId) || noteId <= 0 || typeof operationId !== 'string' || !OPERATION_ID.test(operationId)) {
+      throw new NoteError('A creation operation identity is invalid.', { code: 'INVALID_INPUT' });
+    }
+    creationOperationStmts().insert.run(noteId, operationId);
+  }
+
+  const restoreDeletedGraphTx = db.transaction(({
+    note, revisions, projectIds, assetIds, creationOperationId,
+  }) => {
     insertRestoredNoteStmt.run(...COLUMNS.map((column) => note[column]));
     for (const revision of revisions) {
       insertRestoredRevisionStmt.run(...REVISION_COLUMNS.map((column) => revision[column]));
@@ -702,6 +726,9 @@ export function createNoteRepository(db) {
     for (const assetId of assetIds) {
       insertNoteAssetStmt.run(note.id, assetId);
     }
+    // A snapshot taken before ID-04 has no identity field; one of a Page that
+    // was not created through a keyed operation has none either.
+    if (creationOperationId !== undefined) insertCreationOperation(note.id, creationOperationId);
   });
 
   const restoreSortOrdersTx = db.transaction((rows) => {
@@ -725,12 +752,32 @@ export function createNoteRepository(db) {
     readDeletionGraph(noteId) {
       const note = findByIdStmt.get(noteId);
       if (!note) return undefined;
+      // ID-04: the keyed creation identity travels with the Page, so Undo
+      // restores the same result identity. Absent (not null) when the Page has
+      // none, so the graph of every other Page is unchanged.
+      const creationOperationId = creationOperationStmts().findForNote.get(noteId)?.operation_id;
       return {
         note,
         revisions: listRawRevisionsStmt.all(noteId),
         projectIds: listNoteProjectIdsStmt.all(noteId).map((row) => row.project_id),
         assetIds: listNoteAssetIdsStmt.all(noteId).map((row) => row.asset_id),
+        ...(creationOperationId === undefined ? {} : { creationOperationId }),
       };
+    },
+
+    /**
+     * ID-04 — record that `noteId` was created by keyed creation operation
+     * `operationId` (the stable result discriminator). Runs inside the
+     * caller's creation transaction; each operation and each Page has at most
+     * one row.
+     */
+    recordCreationOperation(noteId, operationId) {
+      insertCreationOperation(noteId, operationId);
+    },
+
+    /** Whether some Page already carries this keyed creation identity. */
+    isCreationOperationRecorded(operationId) {
+      return creationOperationStmts().findNote.get(operationId) !== undefined;
     },
 
     /**
@@ -1028,6 +1075,46 @@ export function createNoteRepository(db) {
      */
     listForAsset(assetId) {
       return listForAssetStmt.all(assetId);
+    },
+  };
+}
+
+/**
+ * ID-04 — read-only lookup of a Page created by a keyed creation operation.
+ * Prepares SELECT statements only, so it can be built over a creation
+ * adapter's read-only scoped handle (result resolution, presentation).
+ *
+ * A Page is the operation's result only while its row pairs that Page id with
+ * the operation id (note_creation_operations). A Page that merely occupies a
+ * reused numeric id is not the result.
+ *
+ * @param {import('better-sqlite3').Database} db - a connection or scoped handle
+ */
+export function createNoteCreationResultReader(db) {
+  const findCreatedStmt = db.prepare(`
+    SELECT notes.id, notes.title, notes.book_id, notes.chapter_id
+    FROM notes
+    JOIN note_creation_operations ON note_creation_operations.note_id = notes.id
+    WHERE notes.id = ? AND note_creation_operations.operation_id = ?
+  `);
+  const listProjectIdsStmt = db.prepare(
+    'SELECT project_id FROM note_projects WHERE note_id = ? ORDER BY project_id ASC'
+  );
+  const listAssetIdsStmt = db.prepare(
+    'SELECT asset_id FROM note_assets WHERE note_id = ? ORDER BY asset_id ASC'
+  );
+  return {
+    /**
+     * @returns {{ id: number, title: string, book_id: number, chapter_id: number|null, projectIds: number[], assetIds: number[] }|undefined}
+     */
+    findCreatedNote(noteId, operationId) {
+      const note = findCreatedStmt.get(noteId, operationId);
+      if (!note) return undefined;
+      return {
+        ...note,
+        projectIds: listProjectIdsStmt.all(noteId).map((row) => row.project_id),
+        assetIds: listAssetIdsStmt.all(noteId).map((row) => row.asset_id),
+      };
     },
   };
 }

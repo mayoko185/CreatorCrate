@@ -628,6 +628,73 @@ export function createNoteService({
     return createDirectBookPageTx(values);
   }
 
+  // The one Page persistence path of every creation: a Book-root Page joins
+  // its Book's contents; a Chapter Page is appended within its Chapter.
+  function persistNewNote(values) {
+    const { note } = values.chapterId === null
+      ? persistDirectBookPage(values)
+      : persistWithAssociations(undefined, values);
+    return note;
+  }
+
+  // ID-04: a keyed creation also records its stable result identity, in the
+  // same transaction as the Page graph (a SAVEPOINT inside a creation
+  // adapter's transaction-scoped execution).
+  const createKeyedNoteTx = db && typeof db.transaction === 'function'
+    ? db.transaction((values, creationOperationId) => {
+      const note = persistNewNote(values);
+      noteRepository.recordCreationOperation(note.id, creationOperationId);
+      return note;
+    })
+    : null;
+
+  function persistCreatedNote(values, creationOperationId) {
+    if (creationOperationId === undefined) return persistNewNote(values);
+    if (!createKeyedNoteTx) {
+      throw new Error('createNoteService requires a db dependency for keyed Page creation.');
+    }
+    return createKeyedNoteTx(values, creationOperationId);
+  }
+
+  // Every selected Asset must be one of the host Project's own. IDs that are not
+  // well-formed or not indexed are left to normalizeCreateInput()'s existing
+  // validation; missing files and archived Projects stay eligible, as
+  // everywhere in Notes. (Moved unchanged from the Project Create Note route.)
+  function assertHostProjectAssets(projectId, assetIds) {
+    if (!Array.isArray(assetIds) || assetIds.length === 0) return;
+    if (!assetIds.every((id) => Number.isSafeInteger(id) && id > 0)) return;
+    const foreign = assetRepository.findByIds(assetIds).find((asset) => asset.project_id !== projectId);
+    if (foreign) {
+      throw new NoteValidationError({
+        assetIds: `Asset ${foreign.id} does not belong to this project.`,
+      });
+    }
+  }
+
+  // Project Detail Create Note (WP6.2): the host Project is authoritative and
+  // is always the Page's one direct Project connection; every selected Asset
+  // must belong to it. The host checks and the one createNote() call (moved
+  // here from the route's own transaction) share one transaction, so a
+  // refusal or failure at any point leaves no Page and no connection behind.
+  // `api` is this service's public object, assigned below.
+  let api = null;
+  const createProjectNoteTx = db && typeof db.transaction === 'function'
+    ? db.transaction((projectId, input, options) => {
+      if (!projectRepository.findById(projectId)) {
+        throw new ProjectNotFoundError(projectId);
+      }
+      assertPlainObject(input, 'input');
+      if (input.projectIds !== undefined
+        && !(Array.isArray(input.projectIds) && input.projectIds.every((id) => id === projectId))) {
+        throw new NoteValidationError({
+          projectIds: 'This Note is created for this project; another project cannot be chosen here.',
+        });
+      }
+      assertHostProjectAssets(projectId, input.assetIds);
+      return api.createNote({ ...input, projectIds: [projectId] }, options);
+    })
+    : null;
+
   const deleteDirectBookPageTx = db && typeof db.transaction === 'function'
     ? db.transaction((note) => {
       const deleted = noteRepository.deleteById(note.id);
@@ -845,7 +912,10 @@ export function createNoteService({
     }
 
     if (noteRepository.findById(note.id)
-      || graph.revisions.some(({ id }) => noteRepository.isRevisionIdOccupied(id))) {
+      || graph.revisions.some(({ id }) => noteRepository.isRevisionIdOccupied(id))
+      // ID-04: a keyed creation identity belongs to exactly one Page.
+      || (graph.creationOperationId !== undefined
+        && noteRepository.isCreationOperationRecorded(graph.creationOperationId))) {
       throw new NoteDeletionUndoError('UNDO_ID_CONFLICT');
     }
 
@@ -1165,14 +1235,44 @@ export function createNoteService({
     })
     : null;
 
-  return {
-    createNote(input) {
+  api = {
+    /**
+     * Create a Book-root or Chapter Page. `creationOperationId` (ID-04, keyed
+     * creation only) records the Page's stable result identity in the same
+     * transaction; without it the existing path runs unchanged.
+     */
+    createNote(input, { creationOperationId = undefined } = {}) {
       const values = normalizeCreateInput(input);
-      const { note: created } = values.chapterId === null
-        ? persistDirectBookPage(values)
-        : persistWithAssociations(undefined, values);
+      const created = persistCreatedNote(values, creationOperationId);
       logActivity('note.created', noteContext(created));
       return created;
+    },
+
+    /**
+     * Project Detail Create Note: create a Page connected to the authoritative
+     * host Project, at the parsed location (`bookId` | `chapterId`[, `bookId`]).
+     * `input.projectIds`, when given, may only repeat the host. Throws
+     * ProjectNotFoundError, NoteValidationError, BookNotFoundError or
+     * ChapterNotFoundError; nothing is written on any refusal.
+     */
+    createProjectNote(projectId, input, { creationOperationId = undefined } = {}) {
+      assertPositiveIntegerId(projectId, 'projectId');
+      if (!createProjectNoteTx) {
+        throw new Error('createNoteService requires a db dependency for Project Note creation.');
+      }
+      return createProjectNoteTx.immediate(
+        projectId, input, creationOperationId === undefined ? {} : { creationOperationId },
+      );
+    },
+
+    /**
+     * ID-04 — the existing `note.created` activity for a Page created by a
+     * keyed operation, recorded by the delivery boundary only after the first
+     * confirmed commit (never on replay, status or recovery). The keyed
+     * execution itself runs on a service without a logger.
+     */
+    recordNoteCreatedActivity({ id, bookId, chapterId }) {
+      logActivity('note.created', noteContext({ id, book_id: bookId, chapter_id: chapterId ?? null }));
     },
 
     getNote(id) {
@@ -1550,4 +1650,5 @@ export function createNoteService({
       return moved;
     },
   };
+  return api;
 }

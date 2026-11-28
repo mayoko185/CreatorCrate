@@ -90,6 +90,8 @@ async function withBook(page, run) {
       if (pathname === `${hostPath}/chapters`) log.chapterPosts.push(request);
       else if (pathname === '/notes') log.pagePosts.push(request);
       else if (pathname === `${hostPath}/defaults`) log.defaultsPosts.push(request);
+      // ID-05: New Page obtains its creation key first (no domain write).
+      else if (pathname === '/creation-operations') log.creationTickets = (log.creationTickets || 0) + 1;
       else log.otherWrites.push(request);
     });
 
@@ -97,7 +99,7 @@ async function withBook(page, run) {
     const defaultsDialog = page.locator('#book-defaults-dialog');
     const chapterDialog = page.locator('#chapter-create-dialog');
     const pageDialog = page.locator('#note-create-dialog');
-    const pageEditor = pageDialog.locator('.toastui-editor-ww-container .toastui-editor-contents[contenteditable="true"]');
+    const pageEditor = pageDialog.locator('#content-editor .cm-content');
     const t = {
       app, book, opened, reads, log, sidebar, hostPath, noteService, chapterService, defaultsDialog, chapterDialog, pageDialog,
       chapterTitles: () => sidebar.locator('.notes-book-nav-chapter-title').allTextContents(),
