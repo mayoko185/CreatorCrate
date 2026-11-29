@@ -13,9 +13,10 @@
  *                                           `asset-category-defaults` (the
  *                                           one global default list).
  *
- * Project-specific category creation is NOT one of these types. Key
- * enforcement stays `optional`: an unkeyed POST keeps the existing route code
- * (its redirect and server-rendered refusal) unchanged.
+ * Project-specific category creation is NOT one of these types. Both types
+ * require a key: the scripted forms send one through the shared controller,
+ * and an unkeyed request is answered 428 CREATION_KEY_REQUIRED before any
+ * domain work.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
  * strings (no trim, no case folding: the domain's trim and normalization
@@ -250,7 +251,7 @@ export function createSettingsCreationAdapters() {
       operationType: TAG_CREATE_OPERATION,
       label: 'Create tag',
       execution: 'database',
-      keyEnforcement: 'optional',
+      keyEnforcement: 'required',
       refusalCodes: Object.keys(TAG_CREATION_REFUSALS),
       ...fixedScope(TAG_CREATION_SCOPE),
       canonicalize: canonicalizeTag,
@@ -267,7 +268,7 @@ export function createSettingsCreationAdapters() {
       operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
       label: 'Add asset category default',
       execution: 'database',
-      keyEnforcement: 'optional',
+      keyEnforcement: 'required',
       refusalCodes: Object.keys(ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS),
       ...fixedScope(ASSET_CATEGORY_DEFAULT_CREATION_SCOPE),
       canonicalize: canonicalizeCategoryDefault,

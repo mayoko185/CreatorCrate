@@ -101,9 +101,9 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues optional-key operations for the two global scopes only', async () => {
-    expect(await issue(TAG_TYPE, TAG_SCOPE)).toMatchObject({ operationType: TAG_TYPE, scope: TAG_SCOPE, keyEnforcement: 'optional' });
-    expect(await issue(CATEGORY_TYPE, CATEGORY_SCOPE)).toMatchObject({ operationType: CATEGORY_TYPE, keyEnforcement: 'optional' });
+  it('issues required-key operations for the two global scopes only', async () => {
+    expect(await issue(TAG_TYPE, TAG_SCOPE)).toMatchObject({ operationType: TAG_TYPE, scope: TAG_SCOPE, keyEnforcement: 'required' });
+    expect(await issue(CATEGORY_TYPE, CATEGORY_SCOPE)).toMatchObject({ operationType: CATEGORY_TYPE, keyEnforcement: 'required' });
     for (const [operationType, scope] of [[TAG_TYPE, 'tag'], [TAG_TYPE, CATEGORY_SCOPE], [CATEGORY_TYPE, TAG_SCOPE], [CATEGORY_TYPE, 'project:1']]) {
       const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType, scope });
       expect(bad.status, `${operationType} ${scope}`).toBe(400);
@@ -218,8 +218,9 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
       const id = (await postTag(op.ticket, 'Reused').expect(201)).body.created.id;
       await agent.post(`${TAGS_URL}/${id}/delete`).set('X-CSRF-Token', csrf).type('form').send(form([])).expect(302);
       expect(tagGraph()).toEqual({ tags: [], identities: [] });
-      // Same name again (unkeyed, the native path), which may take a new id.
-      await agent.post(TAGS_URL).set('X-CSRF-Token', csrf).type('form').send(form([['name', 'Reused']])).expect(302);
+      // Same name again under another operation, which may take a new id.
+      const reuse = await issue(TAG_TYPE, TAG_SCOPE);
+      await postTag(reuse.ticket, 'Reused').expect(201);
       const afterReuse = tagGraph();
       expect(afterReuse.tags).toEqual([{ id: expect.any(Number), display_name: 'Reused', normalized_name: 'reused' }]);
       expect(afterReuse.tags[0].id).not.toBe(id);
@@ -237,7 +238,7 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
       expect((await postTag(op.ticket, 'Reused').expect(200)).body.creation.result).toMatchObject({ state: 'deleted' });
     });
 
-    it('malformed input admits nothing; unkeyed requests keep the native redirect and 422 page', async () => {
+    it('malformed input admits nothing; unkeyed requests are answered 428 and write nothing', async () => {
       for (const body of [form([]), form([['name', 'A'], ['name', 'B']]), form([['name', 'A'], ['extra', 'x']])]) {
         const unused = await issue(TAG_TYPE, TAG_SCOPE);
         const res = await send(TAGS_URL, unused.ticket, body);
@@ -246,11 +247,15 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
         expect(opRow(unused.operationId).state).toBe('issued');
       }
       expect(tagGraph().tags).toEqual([]);
-      const native = await agent.post(TAGS_URL).set('X-CSRF-Token', csrf).type('form').send(form([['name', 'Plain']])).expect(302);
-      expect(native.headers.location).toBe('/settings/tags?notice=tag_created');
-      const duplicate = await agent.post(TAGS_URL).set('X-CSRF-Token', csrf).type('form').send(form([['name', 'plain']])).expect(422);
-      expect(duplicate.text).toContain('A tag with this name already exists.');
-      expect(tagGraph().identities).toEqual([]);
+      const operationsBefore = db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n;
+      for (const accept of ['text/html', 'application/json']) {
+        const res = await agent.post(TAGS_URL).set('X-CSRF-Token', csrf).set('Accept', accept).type('form').send(form([['name', 'Plain']]));
+        expect(res.status, accept).toBe(428);
+        expect(res.body).toMatchObject({ code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } });
+      }
+      expect(tagGraph()).toEqual({ tags: [], identities: [] });
+      expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(operationsBefore);
+      expect(tagLogs()).toBe(0);
     });
   });
 
@@ -376,7 +381,7 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
       expect(categoryGraph()).toEqual(afterReuse);
     });
 
-    it('malformed input admits nothing; unkeyed requests keep the native redirect', async () => {
+    it('malformed input admits nothing; unkeyed requests are answered 428 and write nothing', async () => {
       const before = categoryGraph();
       for (const entries of [
         [['displayName', 'A']],
@@ -391,10 +396,13 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
         expect(opRow(unused.operationId).state).toBe('issued');
       }
       expect(categoryGraph()).toEqual(before);
-      const native = await agent.post(CATEGORIES_URL).set('X-CSRF-Token', csrf).type('form')
-        .send(form([['displayName', 'Plain'], ['directorySlug', 'plain'], ['enabled', '0'], ['enabled', '1']])).expect(302);
-      expect(native.headers.location).toBe('/settings/asset-categories?notice=category_added');
-      expect(categoryGraph().identities).toEqual([]);
+      const operationsBefore = db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n;
+      const unkeyed = await agent.post(CATEGORIES_URL).set('X-CSRF-Token', csrf).type('form')
+        .send(form([['displayName', 'Plain'], ['directorySlug', 'plain'], ['enabled', '0'], ['enabled', '1']]));
+      expect(unkeyed.status).toBe(428);
+      expect(unkeyed.body).toMatchObject({ code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } });
+      expect(categoryGraph()).toEqual(before);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(operationsBefore);
     });
   });
 });

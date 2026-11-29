@@ -5,7 +5,9 @@
  * /processing/presets HTTP routes and the real ProcessingPresetService —
  * not a mocked contract — for seeded presets specifically (Patreon, Social,
  * Benji, WebP 85 — Delete Originals), and that scope/runtime-only fields
- * are never required or accepted inside a preset payload.
+ * are never required or accepted inside a preset payload. Save as preset and
+ * Import presets require a creation key, so those requests are sent keyed,
+ * as the dialogs send them.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import express from 'express';
@@ -24,13 +26,37 @@ import { createWatermarkDefaultService } from '../src/services/watermark-default
 import { createProcessingPresetService } from '../src/services/processing-preset-service.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createProcessingRouter } from '../src/routes/processing.js';
+import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
+import { createCreationOperationService } from '../src/services/creation-operation-service.js';
+import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
+import {
+  createProcessingPresetCreationAdapters,
+  PROCESSING_PRESET_CREATE_OPERATION,
+  PROCESSING_PRESET_IMPORT_OPERATION,
+  processingPresetCreationScope,
+} from '../src/services/processing-preset-creation-operations.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+const OPERATOR = Object.freeze({ enabled: true, authenticated: true, username: 'operator' });
 
 describe('Processing preset HTTP contract (seeded presets, client-shaped payloads)', () => {
   let tmpDir;
   let db;
   let app;
+  let orchestrator;
+
+  // A keyed Save as preset or Import presets: a fresh operation for the
+  // body's own processing type, sent as `Idempotency-Key`.
+  function keyedPost(url, body) {
+    const operationType = url.endsWith('/import') ? PROCESSING_PRESET_IMPORT_OPERATION : PROCESSING_PRESET_CREATE_OPERATION;
+    const issued = orchestrator.issue({
+      ownerKey: orchestrator.resolveOwnerKey({ auth: OPERATOR }),
+      operationType,
+      scope: processingPresetCreationScope(body.operationType),
+    });
+    expect(issued.disposition).toBe('issued');
+    return request(app).post(url).set('Idempotency-Key', issued.ticket).send(body);
+  }
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-preset-http-'));
@@ -59,15 +85,25 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
       watermarkService,
     });
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
+    const creationOperationRepository = createCreationOperationRepository(db);
+    orchestrator = createCreationOperationOrchestrator({
+      db,
+      repository: creationOperationRepository,
+      service: createCreationOperationService({ installationSecret: '7'.repeat(64), repository: creationOperationRepository }),
+      adapters: createProcessingPresetCreationAdapters(),
+      applicationLogger,
+    });
 
     app = express();
     app.use(express.json());
+    app.use((_req, res, next) => { res.locals.auth = OPERATOR; next(); });
     app.use(createProcessingRouter({
       watermarkService,
       watermarkDefaultService,
       watermarkScaleMapService: scaleMapService,
       processingPresetService,
       applicationLogger,
+      creationOperationOrchestrator: orchestrator,
     }));
     app.use((error, _req, res, _next) => res.status(500).json({ ok: false, error: { message: error.message } }));
   });
@@ -143,12 +179,12 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     });
     expect(invalid.status).toBe(400);
 
-    const imported = await request(app).post('/processing/presets/import').send({
+    const imported = await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-presets',
       version: 2,
       operationType: 'workflow-prompt',
       presets: [{ displayName: 'Portable toggles', config: expected }],
-    }).expect(200);
+    }).expect(201);
     expect(imported.body.presets[0].config).toEqual(expected);
   });
 
@@ -175,7 +211,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     expect(updated.body.preset).not.toHaveProperty('scaleMapId');
     expect(db.prepare('SELECT scale_map_id FROM processing_presets WHERE id = ?').get(preset.id)).toEqual({ scale_map_id: null });
 
-    const created = await request(app).post('/processing/presets').send({
+    const created = await keyedPost('/processing/presets', {
       operationType: 'watermark', displayName: 'No scale-map binding',
       config: updateBody.config,
     }).expect(201);
@@ -183,27 +219,42 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     expect(db.prepare('SELECT scale_map_id FROM processing_presets WHERE id = ?').get(created.body.preset.id))
       .toEqual({ scale_map_id: null });
 
-    for (const requestWithLegacyScaleMap of [
-      request(app).post(`/processing/presets/${preset.id}/replace`).send({ ...updateBody, scaleMapId: 999 }),
-      request(app).post('/processing/presets').send({
-        operationType: 'watermark', displayName: 'Rejected scale-map binding', config: updateBody.config, scaleMapId: 999,
-      }),
-    ]) {
-      const response = await requestWithLegacyScaleMap.expect(400);
-      expect(response.body.error).toMatchObject({ code: 'INVALID_REQUEST', field: 'scaleMapId' });
-    }
+    const replaced = await request(app).post(`/processing/presets/${preset.id}/replace`).send({ ...updateBody, scaleMapId: 999 }).expect(400);
+    expect(replaced.body.error).toMatchObject({ code: 'INVALID_REQUEST', field: 'scaleMapId' });
+    const rejectedCreate = await keyedPost('/processing/presets', {
+      operationType: 'watermark', displayName: 'Rejected scale-map binding', config: updateBody.config, scaleMapId: 999,
+    }).expect(400);
+    expect(rejectedCreate.body).toMatchObject({ code: 'CREATION_INPUT_INVALID', creation: { disposition: 'input-invalid' } });
+    const presets = await request(app).get('/processing/presets?operationType=watermark').expect(200);
+    expect(presets.body.presets.some((entry) => entry.displayName === 'Rejected scale-map binding')).toBe(false);
+  });
+
+  it('accepts a top-level watermarkId on Save as preset without binding it', async () => {
+    const created = await keyedPost('/processing/presets', {
+      operationType: 'watermark',
+      displayName: 'Runtime-only Watermark',
+      config: (await findSeeded('Social Watermark', 'watermark')).config,
+      watermarkId: 1,
+    }).expect(201);
+    expect(created.body.preset.watermarkId).toBeNull();
+    expect(created.body.preset.config).not.toHaveProperty('watermarkId');
+    expect(db.prepare('SELECT watermark_id FROM processing_presets WHERE id = ?').get(created.body.preset.id))
+      .toEqual({ watermark_id: null });
   });
 
   it('rejects a preset payload that smuggles scope/runtime-only fields inside config, exactly as the client never sends them', async () => {
-    const res = await request(app).post('/processing/presets').send({
+    const res = await keyedPost('/processing/presets', {
       operationType: 'convert',
       displayName: 'Malicious',
       config: { format: 'webp', quality: 85, originalHandling: 'keep', projectId: 1, scope: { type: 'project' } },
     });
-    expect(res.status).toBe(400);
-    expect(res.body.ok).toBe(false);
-    expect(res.body.error.message).not.toMatch(/[A-Za-z]:\\/);
-    expect(res.body.error.message).not.toContain('SELECT ');
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({ status: 'error', creation: { disposition: 'rejected', outcomeCode: 'PRESET_INVALID' } });
+    const messages = JSON.stringify([res.body.message, res.body.errors, res.body.creation]);
+    expect(messages).not.toMatch(/[A-Za-z]:\\/);
+    expect(messages).not.toContain('SELECT ');
+    const listed = await request(app).get('/processing/presets?operationType=convert').expect(200);
+    expect(listed.body.presets.some((preset) => preset.displayName === 'Malicious')).toBe(false);
   });
 
   it('reports a clean duplicate-name conflict without leaking internals when renaming a seeded preset over another', async () => {
@@ -218,7 +269,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     const convert = await request(app).get('/processing/presets?operationType=convert').expect(200);
     const seededConvert = convert.body.presets.find((preset) => preset.systemKey === 'convert-webp-85-delete-originals');
 
-    const imported = await request(app).post('/processing/presets/import').send({
+    const imported = await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-presets',
       version: 1,
       operationType: 'convert',
@@ -226,9 +277,9 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
         { displayName: seededConvert.displayName, config: { format: 'webp', quality: 77, originalHandling: 'keep' } },
         { displayName: 'Imported Convert', config: { format: 'png', quality: 72, originalHandling: 'delete' } },
       ],
-    }).expect(200);
+    }).expect(201);
 
-    expect(imported.body).toMatchObject({ ok: true, imported: 2, renamed: 1 });
+    expect(imported.body).toMatchObject({ status: 'ok', imported: 2, renamed: 1 });
     expect(imported.body.presets.map((preset) => preset.displayName)).toEqual([
       `${seededConvert.displayName} (1)`,
       'Imported Convert',
@@ -236,7 +287,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     expect(imported.body.presets.every((preset) => preset.systemKey === null)).toBe(true);
 
     const beforeInvalid = await request(app).get('/processing/presets?operationType=convert').expect(200);
-    const invalid = await request(app).post('/processing/presets/import').send({
+    const invalid = await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-presets',
       version: 1,
       operationType: 'convert',
@@ -246,12 +297,12 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
         { displayName: 'Atomic C', config: { format: 'png', quality: 85, originalHandling: 'delete' } },
       ],
     });
-    expect(invalid.status).toBe(400);
-    expect(invalid.body.ok).toBe(false);
+    expect(invalid.status).toBe(422);
+    expect(invalid.body).toMatchObject({ status: 'error', creation: { disposition: 'rejected', outcomeCode: 'PRESET_BUNDLE_INVALID' } });
     const afterInvalid = await request(app).get('/processing/presets?operationType=convert').expect(200);
     expect(afterInvalid.body.presets.map((preset) => preset.id)).toEqual(beforeInvalid.body.presets.map((preset) => preset.id));
 
-    await request(app).post('/processing/presets/import').send({
+    await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-presets',
       version: 1,
       operationType: 'workflow-prompt',
@@ -259,7 +310,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
         displayName: 'Imported Workflow',
         config: { positive: [{ type: 'replace', search: '', replacement: 'x' }] },
       }],
-    }).expect(200);
+    }).expect(201);
     const isolatedConvert = await request(app).get('/processing/presets?operationType=convert').expect(200);
     expect(isolatedConvert.body.presets.some((preset) => preset.displayName === 'Imported Workflow')).toBe(false);
   });
@@ -292,10 +343,10 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
       operationType: 'convert',
       presets: [{ displayName: 'Activity import', config: { format: 'png', quality: 72, originalHandling: 'keep' } }],
     };
-    await request(app).post('/processing/presets/import').send(imported).expect(200);
-    await request(app).post('/processing/presets/import').send({ ...imported, presets: [] }).expect(200);
+    await keyedPost('/processing/presets/import', imported).expect(201);
+    await keyedPost('/processing/presets/import', { ...imported, presets: [] }).expect(201);
 
-    const created = await request(app).post('/processing/presets').send({
+    const created = await keyedPost('/processing/presets', {
       operationType: 'convert',
       displayName: 'Activity preset',
       config: { format: 'webp', quality: 85, originalHandling: 'keep' },
@@ -320,15 +371,16 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
 
   it('rejects invalid bundle metadata and portable Watermark resource fields before mutation', async () => {
     const before = await request(app).get('/processing/presets?operationType=watermark').expect(200);
-    const wrongMarker = await request(app).post('/processing/presets/import').send({
+    const wrongMarker = await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-preset',
       version: 1,
       operationType: 'watermark',
       presets: [],
     });
-    expect(wrongMarker.status).toBe(400);
+    expect(wrongMarker.status).toBe(422);
+    expect(wrongMarker.body.creation).toMatchObject({ disposition: 'rejected', outcomeCode: 'PRESET_BUNDLE_INVALID' });
 
-    const forbidden = await request(app).post('/processing/presets/import').send({
+    const forbidden = await keyedPost('/processing/presets/import', {
       creatorcrate: 'processing-presets',
       version: 1,
       operationType: 'watermark',
@@ -337,7 +389,8 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
         config: { mode: 'custom', outputDirectory: 'project-output', watermarkId: 1 },
       }],
     });
-    expect(forbidden.status).toBe(400);
+    expect(forbidden.status).toBe(422);
+    expect(forbidden.body.creation).toMatchObject({ disposition: 'rejected', outcomeCode: 'PRESET_BUNDLE_INVALID' });
     const after = await request(app).get('/processing/presets?operationType=watermark').expect(200);
     expect(after.body.presets.map((preset) => preset.id)).toEqual(before.body.presets.map((preset) => preset.id));
   });

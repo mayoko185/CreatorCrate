@@ -30,7 +30,7 @@ describe('Social Preparation activation HTTP', () => {
     releaseId = Number(db.prepare(
       "INSERT INTO releases (project_id, title, description, notes, planned_date, published_date) VALUES (?, 'Release title', 'Release body', 'Private release Notes', '2026-07-15', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG });
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
     app.locals.socialPrepSettingsService.setEnabled(true);
     app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     app.locals.socialPrepRepository.ensurePlatforms(releaseId, ['x', 'bluesky']);
@@ -42,21 +42,50 @@ describe('Social Preparation activation HTTP', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function activate(body) {
+  // Every browser activation and reissue carries its own creation ticket.
+  async function ticket(operationType) {
+    const issued = await agent.post('/creation-operations').set('X-CSRF-Token', csrfToken)
+      .send({ operationType, scope: `releases/${releaseId}/social-prep` }).expect(201);
+    return issued.body.creation.ticket;
+  }
+
+  async function activate(body) {
     return agent.post(`/releases/${releaseId}/social-prep/activate`)
       .set('X-CSRF-Token', csrfToken)
+      .set('Idempotency-Key', await ticket('releases.social-prep.activate'))
       .send(body);
   }
 
-  function reissue(sessionId) {
+  async function reissue(sessionId) {
     return agent.post(`/releases/${releaseId}/social-prep/reissue`)
       .set('X-CSRF-Token', csrfToken)
+      .set('Idempotency-Key', await ticket('releases.social-prep.reissue'))
       .send({ sessionId });
   }
 
+  async function expectStatus(pending, status) {
+    const response = await pending;
+    expect(response.status, JSON.stringify(response.body)).toBe(status);
+    return response;
+  }
+
+  it('refuses an activation or reissue without a ticket before reading or writing anything', async () => {
+    for (const [action, body] of [['activate', { platforms: ['x'] }], ['reissue', { sessionId: 'missing' }], ['activate', 'not json']]) {
+      const refused = await agent.post(`/releases/${releaseId}/social-prep/${action}`).set('X-CSRF-Token', csrfToken).send(body);
+      expect(refused.status).toBe(428);
+      expect(refused.body.code).toBe('CREATION_KEY_REQUIRED');
+    }
+    const invalidRelease = await agent.post('/releases/0/social-prep/activate').set('X-CSRF-Token', csrfToken).send({});
+    expect(invalidRelease.status).toBe(428);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM creation_operations').get().count).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_creation_operations').get().count).toBe(0);
+    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId).every((row) => row.attempts === 0 && row.session_id === null)).toBe(true);
+  });
+
   it('requires browser authentication and CSRF, persists only a digest, and returns a minimal fresh URI', async () => {
     await agent.post(`/releases/${releaseId}/social-prep/activate`).send({ platforms: ['x'] }).expect(403);
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     expect(first.body).toMatchObject({ ok: true, platforms: ['x'] });
     const uri = new URL(first.body.uri);
     const intent = uri.searchParams.get('intent');
@@ -71,7 +100,7 @@ describe('Social Preparation activation HTTP', () => {
     expect((await agent.get(`/releases/${releaseId}`).expect(200)).text).not.toContain(intent);
 
     db.prepare("UPDATE social_prep_sessions SET expires_at = '2000-01-01 00:00:00' WHERE id = ?").run(first.body.sessionId);
-    const second = await activate({ platforms: ['x'] }).expect(200);
+    const second = await expectStatus(activate({ platforms: ['x'] }), 201);
     expect(new URL(second.body.uri).searchParams.get('intent')).not.toBe(intent);
   });
 
@@ -80,7 +109,7 @@ describe('Social Preparation activation HTTP', () => {
     const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
-    const response = await activate({}).expect(200);
+    const response = await expectStatus(activate({}), 201);
 
     expect(response.body).toMatchObject({ ok: true, platforms: ['bluesky', 'x'] });
     const uri = new URL(response.body.uri);
@@ -92,13 +121,13 @@ describe('Social Preparation activation HTTP', () => {
   });
 
   it('atomically expires an unredeemed issued intent and returns a fresh replacement without publication side effects', async () => {
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     const oldIntent = new URL(first.body.uri).searchParams.get('intent');
     const releaseBefore = db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId);
     const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
-    const replacement = await reissue(first.body.sessionId).expect(200);
+    const replacement = await expectStatus(reissue(first.body.sessionId), 201);
     const newIntent = new URL(replacement.body.uri).searchParams.get('intent');
 
     expect(replacement.body).toMatchObject({ ok: true, platforms: ['x'] });
@@ -115,34 +144,34 @@ describe('Social Preparation activation HTTP', () => {
   });
 
   it('requires browser authentication and CSRF for reissue', async () => {
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     await request(app).post(`/releases/${releaseId}/social-prep/reissue`).send({ sessionId: first.body.sessionId }).expect(401);
     await agent.post(`/releases/${releaseId}/social-prep/reissue`).send({ sessionId: first.body.sessionId }).expect(403);
-    await reissue(first.body.sessionId).expect(200);
+    await expectStatus(reissue(first.body.sessionId), 201);
   });
 
   it('refuses redeemed and staging attempts without invalidating their capability', async () => {
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     const intent = new URL(first.body.uri).searchParams.get('intent');
     const redeemed = await request(app).post('/social-prep/redeem').send({ intent }).expect(200);
 
-    const refusedRedeemed = await reissue(first.body.sessionId).expect(409);
+    const refusedRedeemed = await expectStatus(reissue(first.body.sessionId), 422);
     expect(refusedRedeemed.body.error.code).toBe('attempt_not_reissuable');
     await request(app).patch(`/social-prep/${first.body.sessionId}/platforms/x`)
       .set('Authorization', `Bearer ${redeemed.body.mediaToken}`)
       .send({ status: 'staging' }).expect(200);
-    const refusedStaging = await reissue(first.body.sessionId).expect(409);
+    const refusedStaging = await expectStatus(reissue(first.body.sessionId), 422);
     expect(refusedStaging.body.error.code).toBe('attempt_not_reissuable');
     expect(db.prepare('SELECT state FROM social_prep_sessions WHERE id = ?').get(first.body.sessionId).state).toBe('redeemed');
   });
 
   it('serializes double reissue so only one replacement intent remains usable', async () => {
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     const [left, right] = await Promise.all([reissue(first.body.sessionId), reissue(first.body.sessionId)]);
     const responses = [left, right];
-    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
-    const winner = responses.find((response) => response.status === 200);
-    const loser = responses.find((response) => response.status === 409);
+    expect(responses.map((response) => response.status).sort()).toEqual([201, 422]);
+    const winner = responses.find((response) => response.status === 201);
+    const loser = responses.find((response) => response.status === 422);
     expect(loser.body.error.code).toBe('attempt_not_reissuable');
     const intent = new URL(winner.body.uri).searchParams.get('intent');
     await request(app).post('/social-prep/redeem').send({ intent }).expect(200);
@@ -150,21 +179,21 @@ describe('Social Preparation activation HTTP', () => {
   });
 
   it('gives redemption and cancellation exactly one winner', async () => {
-    const first = await activate({ platforms: ['x'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     const oldIntent = new URL(first.body.uri).searchParams.get('intent');
     const [redeemResponse, reissueResponse] = await Promise.all([
       request(app).post('/social-prep/redeem').send({ intent: oldIntent }),
       reissue(first.body.sessionId),
     ]);
 
-    expect([[200, 409], [401, 200]])
+    expect([[200, 422], [401, 201]])
       .toContainEqual([redeemResponse.status, reissueResponse.status]);
     if (redeemResponse.status === 200) {
-      expect(reissueResponse.status).toBe(409);
+      expect(reissueResponse.status).toBe(422);
       expect(db.prepare('SELECT state FROM social_prep_sessions WHERE id = ?').get(first.body.sessionId).state).toBe('redeemed');
     } else {
       expect(redeemResponse.status).toBe(401);
-      expect(reissueResponse.status).toBe(200);
+      expect(reissueResponse.status).toBe(201);
       expect(db.prepare('SELECT state FROM social_prep_sessions WHERE id = ?').get(first.body.sessionId).state).toBe('expired');
     }
     expect(db.prepare("SELECT COUNT(*) AS count FROM social_prep_sessions WHERE release_id = ? AND state IN ('issued', 'redeemed')").get(releaseId).count).toBe(1);
@@ -172,7 +201,7 @@ describe('Social Preparation activation HTTP', () => {
 
   it('preserves the published-release validation contract', async () => {
     db.prepare('UPDATE releases SET published_date = NULL WHERE id = ?').run(releaseId);
-    const invalid = await activate({}).expect(422);
+    const invalid = await expectStatus(activate({}), 422);
     expect(invalid.body.error).toEqual({
       code: 'validation_failed',
       message: 'Social Preparation validation failed',
@@ -186,7 +215,7 @@ describe('Social Preparation activation HTTP', () => {
     const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
-    const response = await activate({ platforms: ['x'] }).expect(422);
+    const response = await expectStatus(activate({ platforms: ['x'] }), 422);
 
     expect(response.body.error.code).toBe('social_prep_disabled');
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count).toBe(0);
@@ -219,7 +248,7 @@ describe('Social Preparation activation HTTP', () => {
     const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
-    const response = await activate({ reprepare: true }).expect(200);
+    const response = await expectStatus(activate({ reprepare: true }), 201);
 
     expect(response.body).toMatchObject({ ok: true, platforms: expectedPlatforms });
     const uri = new URL(response.body.uri);
@@ -239,7 +268,7 @@ describe('Social Preparation activation HTTP', () => {
   });
 
   it('reprepares only the explicitly submitted posted target and invalidates its old confirmation authority', async () => {
-    const first = await activate({ platforms: ['x', 'bluesky'] }).expect(200);
+    const first = await expectStatus(activate({ platforms: ['x', 'bluesky'] }), 201);
     const oldIntent = new URL(first.body.uri).searchParams.get('intent');
     const redeemed = await request(app).post('/social-prep/redeem').send({ intent: oldIntent }).expect(200);
     const authorization = `Bearer ${redeemed.body.mediaToken}`;
@@ -256,7 +285,7 @@ describe('Social Preparation activation HTTP', () => {
     expect(app.locals.socialPrepService.getPostingCompletion(releaseId))
       .toEqual({ postedCount: 2, totalCount: 2, isComplete: true });
 
-    const response = await activate({ platforms: ['x'], reprepare: true }).expect(200);
+    const response = await expectStatus(activate({ platforms: ['x'], reprepare: true }), 201);
 
     expect(response.body).toMatchObject({ ok: true, platforms: ['x'] });
     const after = Object.fromEntries(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)

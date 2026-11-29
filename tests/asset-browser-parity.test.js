@@ -16,6 +16,7 @@ import { createAssetCategoryRepository } from '../src/data/asset-category-reposi
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -124,14 +125,13 @@ describe('intentional asset-browser parity: releases vs projects', () => {
       enabled: false,
     });
 
-    const releaseResponse = await agent
-      .post('/releases')
+    const releaseResponse = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Parity+Test+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     releaseLocation = releaseResponse.headers.location;
 
     const [firstAsset] = createAssetRepository(db).findByProjectId(projectId);

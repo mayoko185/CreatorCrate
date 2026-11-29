@@ -52,11 +52,13 @@ describe('migration 057 — Project option creation identity', () => {
   it('upgrades a populated database without changing either catalogue', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
     // ID-07.2e's processing preset identity (058) and ID-07.3's preset import
-    // batches (059) are the only later migrations.
-    expect(files.at(-3)).toBe(MIGRATION);
-    expect(files.at(-2)).toBe('058_add_processing_preset_creation_operations.sql');
-    expect(files.at(-1)).toBe('059_add_processing_preset_import_batches.sql');
-    expect(files.at(-4)).toBe('056_add_project_asset_category_creation_operations.sql');
+    // batches (059) and ID-11b.1's Social Preparation attempt identity (060)
+    // are the only later migrations.
+    expect(files.at(-4)).toBe(MIGRATION);
+    expect(files.at(-3)).toBe('058_add_processing_preset_creation_operations.sql');
+    expect(files.at(-2)).toBe('059_add_processing_preset_import_batches.sql');
+    expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
+    expect(files.at(-5)).toBe('056_add_project_asset_category_creation_operations.sql');
     db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     runMigrations(db, copyBefore(path.join(tmpDir, 'pre-057')));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
@@ -65,7 +67,7 @@ describe('migration 057 — Project option creation identity', () => {
     expect({ status: stored(PROJECT_STATUS_CATALOGUE_KEY), type: stored(PROJECT_TYPE_CATALOGUE_KEY) }).toEqual(before);
     expect(rows()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
-      .toEqual([MIGRATION, '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql']);
+      .toEqual([MIGRATION, '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 

@@ -8,6 +8,7 @@ import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -38,9 +39,9 @@ describe('Review & Publish JSON contract', () => {
 
   async function createRelease() {
     const project = app.locals.projectService.create({ title: `Publish JSON project ${Date.now()} ${Math.random()}` });
-    const created = await agent.post('/releases').type('form')
+    const created = await keyedReleasesPost(agent).type('form')
       .send({ _csrf: csrfToken, projectId: String(project.id), title: 'JSON release' })
-      .expect(302);
+      .expect(303);
     return { projectId: project.id, releaseId: Number(created.headers.location.replace('/releases/', '')) };
   }
 

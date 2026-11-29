@@ -103,10 +103,10 @@ describe('ID-07.2d Project option creation (keyed POST /settings/defaults/projec
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues an optional-key operation for the two catalogue scopes only', async () => {
+  it('issues a required-key operation for the two catalogue scopes only', async () => {
     for (const [routeId] of CATALOGUES) {
       const op = await issue(projectOptionCreationScope(routeId));
-      expect(op).toMatchObject({ operationType: TYPE, scope: `project-options:${routeId}`, keyEnforcement: 'optional' });
+      expect(op).toMatchObject({ operationType: TYPE, scope: `project-options:${routeId}`, keyEnforcement: 'required' });
     }
     for (const scope of ['project-options', 'project-options:projectType', 'project-options:', 'status', 'project-options:status:1']) {
       const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope });
@@ -304,8 +304,9 @@ describe('ID-07.2d Project option creation (keyed POST /settings/defaults/projec
     expect(graph()).toEqual(afterDelete);
     expect((await status(op.ticket).expect(200)).body.creation.result).toMatchObject({ state: 'deleted' });
 
-    // The same name re-added without a key: still never the original.
-    await agent.post(addUrl(routeId)).type('form').send({ name: 'Reused', color: '#123456', _csrf: csrf }).expect(302);
+    // The same name re-added under another operation: still never the original.
+    const reuse = await issue(projectOptionCreationScope(routeId));
+    await post(routeId, reuse.ticket, { name: 'Reused', color: '#123456' }).expect(201);
     expect((await post(routeId, op.ticket, { name: 'Reused', color: '#123456' }).expect(200)).body.creation.result)
       .toMatchObject({ state: 'deleted' });
 
@@ -339,13 +340,18 @@ describe('ID-07.2d Project option creation (keyed POST /settings/defaults/projec
       .toMatchObject({ state: 'deleted' });
   });
 
-  it('an unkeyed Add keeps the existing redirect and writes no identity', async () => {
-    const res = await agent.post(addUrl('project-type')).type('form')
-      .send({ name: 'Plain', color: '#123456', _csrf: csrf }).expect(302);
-    expect(res.headers.location).toBe('/settings/defaults?catalogue=project-type&notice=project_option_added');
-    expect(graph().identities).toEqual([]);
-    const duplicate = await agent.post(addUrl('project-type')).type('form')
-      .send({ name: 'Plain', color: '#123456', _csrf: csrf }).expect(422);
-    expect(duplicate.text).toContain('data-project-option-feedback-code="VALIDATION_ERROR"');
+  it.each(CATALOGUES)('%s: an unkeyed Add is answered 428 and writes nothing', async (routeId) => {
+    const before = graph();
+    const operationsBefore = db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n;
+    for (const accept of ['text/html', 'application/json']) {
+      const res = await agent.post(addUrl(routeId)).set('Accept', accept).type('form')
+        .send({ name: 'Plain', color: '#123456', _csrf: csrf });
+      expect(res.status, accept).toBe(428);
+      expect(res.body).toMatchObject({ code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } });
+      expect(res.body.html).toBeUndefined();
+    }
+    expect(graph()).toEqual(before);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(operationsBefore);
+    expect(addedLogs()).toBe(0);
   });
 });

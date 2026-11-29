@@ -130,9 +130,9 @@ describe('ID-06.1 standard Release creation (keyed POST /releases)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues an optional-key operation for the one standard Release scope', async () => {
+  it('issues a required-key operation for the one standard Release scope', async () => {
     const op = await issue();
-    expect(op).toMatchObject({ operationType: TYPE, scope: 'releases', keyEnforcement: 'optional' });
+    expect(op).toMatchObject({ operationType: TYPE, scope: 'releases', keyEnforcement: 'required' });
     expect(count('releases')).toBe(0);
     const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope: `project:${projectId}` });
     expect(bad.status).toBe(400);
@@ -419,15 +419,17 @@ describe('ID-06.1 standard Release creation (keyed POST /releases)', () => {
     expect(count('creation_operations')).toBe(0);
   });
 
-  it('unkeyed requests keep the existing path unchanged (no key synthesized, no receipt)', async () => {
-    const json = await post(null, dialogBody()).expect(201);
-    expect(json.body).toMatchObject({ status: 'success', message: 'Release “Spring Release” created.' });
-    expect(json.body.creation).toBeUndefined();
-    const native = await post(null, dialogBody({ title: 'Native' }), { json: false }).expect(302);
-    expect(native.headers.location).toMatch(/^\/releases\/\d+$/);
+  it('answers a valid unkeyed request 428 without writes (no key synthesized, no receipt)', async () => {
+    const json = await post(null, dialogBody()).expect(428);
+    expect(json.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED' });
+    expect(json.body.release).toBeUndefined();
+    const native = await post(null, dialogBody({ title: 'Native' }), { json: false }).expect(428);
+    expect(native.headers.location).toBeUndefined();
+    expect(native.headers['content-type']).toMatch(/text\/html/);
+    expect(count('releases')).toBe(0);
     expect(count('creation_operations')).toBe(0);
     expect(count('release_creation_operations')).toBe(0);
-    expect(activityCount()).toBe(2);
+    expect(activityCount()).toBe(0);
   });
 
   it('a native keyed submission redirects to the created Release (303) and replays to it', async () => {

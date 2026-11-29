@@ -3,6 +3,7 @@
         data-action-mode="{{ action.mode }}"
         data-activation-url="/releases/{{ releaseId }}/social-prep/activate"
         data-reissue-url="/releases/{{ releaseId }}/social-prep/reissue"
+        data-creation-scope="releases/{{ releaseId }}/social-prep"
         data-csrf-token="{{ csrfToken }}"
         {% if action.platform %}data-target-platform="{{ action.platform }}"{% endif %}
         {% if action.sessionId %}data-session-id="{{ action.sessionId }}"{% endif %}

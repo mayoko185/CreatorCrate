@@ -758,7 +758,7 @@ export function createNotesRouter({
     bookId, notice = null, pageDeletionNotice = null, pageDeletionRecovery = null, status = 200, bookEditDialogOpen = false, bookEditReturnTo = '', values, errors = {},
     noteCreateForm = null, noteCreateDialogOpen = false,
     bookOrderDialogOpen = false, bookOrderNotice = null,
-    chapterCreateDialogOpen = false, chapterValues = { title: '' }, chapterErrors = {},
+    chapterCreateDialogOpen = false,
     bookDefaultsDialogOpen = req.query.defaults === '1',
     bookDefaultsSubmittedValues = null, bookDefaultsErrors = {},
     bookPreviewSubmittedValues = null, bookPreviewErrors = {},
@@ -826,7 +826,7 @@ export function createNotesRouter({
       bookPagePreviews,
       bookDefaultsDialogOpen: Boolean(bookDefaultsDialogOpen),
       chapterCreateForm: buildChapterFormModel({
-        appName: pageAppName, book, chapter: null, values: chapterValues, errors: chapterErrors,
+        appName: pageAppName, book, chapter: null, values: { title: '' }, errors: {},
         action: 'Create', submitUrl: `/notes/books/${bookId}/chapters`,
       }),
       bookEditDialogOpen,
@@ -887,12 +887,15 @@ export function createNotesRouter({
     }
   });
 
-  // ID-07.1a keyed coverless Book creation (the shelf New Book dialog and the
-  // standalone New Book form, with script): fixed scope `books`. The cover
-  // upload is not part of this operation type, so a keyed request carrying a
-  // cover is refused before anything is admitted (the ticket stays unused).
-  // The activity is recorded after the delivery that itself committed (never
-  // on a replay, status read, recovery or Close).
+  // Keyed coverless Book creation (notes.book.create, fixed scope `books`;
+  // the shelf New Book dialog and the standalone New Book form, through the
+  // shared controller). The type requires a key: an unkeyed coverless
+  // request is answered 428 CREATION_KEY_REQUIRED before any domain work. The
+  // cover upload is not part of this type, so a keyed request carrying a
+  // cover is refused before anything is admitted (the ticket stays unused)
+  // and never falls through to the unkeyed cover path. The activity is
+  // recorded after the delivery that itself committed (never on a replay,
+  // status read, recovery or Close).
   function deliverBookCreation(req, res, { cover }) {
     const json = isEnhancedBookCreateRequest(req);
     const native = json ? null : { fallbackLocation: '/notes' };
@@ -919,7 +922,7 @@ export function createNotesRouter({
         if (disposition.result?.state !== 'available') return;
         bookService.recordBookCreatedActivity(disposition.result.result);
       },
-      // Not reached: this path runs only for a request that carries a key.
+      // Not reached: the adapter requires a key, so an unkeyed request is 428.
       legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native }),
     });
   }
@@ -941,12 +944,12 @@ export function createNotesRouter({
     try {
       const cover = res.locals.bookCoverUpload;
       delete res.locals.bookCoverUpload;
-      // ID-07.1a: a keyed request is coverless Book creation (notes.book.create);
-      // an unkeyed one, with or without a cover, runs the existing code below.
-      if (extractCreationTicket(req).present) return deliverBookCreation(req, res, { cover });
-      const book = cover
-        ? await createBookWithUploadedCover(req, res, { bookService, managedImageService }, cover.bytes)
-        : bookService.createBook({ title: body.title });
+      // Only an unkeyed request with an uploaded cover runs the existing code
+      // below: the cover upload writes managed image files the creation
+      // transaction cannot hold, so it is not a durable creation yet. Every
+      // keyed request (valid or not) and every coverless one is delivered.
+      if (!cover || extractCreationTicket(req).present) return deliverBookCreation(req, res, { cover });
+      const book = await createBookWithUploadedCover(req, res, { bookService, managedImageService }, cover.bytes);
       if (!book) return;
       if (isEnhancedBookCreateRequest(req)) {
         // The New Book dialog stays on the shelf; the next open starts blank.
@@ -1320,8 +1323,8 @@ export function createNotesRouter({
     }
   });
 
-  // ID-07.1b keyed Chapter creation (Book Detail's New Chapter dialog and the
-  // standalone New Chapter form, with script). The activity is recorded after
+  // Keyed Chapter creation (Book Detail's New Chapter dialog and the
+  // standalone New Chapter form, through the shared controller). The activity is recorded after
   // the delivery that itself committed (never on a replay, status read,
   // recovery or Close).
   function deliverChapterCreation(req, res, { bookId, wantsJson }) {
@@ -1362,56 +1365,15 @@ export function createNotesRouter({
     }
   });
 
-  router.post('/books/:bookId/chapters', async (req, res, next) => {
+  // notes.chapter.create (scope `book:<id>`) requires a creation key: an
+  // unkeyed request is answered 428 CREATION_KEY_REQUIRED before any domain
+  // work. The parent Book is checked inside the creation transaction, so its
+  // removal is a definitive refusal.
+  router.post('/books/:bookId/chapters', (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
-    const body = req.body || {};
     const wantsJson = req.accepts(['html', 'json']) === 'json';
-    // ID-07.1b: a keyed request is a durable Chapter creation
-    // (notes.chapter.create, scope `book:<id>`); the parent Book is checked
-    // inside the creation transaction, so its removal is a definitive refusal.
-    // An unkeyed one runs the existing code below unchanged.
-    if (extractCreationTicket(req).present) return deliverChapterCreation(req, res, { bookId, wantsJson });
-
-    try {
-      bookService.getBook(bookId);
-      const chapter = chapterService.createChapter({ bookId, title: body.title });
-      if (wantsJson) {
-        // The New Chapter dialog stays on Book Detail; the next open starts blank.
-        return res.status(201).json({
-          status: 'success',
-          message: `Chapter “${chapter.title}” created.`,
-          chapter: chapterResponse(chapter),
-          values: { title: '' },
-        });
-      }
-      return res.redirect(`/notes/chapters/${chapter.id}`);
-    } catch (err) {
-      if (err instanceof BookNotFoundError) {
-        if (wantsJson) {
-          return res.status(404).json({
-            status: 'error', code: 'BOOK_NOT_FOUND', message: 'This Book is no longer available.',
-          });
-        }
-        return next(createNotFound());
-      }
-      if (err instanceof ChapterValidationError) {
-        if (wantsJson) return sendChapterValidation(res, err);
-        try {
-          return await renderBookDetail(req, res, {
-            appName, bookService, bookPrimaryImageService, bookId,
-            status: 422, chapterCreateDialogOpen: true,
-            chapterValues: { title: body.title ?? '' },
-            chapterErrors: err.errors || { general: err.message },
-          });
-        } catch (lookupError) {
-          if (lookupError instanceof BookNotFoundError) return next(createNotFound());
-          return next(lookupError);
-        }
-      }
-      if (wantsJson) return sendChapterFailure(req, res, 'chapter.create_failed', 'Chapter could not be created.', err);
-      return next(err);
-    }
+    return deliverChapterCreation(req, res, { bookId, wantsJson });
   });
 
   router.post('/books/:bookId/chapters/reorder', async (req, res, next) => {
@@ -1900,11 +1862,13 @@ export function createNotesRouter({
   });
 
   // ─── Keyed creation (ID-04) ──────────────────────────────────────────────
-  // Optional-key delivery shared by both Page creation route families. An
-  // unkeyed request runs `legacy()` (the existing behavior) unchanged; a keyed
-  // one goes through the shared orchestration and receipt contract, with the
-  // existing created-Page JSON fields added to the shared body. The created
-  // Page's activity is recorded here, after the first confirmed commit only.
+  // Keyed delivery shared by both Page creation route families, whose types
+  // require a key: an unkeyed request is answered 428 before any domain work.
+  // A keyed one goes through the shared orchestration and receipt contract,
+  // with the existing created-Page JSON fields added to the shared body. Only
+  // a router built without an orchestrator (a test seam) still runs
+  // `legacy()` for an unkeyed request. The created Page's activity is
+  // recorded here, after the first confirmed commit only.
   function deliverPageCreation(req, res, {
     operationType, scope, wantsJson, fallbackLocation, presentPage, legacy, nativeRender = null,
   }) {

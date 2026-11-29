@@ -756,12 +756,20 @@ test('A publication that initializes Social Preparation launches the companion o
     const activations = [];
     await page.route(`**/releases/${release.id}/social-prep/**`, async (route) => {
       activations.push(new URL(route.request().url()).pathname);
+      // The keyed first commit of a new attempt, which alone carries its URI.
+      const sessionId = '11111111-1111-4111-8111-111111111111';
       await route.fulfill({
-        status: 200,
+        status: 201,
         contentType: 'application/json',
         body: JSON.stringify({
+          status: 'ok',
+          creation: {
+            disposition: 'committed',
+            replayed: false,
+            result: { state: 'available', result: { sessionId, releaseId: release.id, kind: 'initial', state: 'issued', platforms: ['x'] } },
+          },
           ok: true,
-          sessionId: '11111111-1111-4111-8111-111111111111',
+          sessionId,
           uri: `creatorcrate-social://prepare?v=2&server=${encodeURIComponent(origin)}&intent=${'A'.repeat(43)}`,
           platforms: ['x'],
         }),

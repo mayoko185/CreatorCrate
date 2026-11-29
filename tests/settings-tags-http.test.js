@@ -7,6 +7,7 @@ import { createApp } from '../src/app.js';
 import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { TAG_NAME_MAX } from '../src/services/tag-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -49,7 +50,8 @@ describe('settings — tags HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-tags-'));
     db = openDatabase(path.join(tmpDir, 'test.db'));
     runMigrations(db, MIGRATIONS_DIR);
-    const app = createApp({ appName: APP_NAME, db }, { authConfig: AUTH_CONFIG });
+    // Creation operations need the installation secret (Create a tag requires a key).
+    const app = createApp({ appName: APP_NAME, db }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
     ({ agent, csrfToken } = await authenticate(app));
   });
 
@@ -58,8 +60,14 @@ describe('settings — tags HTTP', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // Create a tag requires a creation key: sent keyed, as the scripted form sends it.
+  function postTag(name) {
+    return keyedSettingsPost(agent, '/settings/tags').set('Accept', 'application/json').type('form')
+      .send({ name, _csrf: csrfToken });
+  }
+
   async function createTag(name) {
-    return agent.post('/settings/tags').type('form').send({ name, _csrf: csrfToken }).expect(302);
+    return postTag(name).expect(201);
   }
 
   function findTagByName(name) {
@@ -220,13 +228,16 @@ describe('settings — tags HTTP', () => {
   it('creates a trimmed tag, preserves display capitalization, redirects, and shows its notice', async () => {
     const create = await createTag('  MiXeD Tag  ');
 
-    expect(create.headers.location).toBe('/settings/tags?notice=tag_created');
+    expect(create.body).toMatchObject({
+      redirect: '/settings/tags?notice=tag_created',
+      creation: { disposition: 'committed', replayed: false },
+    });
     expect(db.prepare('SELECT display_name, normalized_name FROM tags').get()).toEqual({
       display_name: 'MiXeD Tag',
       normalized_name: 'mixed tag',
     });
 
-    const redirected = await agent.get(create.headers.location).expect(200);
+    const redirected = await agent.get(create.body.redirect).expect(200);
     expect(redirected.text).toContain('Tag created successfully.');
     expect(listedTagNames(redirected.text)).toEqual(['MiXeD Tag']);
   });
@@ -449,36 +460,31 @@ describe('settings — tags HTTP', () => {
   });
 
   it.each(['', '   '])('rejects an empty or whitespace-only name without creating a tag: %j', async (name) => {
-    const res = await agent.post('/settings/tags').type('form').send({ name, _csrf: csrfToken }).expect(422);
+    const res = await postTag(name).expect(422);
 
-    expect(res.text).toContain('Tag name is required.');
-    expect(res.text).toContain(`value="${name}"`);
-    expect(res.text).toContain('aria-describedby="tag-name-error"');
-    expect(res.text).toMatch(/<div class="settings-tags-create-row">[\s\S]*?<\/div>\s*<span class="field-error-message" id="tag-name-error">/);
+    expect(res.body).toMatchObject({ creation: { disposition: 'rejected' }, errors: { name: 'Tag name is required.' } });
     expect(db.prepare('SELECT COUNT(*) AS count FROM tags').get().count).toBe(0);
   });
 
   it('rejects an over-limit name, preserves it, and does not create a tag', async () => {
     const name = 'x'.repeat(TAG_NAME_MAX + 1);
-    const res = await agent.post('/settings/tags').type('form').send({ name, _csrf: csrfToken }).expect(422);
+    const res = await postTag(name).expect(422);
 
-    expect(res.text).toContain(`Tag name must be ${TAG_NAME_MAX} characters or fewer.`);
-    expect(res.text).toContain(`value="${name}"`);
+    expect(res.body).toMatchObject({
+      creation: { disposition: 'rejected' },
+      errors: { name: `Tag name must be ${TAG_NAME_MAX} characters or fewer.` },
+    });
     expect(db.prepare('SELECT COUNT(*) AS count FROM tags').get().count).toBe(0);
   });
 
   it('rejects a case-insensitive duplicate, preserves existing tags, and keeps the submitted value', async () => {
     await createTag('Landscape');
 
-    const res = await agent
-      .post('/settings/tags')
-      .type('form')
-      .send({ name: ' LANDSCAPE ', _csrf: csrfToken })
-      .expect(422);
+    const res = await postTag(' LANDSCAPE ').expect(422);
 
-    expect(res.text).toContain('A tag with this name already exists.');
-    expect(res.text).toContain('value=" LANDSCAPE "');
-    expect(listedTagNames(res.text)).toEqual(['Landscape']);
+    expect(res.body).toMatchObject({ creation: { disposition: 'rejected' }, errors: { name: 'A tag with this name already exists.' } });
+    const page = await agent.get('/settings/tags').expect(200);
+    expect(listedTagNames(page.text)).toEqual(['Landscape']);
     expect(db.prepare('SELECT COUNT(*) AS count FROM tags').get().count).toBe(1);
   });
 

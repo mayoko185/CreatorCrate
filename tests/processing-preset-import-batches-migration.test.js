@@ -44,10 +44,11 @@ describe('migration 059 — processing preset import batches', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('is the latest migration and upgrades a populated database without changing presets', () => {
+  it('is followed only by 060 and upgrades a populated database without changing presets', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
-    expect(files.at(-1)).toBe(MIGRATION);
-    expect(files.at(-2)).toBe('058_add_processing_preset_creation_operations.sql');
+    expect(files.at(-2)).toBe(MIGRATION);
+    expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
+    expect(files.at(-3)).toBe('058_add_processing_preset_creation_operations.sql');
     db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     runMigrations(db, copyBefore(path.join(tmpDir, 'pre-059')));
     insertPreset(db, 'Kept');
@@ -57,7 +58,7 @@ describe('migration 059 — processing preset import batches', () => {
     expect(db.prepare('SELECT COUNT(*) FROM processing_preset_import_batches').pluck().get()).toBe(0);
     expect(members()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
-      .toEqual([MIGRATION]);
+      .toEqual([MIGRATION, '060_add_social_prep_creation_operations.sql']);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 

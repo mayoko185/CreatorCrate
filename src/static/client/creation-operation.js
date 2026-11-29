@@ -1884,6 +1884,8 @@ export function renderCreationRecovery(container, view, onAction) {
   if (!view.visible) {
     container.setAttribute('hidden', '');
     container.className = 'creation-recovery-panel';
+    // A panel hidden after a busy check must not keep announcing a busy region.
+    container.removeAttribute('aria-busy');
     return;
   }
   container.removeAttribute('hidden');

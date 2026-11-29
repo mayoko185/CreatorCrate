@@ -14,7 +14,7 @@ import {
   PROCESSING_PRESET_IMPORT_OPERATION,
   processingPresetCreationScope,
 } from '../services/processing-preset-creation-operations.js';
-import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { separateCreationTransport } from '../middleware/creation-operation-transport.js';
 import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -599,10 +599,10 @@ export function createProcessingRouter({
   // exists; a refusal with field messages carries `errors`. Every other
   // outcome is the shared typed contract only (the client keeps the draft on
   // its recovery panel). The activity is recorded once, after the delivery
-  // that itself committed. Unkeyed requests run the existing code below
-  // unchanged.
+  // that itself committed. The type requires a key, so an unkeyed request is
+  // answered 428 CREATION_KEY_REQUIRED before any domain work. A top-level
+  // `watermarkId` is accepted and ignored, as it always was.
   router.post('/processing/presets', (req, res, next) => {
-    if (!extractCreationTicket(req).present) return next();
     if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
     try {
       const input = separateCreationTransport(req.body || {});
@@ -629,21 +629,12 @@ export function createProcessingRouter({
           const preset = disposition.result.result;
           logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
         },
-        // Not reached: this path runs only for a request that carries a key.
-        legacy: () => next(),
+        // The adapter requires a key, so an unkeyed request runs no code of its own.
+        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
       });
     } catch (error) {
       return next(error);
     }
-  });
-  router.post('/processing/presets', (req, res, next) => {
-    try {
-      const body = assertResourceRequest(req.body, ['operationType', 'displayName', 'config', 'watermarkId']);
-      assertNoForbiddenPathKeys(body.config);
-      const preset = processingPresetService.createPreset(body);
-      logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
-      return res.status(201).json({ ok: true, preset });
-    } catch (error) { return handleError(error, res, next); }
   });
   // ID-07.3 — keyed Import presets (processing.preset.import,
   // processing-preset-creation-operations.js). JSON only: the scripted Import
@@ -655,9 +646,9 @@ export function createProcessingRouter({
   // while the batch is readable; a refusal with field messages carries
   // `errors`. Every other outcome is the shared typed contract only. The
   // activity is recorded once, after the delivery that itself committed.
-  // Unkeyed requests run the existing code below unchanged.
+  // The type requires a key, so an unkeyed request is answered 428
+  // CREATION_KEY_REQUIRED before any domain work.
   router.post('/processing/presets/import', (req, res, next) => {
-    if (!extractCreationTicket(req).present) return next();
     if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
     try {
       const input = separateCreationTransport(req.body || {});
@@ -686,22 +677,12 @@ export function createProcessingRouter({
           const { imported, renamed, operationType: type } = disposition.result.result;
           if (imported > 0) logAction('info', 'processing.preset.imported', { imported, renamed, operationType: type });
         },
-        // Not reached: this path runs only for a request that carries a key.
-        legacy: () => next(),
+        // The adapter requires a key, so an unkeyed request runs no code of its own.
+        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
       });
     } catch (error) {
       return next(error);
     }
-  });
-  router.post('/processing/presets/import', (req, res, next) => {
-    try {
-      const body = assertResourceRequest(req.body, ['creatorcrate', 'version', 'operationType', 'presets']);
-      const result = processingPresetService.importPresetBundle(body);
-      if (result.imported > 0) {
-        logAction('info', 'processing.preset.imported', { imported: result.imported, renamed: result.renamed, operationType: body.operationType });
-      }
-      return res.json({ ok: true, ...result });
-    } catch (error) { return handleError(error, res, next); }
   });
   router.post('/processing/presets/:id/rename', (req, res, next) => {
     try {

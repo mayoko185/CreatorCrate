@@ -415,7 +415,9 @@ export function enhanceReleaseCreateDialog(scope = globalThis.document) {
 // opened exactly where the native submission redirects (the standalone form:
 // /releases/:id; the handoff: Manage Release Assets, /releases/:id/assets); a
 // refusal shows the field messages in place, as the native rerender does.
-// Without fetch the native (unkeyed) submission is unchanged.
+// Both operation types require a key, so where the controller cannot run (no
+// fetch, or no session) Create sends nothing and keeps the draft; an unkeyed
+// native submission would only be answered 428.
 const STANDALONE_FORM_SELECTOR = 'form[data-release-create-standalone][data-creation-operation][data-creation-scope]';
 const HANDOFF_FORM_SELECTOR = 'form[data-release-create-handoff][data-creation-operation][data-creation-scope]';
 const STANDALONE_SESSION_KEY = 'releases:create';
@@ -448,11 +450,30 @@ function nativeFormRecoveryPanel(document, form) {
 // target; when it differs from the attached session's, and that session holds
 // nothing that still needs the user, the submission moves to that scope's
 // session. Only the scope the page was rendered for runs discovery.
+// The binder's error presentation reads the summary through this scope.
+function nativeFormErrorScope(summary) {
+  return {
+    querySelector: (selector) => (summary?.matches?.(selector) ? summary : summary?.querySelector?.(selector) ?? null),
+  };
+}
+
+function refuseUnkeyedReleaseCreate(form, summary) {
+  form.__creatorCrateReleaseCreateNative = true;
+  const errorScope = nativeFormErrorScope(summary);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    showAppDialogFormErrors(errorScope, form, {}, STANDALONE_UNDISPATCHED.noTransport);
+  });
+  return null;
+}
+
 function bindNativeReleaseCreateForm(document, form, {
   summary, status, sessionKeyFor, scopeFor = null, successUrl, dialogState = null,
 }) {
   const windowObject = document.defaultView || globalThis;
-  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') return null;
+  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') {
+    return refuseUnkeyedReleaseCreate(form, summary);
+  }
   const operationType = form.getAttribute('data-creation-operation');
   const renderedScope = form.getAttribute('data-creation-scope');
   let registry;
@@ -462,14 +483,11 @@ function bindNativeReleaseCreateForm(document, form, {
     registry = creationOperationRegistry(windowObject);
     session = sessionOf(renderedScope);
   } catch {
-    return null;
+    return refuseUnkeyedReleaseCreate(form, summary);
   }
   form.__creatorCrateReleaseCreateNative = true;
 
-  // The binder's error presentation reads the summary through this scope.
-  const errorScope = {
-    querySelector: (selector) => (summary?.matches?.(selector) ? summary : summary?.querySelector?.(selector) ?? null),
-  };
+  const errorScope = nativeFormErrorScope(summary);
   const panel = nativeFormRecoveryPanel(document, form);
   const setStatus = (message) => { if (status) status.textContent = message || ''; };
   const clearErrors = () => clearAppDialogFormErrors(errorScope, form);

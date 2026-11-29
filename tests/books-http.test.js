@@ -10,6 +10,7 @@ import { BookContentIntegrityError } from '../src/services/book-service.js';
 import { expectBookCoverForm } from './helpers/book-cover-form.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedBookPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -67,8 +68,8 @@ function expectNewBookDialog(html, open) {
   // Hosted closed on the shelf it saves in place; rendered open it stays native.
   // ID-07.1a: both opt into coverless durable creation under one session.
   expect(dialog).toMatch(open
-    ? /data-dialog-form data-dialog-async="false" data-dialog-reset-on-close(?: data-dialog-reset-values="[^"]+")?\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover novalidate/
-    : /data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="[^"]+" data-dialog-error-message="[^"]+"\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover novalidate/);
+    ? /data-dialog-form data-dialog-async="false" data-dialog-reset-on-close(?: data-dialog-reset-values="[^"]+")?\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover data-creation-key-required data-creation-unkeyed-file="cover" novalidate/
+    : /data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="[^"]+" data-dialog-error-message="[^"]+"\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover data-creation-key-required data-creation-unkeyed-file="cover" novalidate/);
   expect(dialog.match(/<form\b/g)).toHaveLength(1);
   expect(html.match(/<form\b[^>]*id="book-form"/g)).toHaveLength(1);
   expect(dialog).toContain('<form id="book-form" method="post" action="/notes/books"');
@@ -311,31 +312,6 @@ describe('Book HTTP routes', () => {
     const direct = await agent.get('/notes/books/' + book.id + '/chapters/new').expect(200);
     expectNewChapterDialog(direct.text, book.id, true);
     expect(direct.text).toContain('No Pages or Chapters yet');
-  });
-
-  it('reopens New Chapter with values, errors and complete Book context on validation failure', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Validation Host' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Existing Chapter' });
-    const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
-    const nested = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Page' });
-    const projectId = insertProject(db, 'Chapter Host Cover');
-    const assetId = insertPreviewAsset(db, projectId);
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
-    for (const title of ['   ', 'x'.repeat(201)]) {
-      const response = await agent.post('/notes/books/' + book.id + '/chapters').type('form')
-        .send({ _csrf: csrfToken, title }).expect(422);
-      const dialog = expectNewChapterDialog(response.text, book.id, true, true);
-      expect(dialog).toContain('value="' + title + '"');
-      expect(dialog).toContain('aria-describedby="chapter-create-title-error" aria-invalid="true"');
-      expect(dialog).toMatch(/id="chapter-create-title-error">[^<]+/);
-      expect(response.text).toContain('value="Validation Host"');
-      expect(response.text).toContain('Existing Chapter');
-      expect(response.text).toContain('href="/notes/' + page.id + '"');
-      expect(response.text).toContain('href="/notes/' + nested.id + '"');
-      expect(response.text).toContain('Reorder book contents');
-      expect(findBookCoverImage(response.text, assetId, 'preview')).not.toBe('');
-    }
-    expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
   });
 
   it('renders an empty Books landing rather than the legacy flat Notes list', async () => {
@@ -636,23 +612,36 @@ describe('Book HTTP routes', () => {
       .send({ title: '  Trimmed Book  ' })
       .expect(403);
 
-    const response = await agent
+    // A coverless create requires a creation key.
+    await agent
       .post('/notes/books')
       .type('form')
       .send({ _csrf: csrfToken, title: '  Trimmed Book  ' })
-      .expect(302);
+      .expect(428);
+    expect(app.locals.bookService.listBooks()).toEqual([]);
+
+    const response = await keyedBookPost(agent)
+      .type('form')
+      .send({ _csrf: csrfToken, title: '  Trimmed Book  ' })
+      .expect(303);
 
     const [book] = app.locals.bookService.listBooks();
     expect(book.title).toBe('Trimmed Book');
     expect(response.headers.location).toBe(`/notes/books/${book.id}`);
   });
 
+  // Only the cover upload is rendered natively; a coverless create is keyed.
   it('rerenders create validation errors for blank and overlong Book titles', async () => {
     for (const title of ['', 'a'.repeat(201)]) {
+      const keyed = await keyedBookPost(agent).set('Accept', 'application/json')
+        .type('form').send({ _csrf: csrfToken, title }).expect(422);
+      expect(keyed.body.errors.title).toBe(title ? 'Title must be 200 characters or fewer.' : 'Title is required.');
+
       const response = await agent
         .post('/notes/books')
-        .type('form')
-        .send({ _csrf: csrfToken, title })
+        .field('_csrf', csrfToken)
+        .field('title', title)
+        .attach('cover', Buffer.from('cover bytes'), 'cover.png')
         .expect(422);
 
       expect(response.text).toContain('field-error-message');
@@ -668,8 +657,8 @@ describe('Book HTTP routes', () => {
   it('preserves the populated Books host on direct New Book and validation responses', async () => {
     const book = app.locals.bookService.createBook({ title: 'Existing Book' });
     const direct = await agent.get('/notes/books/new').expect(200);
-    const invalid = await agent.post('/notes/books').type('form')
-      .send({ _csrf: csrfToken, title: '   ' }).expect(422);
+    const invalid = await agent.post('/notes/books').field('_csrf', csrfToken).field('title', '   ')
+      .attach('cover', Buffer.from('cover bytes'), 'cover.png').expect(422);
     for (const response of [direct, invalid]) {
       expectNewBookDialog(response.text, true);
       expect(response.text).toContain(`<a href="/notes/books/${book.id}">Existing Book</a>`);

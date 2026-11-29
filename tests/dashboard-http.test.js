@@ -1,3 +1,4 @@
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 /**
  * HTTP-level tests for the release-first Dashboard rendered from
  * `workflowQueryService.getDashboardData()` through `renderDashboardPage`.
@@ -923,7 +924,7 @@ describe('dashboard HTTP composition', () => {
     }
 
     function postRelease(fields) {
-      return app.testAgent.post('/releases').type('form').send({ _csrf: app.testCsrfToken, ...fields });
+      return keyedReleasesPost(app.testAgent).type('form').send({ _csrf: app.testCsrfToken, ...fields });
     }
 
     // The fresh create form with the host-specific parts (field-id prefix,
@@ -1045,57 +1046,13 @@ describe('dashboard HTTP composition', () => {
         selectedPlatformsPresent: '1',
         selectedPlatforms: 'x',
         returnTo: '/',
-      }).expect(302);
+      }).expect(303);
 
       const release = db.prepare('SELECT id, project_id, planned_date, planned_time, published_date FROM releases WHERE title = ?')
         .all('Dashboard Created Release');
       expect(release).toHaveLength(1);
       expect(res.headers.location).toBe(`/releases/${release[0].id}`);
       expect(release[0]).toMatchObject({ project_id: projectId, planned_date: '2026-11-20', planned_time: '09:30', published_date: null });
-    });
-
-    it('re-renders the Dashboard with only the New Release dialog open, keeping the draft and field errors', async () => {
-      const projectId = await createProject(app, { title: 'Dashboard Draft Project' });
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-
-      const res = await postRelease({
-        projectId: String(projectId),
-        title: '',
-        description: 'Draft description kept',
-        notes: 'Draft notes kept',
-        noSetReleaseDate: '1',
-        retainedPlannedDate: '2026-12-01',
-        retainedPlannedTime: '18:45',
-        selectedPlatformsPresent: '1',
-        selectedPlatforms: ['bluesky'],
-        returnTo: '/',
-      }).expect(422);
-      const dialog = extractReleaseCreateDialog(res.text);
-      const titleInput = dialog.match(/<input type="text" id="[^"]*title"[^>]*>/)?.[0] || '';
-
-      expect(countReleases('')).toBe(0);
-      expect(res.text).toContain('<h1 class="app-section-title">Dashboard</h1>');
-      expect(res.text).toContain('<div class="dashboard" data-dashboard ');
-      expect(res.text).not.toContain('Create Release</h1>');
-      expect(isDialogOpen(dialog)).toBe(true);
-      expect(isDialogOpen(extractProjectCreateDialog(res.text))).toBe(false);
-      expect(findDuplicateIds(res.text)).toEqual([]);
-      expect(findUnresolvedIdReferences(dialog, res.text)).toEqual([]);
-
-      expect(dialog).toContain('<input type="hidden" name="returnTo" value="/">');
-      expect(dialog).toContain('data-release-create-fresh="false" data-release-schedule-defaults="keep"');
-      expect(dialog).toContain('data-dialog-reset-values=');
-      expect(titleInput).toContain(`id="${PREFIX}title"`);
-      expect(titleInput).toContain(`aria-describedby="${PREFIX}title-error" aria-invalid="true"`);
-      expect(dialog).toMatch(new RegExp(`<span class="field-error-message" id="${PREFIX}title-error">[^<]+</span>`));
-      expect(dialog).toContain('Draft description kept</textarea>');
-      expect(dialog).toContain('Draft notes kept</textarea>');
-      expect(dialog).toMatch(new RegExp(`id="${PREFIX}noSetReleaseDate"[^>]*checked`));
-      expect(dialog).toContain('name="retainedPlannedDate" value="2026-12-01"');
-      expect(dialog).toContain('name="retainedPlannedTime" value="18:45"');
-      expect(dialog).toMatch(/name="selectedPlatforms"[^>]*value="bluesky"[^>]*checked/);
-      expect(dialog).not.toMatch(/name="selectedPlatforms"[^>]*value="x"[^>]*checked/);
-      expect(dialog).toMatch(new RegExp(`name="projectId"[^>]*value="${projectId}"[^>]*(?:checked|selected)|value="${projectId}"[^>]*selected`));
     });
 
     it('keeps New Release closed when New Project validation re-renders the Dashboard', async () => {
@@ -1121,21 +1078,10 @@ describe('dashboard HTTP composition', () => {
       expect(dialog).not.toContain(PREFIX);
     });
 
-    it('does not treat look-alike or external returnTo values as the Dashboard host', async () => {
-      const projectId = await createProject(app, { title: 'Return Guard Project' });
-
-      for (const returnTo of ['https://evil.example/', '//evil.example/', '/?retain=1', '/projects', '/\\evil.example']) {
-        const res = await postRelease({ projectId: String(projectId), title: '', returnTo }).expect(422);
-        expect(res.text, returnTo).not.toContain('<div class="dashboard" data-dashboard ');
-        expect(res.text, returnTo).not.toContain('<dialog id="release-create-dialog"');
-        expect(res.text, returnTo).not.toContain('evil.example');
-      }
-      expect(countReleases('')).toBe(0);
-    });
-
     it('rejects a Dashboard submission without a valid CSRF token', async () => {
       const projectId = await createProject(app, { title: 'Csrf Project' });
 
+      // CSRF is checked before the creation route, so no key is needed to reach it.
       await app.testAgent.post('/releases').type('form')
         .send({ projectId: String(projectId), title: 'Csrf Release', returnTo: '/' })
         .expect(403);

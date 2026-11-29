@@ -76,15 +76,16 @@
   {% set errors = bookCreateForm.errors %}
   {% set bookCoverSource = none %}
   {# Opened from the shelf the dialog saves in place. A directly visited
-     /notes/books/new (and its validation render) keeps the native submission;
+     /notes/books/new (and its cover validation render) keeps the native form;
      with script, its coverless Create goes through the creation controller
-     (ID-07.1a, book-create-dialog.js enhanceBookCreateStandalone). Both share
-     one creation session; a cover upload stays the existing unkeyed path. #}
+     (book-create-dialog.js enhanceBookCreateStandalone). Both share one
+     creation session; a coverless Create requires its key, and a cover
+     upload stays the existing unkeyed path. #}
   {% set bookCreateAsync = not bookCreateDialogOpen %}
   {% call dialog.render('book-create-dialog', 'New Book', bookCreateDialogOpen, '', '', 'project-form-dialog app-dialog--refined') %}
     <form id="book-form" method="post" action="{{ bookCreateForm.submitUrl }}" enctype="multipart/form-data" class="app-dialog-form project-form project-edit-dialog-form"
           data-dialog-form data-dialog-async="{{ 'true' if bookCreateAsync else 'false' }}" data-dialog-reset-on-close{% if errors.title or errors.general %} data-dialog-reset-values="{{ { title: '' } | dump }}"{% endif %}{% if bookCreateAsync %} data-dialog-pending-message="Creating Book…" data-dialog-error-message="Book could not be created."{% endif %}
-          data-creation-operation="notes.book.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover novalidate>
+          data-creation-operation="notes.book.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover data-creation-key-required data-creation-unkeyed-file="cover" novalidate>
       <input type="hidden" name="_csrf" value="{{ _csrf }}">
       <div class="app-dialog-body">
         {% if not bookCreateAsync and errors.general %}

@@ -12,6 +12,7 @@ import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.
 import { ChapterNotFoundError } from '../src/services/chapter-service.js';
 import { createNoteDeletionId } from '../src/services/note-service.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
+import { issueCreationTicket, keyedChapterPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -3907,11 +3908,10 @@ describe('top-level Notes HTTP slice', () => {
       expect(form.text).toContain(`<form id="chapter-form" method="post" action="/notes/books/${book.id}/chapters"`);
       expect(form.text).toMatch(/name="_csrf"\s+value="[^"]+"/);
 
-      const response = await agent
-        .post(`/notes/books/${book.id}/chapters`)
+      const response = await keyedChapterPost(agent, `/notes/books/${book.id}/chapters`)
         .type('form')
         .send({ _csrf: csrfToken, title: '  Created Chapter  ' })
-        .expect(302);
+        .expect(303);
 
       expect(response.headers.location).toMatch(/^\/notes\/chapters\/\d+$/);
       const chapterId = Number(response.headers.location.replace('/notes/chapters/', ''));
@@ -3925,38 +3925,39 @@ describe('top-level Notes HTTP slice', () => {
       const book = app.locals.bookService.createBook({ title: 'Validated Chapter Book' });
 
       for (const title of ['', 'x'.repeat(201)]) {
-        const response = await agent
-          .post(`/notes/books/${book.id}/chapters`)
+        await keyedChapterPost(agent, `/notes/books/${book.id}/chapters`)
           .type('form')
           .send({ _csrf: csrfToken, title })
           .expect(422);
-        expect(response.text).toContain('Title');
       }
       expect(app.locals.chapterService.listChapters(book.id)).toEqual([]);
 
       await agent.get('/notes/books/not-an-id/chapters/new').expect(404);
       await agent.get('/notes/books/999999/chapters/new').expect(404);
-      await agent
-        .post('/notes/books/999999/chapters')
-        .type('form')
-        .send({ _csrf: csrfToken, title: 'Missing Book Chapter' })
+      // A missing Book cannot be the scope of a creation key.
+      await expect(issueCreationTicket(agent, csrfToken, { operationType: 'notes.chapter.create', scope: 'book:999999' }))
+        .rejects.toMatchObject({ issuance: { status: 404 } });
+      await agent.post('/notes/books/not-an-id/chapters').type('form')
+        .send({ _csrf: csrfToken, title: 'Malformed Book Chapter' })
         .expect(404);
     });
 
     describe('Chapter dialog JSON contract', () => {
       const postJson = (url, body) => agent.post(url).set('Accept', 'application/json').type('form')
         .send({ _csrf: csrfToken, ...body });
+      const postKeyedJson = (url, body) => keyedChapterPost(agent, url).set('Accept', 'application/json').type('form')
+        .send({ _csrf: csrfToken, ...body });
 
       it('creates exactly one Chapter in place, appended after existing contents', async () => {
         const book = app.locals.bookService.createBook({ title: 'Async Create Book' });
         const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Existing Page' });
 
-        const response = await postJson(`/notes/books/${book.id}/chapters`, { title: '  Async Chapter  ' }).expect(201);
+        const response = await postKeyedJson(`/notes/books/${book.id}/chapters`, { title: '  Async Chapter  ' }).expect(201);
 
         const [chapter] = app.locals.chapterService.listChapters(book.id);
         expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
-        expect(response.body).toEqual({
-          status: 'success',
+        expect(response.body).toMatchObject({
+          status: 'ok',
           message: 'Chapter “Async Chapter” created.',
           chapter: { id: chapter.id, title: 'Async Chapter', bookId: book.id, url: `/notes/chapters/${chapter.id}` },
           values: { title: '' },
@@ -3987,22 +3988,19 @@ describe('top-level Notes HTTP slice', () => {
         const book = app.locals.bookService.createBook({ title: 'Async Validation Book' });
         const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unchanged' });
 
-        for (const [url, title] of [
-          [`/notes/books/${book.id}/chapters`, ''],
-          [`/notes/books/${book.id}/chapters`, 'x'.repeat(201)],
-          [`/notes/chapters/${chapter.id}`, '   '],
-        ]) {
-          const response = await postJson(url, { title }).expect(422);
-          expect(response.body).toMatchObject({ status: 'error', code: 'VALIDATION' });
+        for (const title of ['', 'x'.repeat(201)]) {
+          const response = await postKeyedJson(`/notes/books/${book.id}/chapters`, { title }).expect(422);
+          expect(response.body).toMatchObject({ status: 'error', code: 'CREATION_REJECTED' });
           expect(response.body.errors.title).toEqual(expect.any(String));
         }
+        const response = await postJson(`/notes/chapters/${chapter.id}`, { title: '   ' }).expect(422);
+        expect(response.body).toMatchObject({ status: 'error', code: 'VALIDATION' });
+        expect(response.body.errors.title).toEqual(expect.any(String));
         expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
         expect(app.locals.chapterService.getChapter(chapter.id).title).toBe('Unchanged');
       });
 
-      it('reports a missing Book or Chapter as JSON', async () => {
-        const created = await postJson('/notes/books/999999/chapters', { title: 'Orphan' }).expect(404);
-        expect(created.body).toMatchObject({ status: 'error', code: 'BOOK_NOT_FOUND' });
+      it('reports a missing Chapter as JSON', async () => {
         const edited = await postJson('/notes/chapters/999999', { title: 'Gone' }).expect(404);
         expect(edited.body).toMatchObject({ status: 'error', code: 'CHAPTER_NOT_FOUND' });
       });
@@ -4015,20 +4013,15 @@ describe('top-level Notes HTTP slice', () => {
         expect(app.locals.chapterService.listChapters(book.id)).toEqual([]);
       });
 
-      it('reports service failures without internal details', async () => {
+      it('reports Chapter save failures without internal details', async () => {
         const book = app.locals.bookService.createBook({ title: 'Async Failure Book' });
         const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Stable' });
         const secret = 'SQLITE_FULL at /secret/path';
-        vi.spyOn(app.locals.chapterService, 'createChapter').mockImplementationOnce(() => { throw new Error(secret); });
         vi.spyOn(app.locals.chapterService, 'updateChapter').mockImplementationOnce(() => { throw new Error(secret); });
 
-        const created = await postJson(`/notes/books/${book.id}/chapters`, { title: 'Nope' }).expect(500);
-        const edited = await postJson(`/notes/chapters/${chapter.id}`, { title: 'Nope' }).expect(500);
-
-        for (const { body, text } of [created, edited]) {
-          expect(body).toMatchObject({ status: 'error', code: 'CHAPTER_OPERATION_FAILED' });
-          expect(text).not.toContain('secret');
-        }
+        const { body, text } = await postJson(`/notes/chapters/${chapter.id}`, { title: 'Nope' }).expect(500);
+        expect(body).toMatchObject({ status: 'error', code: 'CHAPTER_OPERATION_FAILED' });
+        expect(text).not.toContain('secret');
       });
 
       it('keeps the native form routes and marks only hosted dialogs async', async () => {
@@ -4044,14 +4037,14 @@ describe('top-level Notes HTTP slice', () => {
         ];
         for (const [host, direct, id] of hosts) {
           expect(asyncAttribute((await agent.get(host).expect(200)).text, id)).toBe('true');
-          // ID-07.1b: the standalone New Chapter is the same async creation
-          // form (creation controller with script); without script it still
-          // posts natively, as below. Edit Chapter's direct URL stays native.
+          // The standalone New Chapter is the same async creation form
+          // (creation controller); a keyed native post is answered as below.
+          // Edit Chapter's direct URL stays native.
           expect(asyncAttribute((await agent.get(direct).expect(200)).text, id)).toBe(id === 'chapter-create-dialog' ? 'true' : 'false');
         }
 
-        const created = await agent.post(`/notes/books/${book.id}/chapters`).type('form')
-          .send({ _csrf: csrfToken, title: 'Native Created' }).expect(302);
+        const created = await keyedChapterPost(agent, `/notes/books/${book.id}/chapters`).type('form')
+          .send({ _csrf: csrfToken, title: 'Native Created' }).expect(303);
         expect(created.headers.location).toMatch(/^\/notes\/chapters\/\d+$/);
         const edited = await agent.post(`/notes/chapters/${chapter.id}`).type('form')
           .send({ _csrf: csrfToken, title: 'Native Edited' }).expect(302);

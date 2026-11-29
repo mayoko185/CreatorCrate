@@ -15,6 +15,7 @@ import { admitBookUpload } from '../src/middleware/book-upload-lifetime.js';
 import { createApp } from '../src/app.js';
 import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
+import { issueCreationTicket, keyedBookPost } from './helpers/keyed-creation-post.js';
 import { BookValidationError } from '../src/services/book-service.js';
 import { createBookWithUploadedCover as createBookWithUploadedCoverHandler } from '../src/middleware/book-create-multipart.js';
 import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js';
@@ -42,7 +43,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     db = openDatabase(':memory:');
     runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
     app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') }, {
-      appDataRoot: tmp, authConfig: AUTH_CONFIG,
+      appDataRoot: tmp, authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) },
     });
     ({ agent, csrfToken } = await authenticate(app));
     bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
@@ -53,13 +54,20 @@ describe('WP7D2A New Book multipart HTTP', () => {
     closeDatabase(db);
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-  const post = () => agent.post('/notes/books').field('_csrf', csrfToken);
-  it('creates one Book from the raw browser placeholder without ingestion or staging', async () => {
+  // A coverless create requires a creation key (notes.book.create); a cover
+  // upload is the unkeyed path. keyedBookPost keys only the former.
+  const post = () => keyedBookPost(agent).field('_csrf', csrfToken);
+  const bookTicket = () => issueCreationTicket(agent, csrfToken, { operationType: 'notes.book.create', scope: 'books' });
+  it('treats the raw browser placeholder as coverless: 428 unkeyed, one Book keyed, never ingestion or staging', async () => {
     const ingestion = vi.spyOn(app.locals.managedImageService, 'createCommittedImage');
     const before = fs.readdirSync(tmp, { recursive: true });
     const wire = Buffer.from(`--native\r\nContent-Disposition: form-data; name="_csrf"\r\n\r\n${csrfToken}\r\n--native\r\nContent-Disposition: form-data; name="title"\r\n\r\nNative empty cover\r\n--native\r\nContent-Disposition: form-data; name="cover"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--native--\r\n`);
+    await agent.post('/notes/books').set('Content-Type', 'multipart/form-data; boundary=native')
+      .send(wire).expect(428);
+    counts(0, 0);
+    expect(db.prepare('SELECT count(*) AS n FROM creation_operations').get().n).toBe(0);
     const res = await agent.post('/notes/books').set('Content-Type', 'multipart/form-data; boundary=native')
-      .send(wire).expect(302);
+      .set('Idempotency-Key', await bookTicket()).send(wire).expect(303);
     counts(1, 0);
     const book = db.prepare('SELECT * FROM books').get();
     expect(book.title).toBe('Native empty cover');
@@ -133,7 +141,9 @@ describe('WP7D2A New Book multipart HTTP', () => {
       expect(app.locals.managedUploadTracker.activeCount).toBe(0);
     } finally { owner.release(); }
   });
-  it.each(['new', 'edit'].flatMap((mode) => [[mode, false], [mode, true]]))('retains one %s lease through asynchronous 422 rendering and disconnect (invalid cover=%s)', async (mode, invalidCover) => {
+  // An unkeyed coverless New Book is refused (428) through the same rendered
+  // response path as a validation failure.
+  it.each(['new', 'edit'].flatMap((mode) => [[mode, false], [mode, true]]))('retains one %s lease through asynchronous refusal rendering and disconnect (invalid cover=%s)', async (mode, invalidCover) => {
     const book = app.locals.bookService.createBook({ title: 'Existing' });
     const entered = deferred();
     const gate = deferred();
@@ -170,7 +180,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     expect(app.locals.managedUploadTracker.activeCount).toBe(1);
     gate.resolve();
     await rendered.promise;
-    expect((await result).status).toBe(422);
+    expect((await result).status).toBe(mode === 'new' && !invalidCover ? 428 : 422);
     expect(app.locals.managedUploadTracker.activeCount).toBe(0);
     const owner = app.locals.managedUploadTracker.tryBeginMaintenance();
     expect(owner).not.toBeNull();
@@ -211,21 +221,26 @@ describe('WP7D2A New Book multipart HTTP', () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
-  it('preserves URL-encoded and multipart no-cover create redirects without managed ingestion', async () => {
-    for (const submission of [
-      () => agent.post('/notes/books').type('form').send({ title: 'Ordinary', _csrf: csrfToken }),
-      () => post().field('title', 'Multipart'),
-    ]) {
-      const res = await submission().expect(302);
+  it('refuses unkeyed URL-encoded and multipart no-cover creates (428) and redirects keyed ones, without managed ingestion', async () => {
+    const ingestion = vi.spyOn(app.locals.managedImageService, 'createCommittedImage');
+    const submissions = [
+      (req) => req.type('form').send({ title: 'Ordinary', _csrf: csrfToken }),
+      (req) => req.field('_csrf', csrfToken).field('title', 'Multipart'),
+    ];
+    for (const submission of submissions) {
+      await submission(agent.post('/notes/books')).expect(428);
+      counts(0, 0);
+    }
+    for (const submission of submissions) {
+      const res = await submission(agent.post('/notes/books').set('Idempotency-Key', await bookTicket())).expect(303);
       expect(res.headers.location).toMatch(/^\/notes\/books\/\d+$/);
     }
     counts(2, 0);
+    expect(ingestion).not.toHaveBeenCalled();
     expect(files()).toHaveLength(0);
   });
-  it.each([false, true])('rerenders invalid Book fields before ingestion (cover=%s)', async (cover) => {
-    const submit = post().field('title', '   ');
-    if (cover) submit.attach('cover', bytes, 'private.png');
-    const res = await submit.expect(422);
+  it('rerenders invalid Book fields before ingestion with a cover', async () => {
+    const res = await post().field('title', '   ').attach('cover', bytes, 'private.png').expect(422);
     expect(res.text).toMatch(/<dialog[^>]*id="book-create-dialog"[^>]*\bopen/);
     expect(res.text).toContain('value="   "');
     expectBookCoverForm(res.text);
@@ -432,6 +447,8 @@ describe('WP7D2A New Book multipart HTTP', () => {
     ['new', false, failurePath], ['edit', false, failurePath],
   ]))('terminates %s with cover=%s through %s without undoing commits', async (mode, cover, failurePath) => {
     const book = mode === 'edit' ? app.locals.bookService.createBook({ title: 'Existing' }) : null;
+    // Issued before the response mocks below, which would also intercept issuance.
+    const ticket = !book && !cover ? await bookTicket() : null;
     const tracker = app.locals.managedUploadTracker;
     const closed = deferred();
     const idle = deferred();
@@ -465,8 +482,9 @@ describe('WP7D2A New Book multipart HTTP', () => {
       expect(tracker.activeCount).toBe(1);
       throw failure;
     });
-    let submit = agent.post(book ? `/notes/books/${book.id}` : '/notes/books')
-      .field('_csrf', csrfToken).field('expectedCoverKind', 'none').field('title', 'Durable');
+    let submit = agent.post(book ? `/notes/books/${book.id}` : '/notes/books');
+    if (ticket) submit = submit.set('Idempotency-Key', ticket);
+    submit = submit.field('_csrf', csrfToken).field('expectedCoverKind', 'none').field('title', 'Durable');
     if (cover) submit = submit.attach('cover', bytes, 'cover.png');
     await expect(submit).rejects.toThrow();
     await closed.promise;
@@ -491,6 +509,8 @@ describe('WP7D2A New Book multipart HTTP', () => {
   it.each(['headers-sent entry', 'final renderer'].flatMap((failurePath) => [
     [false, failurePath], [true, failurePath],
   ]))('protects pending graph work (concurrent=%s) through %s', async (concurrent, failurePath) => {
+    // Issued before the response mocks below, which would also intercept issuance.
+    const ticket = await bookTicket();
     const tracker = app.locals.managedUploadTracker;
     const closed = deferred();
     let release;
@@ -517,7 +537,8 @@ describe('WP7D2A New Book multipart HTTP', () => {
       throw new Error('injected post-headers failure with pending graph work');
     });
     try {
-      await expect(post().field('title', 'Durable')).rejects.toThrow();
+      await expect(agent.post('/notes/books').set('Idempotency-Key', ticket)
+        .field('_csrf', csrfToken).field('title', 'Durable')).rejects.toThrow();
       await closed.promise;
       expect(lifetime.operation.signal.aborted).toBe(true);
       expect(tracker.activeCount).toBe(concurrent ? 2 : 1);
@@ -548,16 +569,14 @@ describe('WP7D2A New Book multipart HTTP', () => {
     const asyncPost = () => post().set('Accept', 'application/json');
 
     it('creates exactly one Book with the View Book URL and fresh defaults', async () => {
-      const create = vi.spyOn(app.locals.bookService, 'createBook');
       const res = await asyncPost().field('title', '  Async Book  ').expect(201);
       const book = db.prepare('SELECT * FROM books').get();
-      expect(res.body).toEqual({
-        status: 'success',
+      expect(res.body).toMatchObject({
         message: 'Book “Async Book” created.',
         book: { id: book.id, title: 'Async Book', url: `/notes/books/${book.id}` },
         values: { title: '' },
+        creation: { disposition: 'committed' },
       });
-      expect(create).toHaveBeenCalledOnce();
       counts(1, 0);
     });
     it('creates through the existing cover services for an optional cover', async () => {
@@ -576,8 +595,8 @@ describe('WP7D2A New Book multipart HTTP', () => {
       const submit = asyncPost().field('title', '   ');
       if (cover) submit.attach('cover', bytes, 'private.png');
       const res = await submit.expect(422);
-      expect(res.body).toEqual({
-        status: 'error', code: 'VALIDATION', message: 'Fix the highlighted fields and try again.',
+      expect(res.body).toMatchObject({
+        status: 'error', code: cover ? 'VALIDATION' : 'CREATION_REJECTED', message: 'Fix the highlighted fields and try again.',
         errors: { title: 'Title is required.' },
       });
       expect(ingestion).not.toHaveBeenCalled();

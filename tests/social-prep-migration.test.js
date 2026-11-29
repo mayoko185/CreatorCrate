@@ -45,7 +45,8 @@ describe('social preparation migration', () => {
 
   it('creates the approved tables, state checks, indexes, and foreign keys', () => {
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'social_prep_%' ORDER BY name").pluck().all())
-      .toEqual(['social_prep_session_assets', 'social_prep_sessions']);
+      // social_prep_creation_operations is migration 060's keyed-attempt identity.
+      .toEqual(['social_prep_creation_operations', 'social_prep_session_assets', 'social_prep_sessions']);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'release_social_platforms'").pluck().get())
       .toBe('release_social_platforms');
 

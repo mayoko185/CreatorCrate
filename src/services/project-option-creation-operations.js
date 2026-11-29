@@ -12,8 +12,9 @@
  *                                    installation-wide catalogue each, named
  *                                    by the route's catalogue id).
  *
- * Key enforcement stays `optional`: an unkeyed POST keeps the existing route
- * code (its redirect and server-rendered refusal) unchanged.
+ * Key enforcement is `required`: the scripted Add row sends a key through the
+ * shared controller, and an unkeyed request is answered 428
+ * CREATION_KEY_REQUIRED before any domain work.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
  * `name` and `color` strings (no trim, no case folding: the catalogue's trim,
@@ -179,7 +180,7 @@ export function createProjectOptionCreationAdapters() {
     operationType: PROJECT_OPTION_CREATE_OPERATION,
     label: 'Add Project option',
     execution: 'database',
-    keyEnforcement: 'optional',
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(PROJECT_OPTION_CREATION_REFUSALS),
     parseScope(raw) {
       return catalogueOfScope(raw) ? raw : null;

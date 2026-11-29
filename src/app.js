@@ -79,6 +79,7 @@ import { createSettingsCreationAdapters } from './services/settings-creation-ope
 import { createProjectAssetCategoryCreationAdapters } from './services/project-asset-category-creation-operations.js';
 import { createProjectOptionCreationAdapters } from './services/project-option-creation-operations.js';
 import { createProcessingPresetCreationAdapters } from './services/processing-preset-creation-operations.js';
+import { createSocialPrepCreationAdapters } from './services/social-prep-creation-operations.js';
 import { createCreationOperationRepository } from './data/creation-operation-repository.js';
 import { createCreationOperationService } from './services/creation-operation-service.js';
 import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
@@ -580,22 +581,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     repository: creationOperationRepository,
     ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
   });
-  // ID-02: transactional orchestration over the same connection. ID-04
-  // registers the production Notes adapters (POST /notes accepts an optional
-  // key; POST /notes/projects/:projectId requires one) and ID-06.1
-  // the standard Release adapter (POST /releases accepts an optional key);
-  // ID-07.1a coverless Book creation (POST /notes/books accepts an optional
-  // key) and ID-07.1b Chapter creation (POST /notes/books/:bookId/chapters
-  // accepts an optional key); ID-07.2a Release signature creation
-  // (POST /settings/release-signatures accepts an optional key); ID-07.2b
-  // Settings Tag and Default Asset category creation (POST /settings/tags and
-  // POST /settings/asset-categories accept an optional key); ID-07.2c
-  // disabled Project category creation (POST /projects/:projectId/
-  // asset-categories accepts an optional key, for a disabled category only);
-  // ID-07.2d Project Status / Project Type option addition (POST
-  // /settings/defaults/project-options/:catalogue/add accepts an optional
-  // key); ID-07.2e Save as preset (POST /processing/presets accepts an
-  // optional key); every other creation path is unkeyed.
+  // Transactional orchestration over the same connection, with every
+  // production creation adapter (ARCHITECTURE.md, "Creation enforcement
+  // inventory"). Every registered type requires a key except Release
+  // signature creation, whose documented API accepts unkeyed requests. Book
+  // creation (POST /notes/books) requires one only without a cover, and
+  // Project category creation (POST /projects/:projectId/asset-categories)
+  // only for a disabled category: a cover upload and an enabled category
+  // stay unkeyed because their filesystem work cannot commit in the
+  // completion transaction. Every other creation path is unkeyed.
   // `opts.creationOperationAdapters` adds isolated test adapters only.
   app.locals.creationOperationOrchestrator = createCreationOperationOrchestrator({
     db,
@@ -610,6 +604,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       ...createSettingsCreationAdapters(),
       ...createProjectOptionCreationAdapters(),
       ...createProcessingPresetCreationAdapters(),
+      ...createSocialPrepCreationAdapters(opts.now ? { now: opts.now } : {}),
       // ID-07.2c: disabled Project categories (database-only), registered
       // with the Project category routes they serve.
       ...(projectsRoot ? createProjectAssetCategoryCreationAdapters({ projectsRoot }) : []),
@@ -1291,7 +1286,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // catch-all 404 so the download route is always reachable.
   app.use('/downloads', createDownloadsRouter({ downloadsRoot: opts.downloadsRoot }));
 
-  app.use('/releases', createSocialPrepActivationRouter({ socialPrepService }));
+  app.use('/releases', createSocialPrepActivationRouter({
+    socialPrepService, socialPrepRepository,
+    creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
+  }));
   app.use('/releases', createReleasesRouter({
     appName, db, releaseService, projectService, workflowQueryService,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,

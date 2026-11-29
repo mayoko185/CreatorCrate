@@ -1831,7 +1831,9 @@ dialog sends one yet, and every existing unkeyed caller behaves exactly as
 before. A Notes dialog is protected against duplicate creation only once its
 client is migrated (ID-05; the standalone editor in WP04A-4). *ID-05 has since
 migrated the Book/Chapter New Page and Project Create Note dialogs; see
-"Notes creation dialogs (ID-05)". The route families are still optional.*
+"Notes creation dialogs (ID-05)". Both route families have since become
+`required` (WP04A-3, WP04A-4); the current boundary is "Creation enforcement
+inventory (ID-12.2)".*
 
 **Pieces.** `src/services/note-creation-operations.js` (the two production
 adapters, canonicalization, scoped execution, result resolution);
@@ -1967,9 +1969,9 @@ and `errors` with the first response's field messages on 422/400. Native
 keyed delivery (`_creationOperation`) redirects 303 to `/notes/:id` (the
 parent's page when the result was deleted). Unkeyed requests keep `status:
 'success'`, 201/302 and every existing refusal shape. Keys are never minted
-for unkeyed requests and `keyEnforcement` stays `optional` (WP04A-3 made
-`notes.project-note.create` `required`; see "Project Create Note on
-CodeMirror (WP04A-3)").
+for unkeyed requests. *Both types are now `required` (WP04A-3 for
+`notes.project-note.create`, WP04A-4 for `notes.page.create`), so these
+unkeyed answers remain only in a router built without an orchestrator.*
 
 **Native and CodeMirror boundaries.** The server accepts the existing native
 input contract (URL-encoded, `content` as received). Nothing about native
@@ -2850,7 +2852,7 @@ reads recovered results and adds `enhanceReleaseCreateStandalone`;
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `releases.release.create` | `POST /releases` (standard flow) | `releases` (fixed) | optional |
+| `releases.release.create` | `POST /releases` (standard flow) | `releases` (fixed) | required (ID-12.1a) |
 
 **Scope.** These forms choose the Project inside the form, so the Project is
 part of the intent and the scope is the single `releases` target. Issuance is
@@ -2893,7 +2895,7 @@ or its Project is archived. Additive migration; existing rows unchanged.
 dialog's existing `message`, `release` and `values` (and `errors` on 422/400).
 Native keyed delivery redirects 303 to the Release. `release.created` is
 logged by `afterDelivery` only for the delivery that itself committed. Unkeyed
-requests run the existing code unchanged (no key synthesized).
+requests are answered 428 (see "Release and Chapter key cutover (ID-12.1a)").
 
 **Clients.** Dashboard and Releases dialogs opt in with
 `data-creation-operation`, `data-creation-scope="releases"`,
@@ -2904,11 +2906,10 @@ and a result recovered by status, Close or recovery is presented from
 session key: success opens `/releases/:id` (the native redirect target),
 refusals are shown in place on the form's fields and summary, uncertainty uses
 the shared recovery panel, and discovery on load recovers an earlier
-submission instead of starting another. Without `fetch` its native unkeyed
-submission is unchanged.
+submission instead of starting another. Without `fetch` Create sends nothing
+(ID-12.1a).
 
-**ID-06.3 handoff.** `POST /releases` keeps `optional` enforcement until
-every caller of the route family sends a key. Category creation
+**ID-06.3 handoff.** `POST /releases` requires a key since ID-12.1a. Category creation
 (`POST /projects/:projectId/asset-categories/:categoryId/create-release`) is a
 separate route family; see "Category Release creation (ID-06.3)".
 
@@ -2923,7 +2924,7 @@ no ticket and write nothing.
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `releases.selected-assets-release.create` | `POST /releases` (`releaseCreateFlow=selected-assets`) | `project:<id>` | optional |
+| `releases.selected-assets-release.create` | `POST /releases` (`releaseCreateFlow=selected-assets`) | `project:<id>` | required (ID-12.1a) |
 
 **Pieces.** The second adapter in `release-creation-operations.js`
 (`RELEASE_SELECTED_ASSETS_CREATE_OPERATION`, `releaseSelectedAssetsCreationScope`);
@@ -2999,7 +3000,7 @@ location (`vetoAppDialogReturn`), so the page, the retained draft and the
 recovery stay; with nothing unresolved the dismissal returns to Project Assets
 as before. That Project Assets return location is the dialog's own origin, not
 the invoking page's: its `returnTo` control carries `data-dialog-return-fixed`,
-and reopening the dialog from `/releases` does not overwrite it (ID-06-F2). Without `fetch` both keep their native unkeyed submission.
+and reopening the dialog from `/releases` does not overwrite it (ID-06-F2). Without `fetch` neither sends anything (ID-12.1a).
 
 ### Category Release creation (ID-06.3)
 
@@ -3062,8 +3063,8 @@ draft" failure was resolved by ID-06.2. The original consolidated record
 
 **Carried forward.** Later Release callers issue a ticket for the matching
 scope (`releases`, `project:<id>`, `project:<p>:category:<c>`) and reuse the
-migration 051 identity table; `POST /releases` stays `optional` until every
-caller sends a key; fingerprint lists hold strings.
+migration 051 identity table; `POST /releases` requires a key (ID-12.1a);
+fingerprint lists hold strings.
 
 ### Coverless Book creation (ID-07.1a)
 
@@ -3087,7 +3088,7 @@ in; `book-create-dialog.js` adapts the shelf dialog and adds
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `notes.book.create` | `POST /notes/books` (no cover) | `books` (fixed; issuance open) | optional |
+| `notes.book.create` | `POST /notes/books` (no cover) | `books` (fixed; issuance open) | required (ID-12.1c) |
 
 **Canonical intent.** The exact submitted title string (no trim; `" A "` and
 `"A"` are two submissions, as for Notes Pages). Refused before admission
@@ -3115,7 +3116,8 @@ rows.
 dialog's existing `message`, `book` and `values: { title: '' }` (`errors` on
 422/400). Native keyed delivery redirects 303 to the Book. `book.created` is
 logged by `afterDelivery` only for the delivery that itself committed.
-Unkeyed requests (with or without a cover) run the existing code unchanged.
+Since ID-12.1c an unkeyed coverless request is answered 428; only an unkeyed
+request with a cover runs the existing code.
 
 **Clients.** Both surfaces opt in with `data-creation-operation`,
 `data-creation-scope="books"`, `data-creation-session="notes:books:create"`
@@ -3131,8 +3133,8 @@ earlier unconfirmed wording and speculative shelf read; a keyed Create's
 unresolved outcome is the shared recovery panel. The shelf's success
 presentation and shelf refresh are unchanged (a recovered result is presented
 from `creation.result`); the standalone form opens `/notes/books/:id` on
-success and shows refusals in place. Without `fetch` both native submissions
-are unchanged and unkeyed.
+success and shows refusals in place. Without `fetch` (ID-12.1c) a coverless
+Create sends nothing; the cover upload is still sent natively.
 
 ### Chapter creation (ID-07.1b)
 
@@ -3151,7 +3153,7 @@ open). Chapter editing, Page creation and Book creation are unchanged.
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `notes.chapter.create` | `POST /notes/books/:bookId/chapters` | `book:<id>` (the route's Book; issuance requires it to exist) | optional |
+| `notes.chapter.create` | `POST /notes/books/:bookId/chapters` | `book:<id>` (the route's Book; issuance requires it to exist) | required (ID-12.1a) |
 
 **Intent, execution and identity.** The exact submitted title string, refused
 before admission when missing, repeated, non-text or ill-formed (as for
@@ -3168,15 +3170,15 @@ migrations of `chapters` must keep this table and its rows.
 **HTTP and clients.** `presentation` adds the dialog's existing `message`,
 `chapter` and `values`; native keyed delivery redirects 303 to the Chapter;
 `chapter.created` is logged only for the delivery that itself committed;
-unkeyed requests run the existing code. Both surfaces are the same async form
+unkeyed requests are answered 428 (ID-12.1a). Both surfaces are the same async form
 (`data-dialog-async="true"`; the standalone one is marked
 `data-chapter-standalone`) opting in with `data-creation-scope="book:<id>"`,
 `data-creation-session="notes:chapters:book:<id>"` and
 `data-creation-discover`. `chapter-dialogs.js` binds it with
 `bindChapterCreation` (the earlier unconfirmed wording is replaced by the
 recovery panel); success keeps the hosted Book Detail refresh and, on the
-standalone form, opens the created Chapter. Without script the standalone
-form still submits natively and unkeyed.
+standalone form, opens the created Chapter. Without script, or without
+`fetch`, Create sends nothing (ID-12.1a).
 
 ### Release signature creation (ID-07.2a)
 
@@ -3248,8 +3250,8 @@ reordering and Project-specific category creation are unchanged.
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `settings.tag.create` | `POST /settings/tags` (URL-encoded, JSON answer) | `tags` | optional |
-| `settings.asset-category-default.create` | `POST /settings/asset-categories` (URL-encoded, JSON answer) | `asset-category-defaults` | optional |
+| `settings.tag.create` | `POST /settings/tags` (URL-encoded, JSON answer) | `tags` | required (ID-12.1b) |
+| `settings.asset-category-default.create` | `POST /settings/asset-categories` (URL-encoded, JSON answer) | `asset-category-defaults` | required (ID-12.1b) |
 
 **Intent, execution and identity.** The exact submitted strings (`name`;
 `displayName`, `directorySlug`) — no trim or case folding — and, for a
@@ -3272,8 +3274,8 @@ after the delivery that itself committed.
 
 **HTTP and client.** Keyed requests always answer JSON: a committed delivery
 (first or replayed) adds `redirect` (the native success URL with its notice)
-and `created`; a refusal adds the existing `errors` map. Unkeyed requests run
-the existing code (redirect or server-rendered 422) unchanged. Each form opts
+and `created`; a refusal adds the existing `errors` map. Unkeyed requests are
+answered 428 (ID-12.1b). Each form opts
 in with `data-settings-creation-form`, `data-settings-creation-success`,
 `data-creation-operation`, `data-creation-scope`, `data-creation-session`
 (`settings:tags:create`, `settings:asset-category-defaults:create`) and
@@ -3310,7 +3312,7 @@ disabled `add` never touches it).
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `projects.asset-category.disabled.create` | `POST /projects/:projectId/asset-categories` (URL-encoded, JSON answer) | `project:<projectId>:asset-categories` | optional |
+| `projects.asset-category.disabled.create` | `POST /projects/:projectId/asset-categories` (URL-encoded, JSON answer) | `project:<projectId>:asset-categories` | required (ID-12.1c) |
 
 **Intent, execution and identity.** The exact submitted `displayName` and
 `directorySlug` (no trim or case folding) and the parsed enabled state, which
@@ -3338,8 +3340,8 @@ that itself committed.
 contract; a committed delivery (first or replayed) adds the existing enhanced
 fields (`html` dialog body, `message`, `categoryId`, `focus`) and `created`; a
 refusal with field messages adds `errors`, `values` and the dialog body
-rendered with the draft and those errors. Unkeyed requests (every enabled Add,
-no-script submissions) run the existing code unchanged. The form opts in with
+rendered with the draft and those errors. Unkeyed enabled Adds run the
+existing code; since ID-12.1c an unkeyed disabled Add is answered 428. The form opts in with
 `data-disabled-category-creation-operation`, `-scope` and `-session`
 (`project-asset-categories:<projectId>:add`). With the switch off, Add goes
 through the controller: success replaces the dialog body in place (fetched
@@ -3369,7 +3371,7 @@ unchanged).
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `settings.project-option.create` | `POST /settings/defaults/project-options/:catalogue/add` (URL-encoded, JSON answer) | `project-options:status` / `project-options:project-type` | optional |
+| `settings.project-option.create` | `POST /settings/defaults/project-options/:catalogue/add` (URL-encoded, JSON answer) | `project-options:status` / `project-options:project-type` | required (ID-12.1b) |
 
 **Intent, execution and identity.** The exact submitted `name` and `color`
 strings (no trim or case folding; `#abcdef` and `#ABCDEF` are two
@@ -3400,8 +3402,8 @@ delivery that itself committed.
 contract; a committed delivery (first or replayed) adds `created` and the
 editor region (`html`) with the existing "Option added." notice; a refusal
 with field messages adds `errors` and the region rendered with the draft name
-and the existing `VALIDATION_ERROR` feedback. Unkeyed requests run the
-existing code unchanged. The form opts in with
+and the existing `VALIDATION_ERROR` feedback. Unkeyed requests are answered
+428 (ID-12.1b). The form opts in with
 `data-project-option-creation-operation`, `-scope` and `-session`
 (`settings:project-options:<catalogue>:add`). Success swaps the region in
 place (fetched from the native success page when the answer carried none);
@@ -3427,13 +3429,16 @@ itself moved, unchanged, into `createProcessingPresetRecord(repository, …)`
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `processing.preset.create` | `POST /processing/presets` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | optional |
+| `processing.preset.create` | `POST /processing/presets` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | required (ID-12.1b) |
 
 **Intent, execution and identity.** The processing type (it must be the
 ticket's scope), the exact submitted `displayName` (no trim or case folding)
 and the submitted `config` as key-sorted JSON text (member order is not
-intent; every value and array order is). Unknown, missing or non-text fields,
-a non-object config, and the route's structural refusals (prototype keys,
+intent; every value and array order is). A top-level `watermarkId`, which
+Save as preset has always accepted and never bound (a preset's Watermark is
+runtime-only), is accepted with any value and is not part of the intent.
+Unknown, missing or non-text fields, a non-object config, and the route's
+structural refusals (prototype keys,
 `watermarkPath` / `scaleMapPath` / `projectRoot` anywhere in the config) are
 refused before admission; a body naming another processing type is the
 ticket used out of scope. `create` runs `createProcessingPresetRecord` over a
@@ -3458,11 +3463,10 @@ that itself committed.
 **HTTP and client.** Keyed requests answer the typed contract; a committed
 delivery (first or replayed) adds `preset` (the existing answer's field)
 while the preset exists; a refusal with field messages adds `errors`.
-Unkeyed requests run the existing code unchanged (201 `{ ok, preset }`, the
-existing error envelope). The name form opts in through `presetSection(…,
+Unkeyed requests are answered 428 (ID-12.1b). The name form opts in through `presetSection(…,
 operation=…)` (`data-creation-operation`, `-scope`, `-session`
 `processing-presets:<type>:save`, `data-creation-discover`). The intent is
-the exact JSON body the unkeyed Save sent; success reloads the list, selects
+the exact JSON body Save has always sent; success reloads the list, selects
 the preset and settles Modified exactly as before; an uncertain outcome keeps
 the name and settings with the recovery panel inside the name form (shown
 again if an earlier save is discovered after a reload); a refusal is shown in
@@ -3488,7 +3492,7 @@ renaming against seeded, existing and in-bundle names, bundle order and the
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
-| `processing.preset.import` | `POST /processing/presets/import` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | optional |
+| `processing.preset.import` | `POST /processing/presets/import` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | required (ID-12.1b) |
 
 **Intent, execution and identity.** The processing type (the ticket's scope)
 and the whole bundle as key-sorted JSON text (member order is not intent;
@@ -3514,8 +3518,8 @@ after the delivery that itself committed.
 
 **HTTP and client.** Keyed requests answer the typed contract (201 on first
 commit) plus `imported`, `renamed`, `presets` while the batch resolves, or
-`errors` on a refusal; unkeyed requests are unchanged (200 `{ ok, imported,
-renamed, presets }`). The Import presets button opts in through
+`errors` on a refusal; unkeyed requests are answered 428 (ID-12.1b). The
+Import presets button opts in through
 `presetSection(…, operation=…)` (session `processing-presets:<type>:import`,
 `data-creation-discover`). Each chosen file is one intentional import: its
 normalized bundle is staged as the intent and submitted under a new key; a
@@ -3579,6 +3583,367 @@ ID-07.2b started; they were not regenerated (the measured figures quoted in
 this document stand as recorded). This section, the ID-06 acceptance
 section and the consolidated record
 `test-results/milestone-iv-verification.txt` (local, ignored) replace them.
+
+### Social Preparation activation and reissue creation
+
+Social Preparation activation and explicit reissue run only through the
+shared creation foundation, from the server routes to the browser's shared
+companion launcher. Redemption, the capability router, media staging, the
+native companion and posting confirmation are outside it.
+
+**Pieces.** `src/services/social-prep-creation-operations.js` (both
+adapters); `src/data/social-prep-creation-identity.js`; migration
+`060_add_social_prep_creation_operations.sql`;
+`createSocialPrepActivationRouter` (`keyedPreparationPresentation`);
+`src/static/client/release-social-prep-auto-launch.js` (the browser host);
+`createApp` registers `createSocialPrepCreationAdapters({ now })` with the
+Social Preparation clock and passes the orchestrator and repository to the
+activation router.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `releases.social-prep.activate` | `POST /releases/:id/social-prep/activate` (JSON) | `releases/<id>/social-prep` | required |
+| `releases.social-prep.reissue` | `POST /releases/:id/social-prep/reissue` (JSON) | `releases/<id>/social-prep` | required |
+
+A request without a ticket is answered 428 `CREATION_KEY_REQUIRED` before
+the body, the Release or any Social Preparation state is read or written.
+
+**Intent, execution and identity.** The Release is the scope. Activation's
+fingerprint is the requested platform set (absent — every retryable target —
+is distinct from any explicit list; duplicates and order are not intent) and
+the reprepare flag (absent = false); reissue's is the exact session id it
+replaces. Input the existing route rejects as malformed is refused before
+admission with the same issue codes. The route generates the launch intent
+for each keyed delivery and passes only its digest and expiry in the admitted
+intent, outside the fingerprint. `create` runs the existing `activate` /
+`reissue` on a Social Preparation service built over the write handle, so the
+session (storing only the digest), its asset snapshot, platform reassignment,
+the replaced session's expiry (reissue),
+`social_prep_creation_operations (id AUTOINCREMENT, session_id UNIQUE →
+social_prep_sessions ON DELETE CASCADE, operation_id UNIQUE, platforms)`,
+immutable, and the committed receipt commit in one transaction. The receipt
+references `[{ kind: 'social_prep_attempt', id, key: operation_id }]`. Every
+eligibility, ownership, expiry and single-use rule is the service's own; its
+refusals are definitive rejected receipts named after the service codes
+(`ATTEMPT_IN_PROGRESS`, `ATTEMPT_NOT_REISSUABLE`, `VALIDATION_FAILED`, …),
+with nothing written. Redemption and a keyed reissue serialize on the writer
+lock: whichever commits first wins, the other is refused or finds its intent
+expired.
+
+**Launch secrets and replay.** The raw intent is never stored: not in the
+receipt, the identity row or any status, recovery or listing answer, and
+`resolveResult` returns no digest. Only the delivery whose own digest the
+first commit executed (`replayed: false`, re-checked against the stored
+digest) returns the launch URI. A replay — lost response, concurrent
+same-ticket delivery — answers 200 with the original `sessionId`, its
+`platforms`, `attempt: { sessionId, kind, state }` (state current, an issued
+attempt past its expiry reported `expired`) and `launchWithheld: true`; it
+never creates a successor or mints a capability. A lost launch is recovered
+by an explicit reissue under its own new ticket; a new attempt is a new
+ticket. Refusals keep the service's `error.code`, wording and `issues`
+(HTTP 422 `CREATION_REJECTED`).
+
+**Browser host.** Every maintained caller — the explicit companion action,
+per-platform Prepare another post (reprepare), the automatic launch after
+publication (the `?prep=1` marker on Release Detail, and the Dashboard's
+`launchReleaseSocialPrepCompanion` after an in-place publication) and the
+explicit Retry opening companion reissue — goes through the one shared
+launcher, which is a host of the client creation controller. The companion
+partial carries `data-creation-scope`; the launcher keeps one controller
+session per Release, target platform and action
+(`social-prep:<scope>:<platform|release>:<activate|reprepare|reissue>`) in
+the window registry, so a re-rendered companion (Release Detail refresh,
+Dashboard adoption) shows the same attempt. A press issues a ticket only when
+no attempt of that session is unresolved; while one is, a press (or the
+recovery panel's Retry) resends the retained ticket and body, and Check
+result / Cancel use the shared status and Close routes. Only a first commit
+with a validated `uri` launches the helper. A domain replay answers
+`launchWithheld: true`; a committed status read carries no domain answer and
+names the attempt only in `creation.result`. Either offers Retry opening
+companion (a reissue under a new ticket) only while the attempt's state is
+`issued`; a redeemed, expired or superseded attempt requires a page refresh.
+That refresh-only state (a disabled "Refresh page to retry" action) releases
+every controller session the companion presented and clears its recovery
+panel, whichever session resolved it (a reissue resolved by Check result
+included), so nothing there can send, check or launch again. A recovery panel
+hidden after a busy check drops `aria-busy` (`renderCreationRecovery`), so it
+does not keep announcing a busy region. The recovery
+panel is shown for unconfirmed or cancelled outcomes only; confirmed launches
+and refusals keep the companion's own status line.
+
+### Release and Chapter key cutover (ID-12.1a)
+
+`releases.release.create`, `releases.selected-assets-release.create` and
+`notes.chapter.create` are `keyEnforcement: 'required'`, like
+`releases.category-release.create` and both Notes Page types. Every
+maintained caller sends a key through the client creation controller: the
+Dashboard and Releases New Release dialogs and the standalone New Release
+form (standard type), the Project Assets New Release dialog and the Releases
+handoff dialog (selected-asset type), and Book Detail's New Chapter
+dialog with its standalone form (`/notes/books/:bookId/chapters/new`).
+
+**Server.** `POST /releases` delivers every submission through
+`runCreationDelivery`: the selected-asset type for a body of selected-asset
+shape, otherwise the standard type. `POST /notes/books/:bookId/chapters` does
+the same through `deliverChapterCreation`; a Book id that cannot be parsed is
+still 404. An unkeyed request is answered 428 `CREATION_KEY_REQUIRED` (JSON,
+or the error page for a native post) before any domain work. Nothing is
+created or admitted, no field is validated and no key is synthesized. The
+unkeyed create code and the native validation re-render of both routes are
+removed. Validation and refusals are the adapters' keyed dispositions
+(`input-invalid` 400 before admission, `rejected` 422 at execution, with the
+existing field messages in `errors`). A keyed native submission redirects 303
+to its result; any other keyed native outcome renders the error page. The
+selected-asset 307 preparation (`POST /projects/:id/assets/create-release` →
+`POST /releases?new=assets`) is not a creation: it runs before delivery,
+issues no ticket and writes nothing. A router built without an orchestrator
+answers these creations 503.
+
+**Clients.** The forms carry `data-creation-key-required`. The shared dialog
+binder (`app-dialogs.js`) never sends such a form without a key. Without
+`fetch`, or with a session that could not be bound, Create sends nothing,
+keeps the draft and says so. `release-create-dialog.js` does the same for the
+standalone and handoff forms. Before the cutover, both of these paths fell
+back to an unkeyed submission.
+
+**Exception to progressive enhancement.** Without script, New Release (all
+surfaces, the Releases handoff included) and New Chapter cannot create: the
+native submission is answered 428 and creates nothing. This was explicitly
+accepted for ID-12.1a. Unlike the standalone New Page, no native preparation
+step issues a ticket, and the selected-asset preparation deliberately writes
+no ledger row.
+
+### Settings and preset key cutover (ID-12.1b)
+
+`settings.tag.create`, `settings.asset-category-default.create`,
+`settings.project-option.create`, `processing.preset.create` and
+`processing.preset.import` are `keyEnforcement: 'required'`. Their only
+maintained callers already send a key through the client creation
+controller: Settings → Tags "Create a tag" and Settings → Asset Categories
+"Add" (`settings-creation-forms.js`), the Project Status and Project Type Add
+rows (`settings-project-option-mutations.js`), and Save as preset and Import
+presets in the Convert, Workflow Prompt and Watermark dialogs
+(`processing.js`). `releases.signature.create` stays `optional`: its
+documented API contract accepts unkeyed requests.
+
+**Server.** Each route delivers every submission through
+`runCreationDelivery`; an unkeyed request is answered 428
+`CREATION_KEY_REQUIRED` (JSON) before any domain work, and nothing is
+created, admitted, validated or logged. The unkeyed create code of all five
+routes (native redirects, the server-rendered 422 re-render of the Tags, Asset
+Categories and Project option forms, and the processing routes' 201/200
+answers and error envelope) is removed. Validation, naming conflicts,
+replays, recovery and activity are the adapters' keyed dispositions
+described in the ID-07.2b, ID-07.2d, ID-07.2e and ID-07.3 sections. A router
+built without an orchestrator answers these creations 503.
+
+**Clients.** Where the controller cannot run (no `fetch`, or a session that
+could not be bound), each of these surfaces sends nothing, keeps the draft and
+says so; none falls back to an unkeyed request. The Project option Add row
+no longer falls through to the editor's unkeyed fetch transport.
+
+**No native path.** JavaScript-enabled browsers are the supported interactive
+environment. Without script these forms post unkeyed and are answered 428;
+no native ticket preparation exists for them.
+
+### Conditional key cutover: coverless Book and disabled category (ID-12.1c)
+
+`notes.book.create` and `projects.asset-category.disabled.create` are
+`keyEnforcement: 'required'`, but each shares its route with a creation that
+is not durable yet because it does filesystem work the completion transaction
+cannot hold: the Book cover upload (managed image files) and the enabled
+Project category (its directory). Enforcement is therefore decided by the
+route, after the existing parser has classified the submission:
+
+- `POST /notes/books`: after the multipart parser, a request with a ticket
+  (valid or not) or without an uploaded cover is delivered as
+  `notes.book.create` (`deliverBookCreation`). Only an unkeyed request with a
+  cover runs the existing upload code, including its validation and guarded
+  cleanup. A keyed request with a cover stays refused before admission (400),
+  so a bad or foreign ticket never reaches the upload path.
+- `POST /projects/:projectId/asset-categories`: a request with a ticket is
+  delivered as the keyed type. Without one, the Project is loaded (404) and
+  `parseEnabledField` runs with its existing default (omitted = enabled; a
+  malformed value is still the 422 validation answer); a disabled value is
+  answered 428 `CREATION_KEY_REQUIRED` (JSON, or the error page natively)
+  before the domain runs, and an enabled one runs the existing code.
+
+Unkeyed coverless and disabled requests create, admit, validate and log
+nothing. Without an orchestrator they are answered 503. A keyed request for
+the excluded mode is refused before admission (`input-invalid`, ticket
+unused), so switching modes never consumes or bypasses an operation, and the
+clients' fences are unchanged: a cover upload or an enabled Add is sent only
+while the session shows that no earlier keyed submission may still complete.
+
+**Clients.** The New Book form carries `data-creation-key-required` with
+`data-creation-unkeyed-file="cover"`: the shared dialog binder refuses the
+coverless submission wherever the controller cannot send it, and a selected
+cover exempts the submission. The standalone form without `fetch` or a
+session refuses a coverless Create locally (`book-create-dialog.js`). The
+Manage Categories Add form without a bound session refuses a disabled Add
+locally (`interceptCategoryAdd`). Without script both forms post unkeyed and
+a coverless or disabled submission is answered 428.
+
+### Creation enforcement inventory (ID-12.2)
+
+This is the final enforcement boundary of the scoped creation rollout; the
+per-package sections above describe how each piece was built, and where an
+earlier section calls a type `optional` this inventory supersedes it. The
+production registry holds 16 operation types: 15 required (two of them
+conditionally) and one optional (`releases.signature.create`).
+
+| Type | Route | Key | Maintained callers |
+|---|---|---|---|
+| `notes.page.create` | `POST /notes` | required | Book and Chapter New Page dialogs; standalone `/notes/new` (controller, or the ticket its native preparation issued) |
+| `notes.project-note.create` | `POST /notes/projects/:projectId` | required | Project Detail Create Note dialog |
+| `notes.book.create` | `POST /notes/books` without a cover | required (conditional) | Notes shelf New Book dialog; standalone `/notes/books/new` |
+| `notes.chapter.create` | `POST /notes/books/:bookId/chapters` | required | Book Detail New Chapter dialog; standalone `/notes/books/:bookId/chapters/new` |
+| `releases.release.create` | `POST /releases` | required | Dashboard and Releases New Release dialogs; standalone `/releases/new` |
+| `releases.selected-assets-release.create` | `POST /releases` (selected-asset body) | required | Project Assets New Release dialog; Releases handoff dialog, after the 307 preparation |
+| `releases.category-release.create` | `POST /projects/:projectId/asset-categories/:categoryId/create-release` | required | none (no rendered or scripted caller) |
+| `releases.signature.create` | `POST /settings/release-signatures` | **optional** | Manage Signatures Add (keyed); unkeyed API clients |
+| `settings.tag.create` | `POST /settings/tags` | required | Settings → Tags "Create a tag" |
+| `settings.asset-category-default.create` | `POST /settings/asset-categories` | required | Settings → Asset Categories Add |
+| `settings.project-option.create` | `POST /settings/defaults/project-options/:catalogue/add` | required | Project Status and Project Type Add rows |
+| `projects.asset-category.disabled.create` | `POST /projects/:projectId/asset-categories` with a disabled value | required (conditional) | Manage Categories Add |
+| `processing.preset.create` | `POST /processing/presets` | required | Save as preset (Convert, Workflow Prompt, Watermark) |
+| `processing.preset.import` | `POST /processing/presets/import` | required | Import presets (same dialogs) |
+| `releases.social-prep.activate` | `POST /releases/:id/social-prep/activate` | required | shared companion launcher (explicit action, reprepare, `?prep=1`, Dashboard) |
+| `releases.social-prep.reissue` | `POST /releases/:id/social-prep/reissue` | required | shared companion launcher (Retry opening companion) |
+
+"Conditional" means the route decides after its existing parser which
+creation the submission is (ID-12.1c); the excluded mode is a deferred
+operation below. Creation routes not listed here (Project creation, scans,
+uploads, Book bundle import, processing jobs and the like) are outside the
+rollout and stay unkeyed.
+
+**Unkeyed and unavailable answers.** For a required type, a request without a
+ticket is answered 428 `CREATION_KEY_REQUIRED` before any domain work; no key
+is ever synthesized. `createApp` always constructs the orchestrator; without
+the installation secret it is unavailable, so issuance and keyed deliveries
+answer 503 while unkeyed required requests still answer 428. A router built
+without an orchestrator (a test seam) answers required creations 503, except
+the two Notes Page route families, which still run their unkeyed code there
+(`createPageUnkeyed` and the Project Create Note `legacy`).
+
+**Clients.** Every maintained caller of a required type sends its key through
+the client creation controller. Where the controller cannot run (no `fetch`,
+or a session that could not be bound) the surface sends nothing, keeps the
+draft and says so; none falls back to an unkeyed request. Among required
+creations, only the standalone New Page has a native (script-less) creation
+path. Every other required creation is unavailable without script by design:
+JavaScript-enabled browsers are the supported interactive environment (see
+§16). The two deferred filesystem-backed creations below (Book with an
+uploaded cover, enabled Project category Add) are not keyed and retain their
+existing behavior.
+
+**Release signature compatibility.** `releases.signature.create` stays
+`optional` because its documented API contract accepts unkeyed requests. An
+unkeyed `POST /settings/release-signatures` runs the existing Add before any
+orchestrator check, so it works whether or not creation operations are
+available; it has no replay, status or recovery. The Manage Signatures dialog
+always sends a key.
+
+**Deferred filesystem-backed operations.** Two creations share a route with
+a required type but stay unkeyed, because their filesystem work (managed
+image files; a Project directory) cannot commit inside the completion
+transaction. They remain functional and outside mandatory enforcement:
+
+- *Book creation with an uploaded cover* (`POST /notes/books`, a non-empty
+  `cover` part, no ticket) runs the existing upload code with its validation
+  and guarded cleanup. The New Book form exempts it from the key requirement
+  with `data-creation-unkeyed-file="cover"`. A keyed request carrying a cover
+  is refused before admission (400, ticket unused).
+- *Enabled Project category Add* (`POST /projects/:projectId/asset-categories`
+  with an enabled or omitted value, no ticket) creates the category and its
+  directory through the existing code and needs Project storage. A keyed
+  enabled request is refused before admission (`input-invalid`).
+
+Current limitations: neither has a ticket, replay, status read, recovery
+panel or Submissions entry. After a lost response a Book with a cover can be
+created twice (Book titles are not unique); a repeated enabled Add is refused
+by the Project's slug uniqueness, so the user sees a naming conflict instead
+of the original result. The clients send either only while the session shows
+that no earlier keyed submission may still complete, so switching modes never
+consumes or bypasses an operation. Making them durable needs filesystem
+staging and publication bound to the completion transaction.
+
+**Social Preparation recovery and capability boundaries.** The ledger covers
+activation and reissue only: the session row, its asset snapshot, platform
+assignment, the replaced session's expiry and the receipt commit together.
+Redemption (`POST /social-prep/redeem`), the bearer capability APIs, media
+staging, the native companion and Mark as posted are outside it and keep
+their own single-use, expiry and supersession rules (§18).
+
+- *Recovery.* A lost response is recovered by resending the same ticket or by
+  a status read. The resent delivery (a domain replay) answers the original
+  `sessionId`, `platforms` and `attempt { sessionId, kind, state }` with
+  `launchWithheld: true`; a status read returns the committed attempt
+  (`sessionId`, `kind`, `state`, `platforms`) in `creation.result`. A replay
+  never returns a launch URI, never creates a successor session and never
+  mints a capability. To launch again the user takes an explicit reissue under
+  a new ticket, offered only while `attempt.state` is `issued`; a redeemed,
+  expired or superseded attempt needs a page refresh, which then offers the
+  service's current safe action. Cancel and Check result use the shared Close
+  and status routes.
+- *Capability boundaries.* The raw launch intent is generated per keyed
+  delivery and never persisted: only its digest and expiry enter the admitted
+  intent (outside the fingerprint). It appears in no receipt, identity row,
+  status, recovery, listing or log answer. Only the delivery whose own digest
+  the first commit stored receives the URI. Tickets and operation ids are
+  owner-bound creation identities, not capabilities: holding one never yields
+  an intent. A bearer media/status capability exists only after the helper
+  redeems the single-use intent, and it is never given to the browser. A
+  reissue expires the replaced intent, so a withheld URI is replaced, never
+  recovered. The activation routes remain authenticated and CSRF-protected.
+
+### Creation rollout final acceptance (ID-11b, ID-12)
+
+ID-11b.1 and ID-11b.2 (Social Preparation activation and reissue), ID-12.1a,
+ID-12.1b and ID-12.1c (key cutover) and ID-12.2 (the inventory above) passed
+independent review, and both correction rounds are complete. The first
+(Final-F1) made the refresh-only companion state release every presented
+controller session and hide the recovery panel, and corrected stale
+`app.js`/`notes.js` comments; the second, final correction removes
+`aria-busy` from a recovery panel hidden after a busy check. The independent
+reviewer passed the corrected work (**review: PASS**). The user then
+passed all 22 manual acceptance checks in the normal Docker deployment
+(**final acceptance: PASS**, recorded 2026-11-29), including the Dashboard
+and native companion interactions. The scoped creation rollout is complete; its enforcement boundary is the
+inventory above.
+
+**Decisions retained at acceptance.**
+
+- The refresh-only companion state keeps its disabled "Refresh page to retry"
+  action and hides the recovery panel; every controller session the companion
+  presented is released (see "Social Preparation activation and reissue
+  creation"). A review reading of the disabled action as a defect was not
+  adopted.
+- `releases.signature.create` stays `optional` for its unkeyed API contract.
+- A router built without an orchestrator still runs the Notes Page unkeyed
+  code (`createPageUnkeyed`, the Project Create Note `legacy`). `createApp`
+  always builds an orchestrator, so production never reaches it.
+- Keyed Save as preset accepts and ignores a top-level `watermarkId`, as the
+  removed unkeyed route did; it is outside the fingerprint.
+- Without script only the standalone New Page creates among required
+  creations; every other required creation answers 428 (ID-12.1a–c). The
+  deferred, unkeyed cover-upload Book creation and enabled Project category
+  Add retain their existing behavior.
+- Cover-upload Book creation and the enabled Project category Add stay
+  deferred and unkeyed until filesystem staging can be bound to the
+  completion transaction ("Deferred filesystem-backed operations" above).
+
+**Classified baseline failures.** ID-11b and ID-12 introduced none. The
+pre-existing failures they observed are already in the ID-06 and ID-07 lists:
+`release-social-prep-http` 1 and `release-social-prep-display-http` 1;
+`processing-preset-client` 8 and `settings-tags-http` 2 (ID-12.1b);
+`books-http` (`projects.project_type` seeding; 6 at ID-12.1c against 7 at
+ID-07) and the `project-asset-categories-http` "established dialog
+description" (ID-12.1c).
+
+**Evidence record.** The consolidated local, ignored record
+`test-results/milestone-iv-verification.txt` covers ID-06, ID-07, ID-11b and
+ID-12.
 
 ### Application logging
 
@@ -5681,9 +6046,16 @@ otherwise be left holding it.
 
 ## 16. Client architecture and Vite asset handling
 
-The UI is **server-rendered Nunjucks with progressive enhancement**. Every
-page works without JavaScript; client modules only enhance what the server
-already rendered.
+The UI is **server-rendered Nunjucks enhanced by client modules**: the
+server renders every page's content and the client modules build on that
+markup. JavaScript-enabled browsers are the supported interactive
+environment. Interactive functionality is not required to work without
+script, and no no-JavaScript fallback is maintained for it: every required
+durable creation except the standalone New Page needs the client creation
+controller and refuses (428) a script-less submission ("Creation enforcement
+inventory (ID-12.2)"). The deferred, unkeyed filesystem-backed creations
+(Book with an uploaded cover, enabled Project category Add) retain their
+existing behavior.
 
 **Server-side rendering.** Templates live in [`src/views/`](src/views/), with
 [`layout.njk`](src/views/layout.njk) as the shell and
@@ -7174,14 +7546,20 @@ single-use intent, and v2 URI. The existing authenticated, CSRF-protected
 activation and reissue routes remain the only mutation paths, and none of these
 actions republishes the Release.
 
-Every successful activation, reprepare, or reissue response replaces the page's
-ephemeral current session ID before one best-effort `location.assign` attempt
-with the fresh v2 URI. The next click therefore performs exact-session reissue
-without a refresh, even when the protocol call throws. Neither the URI nor its
-intent is written to markup or browser storage, and the browser attempt is never
-interpreted as helper success or used to mutate preparation status. Requests are
-serialized per page action; failures and `409` conflicts remain bounded local
-feedback and cannot change Release publication metadata or activity.
+Activation, reprepare and reissue are keyed creations (see "Social
+Preparation activation and reissue creation" in §8). Only the first commit's
+response carries the fresh v2 URI; it replaces the page's ephemeral current
+session ID before one best-effort `location.assign` attempt, so a later
+reissue can name that exact session without a refresh, even when the
+protocol call throws. A replay withholds the URI (`launchWithheld: true`),
+and a status read names only the attempt (`creation.result`). Neither the URI
+nor its intent is
+written to markup or browser storage, and the browser attempt is never
+interpreted as helper success or used to mutate preparation status. Each
+action keeps one controller session, so a press while an attempt is
+unresolved resends that attempt instead of starting another. Refusals (422
+`CREATION_REJECTED`) and unconfirmed outcomes remain bounded local feedback
+and cannot change Release publication metadata or activity.
 
 The following work remains deliberately outside Milestone 2:
 
@@ -7697,8 +8075,10 @@ namespaces, and does not modify the installer.
   opens a transaction with an injected `db`. Some already do (§6); adding
   more is a deliberate choice, and new query logic should go behind a
   service instead.
-- **Does the page still work with JavaScript disabled?** Enhancement is
-  additive.
+- **Does the server still render the page's content?** Client modules
+  enhance server-rendered markup. JavaScript-enabled browsers are the
+  supported interactive environment, so do not add a no-JavaScript fallback;
+  a creation that cannot send its key refuses rather than posting unkeyed.
 - **Does it need a filesystem root?** Then both the service and its router
   must be conditional on that root being present.
 

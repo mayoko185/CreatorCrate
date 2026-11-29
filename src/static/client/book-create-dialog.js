@@ -316,9 +316,9 @@ export function enhanceBookCreateDialog(scope = globalThis.document) {
   return dialogState;
 }
 
-// ── ID-07.1a: the standalone New Book form taken over by script ────────────
+// ── The standalone New Book form taken over by script ──────────────────────
 //
-// A directly visited /notes/books/new (and its validation render) shows the
+// A directly visited /notes/books/new (and its cover validation render) shows the
 // New Book dialog open with a native form. With script (fetch available) its
 // coverless Create goes through the shared creation controller under the
 // shelf dialog's session key, so either surface recovers an earlier
@@ -327,8 +327,9 @@ export function enhanceBookCreateDialog(scope = globalThis.document) {
 // shows the field messages in place, as the native rerender does; an
 // unconfirmed outcome uses the shared recovery panel. A Create with a cover
 // image selected is sent natively and unkeyed, exactly as before, but only
-// while no earlier submission here may still complete. Without fetch the
-// native submission is unchanged.
+// while no earlier submission here may still complete. Where the controller
+// cannot be used (no fetch, or no session), a coverless Create sends nothing
+// and keeps the draft: the server answers an unkeyed one 428.
 const STANDALONE_PENDING_MESSAGE = 'Creating Book…';
 const STANDALONE_REFUSED_MESSAGE = 'Book could not be created.';
 const STANDALONE_COVER_REFUSED = 'An earlier submission here is not resolved yet and may still complete, so nothing new was sent. Your draft is still here; review the earlier submission first.';
@@ -354,13 +355,27 @@ function standaloneRecoveryPanel(document, form) {
   return panel;
 }
 
+// The standalone form without the controller: only a cover upload is sent.
+function refuseStandaloneCoverless(dialog, form) {
+  form.__creatorCrateBookCreateStandalone = true;
+  form.addEventListener('submit', (event) => {
+    if (event.submitter?.getAttribute?.('formmethod') === 'dialog') return;
+    if (coverSelected(form)) return;
+    event.preventDefault();
+    showAppDialogFormErrors(dialog, form, {}, STANDALONE_UNDISPATCHED.noTransport);
+  });
+}
+
 export function enhanceBookCreateStandalone(scope = globalThis.document) {
   const document = scope?.nodeType === 9 ? scope : scope?.ownerDocument;
   const dialog = document?.getElementById?.(BOOK_CREATE_DIALOG_ID);
   const form = dialog?.querySelector?.('form[data-creation-operation][data-creation-scope][data-dialog-async="false"]');
   if (!form || form.__creatorCrateBookCreateStandalone) return null;
   const windowObject = document.defaultView || globalThis;
-  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') return null;
+  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') {
+    refuseStandaloneCoverless(dialog, form);
+    return null;
+  }
   let session;
   try {
     session = creationOperationRegistry(windowObject).session(
@@ -368,6 +383,7 @@ export function enhanceBookCreateStandalone(scope = globalThis.document) {
       { operationType: form.getAttribute('data-creation-operation'), scope: form.getAttribute('data-creation-scope') },
     );
   } catch {
+    refuseStandaloneCoverless(dialog, form);
     return null;
   }
   form.__creatorCrateBookCreateStandalone = true;

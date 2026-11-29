@@ -110,8 +110,8 @@ describe('ID-07.2c disabled Project category creation (keyed Manage Categories A
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues optional-key operations for an existing Project only; the dialog form opts in', async () => {
-    expect(await issue()).toMatchObject({ operationType: TYPE, scope: scope(), keyEnforcement: 'optional' });
+  it('issues required-key operations for an existing Project only; the dialog form opts in', async () => {
+    expect(await issue()).toMatchObject({ operationType: TYPE, scope: scope(), keyEnforcement: 'required' });
     for (const bad of [`project:${projectId}`, 'project:999999:asset-categories', `project:${projectId}:asset-categories:1`, 'asset-categories']) {
       const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope: bad });
       expect(res.status, bad).toBeGreaterThanOrEqual(400);
@@ -312,14 +312,50 @@ describe('ID-07.2c disabled Project category creation (keyed Manage Categories A
     expect(enhanced.body).toMatchObject({ status: 'success', message: 'Category added.', focus: 'add-displayName' });
     expect(enhanced.body.creation).toBeUndefined();
     expect(fs.statSync(path.join(projectDir(), 'on')).isDirectory()).toBe(true);
-    const native = await agent.post(routePath()).set('X-CSRF-Token', csrf).type('form')
-      .send(form([['displayName', 'Off'], ['directorySlug', 'off'], ['enabled', '0']])).expect(302);
-    expect(native.headers.location).toContain('notice=category_added');
+    // An omitted Enabled value keeps its existing default (enabled).
+    const omitted = await agent.post(routePath()).set('X-CSRF-Token', csrf).type('form')
+      .send(form([['displayName', 'Default'], ['directorySlug', 'default']])).expect(302);
+    expect(omitted.headers.location).toContain('notice=category_added');
+    expect(fs.statSync(path.join(projectDir(), 'default')).isDirectory()).toBe(true);
     const after = graph();
     expect(after.categories.slice(-2)).toEqual([
       expect.objectContaining({ directory_slug: 'on', enabled: 1 }),
-      expect.objectContaining({ directory_slug: 'off', enabled: 0 }),
+      expect.objectContaining({ directory_slug: 'default', enabled: 1 }),
     ]);
     expect(after.identities).toEqual([]);
+  });
+
+  it('an unkeyed disabled Add is answered 428 and writes nothing; malformed Enabled values keep their validation', async () => {
+    const before = graph();
+    const entries = [['displayName', 'Off'], ['directorySlug', 'off'], ['enabled', '0']];
+    const enhanced = await agent.post(routePath()).set('X-CSRF-Token', csrf).set('Accept', 'application/json').type('form')
+      .send(form(entries)).expect(428);
+    expect(enhanced.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED' });
+    await agent.post(routePath()).set('X-CSRF-Token', csrf).type('form').send(form(entries)).expect(428);
+    for (const value of ['off', 'false']) {
+      await agent.post(routePath()).set('X-CSRF-Token', csrf).type('form')
+        .send(form([['displayName', 'Off'], ['directorySlug', 'off'], ['enabled', value]])).expect(428);
+    }
+    const malformed = await agent.post(routePath()).set('X-CSRF-Token', csrf).set('Accept', 'application/json').type('form')
+      .send(form([['displayName', 'Odd'], ['directorySlug', 'odd'], ['enabled', 'maybe']])).expect(422);
+    expect(malformed.body.errors).toHaveProperty('enabled');
+    expect(graph()).toEqual(before);
+    expect(fs.existsSync(path.join(projectDir(), 'off'))).toBe(false);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(0);
+  });
+
+  it('an invalid or mismatched ticket never falls through to the unkeyed Add', async () => {
+    const before = graph();
+    for (const entries of [disabled('Bad', 'bad'), [['displayName', 'Bad on'], ['directorySlug', 'bad-on'], ['enabled', '1']]]) {
+      const res = await post('not-a-creation-key', entries);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('CREATION_KEY_INVALID');
+    }
+    const foreign = await agent.post('/creation-operations').set('X-CSRF-Token', csrf)
+      .send({ operationType: 'settings.tag.create', scope: 'tags' }).expect(201);
+    const mismatched = await post(foreign.body.creation.ticket, disabled('Foreign', 'foreign'));
+    expect(mismatched.status).toBeGreaterThanOrEqual(400);
+    expect(graph()).toEqual(before);
+    expect(fs.existsSync(path.join(projectDir(), 'bad-on'))).toBe(false);
   });
 });

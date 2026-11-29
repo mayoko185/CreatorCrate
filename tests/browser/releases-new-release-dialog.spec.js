@@ -351,7 +351,7 @@ test('a failed refresh after a confirmed create retries with GET only', async ({
   expect(pageErrors).toEqual([]);
 });
 
-test('the standalone New Release page still submits natively to Release Detail', async ({ page }) => {
+test('the standalone New Release page opens the created Release Detail', async ({ page }) => {
   await withReleasesApp(async ({ origin, db, first }) => {
     await page.goto(`${origin}/releases/new?projectId=${first.id}`);
     await page.locator('#release-form').getByLabel('Title').fill('Standalone Release');

@@ -64,6 +64,7 @@ describe('migration 050 — note creation identity', () => {
         '057_add_project_option_creation_operations.sql',
         '058_add_processing_preset_creation_operations.sql',
         '059_add_processing_preset_import_batches.sql',
+        '060_add_social_prep_creation_operations.sql',
       ]);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });

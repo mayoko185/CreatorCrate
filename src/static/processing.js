@@ -461,8 +461,8 @@ function downloadPresetBundle(root, document) {
   urlApi.revokeObjectURL?.(url);
 }
 
-function presetImportSummary(payload, fallbackCount) {
-  const imported = Number.isSafeInteger(payload?.imported) ? payload.imported : fallbackCount;
+function presetImportSummary(payload) {
+  const imported = payload?.imported;
   const renamed = Number.isSafeInteger(payload?.renamed) ? payload.renamed : 0;
   if (!Number.isSafeInteger(imported)) return 'The presets were imported.';
   return `Imported ${imported} presets.${renamed ? ` ${renamed} renamed to avoid name conflicts.` : ''}`;
@@ -486,21 +486,15 @@ async function importPresetFile(root, file, importSession = null) {
       throw new ProcessingRequestError('The selected preset bundle file is not valid JSON.');
     }
     const bundle = normalizePortablePresetBundle(parsed, root.dataset.processingOperation);
-    if (importSession) {
-      // ID-07.3: the keyed import captures this bundle as its intent
-      // synchronously inside submit(); success, refusal and an uncertain
-      // outcome (recovery panel) are settled by the import host.
-      setStatus(root, '');
-      importSession.stage(bundle);
-      await importSession.session.submit();
-      return;
-    }
-    const payload = await processingFetchJson(PRESET_IMPORT_URL, {
-      csrf: root.dataset.csrf,
-      body: bundle,
-    });
-    await loadPresets(root);
-    setStatus(root, presetImportSummary(payload, bundle.presets.length));
+    // Import requires a creation key, which only the shared controller
+    // sends; without it nothing is sent (an unkeyed import is answered 428).
+    if (!importSession) throw new ProcessingRequestError(PRESET_IMPORT_UNDISPATCHED.noTransport);
+    // The keyed import captures this bundle as its intent synchronously
+    // inside submit(); success, refusal and an uncertain outcome (recovery
+    // panel) are settled by the import host.
+    setStatus(root, '');
+    importSession.stage(bundle);
+    await importSession.session.submit();
   } catch (error) {
     showError(root, error.message || 'The preset bundle file could not be imported.');
   } finally {
@@ -1654,30 +1648,15 @@ function openPresetNameForm(root, mode) {
   input.focus?.();
 }
 
-async function createPresetFromForm(root, displayName) {
-  const body = {
-    operationType: root.dataset.processingOperation,
-    displayName,
-    config: collectPresetConfig(root),
-  };
-  const sentConfig = JSON.stringify(body.config);
-  const payload = await processingFetchJson('/processing/presets', { csrf: root.dataset.csrf, body });
-  await loadPresets(root);
-  selectPresetOption(root, payload.preset.id);
-  root.__ccPreservedWatermarkArchiveConfig = {};
-  settleSavedPresetDraft(root, sentConfig);
-  updatePresetActionState(root);
-  markPresetChanged(root);
-  return payload.preset;
-}
-
 // ID-07.2e — Save as preset runs through the shared creation controller
 // (processing.preset.create): one ticket per intentional Save, the exact
 // submitted name and settings retained for a same-ticket retry, and an
 // uncertain outcome kept on the recovery panel (Check / Retry / Cancel) with
 // the name and settings intact instead of being reported as a failure. A
 // replay of a lost answer selects the original preset; a genuine name
-// conflict is reported as before.
+// conflict is reported as before. The type requires a key, which only the
+// controller sends: where it cannot run, Save sends nothing and keeps the
+// draft (an unkeyed Save would only be answered 428).
 const PRESET_SAVE_URL = '/processing/presets';
 const PRESET_SAVE_UNDISPATCHED = Object.freeze({
   noTransport: 'This browser cannot save the preset from here. Nothing was sent; your settings are still here.',
@@ -1701,7 +1680,7 @@ function presetSaveRecoveryPanel(form) {
   return panel;
 }
 
-// The JSON body Save as preset sends: exactly what the unkeyed request sent.
+// The JSON body Save as preset sends.
 function presetSaveIntent(root, displayName, config) {
   return createCreationIntent({
     action: PRESET_SAVE_URL,
@@ -1918,7 +1897,7 @@ function bindPresetImportCreation(root) {
       }
       updatePresetActionState(root);
       showError(root, '');
-      setStatus(root, presetImportSummary(summary, null));
+      setStatus(root, presetImportSummary(summary));
       return { refreshed: true };
     },
     formRetired: () => retired,
@@ -2123,8 +2102,8 @@ function bindPresetActions(root) {
         await saveSession.submit();
         return;
       } else {
-        await createPresetFromForm(root, displayName);
-        setStatus(root, 'Preset saved.');
+        showError(root, PRESET_SAVE_UNDISPATCHED.noTransport);
+        return;
       }
       hidePresetNameForm(root);
     } catch (error) {

@@ -56,6 +56,7 @@ function listCardHtml(html, assetId) {
 }
 import slugify from '@sindresorhus/slugify';
 import { createPngChunk } from '../src/services/workflow-prompt-editor.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -212,13 +213,12 @@ describe('asset browser HTTP workflow', () => {
   }
 
   async function createReleaseUsingAsset(projectId, assetId, title = 'Viewer Release', projectStatus = 'planned') {
-    const releaseRes = await agent
-      .post('/releases')
+    const releaseRes = await keyedReleasesPost(agent)
       .send(`projectId=${projectId}`)
       .send(`title=${encodeURIComponent(title)}`)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = releaseRes.headers.location.replace('/releases/', '');
     db.prepare('UPDATE projects SET status = ? WHERE id = ?').run(projectStatus, projectId);
@@ -6183,13 +6183,12 @@ describe('asset browser HTTP workflow', () => {
   // ─── Phase 3 chunk 3: page-local selection + bulk release association ───
 
   async function createEmptyRelease(projectId, title = 'Bulk Target') {
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send(`projectId=${projectId}`)
       .send(`title=${encodeURIComponent(title)}`)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseId = Number(res.headers.location.replace('/releases/', ''));
     return releaseId;
   }

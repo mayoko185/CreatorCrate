@@ -9,8 +9,9 @@
  *                          over by script). Scope: `book:<id>`, the route's
  *                          parent Book.
  *
- * Key enforcement stays `optional`: the standalone form without script still
- * submits natively and unkeyed, and runs the existing route code unchanged.
+ * Key enforcement is `required`: both forms send a key through the shared
+ * controller, and an unkeyed request is answered 428 CREATION_KEY_REQUIRED
+ * before any domain work (a submission without script included).
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
  * title string. As for Books and Pages, the title identity is the submitted
@@ -158,9 +159,7 @@ export function createChapterCreationAdapters() {
     operationType: CHAPTER_CREATE_OPERATION,
     label: 'New Chapter',
     execution: 'database',
-    // The standalone New Chapter form without script still sends no key, so
-    // an unkeyed POST /notes/books/:bookId/chapters keeps the existing code.
-    keyEnforcement: 'optional',
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(CHAPTER_CREATION_REFUSALS),
     parseScope(raw) {
       const bookId = parseBookScope(raw);

@@ -7,6 +7,14 @@ import { buildOpenLocallyPath } from '../util/open-locally.js';
 import { buildSocialPrepUri, isSocialPrepIntentToken } from '../util/social-prep-uri.js';
 import { SocialPrepCapabilityError, createSocialPrepCapabilityService } from '../services/social-prep-capability.js';
 import { SocialPrepMediaError, createSocialPrepMediaService } from '../services/social-prep-media-service.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import {
+  SOCIAL_PREP_ACTIVATE_OPERATION,
+  SOCIAL_PREP_REISSUE_OPERATION,
+  socialPrepCreationScope,
+  socialPrepRefusalErrorCode,
+} from '../services/social-prep-creation-operations.js';
 
 const INVALID_INTENT_MESSAGE = 'Invalid or expired Social Preparation intent.';
 const SOCIAL_PREP_PLATFORM_STATUSES = new Set([
@@ -165,25 +173,6 @@ function parseReleaseId(value) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function readActivationInput(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return { issues: [{ code: 'invalid_input', severity: 'blocking' }] };
-  const allowed = new Set(['platforms', 'reprepare']);
-  if (Object.keys(body).some((key) => !allowed.has(key))) return { issues: [{ code: 'invalid_input', severity: 'blocking' }] };
-  if (body.platforms !== undefined && (!Array.isArray(body.platforms) || body.platforms.some((platform) => typeof platform !== 'string'))) {
-    return { issues: [{ code: 'invalid_platforms', severity: 'blocking' }] };
-  }
-  if (body.reprepare !== undefined && typeof body.reprepare !== 'boolean') return { issues: [{ code: 'invalid_reprepare', severity: 'blocking' }] };
-  return { platforms: body.platforms, reprepare: body.reprepare ?? false };
-}
-
-function readReissueInput(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).length !== 1 || typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
-    return { issues: [{ code: 'invalid_input', severity: 'blocking' }] };
-  }
-  return { sessionId: body.sessionId };
-}
-
 function activationError(res, error) {
   if (!(error instanceof SocialPrepServiceError)) throw error;
   const payload = { ok: false, error: { code: error.code, message: error.message } };
@@ -314,51 +303,100 @@ function buildRedeemPayload({ session, socialPrepRepository, releaseService, pro
   };
 }
 
-/** Browser-authenticated activation endpoint. */
-export function createSocialPrepActivationRouter({ socialPrepService } = {}) {
-  if (!socialPrepService) throw new Error('createSocialPrepActivationRouter requires socialPrepService.');
+function launchExpiry(socialPrepService) {
+  return formatSocialPrepTimestamp(new Date(Date.now() + socialPrepService.intentTtlMinutes * 60_000));
+}
+
+function issuesFromFields(fields) {
+  return fields && typeof fields === 'object'
+    ? Object.entries(fields).map(([code, severity]) => ({ code, severity }))
+    : null;
+}
+
+/**
+ * ID-11b.1 — JSON presentation of a keyed activation or reissue. Only the
+ * delivery whose own launch digest the first commit executed returns the
+ * launch URI; every replay (lost response, concurrent same-ticket delivery)
+ * identifies the attempt with `launchWithheld: true`, because the raw intent
+ * is never stored and a replay must not mint another. A status read does not
+ * pass through here: it names the attempt only in `creation.result`.
+ */
+function keyedPreparationPresentation({ intent, req, socialPrepRepository }) {
+  return (disposition) => {
+    if (disposition.disposition === 'committed') {
+      const attempt = disposition.result?.state === 'available' ? disposition.result.result : null;
+      if (!attempt) return { ok: true, launchWithheld: true };
+      const answer = {
+        ok: true,
+        sessionId: attempt.sessionId,
+        platforms: attempt.platforms,
+        attempt: { sessionId: attempt.sessionId, kind: attempt.kind, state: attempt.state },
+      };
+      const ownLaunch = disposition.replayed === false
+        && socialPrepRepository.findSessionById(attempt.sessionId)?.intent_hash === digestToken(intent);
+      return ownLaunch
+        ? { ...answer, uri: buildSocialPrepUri({ origin: requestOrigin(req), intent }) }
+        : { ...answer, launchWithheld: true };
+    }
+    if (disposition.disposition === 'rejected') {
+      const code = socialPrepRefusalErrorCode(disposition.outcomeCode);
+      const issues = issuesFromFields(disposition.fields);
+      // The service's own refusal wording, as the route has always answered.
+      const message = code ? new SocialPrepServiceError(code).message : disposition.message;
+      return {
+        ok: false,
+        error: { code: code ?? 'rejected', message, ...(issues ? { issues } : {}) },
+      };
+    }
+    if (disposition.disposition === 'input-invalid') {
+      return { ok: false, error: { code: 'validation_failed', message: 'Social Preparation validation failed.', issues: issuesFromFields(disposition.fields) ?? [] } };
+    }
+    return null;
+  };
+}
+
+/**
+ * Browser-authenticated activation endpoint. Activation and reissue run only
+ * through the shared creation foundation (social-prep-creation-operations.js):
+ * every maintained browser caller sends a creation ticket, and a request
+ * without one is answered `key-required` before anything is read or written.
+ */
+export function createSocialPrepActivationRouter({ socialPrepService, socialPrepRepository, creationOperationOrchestrator } = {}) {
+  if (!socialPrepService || !socialPrepRepository || !creationOperationOrchestrator) {
+    throw new Error('createSocialPrepActivationRouter requires Social Preparation and creation-operation dependencies.');
+  }
   const router = express.Router();
-  router.post('/:id/social-prep/activate', express.json(), (req, res, next) => {
+
+  function keyed(req, res, next, operationType) {
+    const refuseUnkeyed = () => sendCreationDisposition(req, res, { disposition: 'key-required' });
+    if (!extractCreationTicket(req).present) return refuseUnkeyed();
     const releaseId = parseReleaseId(req.params.id);
-    const input = readActivationInput(req.body ?? {});
     if (releaseId === null) return invalidActivationInput(res, [{ code: 'invalid_release_id', severity: 'blocking' }]);
-    if (input.issues) return invalidActivationInput(res, input.issues);
     try {
+      // Generated for this delivery only. Its digest travels in the admitted
+      // intent (never fingerprinted); the raw value is returned only if this
+      // delivery's own execution committed it.
       const intent = generateIntentToken();
-      const expiresAt = formatSocialPrepTimestamp(new Date(Date.now() + socialPrepService.intentTtlMinutes * 60_000));
-      const activation = socialPrepService.activate({
-        releaseId,
-        platforms: input.platforms,
-        reprepare: input.reprepare,
-        intentHash: digestToken(intent),
-        expiresAt,
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType,
+        scope: socialPrepCreationScope(releaseId),
+        input: {
+          request: separateCreationTransport(req.body ?? {}),
+          launch: { intentHash: digestToken(intent), expiresAt: launchExpiry(socialPrepService) },
+        },
+        presentation: keyedPreparationPresentation({ intent, req, socialPrepRepository }),
+        legacy: refuseUnkeyed,
       });
-      const uri = buildSocialPrepUri({ origin: requestOrigin(req), intent });
-      return res.json({ ok: true, sessionId: activation.session.id, uri, platforms: activation.platforms });
     } catch (error) {
-      try { return activationError(res, error); } catch (unhandled) { return next(unhandled); }
+      return next(error);
     }
-  });
-  router.post('/:id/social-prep/reissue', express.json(), (req, res, next) => {
-    const releaseId = parseReleaseId(req.params.id);
-    const input = readReissueInput(req.body);
-    if (releaseId === null) return invalidActivationInput(res, [{ code: 'invalid_release_id', severity: 'blocking' }]);
-    if (input.issues) return invalidActivationInput(res, input.issues);
-    try {
-      const intent = generateIntentToken();
-      const expiresAt = formatSocialPrepTimestamp(new Date(Date.now() + socialPrepService.intentTtlMinutes * 60_000));
-      const activation = socialPrepService.reissue({
-        releaseId,
-        sessionId: input.sessionId,
-        intentHash: digestToken(intent),
-        expiresAt,
-      });
-      const uri = buildSocialPrepUri({ origin: requestOrigin(req), intent });
-      return res.json({ ok: true, sessionId: activation.session.id, uri, platforms: activation.platforms });
-    } catch (error) {
-      try { return activationError(res, error); } catch (unhandled) { return next(unhandled); }
-    }
-  });
+  }
+
+  router.post('/:id/social-prep/activate', express.json(), (req, res, next) => keyed(req, res, next, SOCIAL_PREP_ACTIVATE_OPERATION));
+  router.post('/:id/social-prep/reissue', express.json(), (req, res, next) => keyed(req, res, next, SOCIAL_PREP_REISSUE_OPERATION));
   return router;
 }
 

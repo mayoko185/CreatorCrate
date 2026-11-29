@@ -1,7 +1,6 @@
 /**
- * ID-07.1a — production coverless Book creation adapter for the shared
- * idempotent creation foundation (creation-operation-orchestrator.js,
- * ID-01..ID-03).
+ * Production coverless Book creation adapter for the shared idempotent
+ * creation foundation (creation-operation-orchestrator.js).
  *
  *   notes.book.create   POST /notes/books without an uploaded cover — the
  *                       Notes shelf New Book dialog and the standalone New
@@ -10,11 +9,12 @@
  *                       Scope: `books` (fixed). A Book has no parent: the
  *                       shelf is the one target.
  *
- * The cover-upload branch of the same route is NOT this type: a keyed request
- * carrying a cover file is refused before admission by the route, and an
- * unkeyed request (with or without a cover) runs the existing route code
- * unchanged and is not idempotent. Key enforcement therefore stays
- * `optional`.
+ * The type requires a key: an unkeyed coverless request is answered 428
+ * CREATION_KEY_REQUIRED and creates nothing. The cover-upload branch of the
+ * same route is NOT this type (its managed image files are outside the
+ * completion transaction): a keyed request carrying a cover file is refused
+ * before admission by the route, and only an unkeyed request with a cover
+ * runs the existing route code, unchanged and not idempotent.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
  * title string. As for Notes Pages, the title identity is the submitted
@@ -145,10 +145,9 @@ export function createBookCreationAdapters() {
     operationType: BOOK_CREATE_OPERATION,
     label: 'New Book',
     execution: 'database',
-    // The cover-upload branch and Book import share no type with this one and
-    // still send no key, so an unkeyed POST /notes/books keeps the existing
-    // route code.
-    keyEnforcement: 'optional',
+    // An unkeyed coverless POST /notes/books is answered 428. The cover-upload
+    // branch and Book import share no type with this one and send no key.
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(BOOK_CREATION_REFUSALS),
     parseScope(raw) {
       return raw === BOOK_CREATE_SCOPE ? BOOK_CREATE_SCOPE : null;

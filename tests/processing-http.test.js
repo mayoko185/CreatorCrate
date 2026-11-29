@@ -643,8 +643,11 @@ describe('processing HTTP routes', () => {
     await request(app).post('/processing/watermarks/scan').send({}).expect(200);
     await request(app).post('/processing/watermarks/default').send({ watermarkId: 10 }).expect(200);
     await request(app).post('/processing/scale-map/replace').send({ definition: { default: 0.1 } }).expect(200);
-    await request(app).post('/processing/presets').send({ operationType: 'convert', displayName: 'Safe', config: {} }).expect(201);
-    await request(app).post('/processing/presets/import').send({ operationType: 'convert', presets: [] }).expect(200);
+    // Save as preset and Import presets are keyed creations (their activity
+    // is recorded at the creation delivery boundary); without a key nothing
+    // reaches the preset service.
+    await request(app).post('/processing/presets').send({ operationType: 'convert', displayName: 'Safe', config: {} }).expect(503);
+    await request(app).post('/processing/presets/import').send({ operationType: 'convert', presets: [] }).expect(503);
     await request(app).post('/processing/presets/12/rename').send({ displayName: 'Renamed' }).expect(200);
     await request(app).post('/processing/presets/12/replace').send({ config: {} }).expect(200);
     await request(app).post('/processing/presets/12/delete').send({}).expect(200);
@@ -654,18 +657,16 @@ describe('processing HTTP routes', () => {
       'processing.watermark.scan.completed',
       'processing.watermark.default.changed',
       'processing.scale_map.updated',
-      'processing.preset.created',
-      'processing.preset.imported',
       'processing.preset.renamed',
       'processing.preset.updated',
       'processing.preset.deleted',
     ]);
     expect(entries).toEqual(expect.arrayContaining([
       expect.objectContaining({ event: 'processing.watermark.scan.completed', kind: 'diagnostic', context: { added: 1, updated: 0, restored: 0, removed: 0, total: 1 } }),
-      expect.objectContaining({ event: 'processing.preset.imported', context: { imported: 2, renamed: 1, operationType: 'convert' } }),
     ]));
     expect(JSON.stringify(entries)).not.toMatch(/mark\.png|relativePath|config|definition/i);
-    expect(services.processingPresetService.importPresetBundle).toHaveBeenCalledOnce();
+    expect(services.processingPresetService.createPreset).not.toHaveBeenCalled();
+    expect(services.processingPresetService.importPresetBundle).not.toHaveBeenCalled();
   });
 
   it('persists a processing resource action through the real logger and application-log repository', async () => {

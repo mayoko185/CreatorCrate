@@ -16,6 +16,7 @@ import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { getLocalTodayIso } from '../src/util/date.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 
@@ -52,11 +53,10 @@ async function createRelease(app, {
   if (plannedDate) body.push(`plannedDate=${plannedDate}`);
   if (plannedTime) body.push(`plannedTime=${plannedTime}`);
   body.push('_csrf=' + encodeURIComponent(app.testCsrfToken));
-  const res = await app.testAgent
-    .post('/releases')
+  const res = await keyedReleasesPost(app.testAgent)
     .send(body.join('&'))
     .set('Content-Type', 'application/x-www-form-urlencoded')
-    .expect(302);
+    .expect(303);
   return res.headers.location.replace('/releases/', '');
 }
 

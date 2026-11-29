@@ -8,6 +8,7 @@ import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
 import * as socialTokens from '../src/services/social-prep-tokens.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   const original = await importOriginal();
@@ -41,9 +42,9 @@ describe('release Social Preparation detail display', () => {
       _csrf: auth.csrfToken, title: 'Display fixture', status: 'tbd',
     }).expect(302);
     projectId = Number(project.headers.location.split('/').pop());
-    const release = await agent.post('/releases').type('form').send({
+    const release = await keyedReleasesPost(agent).type('form').send({
       _csrf: auth.csrfToken, projectId, title: 'Display release',
-    }).expect(302);
+    }).expect(303);
     releaseId = Number(release.headers.location.split('/').pop());
     settings = app.locals.socialPrepSettingsService;
     settings.setPlatforms(['patreon', 'x', 'bluesky']);

@@ -542,9 +542,10 @@ test('A publication with social preparation launches the companion once', async 
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect.poll(() => activations).toEqual([`/releases/${alpha.id}/social-prep/activate`]);
 
-    // Its status and explicit action stay here; retrying the refresh does not launch again.
+    // An unconfirmed outcome keeps its status and explicit action here; retrying
+    // the refresh does not launch again, and the action resends the original.
     const entry = page.locator('.dashboard-publish-companion');
-    await expect(entry).toContainText('Could not open publishing companion.');
+    await expect(entry).toContainText('We couldn’t confirm whether the publishing companion was prepared.');
     const action = entry.locator('[data-release-social-prep-companion-action]');
     await expect(action).toBeEnabled();
     await page.unroute(`${origin}/`);
@@ -621,7 +622,8 @@ test('A completed Posting Helper operation shows on the Dashboard after one GET-
     const filterValue = await filter.getAttribute('data-dashboard-status-filter');
 
     await publishAndLaunch(page, alpha);
-    expect(posts).toEqual([`/releases/${alpha.id}/publish`, `/releases/${alpha.id}/social-prep/activate`]);
+    // The activation first obtains its own creation ticket.
+    expect(posts).toEqual([`/releases/${alpha.id}/publish`, '/creation-operations', `/releases/${alpha.id}/social-prep/activate`]);
     expect(launches).toHaveLength(1);
     await expect(socialBadge(page, alpha)).toHaveText('X · Not attempted');
 
@@ -647,7 +649,7 @@ test('A completed Posting Helper operation shows on the Dashboard after one GET-
     await expect(page.locator(`[data-dashboard-status-filter="${filterValue}"]`)).toHaveAttribute('aria-pressed', 'true');
 
     expect(launches).toHaveLength(1);
-    expect(posts).toHaveLength(2);
+    expect(posts).toHaveLength(3);
     expect(page.url()).toBe(`${origin}/`);
     expect(navigations).toEqual([]);
     expect(await stayed(page)).toBe(true);

@@ -21,9 +21,9 @@
   </div>
   <p class="sr-only" role="status" aria-live="polite" data-release-create-status></p>
 
-  {# ID-06.1: with script, Create goes through the shared creation controller (standard Release creation); without it the native submission is unchanged. #}
+  {# Create goes through the shared creation controller (standard Release creation, key required); without it nothing is sent. #}
   <form id="release-form" method="post" action="{{ submitUrl }}" class="project-form" data-release-create-fresh="{{ 'true' if isFreshCreate else 'false' }}" data-release-schedule-defaults="{{ 'fresh' if scheduleDefaulted else 'keep' }}"
-        data-release-create-standalone data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover novalidate>
+        data-release-create-standalone data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover data-creation-key-required novalidate>
     <input type="hidden" name="_csrf" value="{{ _csrf }}">
     {% for assetId in values.selectedAssetIds %}
       <input type="hidden" name="selectedAssetIds" value="{{ assetId }}">

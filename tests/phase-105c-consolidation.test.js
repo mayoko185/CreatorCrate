@@ -14,6 +14,7 @@ import { createApp } from '../src/app.js';
 import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -60,13 +61,12 @@ describe('Phase 10.5C: Release page visual consolidation', () => {
       .expect(302);
     const projectId = projectResponse.headers.location.replace('/projects/', '');
 
-    const releaseResponse = await agent
-      .post('/releases')
+    const releaseResponse = await keyedReleasesPost(agent)
       .send(`projectId=${projectId}`)
       .send('title=H1+Detail+Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .send('_csrf=' + encodeURIComponent(csrfToken))
-      .expect(302);
+      .expect(303);
 
     const detailResponse = await agent.get(releaseResponse.headers.location).expect(200);
     expect(countTags(detailResponse.text, 'h1')).toBe(1);

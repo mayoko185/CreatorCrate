@@ -42,16 +42,18 @@ describe('migration 056 — disabled Project category creation identity', () => 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('is the latest migration and upgrades a populated database without changing existing rows', () => {
+  it('is followed only by 057–060 and upgrades a populated database without changing existing rows', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
     // ID-07.2d's Project option identity (057) and ID-07.2e's processing
-    // preset identity (058) and ID-07.3's preset import batches (059) are the
-    // only later migrations.
-    expect(files.at(-4)).toBe(MIGRATION);
-    expect(files.at(-3)).toBe('057_add_project_option_creation_operations.sql');
-    expect(files.at(-2)).toBe('058_add_processing_preset_creation_operations.sql');
-    expect(files.at(-1)).toBe('059_add_processing_preset_import_batches.sql');
-    expect(files.at(-5)).toBe('055_add_settings_creation_operations.sql');
+    // preset identity (058), ID-07.3's preset import batches (059) and
+    // ID-11b.1's Social Preparation attempt identity (060) are the only later
+    // migrations.
+    expect(files.at(-5)).toBe(MIGRATION);
+    expect(files.at(-4)).toBe('057_add_project_option_creation_operations.sql');
+    expect(files.at(-3)).toBe('058_add_processing_preset_creation_operations.sql');
+    expect(files.at(-2)).toBe('059_add_processing_preset_import_batches.sql');
+    expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
+    expect(files.at(-6)).toBe('055_add_settings_creation_operations.sql');
     db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     runMigrations(db, copyBefore(path.join(tmpDir, 'pre-056')));
     const projectId = insertProject(db, 'Kept');
@@ -61,8 +63,8 @@ describe('migration 056 — disabled Project category creation identity', () => 
     runMigrations(db, MIGRATIONS_DIR);
     expect(db.prepare('SELECT * FROM project_asset_categories ORDER BY id').all()).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) FROM project_asset_category_creation_operations').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY filename DESC LIMIT 4').pluck().all())
-      .toEqual(['059_add_processing_preset_import_batches.sql', '058_add_processing_preset_creation_operations.sql', '057_add_project_option_creation_operations.sql', MIGRATION]);
+    expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY filename DESC LIMIT 5').pluck().all())
+      .toEqual(['060_add_social_prep_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '058_add_processing_preset_creation_operations.sql', '057_add_project_option_creation_operations.sql', MIGRATION]);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 

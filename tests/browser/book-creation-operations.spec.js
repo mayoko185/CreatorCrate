@@ -234,3 +234,45 @@ test('standalone New Book: a cover upload stays native and unkeyed', async ({ pa
     expect(posts).toEqual([{ key: null }]);
   });
 });
+
+// A coverless Create requires a key, which only the controller sends. Without
+// fetch it sends nothing and keeps the draft (no unkeyed submission the server
+// would answer 428), on the shelf and on the standalone form; a cover upload
+// is still the native unkeyed submission.
+test('without fetch, a coverless New Book sends nothing; a cover upload is still sent', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.addInitScript(() => { window.fetch = undefined; });
+  await withApp(async ({ origin, db, root }) => {
+    const posts = trackBookPosts(page);
+    const refusal = 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.';
+
+    await page.goto(`${origin}/notes`);
+    await page.waitForFunction(() => Boolean(document.getElementById('book-create-dialog')?.__creatorCrateAppDialogState));
+    await page.locator('.page-heading [data-dialog-open="book-create-dialog"]').click();
+    const shelf = page.locator('#book-create-dialog');
+    await shelf.locator('#title').fill('No Fetch Shelf');
+    await createButton(shelf).click();
+    await expect(shelf.locator('[data-dialog-error-text]')).toHaveText(refusal);
+    await expect(shelf.locator('#title')).toHaveValue('No Fetch Shelf');
+
+    await page.goto(`${origin}/notes/books/new`);
+    const standalone = page.locator('#book-create-dialog[open]');
+    await standalone.locator('#title').fill('No Fetch Standalone');
+    await createButton(standalone).click();
+    await expect(standalone.locator('[data-dialog-error-text]')).toHaveText(refusal);
+    expect(new URL(page.url()).pathname).toBe('/notes/books/new');
+    expect(posts).toEqual([]);
+
+    await standalone.locator('summary', { hasText: 'Book cover' }).click();
+    await standalone.locator('#book-cover').setInputFiles(await coverFile(root));
+    await createButton(standalone).click();
+    await expect(page).toHaveURL(/\/notes\/books\/\d+$/);
+    expect(posts).toEqual([{ key: null }]);
+    expect(booksTitled(db, 'No Fetch Shelf')).toEqual([]);
+    expect(booksTitled(db, 'No Fetch Standalone')).toHaveLength(1);
+    expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(1);
+    expect(receipts(db)).toEqual([]);
+  });
+  expect(pageErrors).toEqual([]);
+});

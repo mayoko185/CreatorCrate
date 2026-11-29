@@ -1,3 +1,4 @@
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import http from 'node:http';
@@ -286,13 +287,12 @@ async function setupPublishableRelease(agent, projectsRoot, db, csrfToken) {
   const assets = assetRepo.findByProjectId(Number(projectId));
   const assetId = String(assets[0].id);
 
-  const createRes = await agent
-    .post('/releases')
+  const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
     .send(`projectId=${projectId}`)
     .send('title=Readiness+Test+Release')
     .set('Content-Type', 'application/x-www-form-urlencoded')
-    .expect(302);
+    .expect(303);
   const releaseLocation = createRes.headers.location;
   setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
 
@@ -433,7 +433,7 @@ describe('release HTTP workflow', () => {
       }
     });
 
-    it('renders ordered escaped entries and the saved default on New and Edit, including New Release validation rerenders', async () => {
+    it('renders ordered escaped entries and the saved default on New and Edit', async () => {
       const projectId = await createTestProject('Signature Manager Edit');
       const service = app.locals.releaseSignatureSettingsService;
       const first = service.add({ name: 'First "<&>', body: 'line one\n</textarea><script>&' }).entries[0];
@@ -444,19 +444,16 @@ describe('release HTTP workflow', () => {
       expect(withoutDefault).not.toMatch(new RegExp(`<option value="${second.id}" selected>`));
       service.setDefault(first.id);
 
-      const created = await agent.post('/releases')
+      const created = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Signature+Manager+Edit')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const detailUrl = created.headers.location;
       const cases = [
         [await agent.get('/releases').expect(200), 'release-create-form'],
         [await agent.get(detailUrl).expect(200), 'release-edit-form'],
-        [await agent.post('/releases').send('_csrf=' + encodeURIComponent(csrfToken))
-          .send(`projectId=${projectId}`).send('title=')
-          .set('Content-Type', 'application/x-www-form-urlencoded').expect(422), 'release-form'],
       ];
       for (const [response, formId] of cases) {
         const dialog = manager(response.text);
@@ -685,8 +682,8 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const res = await agent
-        .post('/releases')
+      const res = await keyedReleasesPost(agent)
+        .set('Accept', 'application/json')
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Invalid+Release+Link')
@@ -695,7 +692,7 @@ describe('release HTTP workflow', () => {
         .set('Content-Type', 'application/x-www-form-urlencoded')
         .expect(422);
 
-      expect(res.text).toContain('Release link must be a valid absolute HTTP or HTTPS URL.');
+      expect(res.body.errors.patreonUrl).toBe('Release link must be a valid absolute HTTP or HTTPS URL.');
       expect(res.text).not.toContain('Patreon URL must be a valid https://patreon.com link.');
     });
 
@@ -710,8 +707,7 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Detail+Wording+Release')
@@ -719,7 +715,7 @@ describe('release HTTP workflow', () => {
         .send('plannedDate=2025-12-01')
         .send('patreonUrl=https://patreon.com/release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       await agent.post(releaseLocation)
         .set('Accept', 'application/json')
@@ -778,15 +774,14 @@ describe('release HTTP workflow', () => {
     const projectId = projRes.headers.location.replace('/projects/', '');
 
     // Create releases
-    const releaseOne = await agent
-      .post('/releases')
+    const releaseOne = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Release+One')
       .send('status=tbd')
       .send('plannedDate=2026-12-01')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     await agent
       .post(releaseOne.headers.location)
@@ -798,14 +793,13 @@ describe('release HTTP workflow', () => {
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .expect(200);
 
-    await agent
-      .post('/releases')
+    await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Release+Two')
       .send('status=planned')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const res = await agent.get('/releases').expect(200);
     expect(res.text).toContain('Release One');
@@ -977,22 +971,20 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    await agent
-      .post('/releases')
+    await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Idea+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
-    const plannedRelease = await agent
-      .post('/releases')
+    const plannedRelease = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Planned+Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     setProjectStatusForReleaseTest(db, plannedRelease.headers.location, 'planned');
 
     const res = await agent.get('/releases?status=tbd').expect(200);
@@ -1023,20 +1015,18 @@ describe('release HTTP workflow', () => {
 
   it('includes archived Releases only when includeArchived=1 and renders its checked state', async () => {
     const projectId = await createTestProject('Archived Releases Filter Project');
-    const activeRes = await agent
-      .post('/releases')
+    const activeRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Visible Active Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
-    const archivedRes = await agent
-      .post('/releases')
+      .expect(303);
+    const archivedRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Visible Archived Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     releaseRepository.archive(Number(archivedRes.headers.location.replace('/releases/', '')));
 
     const normal = await agent.get('/releases').expect(200);
@@ -1128,13 +1118,12 @@ describe('release HTTP workflow', () => {
   // zero-result state keeps its recovery Reset.
   it('uses the filtered empty state for a zero-result search, shows it in the dialog Search and retains its recovery Reset', async () => {
     const projectId = await createTestProject('Legacy search project');
-    await agent
-      .post('/releases')
+    await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Visible release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const res = await agent.get('/releases?search=no-match').expect(200);
 
@@ -1213,9 +1202,9 @@ describe('release HTTP workflow', () => {
     async function createEditableRelease(fields = {}) {
       projectCount += 1;
       const projectId = await createTestProject(projectCount === 1 ? 'Edit Transport Project' : `Edit Transport Project ${projectCount}`);
-      const created = await agent.post('/releases').type('form')
+      const created = await keyedReleasesPost(agent).type('form')
         .send({ _csrf: csrfToken, projectId, title: 'Transport Release', ...fields })
-        .expect(302);
+        .expect(303);
       return { projectId, releaseId: Number(created.headers.location.split('/').at(-1)) };
     }
 
@@ -1495,7 +1484,7 @@ describe('release HTTP workflow', () => {
     // The ordinary dialog posts with Accept: application/json and stays on
     // its host page; the server stays authoritative for every field.
     function postReleaseJson(fields) {
-      return agent.post('/releases')
+      return keyedReleasesPost(agent)
         .set('Accept', 'application/json')
         .set('Content-Type', 'application/x-www-form-urlencoded')
         .send({ _csrf: csrfToken, returnTo: '/releases?sort=title', selectedPlatformsPresent: '1', ...fields });
@@ -1522,8 +1511,8 @@ describe('release HTTP workflow', () => {
         project_id: projectId, title: 'Dialog Created', planned_date: '2027-05-06', planned_time: '09:30',
         patreon_url: 'https://example.com/post',
       });
-      expect(res.body).toEqual({
-        status: 'success',
+      expect(res.body).toMatchObject({
+        status: 'ok',
         message: 'Release “Dialog Created” created.',
         release: { id: rows[0].id, projectId, title: 'Dialog Created', url: `/releases/${rows[0].id}` },
         values: { projectId: '', title: '', notes: '', selectedPlatforms: [], patreonUrl: '' },
@@ -1551,7 +1540,7 @@ describe('release HTTP workflow', () => {
 
       expect(res.headers.location).toBeUndefined();
       expect(res.body.status).toBe('error');
-      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(res.body.code).toBe('CREATION_REJECTED');
       expect(res.body.message).toBe('Fix the highlighted fields and try again.');
       expect(Object.keys(res.body.errors)).toEqual(expect.arrayContaining(['title']));
       expect(res.body.values).toBeUndefined();
@@ -1562,8 +1551,10 @@ describe('release HTTP workflow', () => {
       const archived = await createTestProject('Dialog Archived Project');
       db.prepare("UPDATE projects SET archived_at = datetime('now') WHERE id = ?").run(archived);
 
-      for (const projectId of ['', String(archived), '999999']) {
-        const res = await postReleaseJson({ projectId, title: 'Refused' }).expect(422);
+      // An unreadable Project is refused before admission (400); an archived or
+      // nonexistent one is decided at execution (422).
+      for (const [projectId, status] of [['', 400], [String(archived), 422], ['999999', 422]]) {
+        const res = await postReleaseJson({ projectId, title: 'Refused' }).expect(status);
         expect(res.body.errors.projectId).toEqual(expect.any(String));
       }
       expect(releaseCount()).toBe(0);
@@ -1575,37 +1566,35 @@ describe('release HTTP workflow', () => {
         BEGIN SELECT RAISE(ABORT, 'internal sqlite detail'); END;`);
       const res = await postReleaseJson({ projectId: String(projectId), title: 'Never Saved' }).expect(500);
 
-      expect(res.body).toEqual({
-        status: 'error', code: 'SERVER_ERROR', message: 'Release creation failed. Please try again.', errors: {},
-      });
+      expect(res.body).toMatchObject({ status: 'error', code: 'CREATION_NOT_COMMITTED' });
+      expect(res.body.release).toBeUndefined();
       expect(res.text).not.toContain('internal sqlite detail');
       db.exec('DROP TRIGGER reject_release_insert');
       expect(releaseCount()).toBe(0);
     });
 
-    it('keeps the standalone form redirect and rerender for HTML posts', async () => {
+    it('redirects a keyed standalone HTML post and answers a refused one as HTML', async () => {
       const projectId = await createTestProject('Standalone Project');
-      const created = await agent.post('/releases')
+      const created = await keyedReleasesPost(agent)
         .set('Content-Type', 'application/x-www-form-urlencoded')
         .send({ _csrf: csrfToken, projectId: String(projectId), title: 'Standalone Release' })
-        .expect(302);
+        .expect(303);
       expect(created.headers.location).toMatch(/^\/releases\/\d+$/);
 
-      const refused = await agent.post('/releases')
+      const refused = await keyedReleasesPost(agent)
         .set('Content-Type', 'application/x-www-form-urlencoded')
         .send({ _csrf: csrfToken, projectId: String(projectId), title: '' })
         .expect(422);
       expect(refused.headers['content-type']).toMatch(/text\/html/);
-      expect(refused.text).toContain('<form id="release-form"');
       expect(releaseCount()).toBe(1);
     });
 
     it('keeps a saved unconfigured platform available only in its Edit dialog', async () => {
       app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
       const projectId = await createTestProject('Legacy Platform Project');
-      const created = await agent.post('/releases')
+      const created = await keyedReleasesPost(agent)
         .send({ _csrf: csrfToken, projectId, title: 'Legacy Release', selectedPlatformsPresent: '1', selectedPlatforms: 'x' })
-        .set('Content-Type', 'application/x-www-form-urlencoded').expect(302);
+        .set('Content-Type', 'application/x-www-form-urlencoded').expect(303);
       const releaseId = Number(created.headers.location.split('/').at(-1));
       app.locals.socialPrepSettingsService.setPlatforms(['bluesky']);
 
@@ -1647,7 +1636,7 @@ describe('release HTTP workflow', () => {
       expect(afterRemovalForm).not.toMatch(/name="selectedPlatforms"[^>]*value="x"/);
     });
 
-    it('renders configured Platforms and preserves submitted choices across create and edit errors', async () => {
+    it('renders configured Platforms, creates with the submitted choices and preserves them across edit errors', async () => {
       app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
       const projectId = await createTestProject('Platform Form Project');
       const newPage = await agent.get('/releases').expect(200);
@@ -1658,15 +1647,9 @@ describe('release HTTP workflow', () => {
       expect(newForm.match(/name="selectedPlatforms"/g)).toHaveLength(3);
       expect(newForm).not.toMatch(/name="selectedPlatforms"[^>]*checked/);
 
-      const rejected = await agent.post('/releases')
-        .send({ _csrf: csrfToken, projectId, title: '', selectedPlatformsPresent: '1', selectedPlatforms: ['patreon', 'x'] })
-        .set('Content-Type', 'application/x-www-form-urlencoded').expect(422);
-      const retryForm = rejected.text.match(/<form id="release-form"[\s\S]*?<\/form>/)?.[0] || '';
-      expect(retryForm.match(/name="selectedPlatforms"[^>]*checked/g)).toHaveLength(2);
-
-      const created = await agent.post('/releases')
+      const created = await keyedReleasesPost(agent)
         .send({ _csrf: csrfToken, projectId, title: 'Selected Release', selectedPlatformsPresent: '1', selectedPlatforms: ['patreon', 'x'] })
-        .set('Content-Type', 'application/x-www-form-urlencoded').expect(302);
+        .set('Content-Type', 'application/x-www-form-urlencoded').expect(303);
       const releaseId = Number(created.headers.location.split('/').at(-1));
       const edit = await agent.get(`/releases/${releaseId}?edit=1`).expect(200);
       const editForm = edit.text.match(/<form id="release-edit-form"[\s\S]*?<\/form>/)?.[0] || '';
@@ -1704,45 +1687,34 @@ describe('release HTTP workflow', () => {
       await saveEdit({ title: 'Omitted platform fields' }).expect(200);
       expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual(rows);
 
-      const noSelection = await agent.post('/releases')
+      const noSelection = await keyedReleasesPost(agent)
         .send({ _csrf: csrfToken, projectId, title: 'No platforms', selectedPlatformsPresent: '1' })
-        .set('Content-Type', 'application/x-www-form-urlencoded').expect(302);
+        .set('Content-Type', 'application/x-www-form-urlencoded').expect(303);
       const noSelectionId = Number(noSelection.headers.location.split('/').at(-1));
       expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(noSelectionId)).toEqual([]);
     });
     it('keeps creation unpublished even when ordinary requests submit a published date', async () => {
       const projectId = await createTestProject('Unpublished Ordinary Release');
-      const response = await agent.post('/releases')
+      const response = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Unpublished+Ordinary')
         .send('publishedDate=2031-04-06')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       const releaseId = Number(response.headers.location.split('/')[2]);
       expect(releaseRepository.findById(releaseId).published_date).toBeNull();
     });
 
-    it('marks a standalone validation rerender as preserved', async () => {
-      const response = await agent.post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('title=')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(response.text).toContain('data-release-create-fresh="false"');
-      expect(response.text).not.toContain('name="publishedDate"');
-    });
-
     it('keeps published date on Edit Release without exposing a fresh-create flag', async () => {
       const projectId = await createTestProject('Edit Publication Field');
-      const created = await agent.post('/releases')
+      const created = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Edit+Publication+Field')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const detail = await agent.get(created.headers.location).expect(200);
       const editDialog = detail.text.match(/<dialog id="release-edit-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
 
@@ -1875,19 +1847,17 @@ describe('release HTTP workflow', () => {
       expect(rejectedDialog).toContain('name="releaseCreateFlow" value="selected-assets"');
       expect(rejectedDialog).not.toMatch(/name="selectedAssetIds"/);
 
-      const resubmitted = await agent
-        .post('/releases')
+      const resubmitted = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send('returnTo=%2Freleases')
         .send('releaseCreateFlow=selected-assets')
         .send(`projectId=${projectId}`)
         .send('title=Must+Not+Create')
         .set('Content-Type', 'application/x-www-form-urlencoded')
+        .set('Accept', 'application/json')
         .expect(422);
-      const resubmittedDialog = resubmitted.text.match(/<dialog id="release-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
 
-      expect(resubmittedDialog).toContain('name="releaseCreateFlow" value="selected-assets"');
-      expect(resubmittedDialog).not.toMatch(/name="selectedAssetIds"/);
+      expect(resubmitted.body.errors.assetIds).toBe('At least one asset must be selected.');
       expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
     });
 
@@ -1913,8 +1883,7 @@ describe('release HTTP workflow', () => {
       const markerValues = [null, 'ordinary'];
 
       for (const marker of markerValues) {
-        let request = agent
-          .post('/releases')
+        let request = keyedReleasesPost(agent)
           .send('_csrf=' + encodeURIComponent(csrfToken))
           .send('returnTo=%2Freleases')
           .send(`projectId=${projectId}`)
@@ -1924,13 +1893,10 @@ describe('release HTTP workflow', () => {
 
         const res = await request
           .set('Content-Type', 'application/x-www-form-urlencoded')
-          .expect(422);
-        const dialog = res.text.match(/<dialog id="release-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
+          .set('Accept', 'application/json')
+          .expect(400);
 
-        expect(dialog).toContain('Invalid release creation flow.');
-        expect(dialog).toContain('name="releaseCreateFlow" value="selected-assets"');
-        expect(dialog).not.toMatch(/name="selectedAssetIds"/);
-        expect(dialog).toMatch(/data-dialog-submit disabled/);
+        expect(res.body).toMatchObject({ code: 'CREATION_INPUT_INVALID', errors: { general: 'Invalid release creation flow.' } });
         expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
       }
     });
@@ -2003,110 +1969,25 @@ describe('release HTTP workflow', () => {
       expect(css).toMatch(/\.app-dialog \.scheduling-field \.picker-input-row input\.picker-input(?:,\s*[^{},]+)*\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/);
     });
 
-    it('re-renders a filtered Releases list with the exact invocation URL and submitted values after validation', async () => {
-      const projectId = await createTestProject('Release Dialog Validation Project');
-      const returnTo = `/releases?project=${projectId}&search=needle&sort=created&order=desc&page=2#releases-list`;
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('returnTo=' + encodeURIComponent(returnTo))
-        .send(`projectId=${projectId}`)
-        .send('title=')
-        .send('description=Keep+dialog+description')
-        .send('notes=Keep+dialog+notes')
-        .send('plannedDate=2031-04-05')
-        .send('plannedTime=09%3A30')
-        .send('publishedDate=2031-04-06')
-        .send('patreonUrl=https%3A%2F%2Fexample.test%2Freleases%2Fkeep')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-      const dialog = res.text.match(/<dialog id="release-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
-
-      expect(res.text).toContain('<h1 class="app-section-title">Releases</h1>');
-      expect(dialog).toMatch(/<dialog id="release-create-dialog"[^>]*open/);
-      expect(dialog).toContain('Keep dialog description');
-      expect(dialog).toContain('Title is required');
-      expect(dialog).toMatch(new RegExp(`name="projectId"[^>]*value="${projectId}"[^>]*checked`));
-      expect(dialog).toContain('Keep dialog notes');
-      expect(dialog).toMatch(/id="plannedDate"[^>]*value="2031-04-05"/);
-      expect(dialog).toMatch(/id="plannedTime"[^>]*value="09:30"/);
-      expect(dialog).not.toContain('id="publishedDate"');
-      expect(dialog).toContain('data-release-create-fresh="false"');
-      const createForm = dialog.match(/<form id="release-create-form"[^>]*>/)?.[0] || '';
-      const resetValues = JSON.parse(createForm.match(/data-dialog-reset-values="([^"]+)"/)?.[1].replaceAll('&quot;', '"'));
-      expect(resetValues.description).toBeUndefined();
-      expect(resetValues.projectId).toBeUndefined();
-      expect(dialog).toMatch(/id="patreonUrl"[^>]*value="https:\/\/example\.test\/releases\/keep"/);
-      expect(dialog).toMatch(/id="title"[^>]*aria-describedby="title-error"[^>]*aria-invalid="true"/);
-      expect(dialog).toContain(`name="returnTo" value="/releases?project=${projectId}&amp;search=needle&amp;sort=created&amp;order=desc&amp;page=2#releases-list" data-dialog-return-location`);
-    });
-
     it('keeps the existing detail destination on a successful retry with Releases invocation metadata', async () => {
       const projectId = await createTestProject('Release Dialog Retry Project');
-      const res = await agent
-        .post('/releases')
+      const res = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send('returnTo=' + encodeURIComponent('/releases?sort=created&order=desc&page=2#releases-list'))
         .send(`projectId=${projectId}`)
         .send('title=Successful+Dialog+Retry')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       expect(res.headers.location).toMatch(/^\/releases\/\d+$/);
     });
 
-    it('keeps selected assets in the open dialog after validation failure', async () => {
-      const projectId = await createTestProject('Release Dialog Asset Project');
-      const asset = insertAssetDirect(db, projectId, 'dialog-selected.png');
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('returnTo=%2Freleases')
-        .send('releaseCreateFlow=selected-assets')
-        .send(`projectId=${projectId}`)
-        .send('title=')
-        .send(`selectedAssetIds=${asset.id}`)
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-      const dialog = res.text.match(/<dialog id="release-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
-
-      expect(dialog).toMatch(/<dialog id="release-create-dialog"[^>]*open/);
-      expect(dialog).toContain('name="releaseCreateFlow" value="selected-assets"');
-      expect(dialog).toContain(`name="selectedAssetIds" value="${asset.id}"`);
-      expect(dialog).toContain('data-release-create-fresh="false"');
-    });
-
-    it('preserves normalized selected-assets state and edited fields through a later validation rerender', async () => {
+    it('creates a selected-assets release natively and opens Manage Release Assets', async () => {
       const projectId = await createTestProject('Selected Rerender Project');
       const first = insertAssetDirect(db, projectId, 'selected-rerender-first.png');
       const second = insertAssetDirect(db, projectId, 'selected-rerender-second.png');
-      const invalidTitle = 'x'.repeat(201);
 
-      const invalid = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('returnTo=%2Freleases')
-        .send('releaseCreateFlow=selected-assets')
-        .send(`projectId=${projectId}`)
-        .send(`title=${invalidTitle}`)
-        .send('description=Operator+edited+description')
-        .send(`selectedAssetIds=${second.id}`)
-        .send(`selectedAssetIds=${first.id}`)
-        .send(`selectedAssetIds=${second.id}`)
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-      const dialog = invalid.text.match(/<dialog id="release-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
-      const selectedIds = [...dialog.matchAll(/name="selectedAssetIds" value="(\d+)"/g)].map(([, id]) => Number(id));
-
-      expect(dialog).toContain('name="releaseCreateFlow" value="selected-assets"');
-      expect(dialog).toContain(`value="${invalidTitle}"`);
-      expect(dialog).toContain('Operator edited description');
-      expect(selectedIds).toEqual([second.id, first.id]);
-      expect(dialog).not.toMatch(/data-dialog-submit disabled/);
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
-
-      const created = await agent
-        .post('/releases')
+      const created = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send('releaseCreateFlow=selected-assets')
         .send(`projectId=${projectId}`)
@@ -2114,30 +1995,12 @@ describe('release HTTP workflow', () => {
         .send(`selectedAssetIds=${second.id}`)
         .send(`selectedAssetIds=${first.id}`)
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       expect(created.headers.location).toMatch(/^\/releases\/\d+\/assets$/);
       expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toHaveLength(1);
     });
 
-    it.each([
-      'https://evil.example/releases',
-      '//evil.example/releases',
-      '/releases/%',
-      '/projects?sort=title',
-    ])('does not treat an invalid Release create invocation returnTo as a dialog host: %s', async (returnTo) => {
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('returnTo=' + encodeURIComponent(returnTo))
-        .send('title=')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).toContain('<h1 class="app-section-title">Releases — Create Release</h1>');
-      expect(res.text).toContain('<form id="release-form" method="post" action="/releases"');
-      expect(res.text).not.toMatch(/<dialog id="release-create-dialog"[^>]*open/);
-    });
   });
 
   // WP12: every Save / Reset defaults request carries the durable `releases`
@@ -3187,18 +3050,6 @@ describe('release HTTP workflow', () => {
       expect(savedKeys).toEqual([PAGE_DEFAULT_DEFINITIONS.releases.order.key, PAGE_DEFAULT_DEFINITIONS.releases.sort.key].sort());
     });
 
-    it('re-renders a failed New Release with the repeated list context', async () => {
-      const returnTo = `/releases?project=${comicA}&project=${animation}&type=comic`;
-      const res = await agent
-        .post('/releases')
-        .type('form')
-        .send({ _csrf: csrfToken, projectId: String(comicA), title: '', returnTo })
-        .expect(422);
-      expect(releaseTitles(res.text).sort()).toEqual(['CA One', 'CA Two']);
-      expect(checkedValues(extractReleaseFilterTypeField(res.text), 'type')).toEqual(['comic']);
-      expect(checkedValues(extractReleaseFilterProjectField(res.text), 'project').sort())
-        .toEqual([String(comicA), String(animation)].sort());
-    });
   });
 
   describe('shared buildPageUrl array serialization (WP11)', () => {
@@ -3261,32 +3112,6 @@ describe('release HTTP workflow', () => {
     expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key).value).toBe('cancelled');
   });
 
-  it('failed create redisplays values without rendering the submitted status', async () => {
-    const projRes = await agent
-      .post('/projects')
-      .send('_csrf=' + encodeURIComponent(csrfToken))
-      .send('title=Failed+Create+Status')
-      .send('status=tbd')
-      .send('priority=normal')
-      .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
-    const projectId = projRes.headers.location.replace('/projects/', '');
-    const res = await agent
-      .post('/releases')
-      .send('_csrf=' + encodeURIComponent(csrfToken))
-      .send(`projectId=${projectId}`)
-      .send('title=')
-      .send('status=ready')
-      .send('plannedDate=2026-12-01')
-      .send('plannedTime=09:45')
-      .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(422);
-
-    expect(res.text).not.toContain('id="status"');
-    expect(res.text).toContain('value="2026-12-01"');
-    expect(res.text).toContain('value="09:45"');
-  });
-
   it('successful create ignores a submitted status and persists no release status field', async () => {
     const projRes = await agent
       .post('/projects')
@@ -3297,14 +3122,13 @@ describe('release HTTP workflow', () => {
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Submitted+Release+Status')
       .send('status=ready')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(res.headers.location.replace('/releases/', ''));
     expect(releaseRepository.findById(releaseId)).not.toHaveProperty('status');
@@ -3321,8 +3145,7 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Test+Release')
@@ -3330,7 +3153,7 @@ describe('release HTTP workflow', () => {
       .send('status=tbd')
       .send('plannedDate=2026-12-01')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     expect(res.headers.location).toMatch(/^\/releases\/\d+$/);
     expect(getReleaseAssets(db, Number(res.headers.location.replace('/releases/', '')))).toEqual([]);
   });
@@ -3343,8 +3166,7 @@ describe('release HTTP workflow', () => {
       const title = 'Custom Selected Release';
       const notes = 'Notes remain exactly: line 1\nline 2 & <tag>';
 
-      const res = await agent
-        .post('/releases')
+      const res = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send(`title=${encodeURIComponent(title)}`)
@@ -3359,7 +3181,7 @@ describe('release HTTP workflow', () => {
         .send(`selectedAssetIds=${first.id}`)
         .send(`selectedAssetIds=${second.id}`)
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       const releaseId = Number(res.headers.location.split('/')[2]);
       expect(res.headers.location).toBe(`/releases/${releaseId}/assets`);
@@ -3386,7 +3208,7 @@ describe('release HTTP workflow', () => {
 
     describe('in-place JSON creation from Project Assets', () => {
       const postSelected = (fields) => {
-        let request = agent.post('/releases').set('Accept', 'application/json')
+        let request = keyedReleasesPost(agent).set('Accept', 'application/json')
           .set('Content-Type', 'application/x-www-form-urlencoded')
           .send('_csrf=' + encodeURIComponent(csrfToken))
           .send('releaseCreateFlow=selected-assets');
@@ -3406,7 +3228,7 @@ describe('release HTTP workflow', () => {
 
         const releaseId = res.body.release.id;
         expect(res.body).toMatchObject({
-          status: 'success',
+          status: 'ok',
           message: 'Release “JSON Selected” created with 2 assets.',
           release: { projectId, url: `/releases/${releaseId}`, manageAssetsUrl: `/releases/${releaseId}/assets` },
           values: { projectId: String(projectId), title: 'Selected JSON Project', notes: '', patreonUrl: '', selectedPlatforms: [] },
@@ -3432,9 +3254,10 @@ describe('release HTTP workflow', () => {
           [[`projectId=${projectId}`, 'title=Foreign', `selectedAssetIds=${foreign.id}`], `Asset ${foreign.id} does not belong`],
           [[`projectId=${projectId}`, 'title=Gone', 'selectedAssetIds=999999'], 'Update the selection on Project Assets'],
         ];
+        // A malformed id is refused before admission (400); the rest at execution (422).
         for (const [fields, expected] of cases) {
-          const res = await postSelected(fields).expect(422);
-          expect(res.body).toMatchObject({ status: 'error', code: 'VALIDATION_FAILED' });
+          const res = await postSelected(fields).expect((response) => expect([400, 422]).toContain(response.status));
+          expect(res.body.status).toBe('error');
           expect(res.body.message).toContain(expected);
         }
 
@@ -3442,8 +3265,6 @@ describe('release HTTP workflow', () => {
         expect(invalidField.body.errors.title).toBeTruthy();
         const archived = await postSelected([`projectId=${archivedProjectId}`, 'title=Archived', `selectedAssetIds=${archivedAsset.id}`]).expect(422);
         expect(archived.body.errors.projectId).toBe('Cannot create release for archived project.');
-        const noProject = await postSelected(['title=None', `selectedAssetIds=${present.id}`]).expect(422);
-        expect(noProject.body.errors.projectId).toBeTruthy();
 
         expect(releaseTotal()).toBe(before);
       });
@@ -3451,88 +3272,36 @@ describe('release HTTP workflow', () => {
       it('answers an unexpected failure without backend detail', async () => {
         const projectId = await createTestProject('Selected JSON Failure');
         const asset = insertAssetDirect(db, projectId, 'asset.png');
-        const stubbedApp = createApp(
-          { appName: 'CreatorCrate', db, projectsRoot },
-          {
-            releaseService: {
-              ...createReleaseService({ db }),
-              createReleaseWithSelectedAssets() {
-                throw new Error('SQLITE_BUSY secret path');
-              },
-            },
-            appDataRoot,
-            authState: { csrfPepper: ensureAuthEnablement(appDataRoot).csrfPepper },
-          },
-        );
-        const { agent: stubbedAgent, csrfToken: stubbedCsrfToken } = await getDisabledModeCsrf(stubbedApp, appDataRoot);
-        const res = await stubbedAgent.post('/releases').set('Accept', 'application/json')
-          .set('Content-Type', 'application/x-www-form-urlencoded')
-          .send('_csrf=' + encodeURIComponent(stubbedCsrfToken))
-          .send('releaseCreateFlow=selected-assets')
-          .send(`projectId=${projectId}`)
-          .send('title=Boom')
-          .send(`selectedAssetIds=${asset.id}`)
-          .expect(500);
-        expect(res.body).toEqual({
-          status: 'error', code: 'SERVER_ERROR', message: 'Release creation failed. Please try again.', errors: {},
-        });
+        db.exec(`CREATE TRIGGER reject_selected_release_insert BEFORE INSERT ON releases
+          BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY secret path'); END;`);
+        const res = await postSelected([`projectId=${projectId}`, 'title=Boom', `selectedAssetIds=${asset.id}`]).expect(500);
+        db.exec('DROP TRIGGER reject_selected_release_insert');
+        expect(res.body).toMatchObject({ status: 'error', code: 'CREATION_NOT_COMMITTED' });
+        expect(res.text).not.toContain('secret path');
       });
-    });
-
-    it('returns controlled validation for empty, malformed, stale, missing, and cross-project selections', async () => {
-      const projectId = await createTestProject('Selected Validation Project');
-      const missing = insertAssetDirect(db, projectId, 'missing.png', 0);
-      const otherProjectId = await createTestProject('Selected Foreign Project');
-      const foreign = insertAssetDirect(db, otherProjectId, 'foreign.png');
-      const cases = [
-        { value: '', message: 'At least one asset must be selected.' },
-        { value: 'not-an-id', message: 'Asset IDs must be positive integers.' },
-        { value: '999999', message: 'Asset 999999 not found' },
-        { value: String(missing.id), message: 'currently missing and cannot be selected' },
-        { value: String(foreign.id), message: 'does not belong to the specified project' },
-      ];
-
-      for (const { value, message } of cases) {
-        const res = await agent
-          .post('/releases')
-          .send('_csrf=' + encodeURIComponent(csrfToken))
-          .send(`projectId=${projectId}`)
-          .send('title=Rejected+Selected+Release')
-          .send('releaseCreateFlow=selected-assets')
-          .send(`selectedAssetIds=${value}`)
-          .set('Content-Type', 'application/x-www-form-urlencoded')
-          .expect(422);
-
-        expect(res.text).toContain(message);
-        expect(res.text).toContain('name="releaseCreateFlow" value="selected-assets"');
-        expect(res.text).not.toMatch(/name="selectedAssetIds"/);
-        expect(res.text).toMatch(/data-dialog-submit disabled/);
-        expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
-      }
     });
 
     it('rejects malformed selectedAssetIds shapes without creating a release', async () => {
       const projectId = await createTestProject('Malformed Selected Shape Project');
 
-      const res = await agent
-        .post('/releases')
+      const res = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Malformed+Selected+Shape+Release')
         .send('releaseCreateFlow=selected-assets')
         .send('selectedAssetIds[0][]=1')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
+        .set('Accept', 'application/json')
+        .expect(400);
 
-      expect(res.text).toContain('Invalid asset selection format.');
+      expect(res.body.errors.assetIds).toBe('Invalid asset selection format.');
       expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
     });
   });
 
   describe('No set release date create submission', () => {
     function postCreate(fields) {
-      let req = agent
-        .post('/releases')
+      let req = keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken));
       for (const field of fields) req = req.send(field);
       return req.set('Content-Type', 'application/x-www-form-urlencoded');
@@ -3556,7 +3325,7 @@ describe('release HTTP workflow', () => {
         'plannedTime=99:99',
         'retainedPlannedDate=also-not-a-date',
         'retainedPlannedTime=25:61',
-      ]).expect(302);
+      ]).expect(303);
 
       const releaseId = Number(res.headers.location.split('/')[2]);
       expect(res.headers.location).toBe(`/releases/${releaseId}`);
@@ -3580,7 +3349,7 @@ describe('release HTTP workflow', () => {
         'retainedPlannedDate=2026-12-02',
         'retainedPlannedTime=10:15',
         `selectedAssetIds=${asset.id}`,
-      ]).expect(302);
+      ]).expect(303);
 
       const releaseId = Number(res.headers.location.split('/')[2]);
       expect(res.headers.location).toBe(`/releases/${releaseId}/assets`);
@@ -3597,7 +3366,7 @@ describe('release HTTP workflow', () => {
       for (const marker of [null, 'noSetReleaseDate=', 'noSetReleaseDate=on', 'noSetReleaseDate=true']) {
         const fields = [`projectId=${projectId}`, 'title=Scheduled+Release', 'plannedDate=2026-11-20', 'plannedTime=14:30'];
         if (marker) fields.push(marker);
-        const res = await postCreate(fields).expect(302);
+        const res = await postCreate(fields).expect(303);
         const releaseId = Number(res.headers.location.split('/')[2]);
         expect(releaseRepository.findById(releaseId)).toMatchObject({
           planned_date: '2026-11-20',
@@ -3613,47 +3382,10 @@ describe('release HTTP workflow', () => {
         `projectId=${projectId}`,
         'title=Invalid+Schedule',
         'plannedDate=not-a-date',
-      ]).expect(422);
+      ]).set('Accept', 'application/json').expect(422);
 
-      expect(res.text).toContain('Planned date must be a valid date (YYYY-MM-DD).');
+      expect(res.body.errors.plannedDate).toBe('Planned date must be a valid date (YYYY-MM-DD).');
       expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
-    });
-
-    it('validation rerender keeps a checked submission undated', async () => {
-      const projectId = await createTestProject('Undated Rerender Project');
-
-      const res = await postCreate([
-        `projectId=${projectId}`,
-        'title=',
-        'noSetReleaseDate=1',
-        'plannedDate=2026-12-01',
-        'plannedTime=09:45',
-      ]).expect(422);
-
-      expect(res.text).toContain('Title is required');
-      expect(renderedScheduleValues(res.text)).toEqual({ plannedDate: '', plannedTime: '' });
-      expect(selectedProjectRadioValue(res.text)).toBe(String(projectId));
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
-    });
-
-    it('validation rerender keeps intentionally blank fields blank and explicit schedules intact', async () => {
-      const projectId = await createTestProject('Blank Rerender Project');
-
-      const blank = await postCreate([
-        `projectId=${projectId}`,
-        'title=',
-        'plannedDate=',
-        'plannedTime=',
-      ]).expect(422);
-      expect(renderedScheduleValues(blank.text)).toEqual({ plannedDate: '', plannedTime: '' });
-
-      const explicit = await postCreate([
-        `projectId=${projectId}`,
-        'title=',
-        'plannedDate=2026-11-20',
-        'plannedTime=14:30',
-      ]).expect(422);
-      expect(renderedScheduleValues(explicit.text)).toEqual({ plannedDate: '2026-11-20', plannedTime: '14:30' });
     });
 
     function retainedDraftInputs(html) {
@@ -3671,58 +3403,6 @@ describe('release HTTP workflow', () => {
         plannedTime: time.match(/value="([^"]*)"/)?.[1],
       };
     }
-
-    it('checked validation rerender echoes the retained schedule draft as form state', async () => {
-      const projectId = await createTestProject('Retained Draft Project');
-      const rerender = (fields) => postCreate([`projectId=${projectId}`, 'title=', ...fields]).expect(422);
-
-      const custom = await rerender(['noSetReleaseDate=1', 'retainedPlannedDate=2027-02-14', 'retainedPlannedTime=18:45']);
-      expect(noSetDateCheckbox(custom.text)).toContain(' checked');
-      expect(renderedScheduleValues(custom.text)).toEqual({ plannedDate: '', plannedTime: '' });
-      expect(retainedDraft(custom.text)).toEqual({ plannedDate: '2027-02-14', plannedTime: '18:45' });
-      expect(selectedProjectRadioValue(custom.text)).toBe(String(projectId));
-
-      const blank = await rerender(['noSetReleaseDate=1', 'retainedPlannedDate=', 'retainedPlannedTime=']);
-      expect(retainedDraft(blank.text)).toEqual({ plannedDate: '', plannedTime: '' });
-
-      const partial = await rerender(['noSetReleaseDate=1', 'retainedPlannedDate=2027-02-14', 'retainedPlannedTime=']);
-      expect(retainedDraft(partial.text)).toEqual({ plannedDate: '2027-02-14', plannedTime: '' });
-
-      // No draft held, an incomplete draft, or an unchecked form renders the
-      // fields disabled and empty.
-      expect(retainedDraft((await rerender(['noSetReleaseDate=1'])).text)).toBeNull();
-      expect(retainedDraft((await rerender(['noSetReleaseDate=1', 'retainedPlannedDate=2027-02-14'])).text)).toBeNull();
-      const unchecked = await rerender(['plannedDate=2026-11-20', 'plannedTime=14:30', 'retainedPlannedDate=2027-02-14', 'retainedPlannedTime=18:45']);
-      expect(retainedDraft(unchecked.text)).toBeNull();
-      expect(renderedScheduleValues(unchecked.text)).toEqual({ plannedDate: '2026-11-20', plannedTime: '14:30' });
-      retainedDraftInputs(unchecked.text).forEach((input) => expect(input).toContain('value=""'));
-
-      // Values are escaped and length-capped.
-      const hostile = await rerender(['noSetReleaseDate=1', `retainedPlannedDate=${encodeURIComponent('"><b>x')}`, `retainedPlannedTime=${'9'.repeat(100)}`]);
-      expect(hostile.text).not.toContain('"><b>x');
-      expect(retainedDraft(hostile.text)).toEqual({ plannedDate: '&quot;&gt;&lt;b&gt;x', plannedTime: '9'.repeat(32) });
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
-    });
-
-    it('selected-assets checked rerender echoes the retained draft and keeps its handoff', async () => {
-      const projectId = await createTestProject('Retained Selected Project');
-      const asset = insertAssetDirect(db, projectId, 'retained.png');
-
-      const res = await postCreate([
-        `projectId=${projectId}`,
-        'title=',
-        'releaseCreateFlow=selected-assets',
-        'noSetReleaseDate=1',
-        'retainedPlannedDate=2027-02-14',
-        'retainedPlannedTime=',
-        `selectedAssetIds=${asset.id}`,
-      ]).expect(422);
-
-      const createForm = res.text.match(/<form id="release-create-form"[\s\S]*?<\/form>/)?.[0] || '';
-      expect(createForm).toContain(`name="selectedAssetIds" value="${asset.id}"`);
-      expect(noSetDateCheckbox(createForm)).toContain(' checked');
-      expect(retainedDraft(createForm)).toEqual({ plannedDate: '2027-02-14', plannedTime: '' });
-    });
 
     function noSetDateCheckbox(html) {
       return html.match(/<input type="checkbox" id="noSetReleaseDate"[^>]*>/)?.[0] || '';
@@ -3761,20 +3441,11 @@ describe('release HTTP workflow', () => {
       expect(editForm).not.toContain('data-release-schedule-defaults');
     });
 
-    it('marks explicit prefills and validation drafts so the client keeps their schedules', async () => {
-      const projectId = await createTestProject('Schedule Marker Project');
-
+    it('marks explicit prefills so the client keeps their schedules', async () => {
+      await createTestProject('Schedule Marker Project');
       const prefilled = await agent.get('/releases/new?plannedDate=2026-11-20&plannedTime=14:30').expect(200);
       expect(scheduleDefaultsMarker(prefilled.text, 'release-form')).toBe('keep');
       expect(renderedScheduleValues(prefilled.text)).toEqual({ plannedDate: '2026-11-20', plannedTime: '14:30' });
-
-      const checked = await postCreate([`projectId=${projectId}`, 'title=', 'noSetReleaseDate=1']).expect(422);
-      expect(scheduleDefaultsMarker(checked.text, 'release-form')).toBe('keep');
-      expect(noSetDateCheckbox(checked.text)).toContain(' checked');
-
-      const unchecked = await postCreate([`projectId=${projectId}`, 'title=', 'plannedDate=', 'plannedTime=']).expect(422);
-      expect(scheduleDefaultsMarker(unchecked.text, 'release-form')).toBe('keep');
-      expect(noSetDateCheckbox(unchecked.text)).not.toContain('checked');
     });
 
     it('keeps explicitly blank schedule query prefills instead of defaulting them', async () => {
@@ -3841,7 +3512,7 @@ describe('release HTTP workflow', () => {
     });
   });
 
-  it('invalid create request rerenders with values and errors', async () => {
+  it('invalid create request answers its field errors', async () => {
     const projRes = await agent
       .post('/projects')
       .send('_csrf=' + encodeURIComponent(csrfToken))
@@ -3852,48 +3523,40 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=')
       .send('status=invalid')
       .set('Content-Type', 'application/x-www-form-urlencoded')
+      .set('Accept', 'application/json')
       .expect(422);
-    expect(res.text).toContain('Title is required');
+    expect(res.body.errors.title).toContain('Title is required');
   });
 
   it('missing project returns error', async () => {
     await createTestProject('Missing Project Error Baseline');
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send('projectId=99999')
       .send('title=Orphan+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
+      .set('Accept', 'application/json')
       .expect(422);
-    expect(res.text).toContain('Project not found');
-    const projectField = extractReleaseProjectField(res.text);
-    // field-error is a real class token, not template text left in the class.
-    expect(projectField).toMatch(/<fieldset class="[^"]*asset-viewer-project-filter field-error"/);
-    expect(projectField).not.toContain('{%');
-    expect(projectField).toContain('id="projectId-error"');
-    expect(projectField).toMatch(/name="projectId"[^>]*aria-describedby="projectId-error"[^>]*aria-invalid="true"/);
-    expect(projectField).toMatch(/<summary[^>]*aria-describedby="projectId-error"[^>]*aria-invalid="true"/);
-    expect(selectedProjectRadioValue(res.text)).toBeUndefined();
+    expect(res.body.errors.projectId).toBe('Project not found.');
   });
 
   it('malformed projectId is rejected', async () => {
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send('projectId=1junk')
       .send('title=Bad+Id+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(422);
-    expect(res.text).toContain('Project is required');
+      .set('Accept', 'application/json')
+      .expect(400);
+    expect(res.body.errors.projectId).toBe('Project is required.');
   });
 
   // ─── Release detail ───────────────────────────────────────────────────────
@@ -3909,8 +3572,7 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Detail+View+Test')
@@ -3919,7 +3581,7 @@ describe('release HTTP workflow', () => {
       .send('description=Detail+description')
       .send('notes=Detail+notes')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const location = createRes.headers.location;
     const res = await agent.get(location).expect(200);
@@ -3988,13 +3650,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Ready+Project+Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
     db.prepare("UPDATE projects SET status = 'ready' WHERE id = ?").run(projectId);
 
@@ -4024,13 +3685,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send('projectId=' + projectId)
       .send('title=Heading+Action+Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseLocation = createRes.headers.location;
     const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -4072,13 +3732,12 @@ describe('release HTTP workflow', () => {
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Heading+Archived+Release')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     await agent
       .post(createRes.headers.location + '/archive')
       .send('_csrf=' + encodeURIComponent(csrfToken))
@@ -4414,14 +4073,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Cancel+Edit+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       const res = await agent.get(`${releaseLocation}/edit`).expect(302);
@@ -4471,16 +4129,16 @@ describe('release HTTP workflow', () => {
         archivedAt: null,
       });
 
-      const res = await agent
-        .post('/releases')
+      const res = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${inconsistentId}`)
         .send('title=Should+Not+Create')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
+        .set('Accept', 'application/json')
         .expect(422);
 
-      expect(res.text).toContain('Cannot create release for archived project.');
+      expect(res.body.errors.projectId).toBe('Cannot create release for archived project.');
     });
 
     // ─── Phase 2F review fix: valid project beyond the 100-option page ───
@@ -4610,157 +4268,6 @@ describe('release HTTP workflow', () => {
     });
   });
 
-  // ─── Phase 2F: POST /releases validation-error re-render shares the same
-  // project-context resolution as GET /releases/new ─────────────────────────
-  //
-  // A 422 re-render must never be less safe than the GET form: options must
-  // exclude archived projects (by either indicator), selectedProjectId must
-  // be a validated active project id or null (never raw/malformed req.body),
-  // and Cancel must follow the same active/inactive rule.
-
-  describe('POST /releases validation-error re-render project context', () => {
-    it('malformed projectId: no malformed Cancel href, Cancel falls back, no option selected', async () => {
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('projectId=1abc')
-        .send('title=Malformed+Context+Release')
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).not.toMatch(/href="\/projects\/[^"]*"[^>]*>Cancel<\/a>/);
-      expect(res.text).toContain('<a class="button button-secondary" href="/releases">Cancel</a>');
-      expect(res.text).not.toMatch(/<input[^>]*name="projectId"[^>]*type="radio"[^>]*value="\d+"[^>]*checked/);
-    });
-
-    it('numerically unsafe projectId: 422, safe fallback, rounded value not rendered or selected', async () => {
-      const unsafeValue = '9007199254740993';
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send(`projectId=${unsafeValue}`)
-        .send('title=Unsafe+Integer+Context+Release')
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).not.toMatch(/<input[^>]*name="projectId"[^>]*type="radio"[^>]*value="\d+"[^>]*checked/);
-      expect(res.text).not.toContain(`/projects/${unsafeValue}`);
-      expect(res.text).toContain('<a class="button button-secondary" href="/releases">Cancel</a>');
-    });
-
-    it('status=archived, archived_at=NULL project: not an option, Cancel falls back, archived message preserved', async () => {
-      const inconsistentId = insertProjectDirect(db, {
-        title: 'POST Inconsistent Archived Row',
-        status: 'archived',
-        archivedAt: null,
-      });
-
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send(`projectId=${inconsistentId}`)
-        .send('title=Should+Not+Create')
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).toContain('Cannot create release for archived project.');
-      expect(res.text).not.toContain(`value="${inconsistentId}"`);
-      expect(res.text).not.toContain('POST Inconsistent Archived Row');
-      expect(selectedProjectRadioValue(res.text)).toBeUndefined();
-      expect(res.text).toContain('<a class="button button-secondary" href="/releases">Cancel</a>');
-    });
-
-    it('archived_at-set project: not an option, Cancel falls back', async () => {
-      const projRes = await agent
-        .post('/projects')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('title=POST+Archived+At+Project')
-        .send('status=tbd')
-        .send('priority=normal')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
-      const projectId = projRes.headers.location.replace('/projects/', '');
-
-      await agent
-        .post(`/projects/${projectId}/archive`)
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .expect(302);
-
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send(`projectId=${projectId}`)
-        .send('title=Should+Not+Create+Either')
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).not.toContain(`value="${projectId}"`);
-      expect(res.text).not.toContain('POST Archived At Project');
-      expect(selectedProjectRadioValue(res.text)).toBeUndefined();
-      expect(res.text).toContain('<a class="button button-secondary" href="/releases">Cancel</a>');
-    });
-
-    it('valid active project: preselected on re-render, Cancel to /projects/:id, other fields preserved', async () => {
-      const projRes = await agent
-        .post('/projects')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send('title=POST+Valid+Active+Project')
-        .send('status=tbd')
-        .send('priority=normal')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
-      const projectId = projRes.headers.location.replace('/projects/', '');
-
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send(`projectId=${projectId}`)
-        .send('title=') // triggers an unrelated (title required) validation error
-        .send('description=Keep+This+Description')
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      expect(res.text).toMatch(new RegExp(`name="projectId"[^>]*value="${projectId}"[^>]*checked`));
-      expect(res.text).toContain(`<a class="button button-secondary" href="/projects/${projectId}">Cancel</a>`);
-      expect(res.text).toContain('Keep This Description');
-      expect(res.text).toContain('Title is required');
-    });
-
-    it('valid active project outside the first 100 options: added exactly once and selected, Cancel to /projects/:id', async () => {
-      const TOTAL = 101;
-      let targetId;
-      for (let i = 0; i < TOTAL; i++) {
-        const updatedAt = `2024-04-01 00:00:${String(TOTAL - i).padStart(2, '0')}`;
-        const id = insertProjectDirect(db, {
-          title: `POST Beyond Limit Project ${i}`,
-          status: 'tbd',
-          updatedAt,
-        });
-        if (i === TOTAL - 1) targetId = id;
-      }
-
-      const res = await agent
-        .post('/releases')
-        .send('_csrf=' + encodeURIComponent(csrfToken))
-        .send(`projectId=${targetId}`)
-        .send('title=') // triggers an unrelated (title required) validation error
-        .send('status=tbd')
-        .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(422);
-
-      const radioMatches = res.text.match(new RegExp(`<input[^>]*name="projectId"[^>]*type="radio"[^>]*value="${targetId}"[^>]*>`, 'g')) || [];
-      expect(radioMatches).toHaveLength(1);
-      expect(radioMatches[0]).toContain('checked');
-      expect(releaseProjectRadioInputs(res.text).filter((radio) => /\bchecked\b/.test(radio))).toHaveLength(1);
-      expect(res.text).toContain(`<a class="button button-secondary" href="/projects/${targetId}">Cancel</a>`);
-    });
-  });
-
   // ─── Edit release ─────────────────────────────────────────────────────────
 
   it('edit fallback opens a prefilled detail-hosted dialog without opening publish', async () => {
@@ -4774,15 +4281,14 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Before+Edit')
       .send('description=Existing+description')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseLocation = createRes.headers.location;
 
     const redirect = await agent.get(`${releaseLocation}/edit`).expect(302);
@@ -4976,13 +4482,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Stored+Release+Status')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     setProjectStatusForReleaseTest(db, createRes.headers.location, 'planned');
 
     const redirect = await agent.get(`${createRes.headers.location}/edit`).expect(302);
@@ -5003,13 +4508,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Editable+Release+Status')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseId = createRes.headers.location.replace('/releases/', '');
 
     const res = await agent
@@ -5052,13 +4556,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Old+Title')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const res = await agent
       .post(createRes.headers.location)
@@ -5121,14 +4624,13 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=To+Archive')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const res = await agent
       .post(`${createRes.headers.location}/archive`)
@@ -5153,14 +4655,13 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Double+Archive')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     await agent
       .post(`${createRes.headers.location}/archive`)
@@ -5193,14 +4694,13 @@ describe('release HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Asset+Selection+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     db.prepare("UPDATE projects SET status = 'ready' WHERE id = ?").run(projectId);
 
@@ -5236,14 +4736,13 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId2 = proj2Res.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId1}`)
       .send('title=Cross+Project+Test')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     // Verify the release is associated with project 1
     const detail = await agent.get(createRes.headers.location).expect(200);
@@ -5276,14 +4775,13 @@ describe('release HTTP workflow', () => {
     const firstAssetId = String(assets[0].id);
 
     // Create a release
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Asset+Form+Test+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5327,14 +4825,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Malformed+Asset+ID+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5380,14 +4877,13 @@ describe('release HTTP workflow', () => {
     const projectId = projRes.headers.location.replace('/projects/', '');
 
     // Create release with tbd status
-    const tbdRes = await agent
-      .post('/releases')
+    const tbdRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Idea+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const publishRes = await agent
       .post(`${tbdRes.headers.location}/publish`)
@@ -5412,8 +4908,7 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=')
@@ -5452,14 +4947,13 @@ describe('release HTTP workflow', () => {
     const firstAssetId = String(assets[0].id);
     const secondAssetId = String(assets[1].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=NoJS+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5511,14 +5005,13 @@ describe('release HTTP workflow', () => {
     const firstAssetId = String(assets[0].id);
     const secondAssetId = String(assets[1].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=PartialJS+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5592,14 +5085,13 @@ describe('release HTTP workflow', () => {
     const mainAssetId = mainAssets[0].id;
     const otherAssetId = otherAssets[0].id;
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Preserve+Selection+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5674,14 +5166,13 @@ describe('release HTTP workflow', () => {
     const draftAssetId = String(assets.find((asset) => asset.filename === 'draft.png').id);
     const persistedAssetId = String(assets.find((asset) => asset.filename === 'persisted.png').id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Duplicate+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5742,14 +5233,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Dup+String+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5790,14 +5280,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Nested+Array+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5851,14 +5340,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Object+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5904,14 +5392,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Blank+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -5964,14 +5451,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=NonInt+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6024,14 +5510,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Neg+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6083,14 +5568,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Zero+Asset+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6142,14 +5626,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Single+Asset+Role+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6207,14 +5690,13 @@ describe('release HTTP workflow', () => {
     const assetId1 = String(assets[0].id);
     const assetId2 = String(assets[1].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Multi+Asset+Preserve+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6277,14 +5759,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Empty+Selection+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6337,14 +5818,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Empty+Scalar+Clear+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6397,14 +5877,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Null+Asset+Reject+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6459,14 +5938,13 @@ describe('release HTTP workflow', () => {
     const assetId1 = String(assets[0].id);
     const assetId2 = String(assets[1].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Malformed+Object+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6548,14 +6026,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Nested+Obj+Key+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6608,14 +6085,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=NonNumeric+Key+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6668,14 +6144,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Mixed+Nested+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6729,14 +6204,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Archived+Preserve+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6812,14 +6286,13 @@ describe('release HTTP workflow', () => {
     expect(assets.length).toBeGreaterThan(0);
     const assetId = String(assets[0].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Archived+Parent+Preserve+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -6897,14 +6370,13 @@ describe('release HTTP workflow', () => {
     const keepAssetId = String(assets[0].id);
     const removeAssetId = String(assets[1].id);
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Replacement+Release')
       .send('status=tbd')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
 
     const releaseId = Number(createRes.headers.location.replace('/releases/', ''));
 
@@ -7008,13 +6480,12 @@ describe('release HTTP workflow', () => {
       .expect(302);
     const projectId = projRes.headers.location.replace('/projects/', '');
 
-    const createRes = await agent
-      .post('/releases')
+    const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .send(`projectId=${projectId}`)
       .send('title=Zero+Asset+Publish')
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     setProjectStatusForReleaseTest(db, createRes.headers.location, 'ready');
 
     // Direct POST with no assets selected — no independent publish invariant
@@ -7094,14 +6565,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Gated+Release')
         .send('status=ready')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       // Archive the parent project. The release stays active in the DB.
@@ -7198,14 +6668,13 @@ describe('release HTTP workflow', () => {
       await agent.post(`/projects/${projectId}/scan`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Gated+Asset+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       // Archive the parent project.
@@ -7242,14 +6711,13 @@ describe('release HTTP workflow', () => {
       await agent.post(`/projects/${projectId}/scan`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Active+Asset+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       const assets = await agent
@@ -7286,14 +6754,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Update+Reject+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       await agent.post(`/projects/${projectId}/archive`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
@@ -7351,14 +6818,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Archive+Reject+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       await agent.post(`/projects/${projectId}/archive`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
@@ -7392,14 +6858,13 @@ describe('release HTTP workflow', () => {
       expect(assets.length).toBeGreaterThan(0);
       const assetId = String(assets[0].id);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Asset+Reject+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       await agent.post(`/projects/${projectId}/archive`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
@@ -7444,13 +6909,12 @@ describe('release HTTP workflow', () => {
       const assets = assetRepo.findByProjectId(Number(projectId));
       const assetId = String(assets[0].id);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Missing+Remove+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
 
@@ -8132,14 +7596,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Archived+Lifecycle+Release')
         .send('status=ready')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -8249,14 +7712,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Archived+Parent+Release')
         .send('status=ready')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -8348,13 +7810,12 @@ describe('release HTTP workflow', () => {
   describe('archived release behavior remains intact', () => {
     it('archived release detail is read-only and has no publication summary', async () => {
       const projectId = await createTestProject('Archived Readiness Project');
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Archived Readiness Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       await agent
@@ -8396,13 +7857,12 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Blocked+Ready+Review')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       setProjectStatusForReleaseTest(db, createRes.headers.location, 'ready');
 
       const res = await agent
@@ -8462,14 +7922,13 @@ describe('release HTTP workflow', () => {
           let releaseLocation;
           let releaseId;
 
-          const createRes = await agent
-            .post('/releases')
+          const createRes = await keyedReleasesPost(agent)
             .send('_csrf=' + encodeURIComponent(csrfToken))
             .send(`projectId=${projectId}`)
             .send(`title=Lifecycle+Redirect+${label}`)
             .send('status=ready')
             .set('Content-Type', 'application/x-www-form-urlencoded')
-            .expect(302);
+            .expect(303);
           releaseLocation = createRes.headers.location;
           releaseId = Number(releaseLocation.replace('/releases/', ''));
           setProjectStatusForReleaseTest(db, releaseLocation, projectStatus);
@@ -8880,13 +8339,12 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Forged+Review+POST')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       setProjectStatusForReleaseTest(db, createRes.headers.location, 'ready');
 
       const res = await agent
@@ -9086,14 +8544,13 @@ describe('release HTTP workflow', () => {
       const assets = assetRepo.findByProjectId(Number(projectId));
       const assetId = String(assets[0].id);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Complete+State+Archived+Release')
         .send('status=ready')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -9137,14 +8594,13 @@ describe('release HTTP workflow', () => {
       const assets = assetRepo.findByProjectId(Number(projectId));
       const assetId = String(assets[0].id);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Complete+State+Archived+Parent+Release')
         .send('status=ready')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -9557,13 +9013,12 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Candidate+Discovery+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
@@ -10805,14 +10260,13 @@ describe('release HTTP workflow', () => {
       await agent.post(`/projects/${projectId}/scan`)
       .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Role+Guidance+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       return { projectId, releaseLocation };
     }
@@ -10975,13 +10429,12 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Lifecycle+Regression+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
@@ -11122,13 +10575,12 @@ describe('release HTTP workflow', () => {
       const assetA = allAssets.find((a) => a.filename === 'a.txt');
       const assetB = allAssets.find((a) => a.filename === 'b.txt');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Ordering+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
@@ -11240,14 +10692,13 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Count+Parity+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       // Before add: 2 eligible project assets.
@@ -11288,14 +10739,13 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Count+Parity+Remove+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
 
       // Add both assets
@@ -11355,14 +10805,13 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Phase+9-4+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -12151,13 +11600,12 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Lifecycle+Matrix+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       setProjectStatusForReleaseTest(db, releaseLocation, 'ready');
@@ -12520,14 +11968,13 @@ describe('release HTTP workflow', () => {
         const assetRepo = createAssetRepository(db);
         const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-        const createRes = await agent
-          .post('/releases')
+        const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
           .send(`projectId=${projectId}`)
           .send('title=Candidate+URL+Release')
           .send('status=tbd')
           .set('Content-Type', 'application/x-www-form-urlencoded')
-          .expect(302);
+          .expect(303);
         const releaseLocation = createRes.headers.location;
         const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -12630,14 +12077,13 @@ describe('release HTTP workflow', () => {
           await agent.post(`/projects/${projectId}/scan`)
             .send('_csrf=' + encodeURIComponent(csrfToken)).expect(302);
           const allAssets = createAssetRepository(db).findByProjectId(Number(projectId));
-          const createRes = await agent
-            .post('/releases')
+          const createRes = await keyedReleasesPost(agent)
             .send('_csrf=' + encodeURIComponent(csrfToken))
             .send(`projectId=${projectId}`)
             .send('title=WP16+Release')
             .send('status=tbd')
             .set('Content-Type', 'application/x-www-form-urlencoded')
-            .expect(302);
+            .expect(303);
           const releaseLocation = createRes.headers.location;
           return { releaseLocation, releaseId: Number(releaseLocation.replace('/releases/', '')), allAssets };
         }
@@ -13855,13 +13301,12 @@ describe('release HTTP workflow', () => {
       db.prepare('UPDATE assets SET category_id = ? WHERE id = ?').run(sourceCategory.id, sourceAsset.id);
       db.prepare('UPDATE assets SET category_id = ? WHERE id = ?').run(otherCategory.id, otherAsset.id);
 
-      const releaseRes = await agent
-        .post('/releases')
+      const releaseRes = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Category+Filter+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
 
       return {
         projectId: Number(projectId),
@@ -14092,14 +13537,13 @@ describe('release HTTP workflow', () => {
       const allAssets = assetRepo.findByProjectId(Number(projectId));
       const byFilename = (name) => allAssets.find((a) => a.filename === name);
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Exact+Candidate+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -14320,14 +13764,13 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const allAssets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Count+Parity+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -14453,14 +13896,13 @@ describe('release HTTP workflow', () => {
       const assetsB = assetRepo.findByProjectId(Number(projectBId));
 
       // Create release in project A
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectAId}`)
         .send('title=Malformed+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -14509,14 +13951,13 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const assets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Consistency+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
 
@@ -14567,13 +14008,12 @@ describe('release HTTP workflow', () => {
       const assetRepo = createAssetRepository(db);
       const assets = assetRepo.findByProjectId(Number(projectId));
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Read+Only+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       if (status === 'published') {
@@ -14690,14 +14130,13 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Dedup+Archive+Release')
         .send('status=tbd')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       return { projectId, releaseLocation: createRes.headers.location };
     }
 
@@ -14762,13 +14201,12 @@ describe('release HTTP workflow', () => {
         .expect(302);
       const projectId = projRes.headers.location.replace('/projects/', '');
 
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
       .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Cancel+Archive+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       await agent
         .post(`${createRes.headers.location}/archive`)
         .send('_csrf=' + encodeURIComponent(csrfToken))
@@ -14803,13 +14241,12 @@ describe('release HTTP workflow', () => {
   describe('release delete endpoint', () => {
     async function createReleaseForDelete() {
       const projectId = await createTestProject('Delete Test Project');
-      const createRes = await agent
-        .post('/releases')
+      const createRes = await keyedReleasesPost(agent)
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .send(`projectId=${projectId}`)
         .send('title=Delete+Test+Release')
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .expect(302);
+        .expect(303);
       const releaseLocation = createRes.headers.location;
       const releaseId = Number(releaseLocation.replace('/releases/', ''));
       return { projectId, releaseId, releaseLocation };

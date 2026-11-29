@@ -103,9 +103,9 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues an optional-key operation for an existing Book scope only', async () => {
+  it('issues a required-key operation for an existing Book scope only', async () => {
     const op = await issue();
-    expect(op).toMatchObject({ operationType: TYPE, scope: scopeOf(bookId), keyEnforcement: 'optional' });
+    expect(op).toMatchObject({ operationType: TYPE, scope: scopeOf(bookId), keyEnforcement: 'required' });
     for (const scope of ['books', 'chapter:1', 'book:0', 'book:01']) {
       const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope });
       expect(bad.status, scope).toBe(400);
@@ -133,7 +133,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
       },
     });
     const afterFirst = graph();
-    // Appended exactly as the unkeyed path does: last Chapter, last contents entry.
+    // Appended as the domain appends: last Chapter, last contents entry.
     expect(afterFirst.chapters).toEqual([...before.chapters, { id, book_id: bookId, title: 'Opening', sort_order: 1 }]);
     const bookContents = afterFirst.contents.filter((row) => row.book_id === bookId);
     expect(bookContents.at(-1)).toEqual({ book_id: bookId, item_type: 'chapter', item_id: id, sort_order: bookContents.length - 1 });
@@ -288,21 +288,20 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     expect(count('chapters', "title = 'Opening'")).toBe(0);
   });
 
-  it('unkeyed requests keep the existing path unchanged (no key synthesized, no receipt)', async () => {
-    const json = await post(null, 'Plain').expect(201);
-    expect(json.body).toEqual({
-      status: 'success', message: 'Chapter “Plain” created.',
-      chapter: { id: json.body.chapter.id, title: 'Plain', bookId, url: `/notes/chapters/${json.body.chapter.id}` },
-      values: { title: '' },
-    });
-    const native = await post(null, 'Native', { json: false }).expect(302);
-    expect(native.headers.location).toMatch(/^\/notes\/chapters\/\d+$/);
-    const invalid = await post(null, ' ', { json: false }).expect(422);
-    expect(invalid.text).toContain('Title is required.');
-    expect((await post(null, 'Gone', { book: 9999 })).status).toBe(404);
+  it('answers a valid unkeyed request 428 before any domain work (no key synthesized, no receipt)', async () => {
+    const graphBefore = graph();
+    const activityBefore = activityCount();
+    const json = await post(null, 'Plain').expect(428);
+    expect(json.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED' });
+    expect(json.body.chapter).toBeUndefined();
+    const native = await post(null, 'Native', { json: false }).expect(428);
+    expect(native.headers.location).toBeUndefined();
+    // Neither the title nor the Book is read for an unkeyed request.
+    expect((await post(null, ' ', { json: false })).status).toBe(428);
+    expect((await post(null, 'Gone', { book: 9999 })).status).toBe(428);
+    expect(graph()).toEqual(graphBefore);
     expect(count('creation_operations')).toBe(0);
-    expect(count('chapter_creation_operations')).toBe(0);
-    expect(activityCount()).toBe(3);
+    expect(activityCount()).toBe(activityBefore);
   });
 
   it('a native keyed submission redirects to the created Chapter (303) and replays to it', async () => {

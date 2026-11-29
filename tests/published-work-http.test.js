@@ -8,6 +8,7 @@ import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -61,11 +62,10 @@ describe('Releases HTTP route', () => {
     if (plannedTime) requestBody.push(`plannedTime=${plannedTime}`);
     requestBody.push('_csrf=' + encodeURIComponent(csrfToken));
 
-    const res = await agent
-      .post('/releases')
+    const res = await keyedReleasesPost(agent)
       .send(requestBody.join('&'))
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     const releaseId = Number(res.headers.location.replace('/releases/', ''));
 
     if (status !== 'tbd') {

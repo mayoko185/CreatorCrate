@@ -43,7 +43,7 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
   it('is the latest migration and upgrades a populated database without changing existing rows', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
     // ID-07.2c's disabled Project category identity (056) is the only later one.
-    expect(files.slice(files.indexOf(MIGRATION) + 1)).toEqual(['056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql']);
+    expect(files.slice(files.indexOf(MIGRATION) + 1)).toEqual(['056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
     expect(files[files.indexOf(MIGRATION) - 1]).toBe('054_add_release_signature_creation_operations.sql');
     db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     runMigrations(db, copyBefore(path.join(tmpDir, 'pre-055')));
@@ -61,7 +61,7 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
     expect(db.prepare('SELECT COUNT(*) FROM tag_creation_operations').pluck().get()).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM asset_category_default_creation_operations').pluck().get()).toBe(0);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
-      .toEqual([MIGRATION, '056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql']);
+      .toEqual([MIGRATION, '056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 

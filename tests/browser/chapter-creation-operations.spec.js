@@ -194,3 +194,41 @@ test('standalone New Chapter: a refusal stays in place; keyed creation opens the
   });
   expect(pageErrors).toEqual([]);
 });
+
+// Chapter creation requires a key, which only the controller sends. Without
+// fetch, Create sends nothing (no unkeyed submission the server would answer
+// 428) and keeps the draft, on Book Detail and on the standalone form.
+test('without fetch, New Chapter sends nothing and keeps the draft', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.addInitScript(() => { window.fetch = undefined; });
+  await withApp(async ({ origin, app, db }) => {
+    const book = app.locals.bookService.createBook({ title: 'No Fetch Book' });
+    const posts = trackChapterPosts(page);
+    const dialog = page.locator('#chapter-create-dialog');
+    const refusal = 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.';
+
+    await page.goto(`${origin}/notes/books/${book.id}`);
+    await page.waitForFunction(() => document.getElementById('chapter-create-dialog')
+      ?.__creatorCrateAppDialogState?.chapterDialogBound === true);
+    await page.locator('.page-heading [data-dialog-open="chapter-create-dialog"]').click();
+    await dialog.locator('[name="title"]').fill('No Fetch Chapter');
+    await createButton(dialog).click();
+    await expect(dialog.locator('[data-dialog-error-text]')).toHaveText(refusal);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[name="title"]')).toHaveValue('No Fetch Chapter');
+
+    await page.goto(`${origin}/notes/books/${book.id}/chapters/new`);
+    await page.waitForFunction(() => document.getElementById('chapter-create-dialog')
+      ?.__creatorCrateAppDialogState?.chapterDialogBound === true);
+    await dialog.locator('[name="title"]').fill('No Fetch Standalone Chapter');
+    await createButton(dialog).click();
+    await expect(dialog.locator('[data-dialog-error-text]')).toHaveText(refusal);
+    expect(new URL(page.url()).pathname).toBe(`/notes/books/${book.id}/chapters/new`);
+
+    expect(posts).toEqual([]);
+    expect(chaptersTitled(db, 'No Fetch Chapter')).toEqual([]);
+    expect(chaptersTitled(db, 'No Fetch Standalone Chapter')).toEqual([]);
+  });
+  expect(pageErrors).toEqual([]);
+});

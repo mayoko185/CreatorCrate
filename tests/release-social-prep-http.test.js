@@ -13,6 +13,7 @@ import { createReleaseService } from '../src/services/release-service.js';
 import { createSocialPrepService } from '../src/services/social-prep-service.js';
 import { createSocialPrepSettingsService } from '../src/services/social-prep-settings-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -90,15 +91,14 @@ describe('release Social Preparation publishing', () => {
       .expect(302);
     const projectId = Number(project.headers.location.replace('/projects/', ''));
 
-    const release = await agent
-      .post('/releases')
+    const release = await keyedReleasesPost(agent)
       .send(`_csrf=${encodeURIComponent(csrfToken)}`)
       .send(`projectId=${projectId}`)
       .send(`title=${encodeURIComponent(title)}`)
       .send(`description=${encodeURIComponent(description)}`)
       .send(`notes=${encodeURIComponent(notes)}`)
       .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
+      .expect(303);
     return { projectId, releaseId: Number(release.headers.location.replace('/releases/', '')), releaseLocation: release.headers.location };
   }
 
@@ -290,6 +290,7 @@ describe('release Social Preparation publishing', () => {
     expect(launchPage.text).toContain('data-auto-launch="true"');
     expect(launchPage.text).toContain(`data-activation-url="${releaseLocation}/social-prep/activate"`);
     expect(launchPage.text).toContain(`data-reissue-url="${releaseLocation}/social-prep/reissue"`);
+    expect(launchPage.text).toContain(`data-creation-scope="releases/${releaseId}/social-prep"`);
     expect(launchPage.text).toContain(`data-csrf-token="${csrfToken}"`);
     expect(launchPage.text).not.toContain('creatorcrate-social:');
 

@@ -8,6 +8,7 @@ import { ensureAuthEnablement } from '../src/auth/auth-state.js';
 import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
 import { createReleaseService, ReleaseValidationError } from '../src/services/release-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -61,11 +62,10 @@ describe('Review & Publish optional Project status update', () => {
       })
       .expect(302);
     const projectId = Number(project.headers.location.replace('/projects/', ''));
-    const release = await agent
-      .post('/releases')
+    const release = await keyedReleasesPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, projectId: String(projectId), title: 'Status Release' })
-      .expect(302);
+      .expect(303);
     const releaseId = Number(release.headers.location.replace('/releases/', ''));
     return { projectId, releaseId, initialStatus: initialStatus.value, tagId: tag.id };
   }

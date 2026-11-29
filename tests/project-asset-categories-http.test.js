@@ -930,7 +930,9 @@ describe('project asset categories — HTTP', () => {
   // ─── Add ─────────────────────────────────────────────────────────────
 
   describe('add', () => {
-    it('adds an enabled category and a disabled category, passing real booleans into the service', async () => {
+    // A disabled category is created only through its keyed type
+    // (project-disabled-category-creation-http.test.js); unkeyed it is 428.
+    it('adds an enabled category with a real boolean and refuses an unkeyed disabled one before the service', async () => {
       ctx = setupTmp();
       const fake = makeFakeProjectAssetCategoryService();
       const app = createApp(
@@ -943,10 +945,9 @@ describe('project asset categories — HTTP', () => {
       await agent.post(`/projects/${projectId}/asset-categories`).type('form')
         .send({ displayName: 'Raw', directorySlug: 'raw', enabled: 'on', _csrf: csrfToken }).expect(302);
       await agent.post(`/projects/${projectId}/asset-categories`).type('form')
-        .send({ displayName: 'Drafts', directorySlug: 'drafts', enabled: '0', _csrf: csrfToken }).expect(302);
+        .send({ displayName: 'Drafts', directorySlug: 'drafts', enabled: '0', _csrf: csrfToken }).expect(428);
 
-      expect(fake.add).toHaveBeenNthCalledWith(1, projectId, expect.objectContaining({ enabled: true }));
-      expect(fake.add).toHaveBeenNthCalledWith(2, projectId, expect.objectContaining({ enabled: false }));
+      expect(fake.add).toHaveBeenCalledExactlyOnceWith(projectId, expect.objectContaining({ enabled: true }));
     });
 
     it('defaults an omitted enabled field to enabled', async () => {
@@ -964,7 +965,9 @@ describe('project asset categories — HTTP', () => {
       `).get(projectId, 'drafts').enabled).toBe(1);
     });
 
-    it('renders the initial switch checked and retains checked or unchecked state on validation failure', async () => {
+    // The unchecked draft of a keyed refusal is retained by the keyed answer
+    // (project-disabled-category-creation-http.test.js).
+    it('renders the initial switch checked, retains it on validation failure and refuses an unkeyed unchecked Add', async () => {
       ctx = setupTmp();
       const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG });
       const renderSpy = vi.spyOn(app, 'render');
@@ -974,16 +977,9 @@ describe('project asset categories — HTTP', () => {
        const initial = await getCategoryManagementPage(agent, projectId);
       expect(initial.text).toMatch(/<input\s+type="checkbox"\s+id="add-enabled"[\s\S]*?checked/);
 
-      const unchecked = await agent.post(`/projects/${projectId}/asset-categories`).type('form')
-        .send({ displayName: '', directorySlug: 'unchecked', enabled: '0', _csrf: csrfToken }).expect(422);
-      const uncheckedModel = lastAssetsRenderModel(renderSpy);
-      expect(uncheckedModel.categoryManagementDialogOpen).toBe(true);
-      expect(uncheckedModel.categoryManagement.addValues).toEqual({
-        displayName: '',
-        directorySlug: 'unchecked',
-        enabled: false,
-      });
-      expect(uncheckedModel.categoryManagement.addErrors.displayName).toMatch(/required/i);
+      await agent.post(`/projects/${projectId}/asset-categories`).type('form')
+        .send({ displayName: '', directorySlug: 'unchecked', enabled: '0', _csrf: csrfToken }).expect(428);
+      expect(listProjectCategories(ctx.db, projectId).some((row) => row.directory_slug === 'unchecked')).toBe(false);
 
       const checked = await agent.post(`/projects/${projectId}/asset-categories`).type('form')
         .send({ displayName: '', directorySlug: 'checked', enabled: ['0', '1'], _csrf: csrfToken }).expect(422);
@@ -1085,12 +1081,12 @@ describe('project asset categories — HTTP', () => {
         .post(`/projects/${projectId}/asset-categories`)
         .set('Accept', 'application/json')
         .type('form')
-        .send({ displayName: '', directorySlug: 'drafts', enabled: '0', _csrf: csrfToken })
+        .send({ displayName: '', directorySlug: 'drafts', enabled: '1', _csrf: csrfToken })
         .expect(422);
 
       expect(response.body).toMatchObject({
         status: 'error',
-        values: { displayName: '', directorySlug: 'drafts', enabled: false },
+        values: { displayName: '', directorySlug: 'drafts', enabled: true },
         errors: { displayName: 'Display name is required.' },
         focus: 'add-displayName',
       });

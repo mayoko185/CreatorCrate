@@ -105,9 +105,9 @@ describe('ID-07.1a coverless Book creation (keyed POST /notes/books)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues an optional-key operation for the one Book scope', async () => {
+  it('issues a required-key operation for the one Book scope', async () => {
     const op = await issue();
-    expect(op).toMatchObject({ operationType: TYPE, scope: 'books', keyEnforcement: 'optional' });
+    expect(op).toMatchObject({ operationType: TYPE, scope: 'books', keyEnforcement: 'required' });
     const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope: 'book:1' });
     expect(bad.status).toBe(400);
     expect(count('books')).toBe(1);
@@ -287,19 +287,36 @@ describe('ID-07.1a coverless Book creation (keyed POST /notes/books)', () => {
     expect(count('books')).toBe(3);
   });
 
-  it('unkeyed requests keep the existing path unchanged (no key synthesized, no receipt)', async () => {
-    const json = await post(null, 'Plain').expect(201);
-    expect(json.body).toEqual({
-      status: 'success', message: 'Book “Plain” created.',
-      book: { id: json.body.book.id, title: 'Plain', url: `/notes/books/${json.body.book.id}` }, values: { title: '' },
-    });
-    const native = await post(null, 'Native', { json: false }).expect(302);
-    expect(native.headers.location).toMatch(/^\/notes\/books\/\d+$/);
-    const invalid = await post(null, ' ', { json: false }).expect(422);
-    expect(invalid.text).toContain('Title is required.');
+  it('an unkeyed coverless request is answered 428 and writes nothing (no key synthesized)', async () => {
+    const before = graph();
+    const json = await post(null, 'Plain').expect(428);
+    expect(json.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED' });
+    expect(json.body.book).toBeUndefined();
+    await post(null, 'Native', { json: false }).expect(428);
+    await post(null, ' ', { json: false }).expect(428);
+    const encoded = await agent.post('/notes/books').set('Accept', 'application/json').type('form')
+      .send({ _csrf: csrf, title: 'Encoded' }).expect(428);
+    expect(encoded.body.code).toBe('CREATION_KEY_REQUIRED');
+    expect(graph()).toEqual(before);
     expect(count('creation_operations')).toBe(0);
-    expect(count('book_creation_operations')).toBe(0);
-    expect(activityCount()).toBe(2);
+    expect(activityCount()).toBe(0);
+  });
+
+  it('an invalid or mismatched ticket never falls through to an unkeyed create', async () => {
+    const before = graph();
+    const png = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
+    const malformed = await post('not-a-creation-key', 'Malformed');
+    expect(malformed.status).toBe(400);
+    expect(malformed.body.code).toBe('CREATION_KEY_INVALID');
+    const malformedCover = await post('not-a-creation-key', 'Malformed cover', { cover: png });
+    expect(malformedCover.status).toBe(400);
+    const foreign = await issue({ operationType: 'settings.tag.create', scope: 'tags' });
+    const mismatched = await post(foreign.ticket, 'Mismatched');
+    expect(mismatched.status).toBeGreaterThanOrEqual(400);
+    expect(mismatched.body.creation?.disposition).not.toBe('committed');
+    expect(graph()).toEqual(before);
+    expect(graph().covers).toBe(0);
+    expect(opRow(foreign.operationId).state).toBe('issued');
   });
 
   it('a native keyed submission redirects to the created Book (303) and replays to it', async () => {
@@ -314,7 +331,7 @@ describe('ID-07.1a coverless Book creation (keyed POST /notes/books)', () => {
   });
 
   it('opts the shelf dialog and the standalone form into the controller under one session', async () => {
-    const optIn = 'data-creation-operation="notes.book.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover';
+    const optIn = 'data-creation-operation="notes.book.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover data-creation-key-required data-creation-unkeyed-file="cover"';
     const form = (html) => (html.match(/<form id="book-form"[^>]*>/)?.[0] ?? '').replace(/\s+/g, ' ');
     const shelf = await agent.get('/notes').expect(200);
     expect(form(shelf.text)).toContain('data-dialog-async="true"');

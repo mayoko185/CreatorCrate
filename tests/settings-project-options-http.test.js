@@ -11,6 +11,7 @@ import {
   ProjectOptionCatalogueIntegrityError,
 } from '../src/services/project-option-catalogue-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -66,9 +67,14 @@ describe('settings — Project option catalogues HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-project-options-'));
     db = openDatabase(path.join(tmpDir, 'test.db'));
     runMigrations(db, MIGRATIONS_DIR);
-    app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG });
+    // Creation operations need the installation secret: Add requires a creation key.
+    app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
     ({ agent, csrfToken } = await authenticate(app));
   });
+
+  // Add as the scripted Add row sends it: keyed, answered as JSON.
+  const addOption = (routeId, body) => keyedSettingsPost(agent, `/settings/defaults/project-options/${routeId}/add`)
+    .set('Accept', 'application/json').type('form').send({ ...body, _csrf: csrfToken });
 
   afterEach(() => {
     try { closeDatabase(db); } catch {}
@@ -151,42 +157,39 @@ describe('settings — Project option catalogues HTTP', () => {
     ['status', PROJECT_STATUS_CATALOGUE_KEY],
     ['project-type', PROJECT_TYPE_CATALOGUE_KEY],
   ])('adds a valid %s option through the reviewed service', async (routeId, key) => {
-    const res = await agent
-      .post(`/settings/defaults/project-options/${routeId}/add`)
-      .type('form')
-      .send({ name: 'Client Work', color: '#12ab34', _csrf: csrfToken })
-      .expect(302);
+    const res = await addOption(routeId, { name: 'Client Work', color: '#12ab34' }).expect(201);
 
-    expect(res.headers.location).toBe(
-      `/settings/defaults?catalogue=${routeId}&notice=project_option_added`,
-    );
+    expect(res.body).toMatchObject({
+      creation: { disposition: 'committed', replayed: false },
+      created: { value: 'client-work', label: 'Client Work', color: '#12AB34' },
+    });
+    expect(editorMarkup(res.body.html, routeId)).toContain('data-project-option-feedback-code="SUCCESS"');
     expect(readDocument(db, key).entries.at(-1)).toEqual({
       value: 'client-work',
       label: 'Client Work',
       color: '#12AB34',
     });
-    const refreshed = await agent.get(res.headers.location).expect(200);
+    const refreshed = await agent.get(`/settings/defaults?catalogue=${routeId}&notice=project_option_added`).expect(200);
     const target = editorMarkup(refreshed.text, routeId);
     const other = editorMarkup(refreshed.text, routeId === 'status' ? 'project-type' : 'status');
     expect(target).toContain('data-project-option-feedback-code="SUCCESS"');
     expect(other).not.toContain('data-project-option-feedback-code="SUCCESS"');
   });
 
-  it('ignores forged add-only authority fields and still derives identity from name', async () => {
-    await agent
-      .post('/settings/defaults/project-options/status/add')
-      .type('form')
-      .send({
-        name: 'Needs Approval',
-        color: '#123456',
-        value: 'forged',
-        label: 'Forged Label',
-        protected: 'true',
-        key: 'some.other.meta.key',
-        _csrf: csrfToken,
-      })
-      .expect(302);
+  it('refuses forged add-only authority fields before admission and derives identity from name only', async () => {
+    const before = readDocument(db, PROJECT_STATUS_CATALOGUE_KEY);
+    const forged = await addOption('status', {
+      name: 'Needs Approval',
+      color: '#123456',
+      value: 'forged',
+      label: 'Forged Label',
+      protected: 'true',
+      key: 'some.other.meta.key',
+    }).expect(400);
+    expect(forged.body).toMatchObject({ code: 'CREATION_INPUT_INVALID' });
+    expect(readDocument(db, PROJECT_STATUS_CATALOGUE_KEY)).toEqual(before);
 
+    await addOption('status', { name: 'Needs Approval', color: '#123456' }).expect(201);
     expect(readDocument(db, PROJECT_STATUS_CATALOGUE_KEY).entries.at(-1)).toEqual({
       value: 'needs-approval',
       label: 'Needs Approval',
@@ -201,16 +204,13 @@ describe('settings — Project option catalogues HTTP', () => {
     ['duplicate', { name: 'TBD', color: '#123456' }, 'already exists'],
   ])('returns a useful validation region for %s add input', async (_label, body, message) => {
     const before = readDocument(db, PROJECT_STATUS_CATALOGUE_KEY);
-    const res = await agent
-      .post('/settings/defaults/project-options/status/add')
-      .type('form')
-      .send({ ...body, _csrf: csrfToken })
-      .expect(422);
+    const res = await addOption('status', body).expect(422);
 
-    expect(res.text).toContain('data-settings-project-option-editor="status"');
-    expect(res.text).not.toContain('data-settings-project-option-editor="project-type"');
-    expect(res.text).toContain('data-project-option-feedback-code="VALIDATION_ERROR"');
-    expect(res.text).toContain(message);
+    expect(res.body.creation).toMatchObject({ disposition: 'rejected' });
+    expect(res.body.html).toContain('data-settings-project-option-editor="status"');
+    expect(res.body.html).not.toContain('data-settings-project-option-editor="project-type"');
+    expect(res.body.html).toContain('data-project-option-feedback-code="VALIDATION_ERROR"');
+    expect(res.body.html).toContain(message);
     expect(readDocument(db, PROJECT_STATUS_CATALOGUE_KEY)).toEqual(before);
   });
 
@@ -517,16 +517,15 @@ describe('settings — Project option catalogues HTTP', () => {
     expect(integrity.text).toContain('data-project-option-feedback-code="CATALOGUE_INVALID"');
     expect(integrity.text).not.toContain(PROJECT_STATUS_CATALOGUE_KEY);
 
-    app.locals.projectOptionCatalogueService.addOption = () => {
-      throw new Error('database internals');
-    };
-    const unexpected = await agent
-      .post('/settings/defaults/project-options/project-type/add')
-      .type('form')
-      .send({ name: 'Failure', color: '#123456', _csrf: csrfToken })
-      .expect(500);
-    expect(unexpected.text).toContain('data-project-option-feedback-code="UNEXPECTED_ERROR"');
-    expect(unexpected.text).not.toContain('database internals');
+    // A keyed Add over a catalogue that fails integrity validation is not a
+    // refusal: nothing commits, the operation stays retryable and no
+    // internals are exposed.
+    writeMeta(db, PROJECT_TYPE_CATALOGUE_KEY, '{bad json');
+    const unexpected = await addOption('project-type', { name: 'Failure', color: '#123456' }).expect(500);
+    expect(unexpected.body).toMatchObject({ code: 'CREATION_NOT_COMMITTED', creation: { disposition: 'execution-failed' } });
+    expect(unexpected.text).not.toContain(PROJECT_TYPE_CATALOGUE_KEY);
+    expect(unexpected.text).not.toContain('bad json');
+    expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get(PROJECT_TYPE_CATALOGUE_KEY)).toBe('{bad json');
   });
 
   it('returns a safe live region for reassignment integrity failures', async () => {

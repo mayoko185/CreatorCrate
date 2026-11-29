@@ -16,9 +16,10 @@
  *                              three dialogs (ID-07.3, see the section
  *                              below). Same scopes.
  *
- * Seeding, Rename, Update, Delete and Export are NOT creation types. Key enforcement stays `optional`: an unkeyed
- * POST keeps the existing route code (its 201 `{ ok, preset }` answer and its
- * error envelope) unchanged.
+ * Seeding, Rename, Update, Delete and Export are NOT creation types. Both
+ * types require a key: the scripted dialogs send one through the shared
+ * controller, and an unkeyed request is answered 428 CREATION_KEY_REQUIRED
+ * before any domain work.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the processing type,
  * the exact submitted display name (no trim, no case folding: the domain's
@@ -26,11 +27,15 @@
  * key-sorted JSON text (JSON member order is not part of the intent; every
  * value, including numbers and array order, is). The processing type must be
  * the one the ticket's scope names. Refused before admission
- * (`input-invalid`, ticket unused): anything but the three fields, a
+ * (`input-invalid`, ticket unused): anything but the three fields (and the
+ * ignored `watermarkId`, see below), a
  * missing, repeated or non-text name or type, a configuration that is not a
  * plain JSON object, and the route's own structural refusals (a forbidden
  * prototype key or a filesystem path key anywhere in the configuration).
- * Excluded: transport (CSRF, ticket).
+ * Excluded: transport (CSRF, ticket) and a top-level `watermarkId`. Save as
+ * preset has always accepted that field and never bound it (a preset's
+ * Watermark is runtime-only), so it is accepted with any value and is not
+ * part of the intent.
  *
  * Execution: `create` runs the existing Save as preset rule
  * (createProcessingPresetRecord) over a preset repository built on the
@@ -164,9 +169,11 @@ function requireText(input, field, label) {
   return value;
 }
 
+const PRESET_FIELDS = new Set(['operationType', 'displayName', 'config', 'watermarkId']);
+
 function canonicalizePreset(input, { scope } = {}) {
   if (!isPlainObject(input)) throw malformed();
-  if (Object.keys(input).some((key) => !['operationType', 'displayName', 'config'].includes(key))) throw malformed();
+  if (Object.keys(input).some((key) => !PRESET_FIELDS.has(key))) throw malformed();
   const operationType = requireText(input, 'operationType', 'Processing type');
   // The ticket names one processing type's catalogue; a body for another
   // type is not this operation's intent.
@@ -371,7 +378,7 @@ export function createProcessingPresetCreationAdapters() {
     operationType: PROCESSING_PRESET_IMPORT_OPERATION,
     label: 'Import presets',
     execution: 'database',
-    keyEnforcement: 'optional',
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(PROCESSING_PRESET_IMPORT_REFUSALS),
     parseScope(raw) {
       return operationTypeOfScope(raw) ? raw : null;
@@ -392,7 +399,7 @@ export function createProcessingPresetCreationAdapters() {
     operationType: PROCESSING_PRESET_CREATE_OPERATION,
     label: 'Save as preset',
     execution: 'database',
-    keyEnforcement: 'optional',
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(PROCESSING_PRESET_CREATION_REFUSALS),
     parseScope(raw) {
       return operationTypeOfScope(raw) ? raw : null;

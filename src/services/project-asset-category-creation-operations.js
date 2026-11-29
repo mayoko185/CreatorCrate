@@ -1,7 +1,6 @@
 /**
- * ID-07.2c — production creation adapter for disabled Project asset
- * categories on the shared idempotent creation foundation
- * (creation-operation-orchestrator.js, ID-01..ID-03).
+ * Production creation adapter for disabled Project asset categories on the
+ * shared idempotent creation foundation (creation-operation-orchestrator.js).
  *
  *   projects.asset-category.disabled.create
  *       POST /projects/:projectId/asset-categories — the Add form of a
@@ -15,9 +14,10 @@
  * creates its directory (filesystem work the completion transaction cannot
  * hold); it is not part of this type and stays the existing unkeyed route
  * code. A keyed submission with the switch on is refused before
- * admission (`input-invalid`, ticket unused). Key enforcement is
- * `optional`: an unkeyed POST keeps the existing route code (its redirect,
- * enhanced JSON and server-rendered refusals) unchanged.
+ * admission (`input-invalid`, ticket unused). The type requires a key: an
+ * unkeyed POST whose parsed Enabled value is off is answered 428
+ * CREATION_KEY_REQUIRED by the route and creates nothing; an unkeyed enabled
+ * Add keeps the existing route code.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
  * display name and directory slug (no trim, no case folding: the domain's
@@ -254,9 +254,9 @@ export function createProjectAssetCategoryCreationAdapters({ projectsRoot } = {}
     operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
     label: 'Add disabled category',
     execution: 'database',
-    // Shares POST /projects/:id/asset-categories with every unkeyed caller
-    // (enabled categories, no-script submissions).
-    keyEnforcement: 'optional',
+    // Shares POST /projects/:id/asset-categories with the unkeyed enabled
+    // Add, which the route keeps apart from this type.
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS),
     parseScope(raw) {
       const projectId = parseScope(raw);

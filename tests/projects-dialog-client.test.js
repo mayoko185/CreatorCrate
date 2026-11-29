@@ -5886,6 +5886,24 @@ describe('Category slug autofill', () => {
 });
 
 describe('Live project category mutations', () => {
+  it('never sends a disabled Add unkeyed when no creation session is bound', async () => {
+    const page = makeCategoryDialogPage();
+    enhanceAppDialogs(page.document);
+    page.document.dispatch('click', { target: page.trigger });
+    enhanceProjectAssetCategoryManagement(page.document);
+    const addForm = page.initial.body.querySelector('#project-category-management-add-form');
+    addForm.querySelector('#add-displayName').value = 'Hidden';
+    addForm.querySelector('#add-directorySlug').value = 'hidden';
+    addForm.querySelector('input[type="checkbox"][name="enabled"]').checked = false;
+    const event = addForm.dispatch('submit', { submitter: page.initial.addSubmit });
+    await flush();
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(page.windowObject.fetch).not.toHaveBeenCalled();
+    expect(page.dialog.querySelector('[data-category-management-status]').textContent).toMatch(/Nothing was sent/);
+    expect(addForm.querySelector('#add-displayName').value).toBe('Hidden');
+  });
+
   it('submits an autofilled add once and re-enhances the authoritative replacement', async () => {
     const page = makeCategoryDialogPage();
     const changed = vi.fn();

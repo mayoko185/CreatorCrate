@@ -108,9 +108,9 @@ describe('ID-07.2e Save as preset creation', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues optional-key operations for the three processing types only', async () => {
+  it('issues required-key operations for the three processing types only', async () => {
     for (const operationType of OPERATIONS) {
-      expect(await issue(operationType)).toMatchObject({ operationType: TYPE, scope: scopeOf(operationType), keyEnforcement: 'optional' });
+      expect(await issue(operationType)).toMatchObject({ operationType: TYPE, scope: scopeOf(operationType), keyEnforcement: 'required' });
     }
     for (const scope of ['processing-presets', 'processing-presets:archive', 'processing-presets:rename', 'presets:convert', 'project:1']) {
       const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope });
@@ -131,10 +131,11 @@ describe('ID-07.2e Save as preset creation', () => {
     const created = graph();
     expect(created.presets).toEqual([{ id, operation_type: operationType, display_name: 'Keyed Preset', config_json: expect.any(String) }]);
     expect(created.identities).toEqual([{ preset_id: id, operation_id: op.operationId }]);
-    // The existing normalization stores what the unkeyed Save stores.
-    const unkeyed = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(body(operationType, 'Unkeyed twin')).expect(201);
-    expect(unkeyed.body.preset.config).toEqual(first.body.preset.config);
-    expect(graph().identities).toEqual(created.identities);
+    // The existing normalization stores the same settings for every Save.
+    const twinOp = await issue(operationType);
+    const twin = await send(twinOp.ticket, body(operationType, 'Keyed twin')).expect(201);
+    expect(twin.body.preset.config).toEqual(first.body.preset.config);
+    expect(graph().identities).toEqual([...created.identities, { preset_id: twin.body.preset.id, operation_id: twinOp.operationId }]);
     const receipt = opRow(op.operationId);
     expect(receipt).toMatchObject({ state: 'committed', operation_type: TYPE, target_scope: scopeOf(operationType) });
     expect(JSON.parse(receipt.result_refs)).toEqual([{ kind: 'processing_preset', id, key: op.operationId }]);
@@ -256,9 +257,10 @@ describe('ID-07.2e Save as preset creation', () => {
     const id = (await send(op.ticket, body('convert', 'Reused')).expect(201)).body.preset.id;
     await deletePreset(id).expect(200);
     expect(graph()).toEqual({ presets: [], identities: [] });
-    // Same name again (unkeyed). processing_presets has no AUTOINCREMENT, so
-    // the new preset takes the deleted preset's id.
-    const recreated = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(body('convert', 'Reused')).expect(201);
+    // Same name again under another operation. processing_presets has no
+    // AUTOINCREMENT, so the new preset takes the deleted preset's id.
+    const reuse = await issue('convert');
+    const recreated = await send(reuse.ticket, body('convert', 'Reused')).expect(201);
     expect(recreated.body.preset.id).toBe(id);
     const afterReuse = graph();
 
@@ -285,7 +287,21 @@ describe('ID-07.2e Save as preset creation', () => {
       .toThrow(/immutable/);
   });
 
-  it('malformed input admits nothing; unkeyed requests keep the existing answers', async () => {
+  it('accepts and ignores a top-level watermarkId, as Save as preset always did', async () => {
+    const op = await issue('watermark');
+    const first = await send(op.ticket, { ...body('watermark', 'With binding'), watermarkId: 1 });
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(first.body.preset).toMatchObject({ displayName: 'With binding', watermarkId: null });
+    expect(first.body.preset.config).not.toHaveProperty('watermarkId');
+    // Not part of the intent: the same ticket with another (or no) value replays.
+    for (const retry of [{ ...body('watermark', 'With binding'), watermarkId: 2 }, body('watermark', 'With binding')]) {
+      const replay = await send(op.ticket, retry).expect(200);
+      expect(replay.body).toMatchObject({ preset: { id: first.body.preset.id }, creation: { replayed: true } });
+    }
+    expect(graph().presets).toHaveLength(1);
+  });
+
+  it('malformed input admits nothing; unkeyed requests are answered 428 and write nothing', async () => {
     // A body naming no (or another) processing type is not this ticket's
     // scope: refused before admission, like any key used out of scope.
     for (const outOfScope of [{}, { ...body(), operationType: 7 }]) {
@@ -297,7 +313,7 @@ describe('ID-07.2e Save as preset creation', () => {
     }
     for (const malformed of [
       { operationType: 'convert', displayName: 'A' },
-      { ...body(), watermarkId: 1 },
+      { ...body(), scaleMapId: 1 },
       { ...body(), extra: 'x' },
       body('convert', ['A', 'B']),
       body('convert', 'A', []),
@@ -311,11 +327,14 @@ describe('ID-07.2e Save as preset creation', () => {
       expect(opRow(unused.operationId).state).toBe('issued');
     }
     expect(graph().presets).toEqual([]);
-    const native = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(body('convert', 'Plain')).expect(201);
-    expect(native.body).toEqual({ ok: true, preset: expect.objectContaining({ displayName: 'Plain' }) });
-    const duplicate = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(body('convert', 'plain'));
-    expect(duplicate.status).toBe(409);
-    expect(duplicate.body.error).toMatchObject({ code: 'PRESET_NAME_CONFLICT' });
-    expect(graph().identities).toEqual([]);
+    const operationsBefore = db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n;
+    for (const unkeyed of [body('convert', 'Plain'), { ...body('watermark', 'Plain'), watermarkId: 1 }, {}]) {
+      const res = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(unkeyed);
+      expect(res.status, JSON.stringify(unkeyed)).toBe(428);
+      expect(res.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } });
+    }
+    expect(graph()).toEqual({ presets: [], identities: [] });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(operationsBefore);
+    expect(createdLogs()).toBe(0);
   });
 });

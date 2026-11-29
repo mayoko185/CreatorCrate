@@ -25,11 +25,11 @@
             data-release-create-selection-form="{{ releaseCreateForm.selectedAssetsFormId }}"
             {%- endif %}
             {%- if asyncCreate and not releaseCreateForm.selectedAssetsFlow %}
-            {#- ID-06.1: standard creation (Dashboard, Releases) through the shared creation controller; the selected-assets dialog joins in ID-06.2. #}
-            data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover
+            {#- Standard creation (Dashboard, Releases) through the shared creation controller; the key is required. #}
+            data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover data-creation-key-required
             {%- endif %}
             {%- if selectedAssetsKeyed %}
-            data-creation-operation="releases.selected-assets-release.create" data-creation-scope="project:{{ selectedAssetsProjectId }}" data-creation-session="releases:selected-assets:project:{{ selectedAssetsProjectId }}" data-creation-discover
+            data-creation-operation="releases.selected-assets-release.create" data-creation-scope="project:{{ selectedAssetsProjectId }}" data-creation-session="releases:selected-assets:project:{{ selectedAssetsProjectId }}" data-creation-discover data-creation-key-required
             {%- endif %}
             {%- if selectedAssetsHandoff %}
             data-release-create-handoff

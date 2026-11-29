@@ -14,7 +14,9 @@
  *
  * A form opts in with `data-settings-creation-form` plus the controller's
  * `data-creation-operation`, `data-creation-scope` and `data-creation-session`
- * attributes. Without script the native form posts unkeyed, as before.
+ * attributes. Both types require a key, which only the controller sends:
+ * where it cannot run (no fetch, or no session), the form sends nothing and
+ * keeps the draft, since an unkeyed submission would only be answered 428.
  */
 import {
   captureFormIntent,
@@ -80,7 +82,7 @@ function clearFieldErrors(form) {
     if (describedBy.length > 0) control.setAttribute('aria-describedby', describedBy.join(' '));
     else control.removeAttribute('aria-describedby');
   });
-  // Server-rendered messages of an earlier native refusal.
+  // Any other field message already on the page.
   form.querySelectorAll('.field-error-message').forEach((node) => {
     if (!node.matches(STATUS)) node.remove();
   });
@@ -117,20 +119,31 @@ function showFieldErrors(form, errors) {
   setStatus(form, general.join(' '));
 }
 
+function refuseUnkeyedSubmit(form) {
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    setStatus(form, UNDISPATCHED.noTransport);
+  });
+}
+
 function bindForm(form) {
   if (isEnhancementBound(form, 'settingsCreation')) return;
+  markEnhancementBound(form, 'settingsCreation');
   const operationType = form.getAttribute('data-creation-operation');
   const scope = form.getAttribute('data-creation-scope');
   const sessionKey = form.getAttribute('data-creation-session');
   const windowObject = form.ownerDocument.defaultView || globalThis;
-  if (!operationType || !scope || !sessionKey || typeof windowObject.fetch !== 'function') return;
+  if (!operationType || !scope || !sessionKey || typeof windowObject.fetch !== 'function') {
+    refuseUnkeyedSubmit(form);
+    return;
+  }
   let session;
   try {
     session = creationOperationRegistry(windowObject).session(sessionKey, { operationType, scope });
   } catch {
+    refuseUnkeyedSubmit(form);
     return;
   }
-  markEnhancementBound(form, 'settingsCreation');
   const panel = ensurePanel(form);
   const successUrl = form.getAttribute('data-settings-creation-success') || form.getAttribute('action');
   const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData, encoding: 'urlencoded' });

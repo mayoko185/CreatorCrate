@@ -93,8 +93,14 @@ describe('ID-07.3 preset bundle import creation', () => {
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
   const deletePreset = (id) => agent.post(`/processing/presets/${id}/delete`).set('X-CSRF-Token', csrf).send({});
-  const unkeyedSave = (operationType, displayName) => agent.post('/processing/presets').set('X-CSRF-Token', csrf)
-    .send({ operationType, displayName, config: CONFIGS[operationType] });
+  // Save as preset requires a key too: each save gets its own operation.
+  const keyedSave = async (operationType, displayName) => {
+    const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrf)
+      .send({ operationType: 'processing.preset.create', scope: scopeOf(operationType) });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    return agent.post('/processing/presets').set('X-CSRF-Token', csrf).set('Idempotency-Key', res.body.creation.ticket)
+      .send({ operationType, displayName, config: CONFIGS[operationType] });
+  };
   const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.3 injected failure'); END`);
   const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
 
@@ -120,9 +126,9 @@ describe('ID-07.3 preset bundle import creation', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues optional-key import operations for the three processing types only', async () => {
+  it('issues required-key import operations for the three processing types only', async () => {
     for (const operationType of OPERATIONS) {
-      expect(await issue(operationType)).toMatchObject({ operationType: TYPE, scope: scopeOf(operationType), keyEnforcement: 'optional' });
+      expect(await issue(operationType)).toMatchObject({ operationType: TYPE, scope: scopeOf(operationType), keyEnforcement: 'required' });
     }
     for (const scope of ['processing-presets', 'processing-presets:archive', 'presets:convert']) {
       const bad = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope });
@@ -155,11 +161,12 @@ describe('ID-07.3 preset bundle import creation', () => {
     expect(JSON.parse(receipt.result_refs)).toEqual([{ kind: 'processing_preset_import', id: batchId, key: op.operationId }]);
     expect(importedLogs()).toBe(1);
 
-    // The keyed import stores exactly what the unkeyed import stores.
-    const unkeyed = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(bundle(operationType, ['Twin'])).expect(200);
-    expect(unkeyed.body).toMatchObject({ ok: true, imported: 1, renamed: 0 });
-    expect(unkeyed.body.presets[0].config).toEqual(first.body.presets[0].config);
-    expect(graph().batches).toEqual(created.batches);
+    // Every import stores the same normalized settings.
+    const twinOp = await issue(operationType);
+    const twin = await send(twinOp.ticket, bundle(operationType, ['Twin'])).expect(201);
+    expect(twin.body).toMatchObject({ imported: 1, renamed: 0 });
+    expect(twin.body.presets[0].config).toEqual(first.body.presets[0].config);
+    expect(graph().batches).toHaveLength(2);
     expect(importedLogs()).toBe(2);
 
     const replay = await send(op.ticket, bundle(operationType));
@@ -223,7 +230,7 @@ describe('ID-07.3 preset bundle import creation', () => {
   });
 
   it('collision renaming is unchanged: seeded, existing and in-bundle names get numbered suffixes and are counted', async () => {
-    await unkeyedSave('convert', 'Taken').expect(201);
+    expect((await keyedSave('convert', 'Taken')).status).toBe(201);
     const op = await issue('convert');
     const res = await send(op.ticket, bundle('convert', ['taken', 'Fresh', 'Fresh', 'webp 85 — delete originals'])).expect(201);
     expect(res.body.presets.map((preset) => preset.displayName))
@@ -306,7 +313,8 @@ describe('ID-07.3 preset bundle import creation', () => {
     await deletePreset(drop).expect(200);
     // processing_presets has no AUTOINCREMENT: the next preset reuses the
     // deleted member's id and its name.
-    const replacement = await unkeyedSave('convert', 'Drop').expect(201);
+    const replacement = await keyedSave('convert', 'Drop');
+    expect(replacement.status).toBe(201);
     expect(replacement.body.preset.id).toBe(drop);
     const afterReuse = graph();
     expect(afterReuse.members.map((member) => member.preset_id)).toEqual([keep]);
@@ -329,7 +337,7 @@ describe('ID-07.3 preset bundle import creation', () => {
     expect(() => db.prepare('UPDATE processing_preset_import_batch_presets SET position = position + 10').run()).toThrow(/immutable/);
   });
 
-  it('malformed input admits nothing; unkeyed requests keep the existing answers', async () => {
+  it('malformed input admits nothing; unkeyed requests are answered 428 and write nothing', async () => {
     for (const outOfScope of [{}, { ...bundle('convert'), operationType: 7 }, bundle('watermark')]) {
       const unused = await issue('convert');
       const res = await send(unused.ticket, outOfScope);
@@ -349,10 +357,14 @@ describe('ID-07.3 preset bundle import creation', () => {
       expect(opRow(unused.operationId).state).toBe('issued');
     }
     expect(graph()).toEqual({ presets: [], batches: [], members: [] });
-    const native = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(bundle('convert', ['Plain'])).expect(200);
-    expect(native.body).toEqual({ ok: true, imported: 1, renamed: 0, presets: [expect.objectContaining({ displayName: 'Plain' })] });
-    const invalid = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send({ ...bundle('convert'), version: 9 });
-    expect(invalid.status).toBe(400);
-    expect(graph().batches).toEqual([]);
+    const operationsBefore = db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n;
+    for (const unkeyed of [bundle('convert', ['Plain']), { ...bundle('convert'), version: 9 }, {}]) {
+      const res = await agent.post(URL_PATH).set('X-CSRF-Token', csrf).send(unkeyed);
+      expect(res.status, JSON.stringify(unkeyed)).toBe(428);
+      expect(res.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } });
+    }
+    expect(graph()).toEqual({ presets: [], batches: [], members: [] });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM creation_operations').get().n).toBe(operationsBefore);
+    expect(importedLogs()).toBe(0);
   });
 });

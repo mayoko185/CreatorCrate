@@ -117,9 +117,11 @@ function requestFailureMessage(type) {
 // submission with `Idempotency-Key`; an uncertain outcome (lost response,
 // 5xx, network failure) stays on the recovery panel (Check / Retry / Cancel)
 // with the draft intact; a confirmed creation (first delivery or replay)
-// swaps in the refreshed editor region exactly as the unkeyed enhanced
-// success does; a genuine refusal (a name already in use) swaps in the
-// server-rendered region with its field message and the draft name kept.
+// swaps in the refreshed editor region; a genuine refusal (a name already in
+// use) swaps in the server-rendered region with its field message and the
+// draft name kept. The type requires a key, which only the controller sends:
+// where it cannot run (no fetch, or no session), Add sends nothing and keeps
+// the draft, since an unkeyed submission would only be answered 428.
 const ADD_UNDISPATCHED = Object.freeze({
   noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
   serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
@@ -277,12 +279,20 @@ function bindKeyedAddForm(form) {
   return true;
 }
 
+function refuseUnkeyedAdd(form) {
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    setClientError(mutationRegion(form), ADD_UNDISPATCHED.noTransport);
+  });
+}
+
 function bindMutationForm(form) {
   if (isEnhancementBound(form, 'projectOptionMutationBound')) return false;
-  if (form.matches(ADD_FORM) && form.hasAttribute('data-project-option-creation-operation')
-    && bindKeyedAddForm(form)) {
+  if (form.matches(ADD_FORM)) {
     markEnhancementBound(form, 'projectOptionMutationBound');
-    return true;
+    if (bindKeyedAddForm(form)) return true;
+    refuseUnkeyedAdd(form);
+    return false;
   }
   const queueControl = form.matches(COLOR_FORM)
     ? form.querySelector('[data-project-option-color-value]')

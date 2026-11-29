@@ -1229,10 +1229,17 @@ async function submitDisabledCategoryCreation(state, form, session) {
   }
 }
 
-// true when the Add submission was handled here (keyed, or held back).
+// true when the Add submission was handled here (keyed, or held back). A
+// disabled Add is never sent unkeyed (the server answers it 428): without a
+// bound session it sends nothing and keeps the draft.
 function interceptCategoryAdd(state, form, event) {
   const session = form.__creatorCrateDisabledCategoryCreation?.session;
-  if (!session) return false;
+  if (!session) {
+    if (categoryAddEnabled(form)) return false;
+    event.preventDefault?.();
+    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.noTransport, true);
+    return true;
+  }
   if (!categoryAddEnabled(form)) {
     event.preventDefault?.();
     submitDisabledCategoryCreation(state, form, session);
@@ -1407,6 +1414,10 @@ function appDialogBindForm(state) {
         appDialogStatus(state, refusal, true);
         return;
       }
+    } else if (appDialogCreationKeyRequired(state)) {
+      appDialogShowErrors(state, {}, APP_DIALOG_CREATION_KEY_REQUIRED_REFUSED);
+      appDialogStatus(state, APP_DIALOG_CREATION_KEY_REQUIRED_REFUSED, true);
+      return;
     }
     // Serialized here, before the form freezes, so the request holds exactly what
     // the user sees; a serialization failure settles as a failed save below.
@@ -1603,7 +1614,27 @@ function appDialogRenderCreationHint(state, view) {
 // (refusesNativeSubmit). A form outside the controller is not affected.
 const APP_DIALOG_CREATION_NATIVE_REFUSED = 'This browser cannot send the submission from here, so nothing was sent. An earlier submission here could not be checked or is still unresolved, and it may still complete. Your draft is still here.';
 
+// A form marked `data-creation-key-required` submits a creation the server
+// answers 428 without a key, and only the controller sends one. Wherever the
+// controller cannot send it (no fetch, or a session that could not be bound),
+// Create sends nothing and keeps the draft rather than sending it unkeyed.
+// `data-creation-unkeyed-file="<name>"` names a file input whose selected
+// file makes the submission a different, unkeyed one (the New Book cover
+// upload), which the requirement does not cover.
+const APP_DIALOG_CREATION_KEY_REQUIRED_REFUSED = 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.';
+
+function appDialogCreationKeyRequired(state) {
+  const form = state.form;
+  if (form?.hasAttribute?.('data-creation-key-required') !== true) return false;
+  const fileName = form.getAttribute?.('data-creation-unkeyed-file');
+  if (!fileName) return true;
+  const input = Array.from(form.querySelectorAll?.('input[type="file"]') || [])
+    .find((candidate) => candidate.name === fileName);
+  return (input?.files?.length ?? 0) === 0;
+}
+
 function appDialogCreationNativeRefusal(state) {
+  if (appDialogCreationKeyRequired(state)) return APP_DIALOG_CREATION_KEY_REQUIRED_REFUSED;
   const session = state.creation?.session;
   if (!session) return null;
   try {

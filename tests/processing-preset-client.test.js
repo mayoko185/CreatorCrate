@@ -152,6 +152,19 @@ function makeNode(tagName, attrs = {}) {
       return child;
     },
     append(...nodes) { nodes.forEach((n) => { if (n && typeof n === 'object') this.appendChild(n); }); },
+    replaceChildren(...nodes) {
+      this.children.slice().forEach((child) => child.remove());
+      this.append(...nodes);
+    },
+    after(...nodes) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      let reference = this.nextSibling;
+      nodes.forEach((n) => {
+        if (reference) parent.insertBefore(n, reference);
+        else parent.appendChild(n);
+      });
+    },
     remove() {
       const parent = this.parentNode;
       if (!parent) return;
@@ -260,6 +273,9 @@ function makeDocument() {
     confirm: vi.fn(() => true),
     location: { search: '' },
     URLSearchParams,
+    // The shared creation controller sends through the page window's fetch
+    // (the stubbed global, resolved at call time).
+    fetch: (...args) => globalThis.fetch(...args),
   };
   return doc;
 }
@@ -296,7 +312,16 @@ function buildField(doc, { field, type, tag = 'input', inputType = 'text', omitI
   return input;
 }
 
+// Save as preset and Import presets require a creation key, so the fixture
+// carries the controller attributes processing-dialogs.njk renders.
+const PRESET_SCOPES = Object.freeze({
+  convert: 'processing-presets:convert',
+  workflow: 'processing-presets:workflow-prompt',
+  watermark: 'processing-presets:watermark',
+});
+
 function buildPresetSection(prefix) {
+  const scope = PRESET_SCOPES[prefix];
   const wrap = makeNode('div', { class: 'field app-dialog-field' });
   const select = makeNode('select', { 'data-processing-preset-select': '' });
   addOption(select, '', 'Custom');
@@ -310,13 +335,23 @@ function buildPresetSection(prefix) {
   const renameBtn = makeNode('button', { type: 'button', 'data-processing-preset-rename': '', disabled: '' });
   const deleteBtn = makeNode('button', { type: 'button', 'data-processing-preset-delete': '', disabled: '' });
   const exportBtn = makeNode('button', { type: 'button', 'data-processing-preset-export': '', disabled: '' });
-  const importBtn = makeNode('button', { type: 'button', 'data-processing-preset-import': '' });
+  const importBtn = makeNode('button', {
+    type: 'button',
+    'data-processing-preset-import': '',
+    'data-creation-operation': 'processing.preset.import',
+    'data-creation-scope': scope,
+  });
   const importInput = makeNode('input', { type: 'file', 'data-processing-preset-import-input': '', hidden: '' });
   importInput.files = [];
   actions.append(saveBtn, updateBtn, renameBtn, deleteBtn, exportBtn, importBtn, importInput);
   wrap.appendChild(actions);
 
-  const nameForm = makeNode('form', { 'data-processing-preset-name-form': '', hidden: '' });
+  const nameForm = makeNode('form', {
+    'data-processing-preset-name-form': '',
+    hidden: '',
+    'data-creation-operation': 'processing.preset.create',
+    'data-creation-scope': scope,
+  });
   const label = makeNode('label', { 'data-processing-preset-name-label': '' });
   const nameInput = makeNode('input', { type: 'text', 'data-processing-preset-name-input': '' });
   nameForm.append(label, nameInput);
@@ -598,10 +633,41 @@ function makeFetchMock() {
   let defaultWatermarkId = null;
   const calls = [];
 
+  let nextOperation = 1;
   function ok(body) { return { ok: true, status: 200, json: async () => body }; }
   function fail(status, code, message) {
     return { ok: false, status, json: async () => ({ ok: false, error: { code, message } }) };
   }
+  // The keyed creation answers of POST /processing/presets and /import.
+  function committed(operationId, result, fields) {
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({
+        status: 'ok',
+        creation: { disposition: 'committed', replayed: false, operationId, result: { state: 'available', result } },
+        ...fields,
+      }),
+    };
+  }
+  function rejected(operationId, outcomeCode, errors) {
+    const message = 'The preset was not saved because a preset with this name already exists.';
+    return {
+      ok: false,
+      status: 422,
+      json: async () => ({
+        status: 'error',
+        code: 'CREATION_REJECTED',
+        message,
+        creation: { disposition: 'rejected', replayed: false, operationId, outcomeCode, message, fields: errors },
+        errors,
+      }),
+    };
+  }
+  const operationOf = (init) => {
+    const ticket = init.headers?.['Idempotency-Key'];
+    return typeof ticket === 'string' ? ticket.replace(/^ticket-/, '') : null;
+  };
 
   const fetchMock = vi.fn(async (url, init = {}) => {
     const method = init.method || 'POST';
@@ -614,19 +680,43 @@ function makeFetchMock() {
       const list = Array.from(presets.values()).filter((p) => !operationType || p.operationType === operationType);
       return ok({ ok: true, presets: list });
     }
+    if (url === '/creation-operations' && method === 'POST') {
+      const operationId = String(nextOperation).padStart(32, '0');
+      nextOperation += 1;
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          status: 'ok',
+          creation: {
+            disposition: 'issued', ticket: `ticket-${operationId}`, operationId,
+            operationType: body.operationType, scope: body.scope, keyEnforcement: 'required',
+          },
+        }),
+      };
+    }
+    if ((url === '/processing/presets' || url === '/processing/presets/import') && method === 'POST' && !operationOf(init)) {
+      return { ok: false, status: 428, json: async () => ({ status: 'error', code: 'CREATION_KEY_REQUIRED', creation: { disposition: 'key-required' } }) };
+    }
     if (url === '/processing/presets' && method === 'POST') {
+      const operationId = operationOf(init);
       const existing = Array.from(presets.values())
         .find((p) => p.operationType === body.operationType && p.displayName === body.displayName);
-      if (existing) return fail(409, 'PRESET_NAME_CONFLICT', 'A preset with that operation type and display name already exists.');
+      if (existing) {
+        return rejected(operationId, 'PRESET_NAME_TAKEN', {
+          displayName: 'A preset with that operation type and display name already exists.',
+        });
+      }
       const preset = {
         id: nextId, operationType: body.operationType, displayName: body.displayName,
-        config: body.config, watermarkId: body.watermarkId ?? null,
+        config: body.config, watermarkId: null,
       };
       nextId += 1;
       presets.set(String(preset.id), preset);
-      return ok({ ok: true, preset });
+      return committed(operationId, preset, { preset });
     }
     if (url === '/processing/presets/import' && method === 'POST') {
+      const operationId = operationOf(init);
       const imported = [];
       let renamed = 0;
       for (const entry of body.presets || []) {
@@ -649,7 +739,8 @@ function makeFetchMock() {
         presets.set(String(preset.id), preset);
         imported.push(preset);
       }
-      return ok({ ok: true, imported: imported.length, renamed, presets: imported });
+      const summary = { operationType: body.operationType, imported: imported.length, renamed, presets: imported };
+      return committed(operationId, summary, { imported: imported.length, renamed, presets: imported });
     }
     const renameMatch = url.match(/^\/processing\/presets\/(\d+)\/rename$/);
     if (renameMatch && method === 'POST') {
@@ -954,6 +1045,32 @@ describe('Processing dialog preset management', () => {
       expect(renameCall.body).toEqual({ displayName: 'New name' });
       expect(fixture.preset.select.value).toBe('5');
       expect(fixture.preset.select.options.find((o) => o.value === '5').textContent).toBe('New name');
+    });
+
+    it('sends nothing unkeyed when the creation controller cannot run, keeping the draft', async () => {
+      const fixture = buildConvertRoot(doc);
+      fixture.preset.nameForm.removeAttribute('data-creation-operation');
+      fixture.preset.importBtn.removeAttribute('data-creation-operation');
+      enhanceProcessingDialogs(doc);
+      await openDialog(fixture);
+
+      fixture.preset.saveBtn.dispatch('click');
+      await flush();
+      fixture.preset.nameInput.value = 'Kept draft';
+      fixture.preset.nameForm.dispatch('submit', { target: fixture.preset.nameForm });
+      await flush();
+      expect(fixture.footer.errorText.textContent).toContain('Nothing was sent');
+      expect(fixture.preset.nameForm.hidden).toBe(false);
+      expect(fixture.preset.nameInput.value).toBe('Kept draft');
+
+      fixture.preset.importInput.files = [{
+        text: async () => JSON.stringify({ creatorcrate: 'processing-presets', version: 1, operationType: 'convert', presets: [] }),
+      }];
+      fixture.preset.importInput.dispatch('change', { target: fixture.preset.importInput });
+      await flush();
+      expect(fixture.footer.errorText.textContent).toContain('Nothing was sent');
+      expect(fetchState.calls.some((call) => call.method === 'POST'
+        && ['/creation-operations', '/processing/presets', '/processing/presets/import'].includes(call.url))).toBe(false);
     });
 
     it('cleanly reports a duplicate preset name inside the dialog, without alert()', async () => {
@@ -2838,7 +2955,8 @@ describe('Workflow rule enable/disable toggle', () => {
     const importBundle = async (bundle) => {
       fixture.preset.importInput.files = [{ text: async () => JSON.stringify(bundle) }];
       fixture.preset.importInput.dispatch('change', { target: fixture.preset.importInput });
-      await flush();
+      // A keyed import (issue, deliver, refresh) settles over several turns.
+      for (let i = 0; i < 3; i += 1) await flush();
     };
     await importBundle(exported);
     expect(fixture.footer.error.hidden).toBe(true);

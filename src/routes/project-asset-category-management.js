@@ -262,12 +262,12 @@ router.post('/:projectId/asset-categories/default', (req, res, next) => {
 
 
 
-// ID-07.2c — keyed disabled-category creation
-// (projects.asset-category.disabled.create,
+// Keyed disabled-category creation (projects.asset-category.disabled.create,
 // project-asset-category-creation-operations.js). JSON only: the scripted
 // Manage Categories Add form is the one keyed caller, and only while its
 // Enabled switch is off (an enabled category creates its directory and stays
-// the unkeyed code below). The category, its identity row and the receipt
+// the unkeyed code below). The type requires a key: an unkeyed disabled Add
+// is answered 428 CREATION_KEY_REQUIRED before any domain work. The category, its identity row and the receipt
 // commit together; a same-ticket retry replays the original (also after the
 // Project's storage became unavailable) instead of reporting a slug conflict.
 // Eligibility is decided at execution, so a replay is independent of the
@@ -369,6 +369,20 @@ function deliverDisabledCategoryCreation(req, res, next, projectId) {
   }
 }
 
+// An unkeyed Add whose parsed Enabled value is off. It never reaches the
+// domain: a disabled category is created only through its keyed type.
+function refuseUnkeyedDisabledCategory(req, res, project, enhanced) {
+  const disposition = creationOperationOrchestrator ? 'key-required' : 'unavailable';
+  return sendCreationDisposition(req, res, { disposition }, {
+    native: enhanced ? null : { fallbackLocation: `/projects/${project.id}/assets` },
+  });
+}
+
+// Every request carrying a creation ticket (valid or not) is delivered as
+// the keyed type, so a bad ticket never falls through to the unkeyed add.
+// Without one, only an enabled category (the Enabled value, omitted meaning
+// enabled) runs the existing code below; its directory work is outside the
+// creation transaction.
 router.post('/:projectId/asset-categories', (req, res, next) => {
   if (extractCreationTicket(req).present) {
     const projectId = parseId(req.params.projectId);
@@ -387,6 +401,7 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
 
   try {
     addValues.enabled = parseEnabledField(req.body?.enabled, { defaultValue: true });
+    if (!addValues.enabled) return refuseUnkeyedDisabledCategory(req, res, project, enhanced);
     const addedCategory = projectAssetCategoryService.add(project.id, {
       displayName: req.body?.displayName,
       directorySlug: req.body?.directorySlug,

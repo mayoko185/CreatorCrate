@@ -310,3 +310,44 @@ test('Project Detail standalone New Release: a removed platform is refused on th
   });
   expect(pageErrors).toEqual([]);
 });
+
+// Release creation requires a key, which only the controller sends. Without
+// fetch, Create on the Dashboard dialog and on the standalone form sends
+// nothing (no unkeyed submission the server would answer 428) and keeps the
+// draft.
+test('without fetch, New Release sends nothing and keeps the draft (Dashboard dialog and standalone form)', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.addInitScript(() => { window.fetch = undefined; });
+  await withApp(async ({ origin, db, project }) => {
+    const posts = trackReleasePosts(page);
+
+    await page.goto(`${origin}/`);
+    await page.waitForFunction(() => document.getElementById('release-create-dialog')
+      ?.__creatorCrateAppDialogState?.releaseCreateBound === true);
+    const dialog = page.locator('#release-create-dialog');
+    const form = page.locator('#release-create-form');
+    await page.locator('[data-dialog-open="release-create-dialog"]').first().click();
+    await chooseProject(form, project.id);
+    await form.getByLabel('Title').fill('No Fetch Dialog Release');
+    await form.getByLabel('No set release date').check();
+    await dialog.getByRole('button', { name: 'Create release' }).click();
+    await expect(dialog.locator('[data-dialog-error-text]')).toHaveText('This browser cannot send the submission from here. Nothing was sent; your draft is still here.');
+    await expect(dialog).toBeVisible();
+    await expect(form.getByLabel('Title')).toHaveValue('No Fetch Dialog Release');
+    expect(new URL(page.url()).pathname).toBe('/');
+
+    await page.goto(`${origin}/releases/new?projectId=${project.id}`);
+    await page.waitForFunction(() => document.getElementById('release-form')?.__creatorCrateReleaseCreateNative === true);
+    const standalone = page.locator('#release-form');
+    await standalone.getByLabel('Title').fill('No Fetch Standalone Release');
+    await page.locator('.page-heading button[type="submit"][form="release-form"]').click();
+    await expect(page.locator('[data-release-create-error-summary]')).toContainText('This browser cannot send the submission from here. Nothing was sent; your draft is still here.');
+    await expect(standalone.getByLabel('Title')).toHaveValue('No Fetch Standalone Release');
+    expect(new URL(page.url()).pathname).toBe('/releases/new');
+
+    expect(posts).toEqual([]);
+    expect(db.prepare('SELECT COUNT(*) FROM releases').pluck().get()).toBe(0);
+  });
+  expect(pageErrors).toEqual([]);
+});

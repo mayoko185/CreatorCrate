@@ -144,9 +144,9 @@ describe('ID-06.2 selected-asset Release creation (keyed POST /releases)', () =>
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('issues optional-key operations for an existing Project scope only', async () => {
+  it('issues required-key operations for an existing Project scope only', async () => {
     const op = await issue();
-    expect(op).toMatchObject({ operationType: TYPE, scope: `project:${projectId}`, keyEnforcement: 'optional' });
+    expect(op).toMatchObject({ operationType: TYPE, scope: `project:${projectId}`, keyEnforcement: 'required' });
     for (const bad of ['releases', 'project:0', 'project:01', 'project:987654', `book:${projectId}`]) {
       const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope: bad });
       expect(res.status, bad).not.toBe(201);
@@ -371,17 +371,16 @@ describe('ID-06.2 selected-asset Release creation (keyed POST /releases)', () =>
     expect(count('creation_operations')).toBe(0);
   });
 
-  it('keeps the unkeyed selected-asset path unchanged (JSON and native redirect to Manage Release Assets)', async () => {
-    const json = await post(null, dialogBody()).expect(201);
-    expect(json.body).toMatchObject({
-      status: 'success', message: 'Release “Selected Release” created with 3 assets.',
-      release: { manageAssetsUrl: `/releases/${json.body.release.id}/assets` },
-    });
-    expect(json.body.creation).toBeUndefined();
-    const native = await post(null, dialogBody({ title: 'Native' }), { json: false }).expect(302);
-    expect(native.headers.location).toMatch(/^\/releases\/\d+\/assets$/);
+  it('answers a valid unkeyed selected-asset request 428 without writes (JSON and native)', async () => {
+    const json = await post(null, dialogBody()).expect(428);
+    expect(json.body).toMatchObject({ status: 'error', code: 'CREATION_KEY_REQUIRED' });
+    expect(json.body.release).toBeUndefined();
+    const native = await post(null, dialogBody({ title: 'Native' }), { json: false }).expect(428);
+    expect(native.headers.location).toBeUndefined();
+    expect(count('releases')).toBe(0);
+    expect(count('release_assets')).toBe(0);
     expect(count('creation_operations')).toBe(0);
     expect(count('release_creation_operations')).toBe(0);
-    expect(activity().map((context) => context.assetCount)).toEqual([3, 3]);
+    expect(activity()).toEqual([]);
   });
 });

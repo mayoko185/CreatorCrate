@@ -32,10 +32,11 @@
  *                             unkeyed consumer exists.
  *
  * The standard type refuses a keyed request of selected-asset shape before
- * admission; category-based creation (ID-06.3) is neither type. Key
- * enforcement stays `optional` for the two POST /releases types, because the
- * remaining callers share the route and still send no key; an unkeyed request
- * runs the existing route code.
+ * admission; category-based creation (ID-06.3) is neither type. All three
+ * types are `keyEnforcement: 'required'`: an unkeyed POST /releases is
+ * answered 428 CREATION_KEY_REQUIRED and creates or admits nothing. The
+ * selected-asset 307 preparation (POST /releases?new=assets) is not a
+ * creation and needs no key.
  *
  * Canonical intent (fingerprint, ID-01 typed encoding): the Project id, the
  * exact title, Description and Notes strings, the effective schedule, the
@@ -517,11 +518,9 @@ export function createReleaseCreationAdapters() {
     operationType: RELEASE_CREATE_OPERATION,
     label: 'New Release',
     execution: 'database',
-    // ID-06.1: the unkeyed selected-asset callers of ID-06.2 still share
-    // POST /releases (category creation, ID-06.3, is its own route), so an unkeyed
-    // request keeps the existing route code. Mandatory keys are a later
-    // cutover once every caller of the route family sends one.
-    keyEnforcement: 'optional',
+    // Every maintained caller sends a key; an unkeyed POST /releases is
+    // answered 428 before any domain work.
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(RELEASE_CREATION_REFUSALS),
     parseScope(raw) {
       return raw === RELEASE_CREATE_SCOPE ? RELEASE_CREATE_SCOPE : null;
@@ -547,8 +546,7 @@ export function createReleaseCreationAdapters() {
     operationType: RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
     label: 'New Release from selected assets',
     execution: 'database',
-    // Shares POST /releases with the callers that still send no key.
-    keyEnforcement: 'optional',
+    keyEnforcement: 'required',
     refusalCodes: Object.keys(RELEASE_SELECTED_ASSETS_CREATION_REFUSALS),
     parseScope(raw) {
       const projectId = parseSelectedAssetsScope(raw);

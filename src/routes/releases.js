@@ -31,14 +31,12 @@ import {
   buildCreateReleaseFormModel,
   getReleasePlatformChoices,
   getReleaseSignatureConfiguration,
-  isNoSetReleaseDateSelected,
   normalizeSelectedAssetIds,
   omitLegacyStatusField,
   parseStrictInt,
   readSubmittedSocialPlatforms,
 } from './release-create-form.js';
-import { renderDashboardPage } from './dashboard-render.js';
-import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { separateCreationTransport } from '../middleware/creation-operation-transport.js';
 import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   RELEASE_CREATE_OPERATION,
@@ -88,7 +86,6 @@ const RELEASES_DEFAULTS_CONFLICT_MESSAGE = 'Releases defaults changed since this
 const RELEASES_DEFAULTS_RESET_MESSAGE = 'Releases defaults reset to the application defaults.';
 // The temporary (never saved) Releases context a Reset defaults refresh keeps.
 const RELEASES_TEMPORARY_REPEATED_KEYS = Object.freeze(['project', 'type']);
-const SELECTED_ASSETS_RELEASE_CREATE_FLOW = 'selected-assets';
 const SCHEDULE_REQUEST_FIELDS = Object.freeze(['plannedDate', 'plannedTime', 'expectedPlannedDate', 'expectedPlannedTime']);
 // The user-editable New Release controls a dialog reopened after a successful
 // create starts from. The schedule and Description are omitted: the client
@@ -125,11 +122,6 @@ function keyedReleaseCreationPresentation(disposition) {
     return { message: disposition.fields.general || 'Fix the highlighted fields and try again.', errors: disposition.fields };
   }
   return null;
-}
-
-function assetCountLabel(assetIds) {
-  const count = new Set(assetIds).size;
-  return assetCountText(count);
 }
 
 function assetCountText(count) {
@@ -235,7 +227,7 @@ export function createReleasesRouter({
   // Pending one-time Manage Assets Save confirmations, owned by this router.
   const assetsSavedConfirmations = createReleaseAssetsSavedConfirmations();
 
-  // ID-06.1 keyed standard Release creation: the shared orchestration and
+  // Standard Release creation, key required: the shared orchestration and
   // receipt contract (release-creation-operations.js), with the existing
   // created-Release JSON fields added to the shared body so the New Release
   // dialogs present a keyed result exactly as before. The activity is
@@ -260,15 +252,16 @@ export function createReleasesRouter({
         if (disposition.result?.state !== 'available') return;
         releaseService.recordReleaseCreatedActivity(disposition.result.result);
       },
-      // Not reached: this path runs only for a request that carries a key.
+      // The adapter requires a key, so an unkeyed request runs no code of its own.
       legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
     });
   }
 
-  // ID-06.2 keyed selected-asset Release creation (the Project Assets dialog
-  // and the Releases handoff dialog): scope `project:<submitted projectId>`,
-  // which must be the scope the ticket was issued for. The activity carries
-  // the attachment count of the Release this delivery created.
+  // Selected-asset Release creation (the Project Assets dialog and the
+  // Releases handoff dialog), key required: scope
+  // `project:<submitted projectId>`, which must be the scope the ticket was
+  // issued for. The activity carries the attachment count of the Release this
+  // delivery created.
   function deliverSelectedAssetsReleaseCreation(req, res) {
     const json = wantsJson(req);
     if (!creationOperationOrchestrator) {
@@ -291,6 +284,7 @@ export function createReleasesRouter({
         const release = disposition.result.result;
         releaseService.recordReleaseCreatedActivity(release, { assetCount: release.assetCount });
       },
+      // The adapter requires a key, so an unkeyed request runs no code of its own.
       legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
     });
   }
@@ -544,11 +538,11 @@ export function createReleasesRouter({
   // POST /releases — Create a release
   router.post('/', (req, res, next) => {
     const body = req.body || {};
-    const hasSelectedAssetIds = Object.hasOwn(body, 'selectedAssetIds');
-    const hasReleaseCreateFlow = Object.hasOwn(body, 'releaseCreateFlow');
-    const selectedAssetsFlow = body.releaseCreateFlow === SELECTED_ASSETS_RELEASE_CREATE_FLOW;
-    const selectedAssetsIntent = selectedAssetsFlow || hasReleaseCreateFlow || hasSelectedAssetIds;
+    const selectedAssetsIntent = Object.hasOwn(body, 'releaseCreateFlow') || Object.hasOwn(body, 'selectedAssetIds');
 
+    // The selected-asset 307 preparation (POST /projects/:id/assets/
+    // create-release) only renders the handoff dialog: it never creates and
+    // never issues a creation ticket.
     if (req.query?.new === 'assets') {
       const normalizedSelection = normalizeSelectedAssetIds(body.selectedAssetIds);
 
@@ -640,163 +634,16 @@ export function createReleasesRouter({
       }
     }
 
-    // ID-06.1: a keyed submission is a standard Release creation operation
-    // (the Dashboard and Releases New Release dialogs and the standalone New
-    // Release form); ID-06.2: a keyed submission of selected-asset shape (any
-    // of releaseCreateFlow / selectedAssetIds) is a selected-asset Release
-    // creation operation, whose canonicalization refuses any other flow. An
-    // unkeyed one runs the existing code below unchanged; no key is
-    // synthesized for it.
-    if (extractCreationTicket(req).present) {
-      return selectedAssetsIntent
-        ? deliverSelectedAssetsReleaseCreation(req, res)
-        : deliverStandardReleaseCreation(req, res);
-    }
-
-    // The New Release dialogs submit with Accept: application/json and stay on
-    // their host page (the selected-assets flow from Project Assets included);
-    // standalone form posts and the Releases handoff keep their redirect and
-    // rerender.
-    const json = (!selectedAssetsIntent || selectedAssetsFlow) && wantsJson(req);
-
-    try {
-      if ((hasReleaseCreateFlow && !selectedAssetsFlow) || (hasSelectedAssetIds && !selectedAssetsFlow)) {
-        throw new ReleaseValidationError({ general: 'Invalid release creation flow.' });
-      }
-
-      const projectId = parseStrictInt(body.projectId);
-      if (projectId === null) {
-        throw new ReleaseValidationError({ projectId: 'Project is required.' });
-      }
-
-      const input = { ...parseReleaseInput(body), publishedDate: null };
-      // "No set release date" wins over any stale date/time fields so the
-      // service validation never rejects values the user opted out of.
-      if (isNoSetReleaseDateSelected(body)) {
-        input.plannedDate = null;
-        input.plannedTime = null;
-      }
-      if (selectedAssetsFlow) {
-        const normalizedSelection = normalizeSelectedAssetIds(body.selectedAssetIds);
-        if (!normalizedSelection.valid) {
-          throw new ReleaseValidationError({ assetIds: 'Invalid asset selection format.' });
-        }
-
-        const release = releaseService.createReleaseWithSelectedAssets(
-          projectId,
-          input,
-          normalizedSelection.ids,
-        );
-        if (json) {
-          return res.status(201).json({
-            status: 'success',
-            message: `Release “${release.title}” created with ${assetCountLabel(normalizedSelection.ids)}.`,
-            release: {
-              id: release.id,
-              projectId: release.project_id,
-              title: release.title,
-              url: `/releases/${release.id}`,
-              manageAssetsUrl: `/releases/${release.id}/assets`,
-            },
-            // The project stays the host page's and the title its default.
-            values: {
-              ...RELEASE_CREATE_RESET_VALUES,
-              projectId: String(release.project_id),
-              title: projectService.findById(release.project_id)?.title ?? '',
-            },
-          });
-        }
-        return res.redirect(`/releases/${release.id}/assets`);
-      }
-
-      const release = releaseService.createRelease(projectId, input);
-      if (json) {
-        return res.status(201).json({
-          status: 'success',
-          message: `Release “${release.title}” created.`,
-          release: { id: release.id, projectId: release.project_id, title: release.title, url: `/releases/${release.id}` },
-          values: RELEASE_CREATE_RESET_VALUES,
-        });
-      }
-      return res.redirect(`/releases/${release.id}`);
-    } catch (err) {
-      if (json) {
-        const assetNotFound = selectedAssetsFlow && err instanceof AssetNotFoundError;
-        const validation = assetNotFound || err instanceof ReleaseValidationError;
-        const errors = err instanceof ReleaseValidationError ? { ...err.errors } : {};
-        // A refused selection has no field of its own, so its reason is the message.
-        const selectionError = assetNotFound ? err.message : (errors.assetIds || errors.assets);
-        // The dialog keeps the whole draft, so no submitted values are echoed.
-        return res.status(validation ? 422 : 500).json({
-          status: 'error',
-          code: validation ? 'VALIDATION_FAILED' : 'SERVER_ERROR',
-          message: validation
-            ? (errors.general
-              || (selectionError && `${selectionError} Update the selection on Project Assets and try again.`)
-              || 'Fix the highlighted fields and try again.')
-            : 'Release creation failed. Please try again.',
-          errors,
-        });
-      }
-      if (err instanceof ReleaseValidationError || (selectedAssetsFlow && err instanceof AssetNotFoundError)) {
-        const errors = err instanceof ReleaseValidationError
-          ? { ...err.errors }
-          : { assets: err.message };
-        const selectedAssetError = errors.assetIds || errors.assets;
-        if (selectedAssetsFlow && selectedAssetError && !errors.general) {
-          errors.general = selectedAssetError;
-        }
-
-        let values = body;
-        let selectedAssetsInvalid = false;
-        let selectedAssetsRecoveryUrl = null;
-        let selectedAssetsReturnTo = '';
-        if (selectedAssetsIntent) {
-          const normalizedSelection = normalizeSelectedAssetIds(body.selectedAssetIds);
-          let selectedAssetIds = [];
-
-          if (selectedAssetsFlow && normalizedSelection.valid && !selectedAssetError) {
-            try {
-              selectedAssetIds = releaseService.validateAndNormalizeSelectedAssetIds(
-                body.projectId,
-                normalizedSelection.ids,
-              );
-            } catch (selectionErr) {
-              if (!(selectionErr instanceof ReleaseValidationError) && !(selectionErr instanceof AssetNotFoundError)) {
-                throw selectionErr;
-              }
-              selectedAssetsInvalid = true;
-            }
-          } else {
-            selectedAssetsInvalid = true;
-          }
-
-          const recoveryProjectId = parseStrictInt(body.projectId);
-          const recoveryProject = recoveryProjectId === null ? null : projectService.findById(recoveryProjectId);
-          selectedAssetsReturnTo = recoveryProject
-            ? readSelectedAssetsReleaseReturnLocation(body.returnTo, recoveryProjectId)
-            : '';
-          selectedAssetsRecoveryUrl = recoveryProject
-            ? (selectedAssetsReturnTo || `/projects/${recoveryProject.id}/assets`)
-            : null;
-          values = { ...body, selectedAssetIds };
-        }
-
-        renderReleaseCreateError(req, res, next, {
-          appName,
-          projectService,
-          workflowQueryService,
-          errors,
-          values,
-          selectedAssetsFlow: selectedAssetsIntent,
-          selectedAssetsReturnTo,
-          selectedAssetsInvalid,
-          selectedAssetsRecoveryUrl,
-        });
-        return;
-      }
-      next(err);
-    }
+    // Every submission is a creation operation that requires a key: the
+    // standard type (the Dashboard and Releases New Release dialogs and the
+    // standalone New Release form), or, for a submission of selected-asset
+    // shape (any of releaseCreateFlow / selectedAssetIds), the selected-asset
+    // type, whose canonicalization refuses any other flow. An unkeyed request
+    // is answered 428 CREATION_KEY_REQUIRED and nothing is created or
+    // admitted; no key is synthesized.
+    return selectedAssetsIntent
+      ? deliverSelectedAssetsReleaseCreation(req, res)
+      : deliverStandardReleaseCreation(req, res);
   });
 
   // GET /releases/:id — Release detail
@@ -1582,84 +1429,6 @@ function releaseListQueryFromSearchParams(searchParams) {
 // Only the exact Dashboard path or a canonical /releases list location can
 // host a create-validation rerender; anything else falls back to the
 // standalone form.
-function readReleaseCreateDialogContext(body) {
-  const candidate = body?.returnTo;
-  if (candidate === '/') return { host: '/', invocationReturnTo: '', listQuery: null };
-  if (!isSafeRedirectTarget(candidate)) return null;
-
-  try {
-    const url = new URL(candidate, 'http://creatorcrate.local');
-    if (url.origin !== 'http://creatorcrate.local' || url.pathname !== '/releases') return null;
-    return {
-      host: '/releases',
-      invocationReturnTo: `${url.pathname}${url.search}${url.hash}`,
-      listQuery: releaseListQueryFromSearchParams(url.searchParams),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function renderReleaseCreateError(req, res, next, {
-  appName,
-  projectService,
-  workflowQueryService,
-  errors,
-  values = req.body,
-  selectedAssetsFlow = false,
-  selectedAssetsReturnTo = '',
-  selectedAssetsInvalid = false,
-  selectedAssetsRecoveryUrl = null,
-}) {
-  const createDialogContext = selectedAssetsFlow ? null : readReleaseCreateDialogContext(req.body);
-  const releaseCreateForm = buildCreateReleaseFormModel({
-    appName,
-    projectService,
-    values,
-    errors,
-    selectedAssetsFlow,
-    selectedAssetsReturnTo,
-    selectedAssetsInvalid,
-    selectedAssetsRecoveryUrl,
-    isFreshCreate: false,
-    invocationReturnTo: createDialogContext?.invocationReturnTo || '',
-  });
-
-  if (createDialogContext?.host === '/') {
-    renderDashboardPage(req, res, next, {
-      appName,
-      workflowQueryService,
-      projectService,
-      status: 422,
-      releaseCreateDialogOpen: true,
-      releaseCreateForm,
-    });
-    return;
-  }
-
-  if (selectedAssetsFlow || createDialogContext) {
-    handleReleaseList(req, res, next, {
-      appName,
-      projectService,
-      workflowQueryService,
-      status: 422,
-      releaseCreateDialogOpen: true,
-      releaseCreateForm,
-      allowSavedDefaultsRedirect: false,
-      notice: null,
-      pagePath: '/',
-      listQuery: createDialogContext?.listQuery || req.query,
-    });
-    return;
-  }
-
-  res.status(422).render('releases/form.njk', {
-    ...releaseCreateForm,
-    releaseSignatureConfiguration: getReleaseSignatureConfiguration(req),
-    platformChoices: getReleasePlatformChoices(req),
-  });
-}
-
 /**
  * GET /releases list handler.
  * @param {import('express').Request} req

@@ -8,7 +8,7 @@ import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
 import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
 
 for (const javaScriptEnabled of [false, true]) {
-  test(`New Book native empty cover succeeds (JavaScript=${javaScriptEnabled})`, async ({ browser }) => {
+  test(`New Book without a cover: keyed with JavaScript, refused 428 without (JavaScript=${javaScriptEnabled})`, async ({ browser }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-optional-cover-'));
     const db = openDatabase(':memory:');
     let server, context;
@@ -31,8 +31,9 @@ for (const javaScriptEnabled of [false, true]) {
       const response = page.waitForResponse(res => res.request().method() === 'POST' && res.url().endsWith('/notes/books'));
       await dialog.getByRole('button', { name: 'Create', exact: true }).click();
       const submitted = await response;
-      // Without JavaScript the shelf's link leads to the native standalone form.
-      expect(submitted.status()).toBe(javaScriptEnabled ? 201 : 302);
+      // Without JavaScript the shelf's link leads to the native standalone form,
+      // whose unkeyed coverless submission the server refuses (428).
+      expect(submitted.status()).toBe(javaScriptEnabled ? 201 : 428);
       const wire = submitted.request().postDataBuffer().toString();
       if (javaScriptEnabled) {
         // ID-07.1a: the keyed coverless creation sends no empty cover part.
@@ -41,8 +42,8 @@ for (const javaScriptEnabled of [false, true]) {
       } else {
         expect(wire).toContain('filename=""\r\nContent-Type: application/octet-stream');
       }
-      await expect(page).toHaveURL(javaScriptEnabled ? /\/notes$/ : /\/notes\/books\/\d+$/);
-      expect(db.prepare('SELECT title FROM books').all()).toEqual([{ title: 'Native optional cover' }]);
+      if (javaScriptEnabled) await expect(page).toHaveURL(/\/notes$/);
+      expect(db.prepare('SELECT title FROM books').all()).toEqual(javaScriptEnabled ? [{ title: 'Native optional cover' }] : []);
       expect(db.prepare('SELECT * FROM managed_assets').all()).toEqual([]);
       expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual([]);
       expect(app.locals.managedUploadTracker.hasActive()).toBe(false);

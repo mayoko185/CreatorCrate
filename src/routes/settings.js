@@ -1650,7 +1650,8 @@ export function createSettingsRouter({
   // errors (the existing validation feedback). Every other outcome carries
   // no region, so the client keeps the draft on its recovery panel. The
   // activity is recorded once, after the delivery that itself committed.
-  // Unkeyed requests run the existing code below unchanged.
+  // The type requires a key, so an unkeyed request is answered 428
+  // CREATION_KEY_REQUIRED before any domain work.
   function withProjectOptionEditorRegion(req, res, definition, body, send) {
     const kind = body?.creation?.disposition;
     let options = null;
@@ -1716,7 +1717,7 @@ export function createSettingsRouter({
             value: disposition.result.result.value,
           });
         },
-        // Not reached: this path runs only for a request that carries a key.
+        // The adapter requires a key, so an unkeyed request runs no code of its own.
         legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
       });
     } catch (error) {
@@ -1727,24 +1728,7 @@ export function createSettingsRouter({
 
   router.post('/defaults/project-options/:catalogue/add', (req, res, next) => {
     const definition = requireProjectOptionCatalogue(req.params.catalogue);
-    if (extractCreationTicket(req).present) return deliverProjectOptionCreation(req, res, next, definition);
-    try {
-      const option = getProjectOptionCatalogueService(req).addOption(definition.kind, {
-        name: req.body?.name,
-        color: req.body?.color,
-      });
-      logSettingsActivity(applicationLogger, 'settings.project_option.added', {
-        catalogue: definition.routeId,
-        value: option.value,
-      });
-      projectOptionRedirect(res, definition, 'project_option_added');
-    } catch (error) {
-      renderProjectOptionEditorFailure(req, res, definition, error, {
-        addDraft: {
-          name: typeof req.body?.name === 'string' ? req.body.name : '',
-        },
-      });
-    }
+    return deliverProjectOptionCreation(req, res, next, definition);
   });
 
   router.post('/defaults/project-options/:catalogue/reorder', (req, res) => {
@@ -2012,10 +1996,12 @@ export function createSettingsRouter({
     }
   });
 
-  // ID-07.2b — keyed Settings creation: JSON only (the scripted forms are
-  // the one keyed caller). The entity, its identity row and the receipt
-  // commit together; a same-ticket retry replays the original. Unkeyed
-  // requests run the existing route code unchanged.
+  // Keyed Settings creation (settings.tag.create,
+  // settings.asset-category-default.create): JSON only, the scripted forms
+  // being the one caller. Both types require a key, so an unkeyed request is
+  // answered 428 CREATION_KEY_REQUIRED before any domain work. The entity,
+  // its identity row and the receipt commit together; a same-ticket retry
+  // replays the original.
   function deliverSettingsCreation(req, res, next, { operationType, scope, successLocation, afterDelivery = null }) {
     if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
     try {
@@ -2028,7 +2014,7 @@ export function createSettingsRouter({
         input: separateCreationTransport(req.body || {}),
         presentation: settingsCreationPresentation(successLocation),
         afterDelivery,
-        // Not reached: this path runs only for a request that carries a key.
+        // The adapters require a key, so an unkeyed request runs no code of its own.
         legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
       });
     } catch (error) {
@@ -2043,39 +2029,18 @@ export function createSettingsRouter({
     });
   });
 
-  router.post('/tags', (req, res, next) => {
-    if (extractCreationTicket(req).present) {
-      return deliverSettingsCreation(req, res, next, {
-        operationType: TAG_CREATE_OPERATION,
-        scope: TAG_CREATION_SCOPE,
-        successLocation: '/settings/tags?notice=tag_created',
-        // The activity is recorded once, after the delivery that itself
-        // committed (never on a replay, status read, recovery or Close).
-        afterDelivery: (disposition) => {
-          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
-          if (disposition.result?.state !== 'available') return;
-          getTagService(req).recordTagCreatedActivity(disposition.result.result);
-        },
-      });
-    }
-    const submittedName = typeof req.body?.name === 'string' ? req.body.name : '';
-
-    try {
-      getTagService(req).createTag({ name: submittedName });
-      res.redirect('/settings/tags?notice=tag_created');
-    } catch (err) {
-      if (err instanceof TagValidationError) {
-        renderTagsPage(req, res, {
-          appName,
-          status: 422,
-          submittedName,
-          errors: err.errors || { name: err.message },
-        });
-        return;
-      }
-      next(err);
-    }
-  });
+  router.post('/tags', (req, res, next) => deliverSettingsCreation(req, res, next, {
+    operationType: TAG_CREATE_OPERATION,
+    scope: TAG_CREATION_SCOPE,
+    successLocation: '/settings/tags?notice=tag_created',
+    // The activity is recorded once, after the delivery that itself
+    // committed (never on a replay, status read, recovery or Close).
+    afterDelivery: (disposition) => {
+      if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+      if (disposition.result?.state !== 'available') return;
+      getTagService(req).recordTagCreatedActivity(disposition.result.result);
+    },
+  }));
 
   router.get('/tags/:tagId/edit', (req, res, next) => {
     const tagId = parseTagId(req.params.tagId);
@@ -2526,39 +2491,11 @@ export function createSettingsRouter({
     }
   });
 
-  router.post('/asset-categories', (req, res, next) => {
-    if (extractCreationTicket(req).present) {
-      return deliverSettingsCreation(req, res, next, {
-        operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
-        scope: ASSET_CATEGORY_DEFAULT_CREATION_SCOPE,
-        successLocation: '/settings/asset-categories?notice=category_added',
-      });
-    }
-    const addValues = { displayName: req.body?.displayName, directorySlug: req.body?.directorySlug, enabled: true };
-    try {
-      addValues.enabled = parseEnabledField(req.body?.enabled, { defaultValue: true });
-      assetCategoryService.addDefault({
-        displayName: req.body?.displayName,
-        directorySlug: req.body?.directorySlug,
-        enabled: addValues.enabled,
-      });
-      res.redirect('/settings/asset-categories?notice=category_added');
-    } catch (err) {
-      if (err instanceof AssetCategoryValidationError) {
-        renderCategoriesPage(res, { status: 422, addValues, addErrors: err.errors });
-        return;
-      }
-      if (isDuplicateSlugError(err)) {
-        renderCategoriesPage(res, {
-          status: 422,
-          addValues,
-          addErrors: { directorySlug: 'A category with this directory slug already exists.' },
-        });
-        return;
-      }
-      renderCategoriesPage(res, { status: 500, addValues, notice: resolveNotice('category_mutation_failed') });
-    }
-  });
+  router.post('/asset-categories', (req, res, next) => deliverSettingsCreation(req, res, next, {
+    operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
+    scope: ASSET_CATEGORY_DEFAULT_CREATION_SCOPE,
+    successLocation: '/settings/asset-categories?notice=category_added',
+  }));
 
   // Complete-set reorder mutation. Registered before the generic
   // '/asset-categories/:id' route below so the literal "reorder" segment is

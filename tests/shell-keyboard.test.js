@@ -29,6 +29,7 @@ import { createApp } from '../src/app.js';
 import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -117,7 +118,9 @@ describe('Phase 10.6A: keyboard and focus-state hardening', () => {
     const dbPath = path.join(tmpDir, 'test.db');
     db = openDatabase(dbPath);
     runMigrations(db, MIGRATIONS_DIR);
-    app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG });
+    // The installation secret makes creation operations available, so the
+    // fixture Release is created the way every caller creates one (keyed).
+    app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
 
     const auth = await authenticate(app);
     agent = auth.agent;
@@ -143,11 +146,10 @@ describe('Phase 10.6A: keyboard and focus-state hardening', () => {
       .findByProjectId(Number(projectId))
       .map((a) => String(a.id));
 
-    const relRes = await agent
-      .post('/releases')
+    const relRes = await keyedReleasesPost(agent)
       .type('form')
       .send({ projectId, title: 'Keyboard Test Release', status: 'tbd', _csrf: csrfToken })
-      .expect(302);
+      .expect(303);
     releaseLocation = relRes.headers.location;
   });
 
