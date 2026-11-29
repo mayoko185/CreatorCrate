@@ -4044,7 +4044,10 @@ describe('top-level Notes HTTP slice', () => {
         ];
         for (const [host, direct, id] of hosts) {
           expect(asyncAttribute((await agent.get(host).expect(200)).text, id)).toBe('true');
-          expect(asyncAttribute((await agent.get(direct).expect(200)).text, id)).toBe('false');
+          // ID-07.1b: the standalone New Chapter is the same async creation
+          // form (creation controller with script); without script it still
+          // posts natively, as below. Edit Chapter's direct URL stays native.
+          expect(asyncAttribute((await agent.get(direct).expect(200)).text, id)).toBe(id === 'chapter-create-dialog' ? 'true' : 'false');
         }
 
         const created = await agent.post(`/notes/books/${book.id}/chapters`).type('form')

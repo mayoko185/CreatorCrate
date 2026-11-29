@@ -350,37 +350,59 @@ test('lost responses and server failures never repeat the create or claim succes
     await trigger(page).click();
     await form.getByLabel('Title').fill('Lost response');
 
-    // The server commits, but the response never reaches the page.
+    // The server commits, but the response never reaches the page. ID-06.2:
+    // the shared creation controller keeps the original operation and the
+    // draft (its attachment payload included) until the outcome is known.
     await page.route('**/releases', async (route) => {
       await route.fetch();
       await route.abort('connectionreset');
     });
     await dialog.locator('[data-dialog-submit]').click();
-    await expect(dialog.locator('[data-dialog-status]')).toContainText('Could not confirm whether the release was created');
+    const recovery = dialog.locator('[data-creation-recovery]');
+    await expect(recovery).toContainText("We couldn't confirm whether your submission was completed. Your draft is still here.");
     await page.waitForTimeout(300);
     await expect(dialog).toBeVisible();
     await expect(feedback).toBeHidden();
-    await expect(dialog.locator('[data-dialog-submit]')).toBeEnabled();
     expect(log.creates).toHaveLength(1);
     expect(releaseCount(db)).toBe(1);
     expect(await hiddenIds(form)).toEqual([ids['a.png'], ids['b.png']]);
     await page.unroute('**/releases');
 
-    // An unexpected server failure shows no backend detail.
+    // Closing and reopening, even with another selection on the page, keeps
+    // the draft and the original submission's selection.
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await checkbox(page, ids['c.png']).check({ force: true });
+    await trigger(page).click();
+    await expect(form.getByLabel('Title')).toHaveValue('Lost response');
+    expect(await hiddenIds(form)).toEqual([ids['a.png'], ids['b.png']]);
+    await expect(recovery).toBeVisible();
+
+    // Check result recovers the one Release; nothing is sent to /releases again.
+    await recovery.locator('[data-creation-action="check"]').click();
+    await expect(feedback).toContainText('Release “Lost response” created');
+    await expect(feedback.locator('[data-release-create-manage-assets]')).toHaveAttribute('href', /^\/releases\/\d+\/assets$/);
+    expect(log.creates).toHaveLength(1);
+    const lost = db.prepare('SELECT id FROM releases WHERE title = ?').get('Lost response');
+    expect(releaseAssetIds(db, lost.id)).toEqual([ids['a.png'], ids['b.png']]);
+    await checkbox(page, ids['c.png']).uncheck({ force: true });
+
+    // An answer that is not the creation contract claims nothing, and the
+    // original submission stays cancellable.
     await page.route('**/releases', (route) => route.fulfill({
       status: 500,
       contentType: 'application/json',
       body: JSON.stringify({ status: 'error', code: 'SERVER_ERROR', message: 'Release creation failed. Please try again.', errors: {} }),
     }));
+    await trigger(page).click();
+    await form.getByLabel('Title').fill('Failed answer');
     await dialog.locator('[data-dialog-submit]').click();
-    await expect(dialog.locator('[data-dialog-error]')).toContainText('Release creation failed.');
-    await expect(feedback).toBeHidden();
+    await expect(recovery).toBeVisible();
+    await expect(feedback).not.toContainText('Failed answer');
     await page.unroute('**/releases');
-    await page.route('**/releases', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<p>Sign in</p>' }));
-    await dialog.locator('[data-dialog-submit]').click();
-    await expect(dialog.locator('[data-dialog-error]')).toContainText('Release could not be created.');
-    await expect(feedback).toBeHidden();
-    await page.unroute('**/releases');
+    await recovery.locator('[data-creation-action="close"]').click();
+    await expect(recovery).toContainText('The original submission was cancelled and will not run.');
+    expect(releaseCount(db)).toBe(1);
     expect(await selectedOnPage(page)).toEqual([ids['a.png'], ids['b.png']]);
 
     // An unreachable page after a confirmed create cannot trigger a second write.
@@ -390,9 +412,10 @@ test('lost responses and server failures never repeat the create or claim succes
     await expect(feedback).toContainText('Release “Confirmed” created');
     await expect(feedback.locator('[data-release-create-refresh-retry]')).toBeVisible();
     await page.waitForTimeout(300);
-    expect(log.creates).toHaveLength(4);
+    expect(log.creates).toHaveLength(3);
     expect(db.prepare('SELECT COUNT(*) AS count FROM releases WHERE title = ?').get('Confirmed').count).toBe(1);
-    expect(log.pageGets).toHaveLength(1);
+    // One release-information refresh each for the recovered and the confirmed create.
+    expect(log.pageGets).toHaveLength(2);
     expect(log.navigations).toEqual([]);
     expect(await documentKept(page)).toBe(true);
   });
@@ -915,18 +938,15 @@ test('updated defaults never overwrite an open draft, a refused draft or a pendi
     await expect(title).toHaveValue('Custom draft');
     await expect(form.getByLabel('Notes')).toHaveValue('Draft notes');
 
-    // A refused create keeps the custom title and everything else.
-    await page.route('**/releases', (route) => route.fulfill({
-      status: 422,
-      contentType: 'application/json',
-      body: JSON.stringify({ status: 'error', message: 'Refused.', errors: { patreonUrl: 'Bad link.' } }),
-    }));
+    // A refused create keeps the custom title and everything else. ID-06.2:
+    // the refusal is the server's own (a keyed creation's rejected receipt).
+    await form.getByLabel('Release link').fill('not a link');
     await dialog.locator('[data-dialog-submit]').click();
     await expect(dialog.locator('[data-dialog-error]')).toBeVisible();
     await dispatchSaved(page, saved('After Refusal'));
     await expect(title).toHaveValue('Custom draft');
     await expect(form.getByLabel('Notes')).toHaveValue('Draft notes');
-    await page.unroute('**/releases');
+    await form.getByLabel('Release link').fill('');
 
     // A pending create's title is not touched, and is what gets saved.
     let finish;

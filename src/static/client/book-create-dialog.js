@@ -1,4 +1,17 @@
-import { setAppDialogBaseline } from './app-dialogs.js';
+import {
+  appDialogFeedback,
+  clearAppDialogFormErrors,
+  recaptureAppDialogCreationBaseline,
+  setAppDialogBaseline,
+  showAppDialogFormErrors,
+} from './app-dialogs.js';
+import {
+  captureFormIntent,
+  creationIntentsEqual,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './creation-operation.js';
 import { adoptBookTransferSnapshot } from './book-transfer.js';
 import { adoptBookReorderSnapshot } from './dedicated-reorder.js';
 import { beginNotesBooksLiveRefresh, installNotesBooksLiveRegionSnapshot } from './live-regions.js';
@@ -10,8 +23,18 @@ import { removeStatusRetry, showStatusRetry } from './status-retry.js';
 // page feedback, this module adds a View Book link to it, and the shelf and the
 // Book lists beside it refresh with a GET. The create POST is never repeated:
 // a failed refresh offers Retry refresh, which only refreshes again. A directly
-// visited /notes/books/new renders its form native and is left alone.
+// visited /notes/books/new renders its form native; with script its coverless
+// Create is taken over by enhanceBookCreateStandalone (below).
+//
+// ID-07.1a: a coverless Create goes through the shared creation controller
+// (creation-operation.js, type notes.book.create, scope `books`): ticket
+// first, then the exact captured submission with `Idempotency-Key`, the shared
+// recovery panel for an unconfirmed outcome and discovery of earlier
+// unresolved submissions on load. A Create with a cover image selected keeps
+// the existing unkeyed submission and its own unconfirmed-outcome handling;
+// it is sent only while no earlier submission here may still complete.
 export const BOOK_CREATE_DIALOG_ID = 'book-create-dialog';
+export const BOOK_CREATE_SESSION_KEY = 'notes:books:create';
 
 const SHELF_SELECTOR = '[data-notes-books-live-region]';
 const TOOLBAR_TRIGGER_SELECTOR = `.page-heading [data-dialog-open="${BOOK_CREATE_DIALOG_ID}"]`;
@@ -22,9 +45,35 @@ const REFRESH_FAILURE_MESSAGE = 'Books could not refresh.';
 const REFRESHING_MESSAGE = 'Refreshing Books…';
 const UNCONFIRMED_MESSAGE = 'Could not confirm whether the Book was created. It may already exist, so check the Books shelf before trying again.';
 
+// ID-07.1a: the created Book a creation answer names. A delivery carries the
+// dialog's existing `book` field; a result recovered through status, Close or
+// recovery carries only the shared `creation.result`, which names the same Book.
+function createdBook(payload) {
+  if (payload?.book && typeof payload.book === 'object') return payload.book;
+  const result = payload?.creation?.result;
+  return result?.state === 'available' && result.result && typeof result.result === 'object' ? result.result : null;
+}
+
 function createdBookUrl(payload) {
-  const url = payload?.book?.url;
+  const url = createdBook(payload)?.url;
   return typeof url === 'string' && /^\/notes\/books\/\d+$/.test(url) ? url : null;
+}
+
+function createdBookMessage(payload) {
+  const title = createdBook(payload)?.title;
+  return typeof title === 'string' && title ? `Book “${title}” created.` : 'Book created.';
+}
+
+function coverSelected(form) {
+  return (form.querySelector('input[type="file"][name="cover"]')?.files?.length ?? 0) > 0;
+}
+
+// An unselected cover input contributes a fresh empty file to every FormData,
+// so the creation intent never holds it: a coverless submission is its title
+// (and the create form's fixed fields) alone, and stays exactly comparable.
+function dropEmptyCover(formData) {
+  const cover = formData.get?.('cover');
+  if (cover && typeof cover === 'object' && cover.size === 0 && !cover.name) formData.delete('cover');
 }
 
 function feedbackText(document) {
@@ -212,19 +261,36 @@ export function enhanceBookCreateDialog(scope = globalThis.document) {
     return previousBeforeClose ? previousBeforeClose(context) : true;
   };
 
-  dialogState.onUnconfirmedSubmit = () => showUnconfirmed(document, dialog, dialogState);
+  // ID-07.1a: whether the latest Create was the cover upload, sent outside the
+  // creation controller. Only that submission keeps the earlier unconfirmed
+  // handling; a keyed Create's unresolved outcome is the recovery panel's.
+  let coverSubmission = false;
+  const previousPrepare = dialogState.prepareRequestData;
+  dialogState.prepareRequestData = (formData) => {
+    previousPrepare?.(formData);
+    dropEmptyCover(formData);
+  };
+  recaptureAppDialogCreationBaseline(document, BOOK_CREATE_DIALOG_ID);
+  dialogState.creationBypass = () => {
+    coverSubmission = coverSelected(form);
+    return coverSubmission;
+  };
+
+  dialogState.onUnconfirmedSubmit = () => {
+    if (coverSubmission) showUnconfirmed(document, dialog, dialogState);
+  };
 
   const previousFailure = dialogState.onFailedSubmit;
   dialogState.onFailedSubmit = (payload, response) => {
     previousFailure?.(payload, response);
-    if (!refusedWithoutCreating(payload, response)) {
+    if (coverSubmission && !refusedWithoutCreating(payload, response)) {
       showUnconfirmed(document, dialog, dialogState);
       return;
     }
     // The cover's error sits in a disclosure the user may have closed, or in one
     // that hides the invalid control from the binder's focus. A title error
     // takes focus first, as the binder already gave it.
-    if (payload.errors?.cover && !payload.errors?.title && coverDisclosure) {
+    if (payload?.errors?.cover && !payload?.errors?.title && coverDisclosure) {
       coverDisclosure.open = true;
       form.querySelector('[name="cover"]')?.focus?.({ preventScroll: true });
     }
@@ -239,10 +305,212 @@ export function enhanceBookCreateDialog(scope = globalThis.document) {
     // closes the dialog.
     Promise.resolve().then(() => {
       removeStatusRetry(dialogState, RETRY_KEY);
+      // ID-07.1a: a result recovered by status, Close or recovery carries no
+      // message of its own; it is presented as the created Book it is.
+      if (typeof payload?.message !== 'string' || !payload.message) appDialogFeedback(document, createdBookMessage(payload));
       decorateFeedback(document, url);
       refreshShelf(document, dialogState);
     });
     return result;
   };
   return dialogState;
+}
+
+// ── ID-07.1a: the standalone New Book form taken over by script ────────────
+//
+// A directly visited /notes/books/new (and its validation render) shows the
+// New Book dialog open with a native form. With script (fetch available) its
+// coverless Create goes through the shared creation controller under the
+// shelf dialog's session key, so either surface recovers an earlier
+// submission of the other. Its presentation is the page's own: a created Book
+// opens where the native submission redirects (/notes/books/:id); a refusal
+// shows the field messages in place, as the native rerender does; an
+// unconfirmed outcome uses the shared recovery panel. A Create with a cover
+// image selected is sent natively and unkeyed, exactly as before, but only
+// while no earlier submission here may still complete. Without fetch the
+// native submission is unchanged.
+const STANDALONE_PENDING_MESSAGE = 'Creating Book…';
+const STANDALONE_REFUSED_MESSAGE = 'Book could not be created.';
+const STANDALONE_COVER_REFUSED = 'An earlier submission here is not resolved yet and may still complete, so nothing new was sent. Your draft is still here; review the earlier submission first.';
+const STANDALONE_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The submission could not be started. Nothing was sent; your draft is still here.',
+  issuanceUnresolved: 'An earlier submission here is not resolved yet and may still create it, so nothing new was started. Your draft is still here; review the earlier submission first.',
+});
+
+function standaloneRecoveryPanel(document, form) {
+  const existing = form.querySelector(':scope > [data-creation-recovery]');
+  if (existing) return existing;
+  const panel = document.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  const anchor = form.querySelector(':scope > [data-dialog-status]') || form.querySelector(':scope > .app-dialog-footer');
+  if (anchor) form.insertBefore(panel, anchor);
+  else form.append(panel);
+  return panel;
+}
+
+export function enhanceBookCreateStandalone(scope = globalThis.document) {
+  const document = scope?.nodeType === 9 ? scope : scope?.ownerDocument;
+  const dialog = document?.getElementById?.(BOOK_CREATE_DIALOG_ID);
+  const form = dialog?.querySelector?.('form[data-creation-operation][data-creation-scope][data-dialog-async="false"]');
+  if (!form || form.__creatorCrateBookCreateStandalone) return null;
+  const windowObject = document.defaultView || globalThis;
+  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') return null;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(
+      form.getAttribute('data-creation-session') || BOOK_CREATE_SESSION_KEY,
+      { operationType: form.getAttribute('data-creation-operation'), scope: form.getAttribute('data-creation-scope') },
+    );
+  } catch {
+    return null;
+  }
+  form.__creatorCrateBookCreateStandalone = true;
+  const dialogState = dialog.__creatorCrateAppDialogState || null;
+  const status = form.querySelector('[data-dialog-status]');
+  const panel = standaloneRecoveryPanel(document, form);
+  const setStatus = (message) => { if (status) status.textContent = message || ''; };
+  const clearErrors = () => {
+    clearAppDialogFormErrors(dialog, form);
+    // The native validation render's own summary goes with the first retry.
+    form.querySelectorAll('.app-dialog-body > .error-summary:not([data-dialog-error])').forEach((summary) => summary.remove());
+  };
+  const showErrors = (fields, message) => showAppDialogFormErrors(dialog, form, fields || {}, message);
+  const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData, prepare: dropEmptyCover });
+  // The untouched form (its rendered values), so a recovered operation whose
+  // original values are gone can tell newer edits from an untouched form.
+  let baseline = null;
+  const captureBaseline = () => {
+    try { baseline = serialize(); } catch { baseline = null; }
+  };
+  captureBaseline();
+  let retired = false;
+  const resetForm = () => {
+    form.reset();
+    // A validation render's draft is the input's default value; the reset
+    // form is the blank New Book.
+    const title = form.querySelector('input[name="title"]');
+    if (title) { title.defaultValue = ''; title.value = ''; }
+  };
+
+  const host = {
+    serialize,
+    requiresDiscovery: form.hasAttribute('data-creation-discover'),
+    draftDirty: () => {
+      if (!baseline) return true;
+      try {
+        return !creationIntentsEqual(baseline, serialize());
+      } catch {
+        return true;
+      }
+    },
+    csrfToken: () => form.querySelector('input[name="_csrf"]')?.value || '',
+    onCreated: (payload) => {
+      setStatus('');
+      clearErrors();
+      // The submitted draft is retired first, so a page restored by Back
+      // offers the blank form, not the Book just created.
+      resetForm();
+      captureBaseline();
+      retired = true;
+      const url = createdBookUrl(payload);
+      if (url) {
+        try { windowObject.location.assign(url); } catch { /* The recovery panel still links the Book. */ }
+      } else if (typeof payload?.message === 'string') {
+        setStatus(payload.message);
+      }
+      return { refreshed: true };
+    },
+    formRetired: () => retired,
+    refresh: () => ({ refreshed: true }),
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      resetForm();
+      clearErrors();
+      captureBaseline();
+    },
+    onRejected: (outcome, payload) => {
+      setStatus('');
+      showErrors(outcome?.fields, outcome?.message || payload?.message || STANDALONE_REFUSED_MESSAGE);
+    },
+    onUnresolved: () => setStatus(''),
+    onUndispatched: (reason) => {
+      setStatus('');
+      showErrors({}, STANDALONE_UNDISPATCHED[reason] || STANDALONE_UNDISPATCHED.issueFailed);
+    },
+    render: (view) => renderCreationRecovery(panel, view, (id) => runCreationAction(session, id)),
+  };
+
+  let submitting = false;
+  form.addEventListener('submit', (event) => {
+    const submitter = event.submitter;
+    if (submitter?.getAttribute?.('formmethod') === 'dialog') return;
+    if (coverSelected(form)) {
+      // The existing native cover upload, unkeyed and unchanged.
+      let allowed = false;
+      try { allowed = session.nativeFallbackAllowed() === true; } catch { allowed = false; }
+      if (allowed && !submitting) return;
+      event.preventDefault();
+      if (!submitting) showErrors({}, STANDALONE_COVER_REFUSED);
+      return;
+    }
+    event.preventDefault();
+    if (submitting) return;
+    submitting = true;
+    retired = false;
+    clearErrors();
+    setStatus(STANDALONE_PENDING_MESSAGE);
+    form.setAttribute('aria-busy', 'true');
+    const controls = Array.from(form.querySelectorAll('button[type="submit"]')).filter((control) => !control.disabled);
+    controls.forEach((control) => { control.disabled = true; });
+    const settle = (outcome) => {
+      submitting = false;
+      form.removeAttribute('aria-busy');
+      controls.forEach((control) => { control.disabled = false; });
+      if (outcome?.kind === 'refused' || outcome?.kind === 'terminal' || outcome?.kind === 'unresolved') setStatus('');
+      if (outcome?.kind === 'rejected' || outcome?.kind === 'undispatched') {
+        form.querySelector('[aria-invalid="true"]')?.focus?.({ preventScroll: true });
+      }
+    };
+    // session.submit() captures the intent synchronously, before any await.
+    let pending;
+    try {
+      pending = session.submit();
+    } catch {
+      pending = Promise.resolve({ kind: 'undispatched', reason: 'serialization-failed' });
+    }
+    Promise.resolve(pending).then(settle, () => settle(null));
+  });
+
+  if (dialogState) {
+    // A create in flight may already have written the Book, so the dialog
+    // stays open until its outcome is known; while its operation still needs
+    // the user, a close keeps the draft for the reopened dialog.
+    const previousBeforeClose = dialogState.beforeClose;
+    dialogState.beforeClose = (context) => {
+      if (submitting) return false;
+      return previousBeforeClose ? previousBeforeClose(context) : true;
+    };
+    const previousRetainsDraft = dialogState.retainsDraft;
+    dialogState.retainsDraft = () => {
+      try {
+        if (session.retainsDraft() === true) return true;
+      } catch { /* the host's own answer */ }
+      return previousRetainsDraft?.() === true;
+    };
+  }
+
+  session.attach(host);
+  // A changed draft changes what the recovery panel says (never the operation).
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener('input', rerender);
+  form.addEventListener('change', rerender);
+  if (host.requiresDiscovery) session.discover().catch(() => {});
+  return session;
 }

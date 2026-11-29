@@ -94,11 +94,14 @@ const DEFINITIONS = Object.freeze({
 });
 
 export class ProjectOptionCatalogueValidationError extends Error {
-  constructor(errors) {
+  constructor(errors, { code } = {}) {
     super('Project option catalogue validation failed');
     this.name = 'ProjectOptionCatalogueValidationError';
     this.errors = errors;
     this.status = 422;
+    // ID-07.2d: set only on an add refused because the name or its value is
+    // already in the catalogue (OPTION_NAME_TAKEN).
+    if (code) this.code = code;
   }
 }
 
@@ -123,9 +126,12 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function invalid(errors) {
-  throw new ProjectOptionCatalogueValidationError(errors);
+function invalid(errors, options) {
+  throw new ProjectOptionCatalogueValidationError(errors, options);
 }
+
+/** ID-07.2d — the code of an add refused for a name (or value) already in use. */
+export const PROJECT_OPTION_NAME_TAKEN = 'OPTION_NAME_TAKEN';
 
 function requireDefinition(kind) {
   if (typeof kind !== 'string' || !Object.hasOwn(DEFINITIONS, kind)) {
@@ -262,10 +268,10 @@ export function createProjectOptionCatalogueService({
 
     const document = read(kind);
     if (document.entries.some((entry) => entry.value === value)) {
-      invalid({ name: `An option with value "${value}" already exists.` });
+      invalid({ name: `An option with value "${value}" already exists.` }, { code: PROJECT_OPTION_NAME_TAKEN });
     }
     if (document.entries.some((entry) => entry.label.localeCompare(label, 'en-US', { sensitivity: 'accent' }) === 0)) {
-      invalid({ name: `An option named "${label}" already exists.` });
+      invalid({ name: `An option named "${label}" already exists.` }, { code: PROJECT_OPTION_NAME_TAKEN });
     }
 
     const entry = { value, label, color };

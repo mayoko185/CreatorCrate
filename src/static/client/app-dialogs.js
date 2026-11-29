@@ -299,6 +299,10 @@ function appDialogEndBackdropPress(state) {
 // asked at each close and open): its form is neither reset nor given its saved
 // values, and its onClose/onOpen hooks do not run, so the same draft, messages
 // and locks come back when it reopens. Nothing else about closing changes.
+// A host whose form takes part of its submission from the page at open (the
+// Project Assets selection) is told of a retained open instead
+// (state.onOpenRetained), so it can fill what the retained draft lacks
+// without overwriting what it holds.
 function appDialogRetainsDraft(state) {
   // ID-03: a creation form also keeps its draft while its operation needs the
   // user (unconfirmed, newer edits beside a created original, …).
@@ -609,6 +613,19 @@ function appDialogShowErrors(state, errors = {}, message = 'Fix the highlighted 
   state.form?.querySelector?.('[aria-invalid="true"]')?.focus?.({ preventScroll: true });
 }
 
+// ID-06.1 — the binder's error presentation for a creation form that is not
+// a dialog (the standalone New Release page). `scope` answers querySelector
+// for the form's error summary ([data-dialog-error], [data-dialog-error-text]);
+// field errors go on the form's [data-dialog-field] fields exactly as in a
+// dialog.
+export function showAppDialogFormErrors(scope, form, errors = {}, message = undefined) {
+  appDialogShowErrors({ dialog: scope, form }, errors, message);
+}
+
+export function clearAppDialogFormErrors(scope, form) {
+  appDialogClearErrors({ dialog: scope, form });
+}
+
 function appDialogStatus(state, message, error = false) {
   const status = state.dialog.querySelector?.('[data-dialog-status]');
   if (status) status.textContent = message || '';
@@ -880,7 +897,24 @@ function categoryManagementFocus(state, focusId, error = false) {
   target?.focus?.({ preventScroll: true });
 }
 
-function categoryManagementReplaceBody(state, html) {
+// ID-07-F1a (F2): the live Add form whose draft still belongs to an
+// unresolved keyed submission (busy, unresolved or otherwise retained by its
+// session). A body replaced for another reason (a rename, a delete, their
+// refusals) carries this exact element, with its values, host, baseline and
+// recovery panel, into the replacement instead of the fresh empty Add form.
+// Memory only: nothing of the draft is stored.
+function categoryManagementHeldAddForm(currentBody) {
+  const form = currentBody?.querySelector?.(PROJECT_ASSET_CATEGORY_MANAGEMENT_ADD_FORM_SELECTOR);
+  const session = form?.__creatorCrateDisabledCategoryCreation?.session;
+  if (!session) return null;
+  try {
+    return session.busy() || session.retainsDraft() ? form : null;
+  } catch {
+    return form;
+  }
+}
+
+function categoryManagementReplaceBody(state, html, { keepHeldAdd = false } = {}) {
   if (typeof html !== 'string') throw new Error('Category management response did not include markup.');
 
   const currentBody = state.dialog.querySelector?.(PROJECT_ASSET_CATEGORY_MANAGEMENT_BODY_SELECTOR);
@@ -894,7 +928,10 @@ function categoryManagementReplaceBody(state, html) {
   if (!nextBody) throw new Error('Category management response did not contain its dialog body.');
 
   const scrollTop = Number(currentBody.scrollTop) || 0;
+  const heldAdd = keepHeldAdd ? categoryManagementHeldAddForm(currentBody) : null;
+  const freshAdd = heldAdd ? nextBody.querySelector?.(PROJECT_ASSET_CATEGORY_MANAGEMENT_ADD_FORM_SELECTOR) : null;
   cleanupScrollableCategoryDialogDropdowns(state.dialog);
+  if (heldAdd && freshAdd) freshAdd.replaceWith?.(heldAdd);
   currentBody.replaceWith?.(nextBody);
   nextBody.scrollTop = scrollTop;
 
@@ -978,7 +1015,7 @@ function submitCategoryManagementMutation(state, form, kind, event) {
       if (!successful) {
         if (typeof payload?.html === 'string') {
           try {
-            categoryManagementReplaceBody(state, payload.html);
+            categoryManagementReplaceBody(state, payload.html, { keepHeldAdd: true });
           } catch {
             // Keep the existing controls available when a malformed fragment
             // cannot be applied; the server mutation still remains authoritative.
@@ -992,7 +1029,7 @@ function submitCategoryManagementMutation(state, form, kind, event) {
 
       notifyProjectAssetCategoriesChanged(state.dialog);
       try {
-        categoryManagementReplaceBody(state, payload.html);
+        categoryManagementReplaceBody(state, payload.html, { keepHeldAdd: true });
       } catch {
         categoryManagementSetStatus(
           state,
@@ -1017,10 +1054,205 @@ function submitCategoryManagementMutation(state, form, kind, event) {
     });
 }
 
+// ── ID-07.2c: keyed disabled-category Add ────────────────────────────────
+//
+// The Manage Categories Add form opts in with
+// `data-disabled-category-creation-operation`, `-scope` and `-session`. While
+// its Enabled switch is off, Add goes through the shared creation controller
+// (creation-operation.js): ticket first, then the exact captured submission
+// with `Idempotency-Key`; an uncertain outcome (lost response, 5xx, network
+// failure) stays on the recovery panel (Check / Retry / Cancel) with the
+// draft intact; a confirmed creation (first delivery or replay) refreshes the
+// dialog body as the unkeyed enhanced success does; a genuine refusal (a slug
+// already in use) shows the server-rendered field messages with the draft
+// kept. With the switch on, Add is the existing unkeyed submission unchanged
+// (an enabled category creates its directory), except that it is held back
+// while an earlier keyed Add here is still unresolved.
+const DISABLED_CATEGORY_CREATION_UNRESOLVED = 'An earlier submission here is not resolved yet and may still add a category, so nothing new was sent. Your draft is still here; review the earlier submission first.';
+const DISABLED_CATEGORY_CREATION_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The submission could not be started. Nothing was sent; your draft is still here.',
+  issuanceUnresolved: DISABLED_CATEGORY_CREATION_UNRESOLVED,
+});
+
+// ID-07-F1a (F1): the form that sent a session's latest keyed submission (or
+// ran its latest recovery action). A confirmed creation swaps in a fresh body
+// whose new Add form binds a new host synchronously inside onCreated, so
+// whether the submitted draft was retired is a question about that form, not
+// about the host attached by then (the Project option Add rule).
+const disabledCategorySubmittedForms = new WeakMap();
+
+function categoryAddEnabled(form) {
+  const control = form.querySelector?.('input[type="checkbox"][name="enabled"]');
+  // Without the switch the form's default applies (enabled).
+  return control ? control.checked === true : true;
+}
+
+function categoryManagementDisabledCreationPanel(form) {
+  const existing = form.querySelector?.('[data-creation-recovery]');
+  if (existing) return existing;
+  const panel = form.ownerDocument.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  form.append(panel);
+  return panel;
+}
+
+// The dialog body as the page renders it now (the native success target),
+// for a confirmed creation whose answer carried no body (a status check).
+async function categoryManagementFetchBody(state, form) {
+  const windowObject = state.document?.defaultView || globalThis;
+  const returnTo = form.querySelector?.('input[name="returnTo"]')?.value || windowObject.location.href;
+  const url = new windowObject.URL(returnTo, windowObject.location.href);
+  url.searchParams.set('manage_categories', '1');
+  const response = await windowObject.fetch(url.toString(), {
+    method: 'GET', credentials: 'same-origin', headers: { Accept: 'text/html' },
+  });
+  if (!response?.ok) throw new Error('Category management could not be refreshed.');
+  return categoryManagementReplaceBody(state, await response.text());
+}
+
+function bindDisabledCategoryCreation(state, form) {
+  if (!form) return;
+  const operationType = form.getAttribute?.('data-disabled-category-creation-operation');
+  const scope = form.getAttribute?.('data-disabled-category-creation-scope');
+  const sessionKey = form.getAttribute?.('data-disabled-category-creation-session');
+  const windowObject = state.document?.defaultView || globalThis;
+  if (!operationType || !scope || !sessionKey || typeof windowObject.fetch !== 'function'
+    || typeof windowObject.FormData !== 'function') return;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(sessionKey, { operationType, scope });
+  } catch {
+    return;
+  }
+  const panel = categoryManagementDisabledCreationPanel(form);
+  const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData, encoding: 'urlencoded' });
+  // The form as the dialog rendered it, so a recovered operation whose
+  // original values are gone can tell newer edits from an untouched form.
+  let baseline = null;
+  try { baseline = serialize(); } catch { baseline = null; }
+  const draftDirty = () => {
+    try { return !creationIntentsEqual(baseline, serialize()); } catch { return true; }
+  };
+  const replaceOrRefresh = async (payload) => {
+    if (typeof payload?.html === 'string') return categoryManagementReplaceBody(state, payload.html);
+    return categoryManagementFetchBody(state, form);
+  };
+  const host = {
+    serialize,
+    // ID-07-F1a (F2): after a page reload, earlier unresolved submissions of
+    // this session are found again (server listing plus stored operation
+    // ids, never draft contents) and offered for Check / Cancel.
+    requiresDiscovery: form.hasAttribute?.('data-creation-discover') === true,
+    draftDirty,
+    csrfToken: () => form.querySelector?.('[name="_csrf"]')?.value || '',
+    // Called only while the form still holds exactly the submitted values:
+    // the dialog body is refreshed the way the unkeyed success always was.
+    onCreated: async (payload) => {
+      notifyProjectAssetCategoriesChanged(state.dialog);
+      try {
+        await replaceOrRefresh(payload);
+      } catch {
+        return { refreshed: false };
+      }
+      categoryManagementSetStatus(state, payload?.message || 'Category added.');
+      categoryManagementFocus(state, payload?.focus || 'add-displayName', false);
+      return { refreshed: true };
+    },
+    // The submitted draft is gone once the body was replaced by a fresh one.
+    formRetired: () => (disabledCategorySubmittedForms.get(session) || form).isConnected === false,
+    // A newer draft is never thrown away by a refresh.
+    refresh: async () => {
+      if (draftDirty()) return { refreshed: false };
+      notifyProjectAssetCategoriesChanged(state.dialog);
+      try {
+        await categoryManagementFetchBody(state, form);
+      } catch {
+        return { refreshed: false };
+      }
+      return { refreshed: true };
+    },
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      form.reset?.();
+      categoryManagementSetStatus(state, '');
+    },
+    onRejected: (outcome, payload) => {
+      if (typeof payload?.html === 'string') {
+        try { categoryManagementReplaceBody(state, payload.html); } catch { /* keep the current controls */ }
+      }
+      categoryManagementSetStatus(state, payload?.message || outcome?.message || 'Could not add the category.', true);
+      categoryManagementFocus(state, payload?.focus, true);
+    },
+    onUnresolved: () => categoryManagementSetStatus(state, ''),
+    onUndispatched: (reason) => categoryManagementSetStatus(
+      state,
+      DISABLED_CATEGORY_CREATION_UNDISPATCHED[reason] || DISABLED_CATEGORY_CREATION_UNDISPATCHED.issueFailed,
+      true,
+    ),
+    render: (view) => renderCreationRecovery(panel, view, (id) => {
+      disabledCategorySubmittedForms.set(session, form);
+      return runCreationAction(session, id);
+    }),
+  };
+  session.attach(host);
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener?.('input', rerender);
+  form.addEventListener?.('change', rerender);
+  form.__creatorCrateDisabledCategoryCreation = { session };
+  if (host.requiresDiscovery) session.discover().catch(() => {});
+}
+
+async function submitDisabledCategoryCreation(state, form, session) {
+  if (state.categoryManagementSubmitting) return;
+  state.categoryManagementSubmitting = true;
+  categoryManagementSetPending(form, true);
+  categoryManagementSetStatus(state, 'Saving new category.');
+  try {
+    // session.submit() captures the intent synchronously, before any await.
+    disabledCategorySubmittedForms.set(session, form);
+    await session.submit();
+  } catch {
+    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.issueFailed, true);
+  } finally {
+    state.categoryManagementSubmitting = false;
+    categoryManagementSetPending(form, false);
+    if (state.dialog.querySelector?.('[data-category-management-status]')?.textContent === 'Saving new category.') {
+      categoryManagementSetStatus(state, '');
+    }
+  }
+}
+
+// true when the Add submission was handled here (keyed, or held back).
+function interceptCategoryAdd(state, form, event) {
+  const session = form.__creatorCrateDisabledCategoryCreation?.session;
+  if (!session) return false;
+  if (!categoryAddEnabled(form)) {
+    event.preventDefault?.();
+    submitDisabledCategoryCreation(state, form, session);
+    return true;
+  }
+  let allowed;
+  try { allowed = session.nativeFallbackAllowed(); } catch { allowed = false; }
+  if (!allowed) {
+    event.preventDefault?.();
+    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNRESOLVED, true);
+    return true;
+  }
+  return false;
+}
+
 function bindCategoryManagementMutationForm(state, form, kind) {
   if (!form || isEnhancementBound(form, 'categoryManagementMutationBound')) return;
   markEnhancementBound(form, 'categoryManagementMutationBound');
   form.addEventListener?.('submit', (event) => {
+    if (kind === 'add' && interceptCategoryAdd(state, form, event)) return;
     submitCategoryManagementMutation(state, form, kind, event);
   });
 }
@@ -1038,6 +1270,10 @@ export function enhanceProjectAssetCategoryManagement(scope = globalThis.documen
 
     const addForm = body.querySelector?.(PROJECT_ASSET_CATEGORY_MANAGEMENT_ADD_FORM_SELECTOR);
     enhanceCategorySlugAutofill(body);
+    if (addForm && !isEnhancementBound(addForm, 'disabledCategoryCreationBound')) {
+      markEnhancementBound(addForm, 'disabledCategoryCreationBound');
+      bindDisabledCategoryCreation(state, addForm);
+    }
     bindCategoryManagementMutationForm(state, addForm, 'add');
     body.querySelectorAll?.(PROJECT_ASSET_CATEGORY_MANAGEMENT_RENAME_FORM_SELECTOR)
       .forEach((form) => bindCategoryManagementMutationForm(state, form, 'rename'));
@@ -1157,8 +1393,20 @@ function appDialogBindForm(state) {
     event.preventDefault?.();
     if (state.submitting || appDialogSubmitLocked(state)) return;
     if (state.creation) {
-      appDialogSubmitCreation(state);
-      return;
+      // ID-07.1a: a host may send one submission outside the controller
+      // (state.creationBypass: the New Book cover upload, which is not a durable
+      // creation). It is sent only while the session shows that no earlier
+      // submission here may still complete; otherwise nothing is sent.
+      if (state.creationBypass?.() !== true) {
+        appDialogSubmitCreation(state);
+        return;
+      }
+      const refusal = appDialogCreationBypassRefusal(state);
+      if (refusal) {
+        appDialogShowErrors(state, {}, refusal);
+        appDialogStatus(state, refusal, true);
+        return;
+      }
     }
     // Serialized here, before the form freezes, so the request holds exactly what
     // the user sees; a serialization failure settles as a failed save below.
@@ -1365,6 +1613,19 @@ function appDialogCreationNativeRefusal(state) {
   }
 }
 
+// ID-07.1a: a submission a host sends outside the controller (creationBypass).
+const APP_DIALOG_CREATION_BYPASS_REFUSED = 'An earlier submission here is not resolved yet and may still complete, so nothing new was sent. Your draft is still here; review the earlier submission first.';
+
+function appDialogCreationBypassRefusal(state) {
+  const session = state.creation?.session;
+  if (!session) return null;
+  try {
+    return session.nativeFallbackAllowed() === true ? null : APP_DIALOG_CREATION_BYPASS_REFUSED;
+  } catch {
+    return APP_DIALOG_CREATION_BYPASS_REFUSED;
+  }
+}
+
 const APP_DIALOG_CREATION_UNDISPATCHED = Object.freeze({
   noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
   serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
@@ -1477,7 +1738,7 @@ function appDialogBindCreation(state) {
       appDialogRenderCreationHint(state, view);
     },
   };
-  state.creation = { session, panel, host };
+  state.creation = { session, panel, host, captureBaseline };
   // WP04A-F3: this form's own native operation (or none: a replacement form
   // without one retires an earlier association's pending answer).
   if (typeof windowObject.fetch === 'function') session.associate?.(association);
@@ -1623,6 +1884,8 @@ function appDialogOpen(state, opener = null, openerAllowsFallback = true, focusF
   if (!appDialogRetainsDraft(state)) {
     appDialogApplyValues(state.form, state.savedValues || {});
     state.onOpen?.();
+  } else {
+    state.onOpenRetained?.();
   }
   try {
     if (typeof state.dialog.showModal === 'function') {
@@ -1815,6 +2078,16 @@ export function applyAppDialogDraft(document, id, values) {
  * than be toggled; none can lift another's veto. Registering the same
  * predicate again changes nothing. Returns false without such a dialog.
  */
+// ID-07.1a: a host that shapes the creation request (prepareRequestData)
+// after the binder bound the form re-captures its untouched baseline, so the
+// baseline is serialized exactly as every later submission is.
+export function recaptureAppDialogCreationBaseline(document, id) {
+  const state = document?.getElementById?.(id)?.__creatorCrateAppDialogState;
+  if (!state?.creation?.captureBaseline) return false;
+  state.creation.captureBaseline();
+  return true;
+}
+
 export function vetoAppDialogReturn(document, id, predicate) {
   const state = document?.getElementById?.(id)?.__creatorCrateAppDialogState;
   if (!state || typeof predicate !== 'function') return false;
@@ -1852,6 +2125,7 @@ export function enhanceAppDialogs(scope = globalThis.document) {
       preserveValuesOnError: false,
       submitLocked: null,
       onOpen: null,
+      onOpenRetained: null,
       onClose: null,
       onSuccessfulSubmit: null,
       onFailedSubmit: null,
@@ -1922,7 +2196,12 @@ export function enhanceAppDialogs(scope = globalThis.document) {
           windowObject,
           invocationTrigger.getAttribute?.('href'),
         );
-        if (returnControl && invocationLocation) {
+        // ID-06-F2 (F2): a return destination the page was rendered with as
+        // the dialog's own origin (data-dialog-return-fixed: the Releases
+        // handoff's Project Assets location) is not the invoking page's, so
+        // reopening the dialog from this page keeps it.
+        const returnFixed = returnControl?.hasAttribute?.('data-dialog-return-fixed') === true;
+        if (returnControl && invocationLocation && !returnFixed) {
           returnControl.value = invocationLocation;
           returnControl.setAttribute?.('value', invocationLocation);
         } else if (target && invocationLocation) {

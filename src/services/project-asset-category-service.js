@@ -275,6 +275,16 @@ export function createProjectAssetCategoryService({
     },
 
     /**
+     * ID-07.2c: a keyed disabled-category creation runs `add` over a scoped
+     * handle without a logger; the route records the activity here once,
+     * after the delivery that itself committed (never on a replay).
+     */
+    recordCategoryCreatedActivity(projectId, category) {
+      if (!Number.isSafeInteger(projectId) || !Number.isSafeInteger(category?.id)) return;
+      logActivity('asset_category.created', projectId, { categoryId: category.id, enabled: Boolean(category.enabled) });
+    },
+
+    /**
      * Update only a category's display name. Database-only: no filesystem
      * access, no preview-cache invalidation.
      */

@@ -2821,8 +2821,764 @@ foundation (ID-R3), Notes creation and ownership (ID-Notes-R3 and WP04A-R6),
 and the single-engine editor rollout (WP04B-R3). User manual verification
 passed through the normal Docker deployment. JavaScript-disabled manual
 testing was outside the acceptance scope. Automated native-path coverage
-remains part of the technical qualification. The retained verification
-record documents focused results and classified historical failures.
+remains part of the technical qualification. The local verification record
+that documented focused results and classified historical failures was later
+lost (see "Milestone IV creation acceptance (ID-06, ID-07)").
+
+### Standard Release creation (ID-06.1)
+
+ID-06.1 connects standard Release creation to the shared foundation (ID-01–
+ID-03): the New Release dialogs of the Dashboard and Releases pages and the
+standalone New Release form (`/releases/new`, opened from Project Detail's
+"Create release record"). Selected-asset creation is ID-06.2 (next section);
+category-based creation is integrated separately by ID-06.3 under its own
+type and route family, which requires a key (see "Category Release creation
+(ID-06.3)").
+
+**Pieces.** `src/services/release-creation-operations.js` (the adapter);
+`src/data/release-creation-identity.js` (identity recorder and read-only
+result reader); migration `051_add_release_creation_operations.sql`;
+`releaseService.recordReleaseCreatedActivity`; the keyed branch of
+`POST /releases` (`deliverStandardReleaseCreation`, presentation
+`keyedReleaseCreationPresentation`); `createApp` registers
+`createReleaseCreationAdapters()` and passes the orchestrator to the Releases
+router. Client: `release-create-dialog.njk` opts the standard dialogs in;
+`releases/form.njk` marks the standalone form; `release-create-dialog.js`
+reads recovered results and adds `enhanceReleaseCreateStandalone`;
+`app-dialogs.js` exports its error presentation for a non-dialog form
+(`showAppDialogFormErrors`, `clearAppDialogFormErrors`).
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `releases.release.create` | `POST /releases` (standard flow) | `releases` (fixed) | optional |
+
+**Scope.** These forms choose the Project inside the form, so the Project is
+part of the intent and the scope is the single `releases` target. Issuance is
+open and needs no domain check; eligibility is decided at execution.
+
+**Canonical intent.** Project id (the existing `parseStrictInt` rule), exact
+title / Description / Notes strings (omitted = `''`), the effective schedule,
+the Release link (empty = none) and the platform selection. "No set release
+date" = no date and no time whatever stale date/time fields were sent (the
+route's long-standing override). An omitted platform selection
+(`selectedPlatformsPresent` absent: platforms untouched) and an explicitly
+empty one are distinct identities; platforms keep their submitted order and
+duplicates (the domain refuses duplicates). Excluded: transport, `returnTo`,
+the retained-schedule draft fields, `publishedDate` (never applied on
+creation) and `expectedPatreonUrl` (update only). Refused before admission
+(`input-invalid`, ticket unused): missing/invalid Project, repeated or
+non-text scalars, ill-formed Unicode and a `selectedPlatformsPresent` other
+than `1`. (A keyed body carrying a selected-asset flow field —
+`releaseCreateFlow`, `selectedAssetIds` — is delivered as the ID-06.2 type,
+which a standard ticket cannot verify for; the standard canonicalization still
+refuses those fields.)
+
+**Execution.** `create` re-reads the Project through the write handle
+(`PROJECT_NOT_FOUND`, `PROJECT_ARCHIVED` refusals with the existing field
+messages), then runs the existing `createRelease` on a Release service built
+over that handle (configured platforms read through the same handle, no
+logger), and records the identity row. Release row, platform selection,
+identity and committed receipt commit in one transaction; `ReleaseValidationError`
+is `RELEASE_INVALID` with the first response's field messages; anything else
+rolls back and leaves the operation `accepted` for an exact retry.
+
+**Result identity.** `result_refs = [{ kind: 'release', id, key: operationId }]`;
+`release_creation_operations (release_id PK → releases ON DELETE CASCADE,
+operation_id UNIQUE)`, immutable. A receipt resolves only while that row pairs
+the id with its own operation id, otherwise `deleted`. Releases have no
+per-resource visibility beyond the owner, so a result stays available after it
+or its Project is archived. Additive migration; existing rows unchanged.
+
+**HTTP and activity.** The shared delivery contract; `presentation` adds the
+dialog's existing `message`, `release` and `values` (and `errors` on 422/400).
+Native keyed delivery redirects 303 to the Release. `release.created` is
+logged by `afterDelivery` only for the delivery that itself committed. Unkeyed
+requests run the existing code unchanged (no key synthesized).
+
+**Clients.** Dashboard and Releases dialogs opt in with
+`data-creation-operation`, `data-creation-scope="releases"`,
+`data-creation-session="releases:create"` and `data-creation-discover`; their
+success presentation and host refresh (Retry refresh is a GET) are unchanged,
+and a result recovered by status, Close or recovery is presented from
+`creation.result`. The standalone form, with script, submits through the same
+session key: success opens `/releases/:id` (the native redirect target),
+refusals are shown in place on the form's fields and summary, uncertainty uses
+the shared recovery panel, and discovery on load recovers an earlier
+submission instead of starting another. Without `fetch` its native unkeyed
+submission is unchanged.
+
+**ID-06.3 handoff.** `POST /releases` keeps `optional` enforcement until
+every caller of the route family sends a key. Category creation
+(`POST /projects/:projectId/asset-categories/:categoryId/create-release`) is a
+separate route family; see "Category Release creation (ID-06.3)".
+
+### Selected-asset Release creation (ID-06.2)
+
+ID-06.2 connects Release creation from selected Project Assets: the in-place
+New Release dialog of Project Assets and the Releases handoff dialog that the
+307 preparation opens (`POST /projects/:id/assets/create-release` validates
+the selection and redirects 307 to `POST /releases?new=assets&projectId=:id`,
+which renders the dialog). Both preparation steps stay read-only: they issue
+no ticket and write nothing.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `releases.selected-assets-release.create` | `POST /releases` (`releaseCreateFlow=selected-assets`) | `project:<id>` | optional |
+
+**Pieces.** The second adapter in `release-creation-operations.js`
+(`RELEASE_SELECTED_ASSETS_CREATE_OPERATION`, `releaseSelectedAssetsCreationScope`);
+`countReleaseAssets` on the identity result reader; the selected-asset keyed
+branch of `POST /releases` (`deliverSelectedAssetsReleaseCreation`,
+`keyedSelectedAssetsReleaseCreationPresentation`), dispatched for a keyed body
+of selected-asset shape before the standard branch;
+`recordReleaseCreatedActivity` takes `{ assetCount }`. Client:
+`release-create-dialog.njk` opts both selected-asset dialogs in (an unusable
+selection, which offers no Create, opts nothing in) and marks the handoff
+`data-release-create-handoff`; `release-create-dialog.js` adds
+`enhanceReleaseCreateHandoff` (the ID-06.1 standalone host, generalized as
+`bindNativeReleaseCreateForm`).
+
+**Scope.** The selection belongs to one Project's assets page, so the Project
+is the target: issuance requires it to exist; archived state and asset
+availability are decided at execution. The route derives the scope from the
+submitted `projectId`; canonicalization refuses a Project other than the
+scope's. The handoff's Project stays selectable as before: with script, a
+submission for another Project moves to that Project's session and scope (only
+while the current one holds nothing that needs the user), so the domain refuses
+the foreign selection exactly as the native rerender did.
+
+**Canonical intent.** The standard Release fields (the same canonicalization
+as ID-06.1) plus the ordered attachment payload: each id a canonical positive
+decimal integer, in first-occurrence order, a repeated id dropped where it
+repeats (the domain attaches it once, at its first position), fingerprinted as
+an ordered list of decimal strings. A reordered, added or removed id is a
+different identity (`payload-mismatch` under the original ticket); `[a, b, a]`
+and `[a, b]` are the same. Refused before admission: a flow other than
+`selected-assets`, a parser-built object, a non-string or a non-canonical id.
+
+**Execution.** `create` re-reads the Project (`PROJECT_NOT_FOUND`,
+`PROJECT_ARCHIVED`) and runs the existing `createReleaseWithSelectedAssets`
+over the write handle, so every asset check (exists, belongs to the Project,
+present) runs inside the completion transaction; a refused selection is
+`ASSET_SELECTION_INVALID` with the route's field messages, other validation
+`RELEASE_INVALID`. Release row, ordered attachment rows, platform selection,
+identity row and committed receipt commit together; any other failure (a
+failed attachment write included) rolls everything back and leaves the
+operation `accepted` for an exact retry.
+
+**Result, HTTP and activity.** Same identity table and rule as ID-06.1; the
+resolved result adds `manageAssetsUrl` and the current `assetCount`, and the
+result location is Manage Release Assets (the native redirect target).
+`presentation` adds the dialogs' existing `message` ("created with N assets"),
+`release` (with `manageAssetsUrl`) and host-project `values`, and on refusal
+the route's selection wording ("… Update the selection on Project Assets and
+try again."), which the selected-asset dialogs show in place of the code's
+generic description. `release.created` is logged once, by `afterDelivery`,
+with the created attachment count.
+
+**Clients.** Project Assets' dialog uses the shared binder
+(`data-creation-session="releases:selected-assets:project:<id>"`, discovery on
+load); its success presentation (Manage Release Assets link, pinned feedback,
+release-information refresh by GET) is unchanged, and while the operation
+needs the user a close keeps the draft and the original selection (the binder
+skips the selection reload and calls `onOpenRetained` instead). An operation
+recovered after a reload has no retained selection, so that hook copies the
+page's current selection into a form that holds none (ID-06-F1), and Verify
+re-entered values sends it. Because verification never records re-entered
+values as the original, such a re-entered selection follows the page
+(ID-06-F2): every later retained open takes the page's current selection
+again, so a mistake can be corrected on Project Assets before it is sent, and
+Discard draft removes it with the rest of the draft. A selection this page
+submitted or opened with is never replaced. The handoff dialog stays a native form
+(`data-dialog-async="false"`): with script, Create goes through the same
+session key, success navigates to `/releases/:id/assets`, refusals are shown in
+the dialog's summary and fields, the dialog cannot close while a submission is
+in flight and keeps its draft while the operation needs the user. While it
+does, a dismissal (Close, Escape) is vetoed from following the dialog's return
+location (`vetoAppDialogReturn`), so the page, the retained draft and the
+recovery stay; with nothing unresolved the dismissal returns to Project Assets
+as before. That Project Assets return location is the dialog's own origin, not
+the invoking page's: its `returnTo` control carries `data-dialog-return-fixed`,
+and reopening the dialog from `/releases` does not overwrite it (ID-06-F2). Without `fetch` both keep their native unkeyed submission.
+
+### Category Release creation (ID-06.3)
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `releases.category-release.create` | `POST /projects/:projectId/asset-categories/:categoryId/create-release` | `project:<projectId>:category:<categoryId>` | required |
+
+**Compatibility decision.** The route has no rendered or scripted caller (the
+category management dialog does not offer it, and its template tests assert
+so), so no supported unkeyed consumer exists and the adapter requires a key.
+An unkeyed request keeps the route's existing validation (malformed ids,
+missing Project, missing or foreign category → 404; archived Project → 409)
+and is then answered `428 CREATION_KEY_REQUIRED` with nothing written. No
+client was added; a future caller issues a ticket for the path's scope.
+
+**Intent and execution.** Both ids come from the path, so the intent is the
+target alone (the route has always ignored the body; it is not
+fingerprinted). Issuance requires the category to belong to the Project now.
+`create` re-reads the Project (`PROJECT_NOT_FOUND`, `PROJECT_ARCHIVED`) and
+runs the existing `createReleaseFromCategory` over the write handle: title =
+the category display name, schedule = now (browser-local), attachments = the
+category's present assets in browser order (`CATEGORY_NOT_FOUND` when the
+category is gone). Release row, attachment rows, identity row (migration 051)
+and the committed receipt commit together; any other failure rolls everything
+back and leaves the operation retryable.
+
+**Result, HTTP and activity.** Same identity rule and resolved result as
+ID-06.2 (`manageAssetsUrl`, `assetCount`); a native success or replay
+redirects 303 to Manage Release Assets. A replay returns the original Release
+and attachments even after the category's membership changed. With a ticket,
+eligibility is decided only at execution, so a refusal renders the route's
+existing 409 (archived) or 404 (Project or category gone). `release.created`
+is logged once by `afterDelivery` with the created attachment count.
+
+### Release creation acceptance (ID-06)
+
+ID-06.1 (standard), ID-06.2 (selected assets) and ID-06.3 (category) passed
+independent review. Correction package ID-06-F1 (retained-draft selection
+re-entry through `onOpenRetained`, the handoff dismissal veto, the standalone
+Platforms field wrapper) and ID-06-F2 (a re-entered selection follows the page;
+the handoff's fixed return location) closed the review findings and are
+described in the sections above. The user then accepted all three integrations
+manually in the normal Docker deployment (**final acceptance: PASS**, recorded
+2026-11-28). JavaScript-disabled flows were outside manual scope; their native
+unkeyed and `428` behavior is covered by the automated HTTP suites.
+
+Classified baseline failures, present before ID-06 and not caused by it:
+`release-schedule-defaults.spec.js` "server-opened New Release dialog rerender
+keeps the checked draft"; `releases-http` 4 ("release detail renders", two
+"not an option, Cancel falls back", "calendar navigation does not inherit
+unsupported release state"); `release-status-migration` 2;
+`release-social-prep-http` and `release-social-prep-display-http` 1 each;
+`assets-http` clock 1; `health` 1; `dialog-template` Archive 1;
+`workflow-query-service` statement counts 6; `project-asset-categories-http` 2
+(including "established dialog description"). The ID-06.1 baseline run's
+"selected-assets New Release dialog rerender keeps its handoff context and
+draft" failure was resolved by ID-06.2. The original consolidated record
+(`test-results/id06-release-creation-verification.txt`) was later lost; see
+"Milestone IV creation acceptance (ID-06, ID-07)".
+
+**Carried forward.** Later Release callers issue a ticket for the matching
+scope (`releases`, `project:<id>`, `project:<p>:category:<c>`) and reuse the
+migration 051 identity table; `POST /releases` stays `optional` until every
+caller sends a key; fingerprint lists hold strings.
+
+### Coverless Book creation (ID-07.1a)
+
+ID-07.1a connects Book creation **without an uploaded cover** to the shared
+foundation (ID-01–ID-03): the Notes shelf New Book dialog and the standalone
+New Book form (`/notes/books/new`, the same dialog rendered open with its
+native form). The cover-upload branch of the same route is unchanged and
+unkeyed (its durable integration is Milestone V); Chapter creation is not
+integrated.
+
+**Pieces.** `src/services/book-creation-operations.js` (the adapter);
+`src/data/book-creation-identity.js` (identity recorder and read-only result
+reader); migration `052_add_book_creation_operations.sql`;
+`bookService.recordBookCreatedActivity`; the keyed branch of
+`POST /notes/books` (`deliverBookCreation`, presentation
+`keyedBookCreationPresentation`); `createApp` registers
+`createBookCreationAdapters()`. Client: `notes/books/index.njk` opts the form
+in; `book-create-dialog.js` adapts the shelf dialog and adds
+`enhanceBookCreateStandalone`; `app-dialogs.js` adds the
+`state.creationBypass` host hook and `recaptureAppDialogCreationBaseline`.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `notes.book.create` | `POST /notes/books` (no cover) | `books` (fixed; issuance open) | optional |
+
+**Canonical intent.** The exact submitted title string (no trim; `" A "` and
+`"A"` are two submissions, as for Notes Pages). Refused before admission
+(`input-invalid`, ticket unused): a missing, repeated or non-text title and
+ill-formed Unicode (a repeated multipart field is already refused by the
+multipart parser, `DUPLICATE_FIELD`). Excluded: transport and the
+cover-replacement fields the create form shares with Edit
+(`expectedCoverKind`, `expectedCoverId`, `coverReplacementConfirmed`), which
+creation has always ignored. A keyed request that carries a cover file is
+refused before admission (400 `CREATION_INPUT_INVALID`, `errors.cover`).
+
+**Execution and identity.** `create` runs the existing `createBook` on a Book
+service built over the write handle (shelf `sort_order` append, title
+validation → `BOOK_INVALID` with the first response's field messages) and
+records `book_creation_operations (book_id PK → books ON DELETE CASCADE,
+operation_id UNIQUE)`, immutable; Book row, identity and committed receipt
+commit in one transaction, anything else rolls back and leaves the operation
+`accepted`. `result_refs = [{ kind: 'book', id, key: operationId }]`; a
+receipt resolves only while that row pairs the id with its own operation id,
+otherwise `deleted` (Book deletion has no Undo; a reused id is never
+returned). Future rebuild migrations of `books` must keep this table and its
+rows.
+
+**HTTP and activity.** The shared delivery contract; `presentation` adds the
+dialog's existing `message`, `book` and `values: { title: '' }` (`errors` on
+422/400). Native keyed delivery redirects 303 to the Book. `book.created` is
+logged by `afterDelivery` only for the delivery that itself committed.
+Unkeyed requests (with or without a cover) run the existing code unchanged.
+
+**Clients.** Both surfaces opt in with `data-creation-operation`,
+`data-creation-scope="books"`, `data-creation-session="notes:books:create"`
+and `data-creation-discover`, so either recovers an earlier submission of the
+other. The creation intent drops the unselected cover input's empty file
+(`dropEmptyCover`), so a coverless submission is exactly comparable; the
+shelf dialog re-captures its baseline after adding that shaping. A Create
+with a cover selected bypasses the controller (`creationBypass`) and is sent
+by the existing path (binder fetch on the shelf, native submission on the
+standalone form) only while `session.nativeFallbackAllowed()`; otherwise
+nothing is sent and the dialog says why. Only that cover submission keeps the
+earlier unconfirmed wording and speculative shelf read; a keyed Create's
+unresolved outcome is the shared recovery panel. The shelf's success
+presentation and shelf refresh are unchanged (a recovered result is presented
+from `creation.result`); the standalone form opens `/notes/books/:id` on
+success and shows refusals in place. Without `fetch` both native submissions
+are unchanged and unkeyed.
+
+### Chapter creation (ID-07.1b)
+
+ID-07.1b connects Chapter creation to the shared foundation: Book Detail's New
+Chapter dialog and the standalone New Chapter form
+(`/notes/books/:id/chapters/new`, Book Detail with the same dialog rendered
+open). Chapter editing, Page creation and Book creation are unchanged.
+
+**Pieces.** `src/services/chapter-creation-operations.js` (the adapter);
+`src/data/chapter-creation-identity.js`; migration
+`053_add_chapter_creation_operations.sql`;
+`chapterService.recordChapterCreatedActivity`; the keyed branch of
+`POST /notes/books/:bookId/chapters` (`deliverChapterCreation`, presentation
+`keyedChapterCreationPresentation`); `createApp` registers
+`createChapterCreationAdapters()`.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `notes.chapter.create` | `POST /notes/books/:bookId/chapters` | `book:<id>` (the route's Book; issuance requires it to exist) | optional |
+
+**Intent, execution and identity.** The exact submitted title string, refused
+before admission when missing, repeated, non-text or ill-formed (as for
+Books). `create` runs the existing `createChapter` on a Chapter service over
+the write handle, so the Chapter row (appended `sort_order`), its
+`book_contents` entry, `chapter_creation_operations (chapter_id PK → chapters
+ON DELETE CASCADE, operation_id UNIQUE)`, immutable, and the committed receipt
+commit in one transaction. Title validation → `CHAPTER_INVALID`; a parent
+Book removed after issuance → `BOOK_NOT_FOUND` (a definitive rejected receipt,
+nothing written). `result_refs = [{ kind: 'chapter', id, key }]`; a deleted
+Chapter or a reused id resolves `deleted`, never a replacement. Future rebuild
+migrations of `chapters` must keep this table and its rows.
+
+**HTTP and clients.** `presentation` adds the dialog's existing `message`,
+`chapter` and `values`; native keyed delivery redirects 303 to the Chapter;
+`chapter.created` is logged only for the delivery that itself committed;
+unkeyed requests run the existing code. Both surfaces are the same async form
+(`data-dialog-async="true"`; the standalone one is marked
+`data-chapter-standalone`) opting in with `data-creation-scope="book:<id>"`,
+`data-creation-session="notes:chapters:book:<id>"` and
+`data-creation-discover`. `chapter-dialogs.js` binds it with
+`bindChapterCreation` (the earlier unconfirmed wording is replaced by the
+recovery panel); success keeps the hosted Book Detail refresh and, on the
+standalone form, opens the created Chapter. Without script the standalone
+form still submits natively and unkeyed.
+
+### Release signature creation (ID-07.2a)
+
+ID-07.2a connects adding a Release signature to the shared foundation: the Add
+signature form of the Manage Signatures dialog
+(`partials/release-signatures-dialog.njk`, rendered on every page that offers
+a Release form). Signature editing, reordering, the default and deletion are
+unchanged.
+
+**Pieces.** `src/services/release-signature-creation-operations.js` (the
+adapter); `src/data/release-signature-creation-identity.js`; migration
+`054_add_release_signature_creation_operations.sql`;
+`parseReleaseSignatureDocument` (the catalogue parser, now shared by the
+settings service and the adapter's read-only result lookup); the keyed branch
+of `POST /settings/release-signatures` (presentation
+`signatureCreationPresentation`); `createApp` registers
+`createReleaseSignatureCreationAdapters()` and passes the orchestrator to the
+settings router.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `releases.signature.create` | `POST /settings/release-signatures` (JSON) | `release-signatures` (the one catalogue) | optional |
+
+**Intent, execution and identity.** The exact submitted `name` and `body`
+strings; anything but an object of exactly those two text fields (or
+ill-formed UTF-16) is refused before admission. `create` runs the existing
+`add` on a settings service and app metadata repository over the write handle,
+so the catalogue document (the entry appended with a fresh random UUID, as
+always), `release_signature_creation_operations (id INTEGER PK AUTOINCREMENT,
+signature_id UNIQUE, operation_id UNIQUE)`, immutable, and the committed
+receipt commit in one transaction. The integer row id is the result
+reference (`[{ kind: 'release_signature', id, key }]`), because the ledger's
+references are integers and signatures are UUIDs in a JSON document. Name/body
+validation → `SIGNATURE_INVALID` (a definitive rejected receipt, nothing
+written); a stored catalogue failing integrity validation rolls back and stays
+retryable. A signature since deleted (or absent from a restored timeline)
+resolves `deleted` and is never recreated; an edited one is still the result.
+Identical content under two tickets is two signatures.
+
+**HTTP and client.** Every keyed JSON answer carries the current catalogue
+(`version`, `entries`, `defaultId`) beside the typed `creation` body, plus
+`signature` when available and the existing `errors` map on a refusal; unkeyed
+requests run the existing code and answer exactly as before. The Add form opts
+in with `data-creation-operation`, `data-creation-scope="release-signatures"`,
+`data-creation-session="release-signatures:add"` and `data-creation-discover`
+(discovery starts when the dialog first opens).
+`release-signature-manager.js` binds it with `bindAddCreation`: success
+retires the draft and reconciles the list, default control and Release form
+pickers from the returned catalogue; an uncertain outcome shows the recovery
+panel and keeps the draft across close/reopen; Add again resends the retained
+original under its key.
+
+### Settings Tag and Default Asset category creation (ID-07.2b)
+
+ID-07.2b connects the two Settings creation forms to the shared foundation:
+Create a tag (`settings/tags.njk`) and Add category
+(`settings/asset-categories.njk`). Tag assignment, renaming/editing, deletion,
+reordering and Project-specific category creation are unchanged.
+
+**Pieces.** `src/services/settings-creation-operations.js` (both adapters);
+`src/data/settings-creation-identity.js`; migration
+`055_add_settings_creation_operations.sql`; the keyed branches of
+`POST /settings/tags` and `POST /settings/asset-categories`
+(`deliverSettingsCreation`, presentation `settingsCreationPresentation`);
+`tagService.recordTagCreatedActivity` and the exported
+`TAG_NAME_TAKEN_MESSAGE`; the client binder
+`src/static/client/settings-creation-forms.js`. `createApp` registers
+`createSettingsCreationAdapters()`.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `settings.tag.create` | `POST /settings/tags` (URL-encoded, JSON answer) | `tags` | optional |
+| `settings.asset-category-default.create` | `POST /settings/asset-categories` (URL-encoded, JSON answer) | `asset-category-defaults` | optional |
+
+**Intent, execution and identity.** The exact submitted strings (`name`;
+`displayName`, `directorySlug`) — no trim or case folding — and, for a
+category, the enabled state as the existing `parseEnabledField` reads it (the
+switch's hidden `0` + checked `1` and a lone `1` are one intent). Unknown,
+missing, repeated or non-text fields, ill-formed UTF-16 and an unreadable
+enabled value are refused before admission. `create` runs the existing
+`createTag` / `addDefault` over services and repositories built on the write
+handle, so the entity, its identity row (`tag_creation_operations` /
+`asset_category_default_creation_operations`: entity id PK with FK
+`ON DELETE CASCADE`, `operation_id UNIQUE`, immutable) and the committed
+receipt commit in one transaction. Existing validation and uniqueness decide
+refusals, recorded as definitive rejected receipts with nothing written:
+`TAG_INVALID`, `TAG_NAME_TAKEN` (normalized-name conflict), `CATEGORY_INVALID`,
+`CATEGORY_SLUG_TAKEN`, each with the existing field message. A result resolves
+only while its identity row pairs the id with the receipt's operation id, so
+a deleted entity — or a new one reusing its name, slug or id — is `deleted`,
+never returned in its place. Tag activity (`tag.created`) is logged once,
+after the delivery that itself committed.
+
+**HTTP and client.** Keyed requests always answer JSON: a committed delivery
+(first or replayed) adds `redirect` (the native success URL with its notice)
+and `created`; a refusal adds the existing `errors` map. Unkeyed requests run
+the existing code (redirect or server-rendered 422) unchanged. Each form opts
+in with `data-settings-creation-form`, `data-settings-creation-success`,
+`data-creation-operation`, `data-creation-scope`, `data-creation-session`
+(`settings:tags:create`, `settings:asset-category-defaults:create`) and
+`data-creation-discover`. Success navigates to the notice URL (the same
+refresh as the native form); a refusal is shown on its field with the draft
+kept; an uncertain outcome keeps the draft and shows the recovery panel, and
+submitting again resends the retained original under its key, so a lost
+response is resolved as the original success rather than a naming conflict.
+A refresh never discards a newer draft.
+
+### Disabled Project category creation (ID-07.2c)
+
+ID-07.2c connects the Add form of a Project's Manage Categories dialog
+(`partials/project-asset-category-management.njk`) to the shared foundation,
+for a **disabled** category only. A disabled category is database-only (no
+Project directory is resolved, inspected or created), so it can commit with
+its receipt in one transaction and works while Project storage is
+unavailable. Enabled categories create their directory and stay the existing
+unkeyed route code (Milestone V); renaming, enabling, reordering, deletion and
+the Project default are unchanged.
+
+**Pieces.** `src/services/project-asset-category-creation-operations.js`;
+`src/data/project-asset-category-creation-identity.js`; migration
+`056_add_project_asset_category_creation_operations.sql`; the keyed branch of
+`POST /projects/:projectId/asset-categories`
+(`deliverDisabledCategoryCreation`, presentation
+`disabledCategoryCreationPresentation`, body `renderCategoryManagementFragment`);
+`projectAssetCategoryService.recordCategoryCreatedActivity`; the keyed Add
+binding in `src/static/client/app-dialogs.js` (`bindDisabledCategoryCreation`,
+`interceptCategoryAdd`). `createApp` registers
+`createProjectAssetCategoryCreationAdapters({ projectsRoot })` when a Projects
+root is configured (the existing service's constructor requires it; a
+disabled `add` never touches it).
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `projects.asset-category.disabled.create` | `POST /projects/:projectId/asset-categories` (URL-encoded, JSON answer) | `project:<projectId>:asset-categories` | optional |
+
+**Intent, execution and identity.** The exact submitted `displayName` and
+`directorySlug` (no trim or case folding) and the parsed enabled state, which
+must be `false`. A keyed submission with the switch on (or omitted: the
+form's default is on), unknown, missing, repeated or non-text fields,
+ill-formed UTF-16 and an unreadable enabled value are refused before
+admission. `returnTo` is accepted but is not part of the intent (where the
+dialog answers, not what is created). Issuance requires the Project to exist;
+archived state and slug availability are decided at execution. `create` runs
+the existing `add` over the Project category service and repositories built
+on the write handle, so validation, case-insensitive slug uniqueness within
+the Project and appended display order are the existing rules, and the
+category, its identity row (`project_asset_category_creation_operations`:
+category id PK with FK `ON DELETE CASCADE`, `operation_id UNIQUE`, immutable)
+and the committed receipt commit in one transaction. Refusals are definitive
+rejected receipts with nothing written: `PROJECT_NOT_FOUND`,
+`PROJECT_ARCHIVED`, `CATEGORY_INVALID`, `CATEGORY_SLUG_TAKEN` (with the
+existing field message). A result resolves only while its identity row pairs
+the id with the receipt's operation id in the scope's Project, so a deleted
+category — or one reusing its slug or id — is `deleted`, never returned in its
+place. Activity (`asset_category.created`) is logged once, after the delivery
+that itself committed.
+
+**HTTP and client.** Keyed requests always answer JSON with the typed
+contract; a committed delivery (first or replayed) adds the existing enhanced
+fields (`html` dialog body, `message`, `categoryId`, `focus`) and `created`; a
+refusal with field messages adds `errors`, `values` and the dialog body
+rendered with the draft and those errors. Unkeyed requests (every enabled Add,
+no-script submissions) run the existing code unchanged. The form opts in with
+`data-disabled-category-creation-operation`, `-scope` and `-session`
+(`project-asset-categories:<projectId>:add`). With the switch off, Add goes
+through the controller: success replaces the dialog body in place (fetched
+from the native success page when the answer carried none, for example after
+Check result); an uncertain outcome keeps the draft on the recovery panel and
+Add again resends the retained original under its key; while that is
+unresolved, an enabled Add is held back rather than sent.
+
+### Project Status and Project Type option creation (ID-07.2d)
+
+ID-07.2d connects the Add row of the Project Status and Project Type editors
+of Settings → Defaults to the shared creation foundation. Both catalogues are
+one JSON document each in `app_meta` (`project_options.status_catalogue`,
+`project_options.project_type_catalogue`); their storage, editing (color),
+reordering, deletion (with or without Project reassignment) and Project
+assignment are unchanged.
+
+**Pieces.** `src/services/project-option-creation-operations.js`;
+`src/data/project-option-creation-identity.js`; migration
+`057_add_project_option_creation_operations.sql`; the keyed branch of
+`POST /settings/defaults/project-options/:catalogue/add`
+(`deliverProjectOptionCreation`, region `withProjectOptionEditorRegion`); the
+keyed Add binding in `src/static/client/settings-project-option-mutations.js`
+(`bindKeyedAddForm`). `ProjectOptionCatalogueValidationError` carries
+`code: 'OPTION_NAME_TAKEN'` for the two existing duplicate refusals (messages
+unchanged).
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `settings.project-option.create` | `POST /settings/defaults/project-options/:catalogue/add` (URL-encoded, JSON answer) | `project-options:status` / `project-options:project-type` | optional |
+
+**Intent, execution and identity.** The exact submitted `name` and `color`
+strings (no trim or case folding; `#abcdef` and `#ABCDEF` are two
+submissions). Unknown, missing, repeated or non-text fields and ill-formed
+UTF-16 are refused before admission. `create` runs the existing `addOption`
+over the catalogue service and repositories built on the write handle, so
+trimming, slug derivation, reserved values, color normalization, name/value
+uniqueness and appended order are the existing rules, and the catalogue
+document, its identity row and the committed receipt commit in one
+transaction. Refusals are definitive rejected receipts with nothing written:
+`OPTION_NAME_TAKEN` (the existing field message) and `OPTION_INVALID`; a
+catalogue failing integrity validation rolls back and stays retryable.
+
+Option values are reusable slugs, so the identity is a table row, not the
+value: `project_option_creation_operations` (`id` AUTOINCREMENT, `catalogue`,
+`option_value`, `operation_id UNIQUE`, `UNIQUE (catalogue, option_value)`,
+immutable). A receipt references `{ kind: 'project_option', id, key:
+operation_id }` and resolves only while that row pairs the id with the
+receipt's operation id and the catalogue still lists the value. `app_meta`
+triggers retire a row in the statement that removes its value from its
+catalogue (deletion, replacement, any rewrite or removal of the document), so
+an option deleted, replaced, or re-added later under the same name (keyed or
+not) is `deleted`, never returned in its place; color and order changes keep
+the row. Activity (`settings.project_option.added`) is logged once, after the
+delivery that itself committed.
+
+**HTTP and client.** Keyed requests always answer JSON with the typed
+contract; a committed delivery (first or replayed) adds `created` and the
+editor region (`html`) with the existing "Option added." notice; a refusal
+with field messages adds `errors` and the region rendered with the draft name
+and the existing `VALIDATION_ERROR` feedback. Unkeyed requests run the
+existing code unchanged. The form opts in with
+`data-project-option-creation-operation`, `-scope` and `-session`
+(`settings:project-options:<catalogue>:add`). Success swaps the region in
+place (fetched from the native success page when the answer carried none);
+an uncertain outcome keeps the draft on the recovery panel and Add again
+resends the retained original under its key. While a keyed Add is in flight
+the name is read-only (not disabled), so the controller can compare the live
+draft with the submitted values.
+
+### Processing preset creation (ID-07.2e)
+
+ID-07.2e connects Save as preset in the Convert, Workflow Prompt and Watermark
+processing dialogs to the shared creation foundation. Preset editing (Rename,
+Update), deletion, application, seeding, bundle import (ID-07.3) and
+processing job execution are unchanged.
+
+**Pieces.** `src/services/processing-preset-creation-operations.js`;
+`src/data/processing-preset-creation-identity.js`; migration
+`058_add_processing_preset_creation_operations.sql`; the keyed branch of
+`POST /processing/presets` (`src/routes/processing.js`); the keyed name-form
+binding `bindPresetCreation` in `src/static/processing.js`. The Save rule
+itself moved, unchanged, into `createProcessingPresetRecord(repository, …)`
+(`processing-preset-service.js`), which `createPreset` and the adapter share.
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `processing.preset.create` | `POST /processing/presets` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | optional |
+
+**Intent, execution and identity.** The processing type (it must be the
+ticket's scope), the exact submitted `displayName` (no trim or case folding)
+and the submitted `config` as key-sorted JSON text (member order is not
+intent; every value and array order is). Unknown, missing or non-text fields,
+a non-object config, and the route's structural refusals (prototype keys,
+`watermarkPath` / `scaleMapPath` / `projectRoot` anywhere in the config) are
+refused before admission; a body naming another processing type is the
+ticket used out of scope. `create` runs `createProcessingPresetRecord` over a
+preset repository built on the write handle, so validation, normalization
+and the NOCASE per-type name uniqueness are the existing rules and the
+preset, its identity row and the committed receipt commit in one
+transaction. Refusals are definitive rejected receipts with nothing written:
+`PRESET_NAME_TAKEN` (field `displayName`, the existing message, including
+seeded preset names) and `PRESET_INVALID` (field `displayName` or `config`,
+the domain's message). Any other failure rolls back and stays retryable.
+
+`processing_presets.id` has no AUTOINCREMENT, so deleting the newest preset
+lets the next one reuse its id. `processing_preset_creation_operations`
+(`preset_id` PK → `processing_presets(id) ON DELETE CASCADE`, `operation_id
+UNIQUE`, immutable) pairs a keyed preset with its operation; a receipt
+`{ kind: 'processing_preset', id, key: operation_id }` resolves only through
+that pairing, so a deleted preset, or a new one under the same name and even
+the same id, is `deleted`, never returned in its place. Rename and Update
+keep the row. `processing.preset.created` is logged once, after the delivery
+that itself committed.
+
+**HTTP and client.** Keyed requests answer the typed contract; a committed
+delivery (first or replayed) adds `preset` (the existing answer's field)
+while the preset exists; a refusal with field messages adds `errors`.
+Unkeyed requests run the existing code unchanged (201 `{ ok, preset }`, the
+existing error envelope). The name form opts in through `presetSection(…,
+operation=…)` (`data-creation-operation`, `-scope`, `-session`
+`processing-presets:<type>:save`, `data-creation-discover`). The intent is
+the exact JSON body the unkeyed Save sent; success reloads the list, selects
+the preset and settles Modified exactly as before; an uncertain outcome keeps
+the name and settings with the recovery panel inside the name form (shown
+again if an earlier save is discovered after a reload); a refusal is shown in
+the dialog error with the name kept.
+
+### Processing preset bundle import creation (ID-07.3)
+
+ID-07.3 connects Import presets in the same three dialogs to the shared
+creation foundation. Preset application, editing, export, seeding and
+processing job execution are unchanged.
+
+**Pieces.** The `processing.preset.import` adapter in
+`src/services/processing-preset-creation-operations.js`;
+`src/data/processing-preset-import-batches.js`; migration
+`059_add_processing_preset_import_batches.sql`; the keyed branch of
+`POST /processing/presets/import`; `bindPresetImportCreation` in
+`src/static/processing.js`. The import rule moved, unchanged, into
+`importProcessingPresetBundleRecords(repository, bundle)`
+(`processing-preset-service.js`), shared by `importPresetBundle` and the
+adapter (supported versions, validation, normalization, ` (n)` collision
+renaming against seeded, existing and in-bundle names, bundle order and the
+`{ imported, renamed, presets }` summary).
+
+| Type | Route | Scope | Key |
+|---|---|---|---|
+| `processing.preset.import` | `POST /processing/presets/import` (JSON) | `processing-presets:convert` / `:workflow-prompt` / `:watermark` | optional |
+
+**Intent, execution and identity.** The processing type (the ticket's scope)
+and the whole bundle as key-sorted JSON text (member order is not intent;
+preset order and every value are). A non-object body, fields other than the
+bundle's four, prototype keys or non-JSON values are refused before
+admission; a body naming another type is the ticket used out of scope. Every
+other bundle rule runs inside the operation: its refusal is the definitive
+rejected receipt `PRESET_BUNDLE_INVALID` (field `presets`, the domain's
+message) with nothing written. A bundle may hold any number of presets while
+a receipt holds at most eight references, so a keyed import commits one
+reference, `{ kind: 'processing_preset_import', id: batch id, key:
+operation_id }`. `processing_preset_import_batches` (AUTOINCREMENT id,
+`operation_id UNIQUE`, type, imported/renamed counts) and
+`processing_preset_import_batch_presets` (`batch_id`, `position`, `preset_id
+UNIQUE → processing_presets(id) ON DELETE CASCADE`), both immutable, are
+written with the presets and the receipt in one transaction; an empty bundle
+is an empty batch. Any other failure part-way rolls everything back and the
+operation stays retryable. A replay answers the original `imported` /
+`renamed` and the batch members that still exist, in bundle order: a deleted
+member is omitted and a preset that later reuses its id or name is never
+listed. `processing.preset.imported` is logged once (non-empty imports),
+after the delivery that itself committed.
+
+**HTTP and client.** Keyed requests answer the typed contract (201 on first
+commit) plus `imported`, `renamed`, `presets` while the batch resolves, or
+`errors` on a refusal; unkeyed requests are unchanged (200 `{ ok, imported,
+renamed, presets }`). The Import presets button opts in through
+`presetSection(…, operation=…)` (session `processing-presets:<type>:import`,
+`data-creation-discover`). Each chosen file is one intentional import: its
+normalized bundle is staged as the intent and submitted under a new key; a
+same-ticket retry resends exactly that bundle. Success reloads the list and
+shows the existing summary; an uncertain outcome keeps the recovery panel
+below the Import presets action (the Preset settings disclosure is opened for
+it, including when discovered after a reload).
+
+### Milestone IV creation acceptance (ID-06, ID-07)
+
+ID-07.1a (coverless Book), ID-07.1b (Chapter), ID-07.2a (Release signature),
+ID-07.2b (Settings Tag and Default Asset category), ID-07.2c (disabled Project
+category), ID-07.2d (Project Status / Project Type option), ID-07.2e (Save as
+preset) and ID-07.3 (preset bundle import) passed independent review, as did
+correction package ID-07-F1a, which closed the review findings on ID-07.2c and
+ID-07.2d:
+
+- A fragment replacement after an Add (the host's own result) and a recovery
+  action each recognize retirement by the form that was submitted, not the
+  form currently in the region.
+- Rename, delete and color mutations that replace the Manage Categories body
+  or the project-option editor region carry a held Add form (busy or
+  retaining a draft) into the new fragment in place of the fresh one, so the
+  draft and its recovery survive; the keyed host's own result paths never do.
+- Both Add forms carry `data-creation-discover`, so a stored operation is
+  recovered after a full reload. Drafts are not stored.
+- An enabled category Add is held back whenever the session refuses native
+  fallback.
+- Migration 057's `option_value` check bounds only the lower length (plus the
+  slug pattern): transliteration can expand a 100-character name to 399
+  characters.
+
+The user then accepted ID-06 and ID-07 manually in the normal Docker deployment
+(**final acceptance: PASS**, recorded 2026-11-28). JavaScript-disabled flows
+were outside manual scope; their unkeyed behavior is covered by the automated
+HTTP suites.
+
+**Migration 057 compatibility.** 057 was corrected in place before release
+(the runner records filenames only, so an already-applied 057 is never
+re-run). The persistent Docker database was at 051 before manual acceptance,
+so it applied 052–059 with the corrected 057 and carries no database built
+from an earlier 057. A development database that applied the earlier 057
+keeps its 200-character upper bound on `option_value` and needs a rebuild to
+accept longer slugs.
+
+**Classified baseline failures** (present before ID-07, unchanged by it, in
+addition to the ID-06 list above): `books-http` 7, `settings-tags-http` 2 and
+`tag-service` 2 (`projects.project_type` seeding); `notes-http` 2 ("enriches
+chapter New/422…", "renders only the Book Chapters…"); `notes-detail-template`
+3 (`formatSqliteTimestamp` filter); `release-signature-confirmation.spec.js`
+pointer-drag reorder; `release-signatures.spec.js` "fresh draft … limit
+rules"; `processing-preset-client` 8 and `processing-preset-dialogs-template`
+2 (hand-built jsdom fixtures that never reach the keyed path).
+
+**Evidence records.** The local, ignored records
+`test-results/id06-release-creation-verification.txt` and
+`test-results/notes-milestone-verification.txt` and
+`test-results/creation-id-01/storage-measurement.json`, together with the
+retained ID-06.1 baseline error contexts, were deleted accidentally before
+ID-07.2b started; they were not regenerated (the measured figures quoted in
+this document stand as recorded). This section, the ID-06 acceptance
+section and the consolidated record
+`test-results/milestone-iv-verification.txt` (local, ignored) replace them.
 
 ### Application logging
 

@@ -945,9 +945,25 @@ export function enhancePageDeletionNotice(scope = globalThis.document) {
   text.append(' ', dismiss);
 }
 
+// ID-07.1b: the created Chapter a creation answer names. A delivery carries
+// the dialog's existing `chapter` field; a result recovered through status,
+// Close or recovery carries only the shared `creation.result`, which names the
+// same Chapter.
+function createdChapterOf(payload) {
+  if (payload?.chapter && typeof payload.chapter === 'object') return payload.chapter;
+  const result = payload?.creation?.result;
+  return result?.state === 'available' && result.result && typeof result.result === 'object' ? result.result : null;
+}
+
 function createdChapterUrl(payload) {
-  const url = payload?.chapter?.url;
+  const url = createdChapterOf(payload)?.url;
   return typeof url === 'string' && /^\/notes\/chapters\/\d+$/.test(url) ? url : null;
+}
+
+function createdChapterMessage(payload) {
+  if (typeof payload?.message === 'string' && payload.message && payload.chapter) return payload.message;
+  const title = createdChapterOf(payload)?.title;
+  return typeof title === 'string' && title ? `Chapter “${title}” created.` : 'Chapter created.';
 }
 
 function createdPageUrl(payload) {
@@ -1193,7 +1209,7 @@ function bindDialog(document, config) {
     if (dialog.open || ctrl.pendingTitle === null) return;
     adoptChapterTitle(ctrl, ctrl.pendingTitle);
   });
-  if (creation) bindCreation(ctrl, config);
+  if (creation) (config.bindCreation || bindCreation)(ctrl, config);
 }
 
 // ── ID-05: idempotent Notes creation dialogs ─────────────────────────────
@@ -1401,6 +1417,67 @@ function retireCreationForm(ctrl, config) {
   const title = form.querySelector('[name="title"]');
   if ((title && title.value !== fresh.title) || (source && source.defaultValue !== fresh.content)) return false;
   return noteDialogIsDirty(form, readNoteDialogBaseline(form)) === false;
+}
+
+// ── ID-07.1b: idempotent New Chapter ──────────────────────────────────────
+//
+// Book Detail's New Chapter dialog and the standalone New Chapter form
+// (/notes/books/:id/chapters/new, Book Detail with this dialog rendered open,
+// data-chapter-standalone) opt into the shared creation controller with
+// data-creation-operation="notes.chapter.create" and the Book scope, under
+// one session per Book. The controller owns the operation (ticket, the
+// immutable submitted title, exact retries, Check result, Close and the
+// recovery panel); this module supplies the existing success presentation and
+// the host's own read-only refresh. The standalone form goes where its native
+// submission redirects, the created Chapter. The earlier unconfirmed-creation
+// handling (showUnconfirmed) is not used by this dialog any more. Native
+// submission refusal is the binder's (appDialogCreationNativeRefusal).
+function bindChapterCreation(ctrl, config) {
+  const { dialogState: state } = ctrl;
+  const { form } = state;
+  // No lock, retention or outcome of its own: the controller holds those.
+  state.submitLocked = null;
+  state.retainsDraft = null;
+  state.unresolvedOutcome = false;
+  state.onRequestDispatched = null;
+  state.onUndispatchedSubmit = () => focusAfterNewPageFailure(ctrl);
+  // The recovery panel (role=status) says what is known; the draft stays.
+  state.onUnconfirmedSubmit = () => {};
+  state.onFailedSubmit = () => focusAfterNewPageFailure(ctrl);
+  state.onSuccessfulSubmit = (payload) => {
+    const url = createdChapterUrl(payload);
+    ctrl.pendingTitle = null;
+    ctrl.standaloneDestination = form.hasAttribute?.('data-chapter-standalone') ? url : null;
+    Promise.resolve().then(() => {
+      removeStatusRetry(ctrl.host, RETRY_KEY);
+      appDialogFeedback(ctrl.document, createdChapterMessage(payload));
+      decorateFeedback(ctrl, url);
+    });
+    return false;
+  };
+  state.onCreationRefresh = (context) => config.creationRefresh(ctrl, context);
+  state.onCreationRetire = () => retireChapterCreationForm(ctrl, config);
+  ctrl.onHostRefreshed = () => {
+    const session = creationSession(ctrl);
+    if (session?.current?.state === 'created' && session.current.hostCompleted === true
+      && !session.busy() && !session.retainsDraft()) session.acknowledge();
+  };
+}
+
+// A hosted dialog's baseline is already blank. The standalone form may have
+// been rendered holding a draft (its native validation render): once the
+// creation has completed, that draft is not this form's any more, so its
+// rendered default and the dialog baseline become the blank New Chapter.
+function retireChapterCreationForm(ctrl, config) {
+  const { form } = ctrl.dialogState;
+  if (!form?.hasAttribute?.('data-chapter-standalone')) return true;
+  const title = form.querySelector('[name="title"]');
+  if (title) {
+    title.defaultValue = '';
+    title.value = '';
+  }
+  return setAppDialogBaseline(ctrl.document, config.dialogId, config.baseline(form)) !== false
+    && (!title || title.value === '');
 }
 
 // ── Review changes: the created Page's existing Edit Page dialog ──
@@ -1828,11 +1905,31 @@ export function enhanceChapterDialogs(scope = globalThis.document) {
   bindDialog(document, {
     dialogId: 'chapter-create-dialog',
     hostUrl: (form) => form.getAttribute('action').match(/^(\/notes\/books\/[1-9]\d*)\/chapters$/)?.[1],
-    baseline: () => ({ title: '' }),
+    // ID-07.1b: the standalone form may arrive holding the draft its native
+    // validation render returned; a hosted dialog starts blank.
+    baseline: (form) => ({
+      title: form.hasAttribute?.('data-chapter-standalone')
+        ? form.querySelector('[name="title"]')?.defaultValue ?? ''
+        : '',
+    }),
     installHost: installBookDetail,
     viewUrl: createdChapterUrl,
     refreshFailureMessage: 'The Chapter was created, but Book contents could not refresh.',
     unconfirmedMessage: 'Could not confirm whether the Chapter was created. It may already exist, so check Book contents before trying again.',
+    // ID-07.1b: the shared creation controller (notes.chapter.create). The
+    // host's own read-only refresh, retried on its own (Retry refresh); a
+    // creation is never repeated to refresh the page.
+    bindCreation: bindChapterCreation,
+    creationRefresh: async (ctrl) => {
+      const destination = ctrl.standaloneDestination;
+      ctrl.standaloneDestination = null;
+      if (destination) {
+        navigateTo(ctrl.document, destination);
+        return { refreshed: true };
+      }
+      supersedeBookDetailLiveRefresh(ctrl.document);
+      return { refreshed: await refreshHost(ctrl) };
+    },
   });
   bindDialog(document, {
     dialogId: 'chapter-edit-dialog',

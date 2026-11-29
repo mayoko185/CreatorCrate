@@ -9,6 +9,12 @@ import {
   initializeCreatorCrateDropdown,
 } from './client/dropdowns.js';
 import { RECOVERY_DETAILS_SYNC_EVENT } from './client/processing-recovery-details.js';
+import {
+  createCreationIntent,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './client/creation-operation.js';
 import { collectArchiveOptions, initializeArchiveEditor, resetArchiveEditor, setArchiveEditorFrozen } from './client/archive-dialog.js';
 import { NOTES_REORDER_INTERACTIVE_SELECTOR, refreshDedicatedReorder } from './client/dedicated-reorder.js';
 
@@ -455,7 +461,14 @@ function downloadPresetBundle(root, document) {
   urlApi.revokeObjectURL?.(url);
 }
 
-async function importPresetFile(root, file) {
+function presetImportSummary(payload, fallbackCount) {
+  const imported = Number.isSafeInteger(payload?.imported) ? payload.imported : fallbackCount;
+  const renamed = Number.isSafeInteger(payload?.renamed) ? payload.renamed : 0;
+  if (!Number.isSafeInteger(imported)) return 'The presets were imported.';
+  return `Imported ${imported} presets.${renamed ? ` ${renamed} renamed to avoid name conflicts.` : ''}`;
+}
+
+async function importPresetFile(root, file, importSession = null) {
   if (!file || root.__ccPresetBusy || typeof file.text !== 'function') return;
   root.__ccPresetBusy = true;
   showError(root, '');
@@ -473,14 +486,21 @@ async function importPresetFile(root, file) {
       throw new ProcessingRequestError('The selected preset bundle file is not valid JSON.');
     }
     const bundle = normalizePortablePresetBundle(parsed, root.dataset.processingOperation);
-    const payload = await processingFetchJson('/processing/presets/import', {
+    if (importSession) {
+      // ID-07.3: the keyed import captures this bundle as its intent
+      // synchronously inside submit(); success, refusal and an uncertain
+      // outcome (recovery panel) are settled by the import host.
+      setStatus(root, '');
+      importSession.stage(bundle);
+      await importSession.session.submit();
+      return;
+    }
+    const payload = await processingFetchJson(PRESET_IMPORT_URL, {
       csrf: root.dataset.csrf,
       body: bundle,
     });
     await loadPresets(root);
-    const imported = Number.isSafeInteger(payload.imported) ? payload.imported : bundle.presets.length;
-    const renamed = Number.isSafeInteger(payload.renamed) ? payload.renamed : 0;
-    setStatus(root, `Imported ${imported} presets.${renamed ? ` ${renamed} renamed to avoid name conflicts.` : ''}`);
+    setStatus(root, presetImportSummary(payload, bundle.presets.length));
   } catch (error) {
     showError(root, error.message || 'The preset bundle file could not be imported.');
   } finally {
@@ -1651,6 +1671,313 @@ async function createPresetFromForm(root, displayName) {
   return payload.preset;
 }
 
+// ID-07.2e — Save as preset runs through the shared creation controller
+// (processing.preset.create): one ticket per intentional Save, the exact
+// submitted name and settings retained for a same-ticket retry, and an
+// uncertain outcome kept on the recovery panel (Check / Retry / Cancel) with
+// the name and settings intact instead of being reported as a failure. A
+// replay of a lost answer selects the original preset; a genuine name
+// conflict is reported as before.
+const PRESET_SAVE_URL = '/processing/presets';
+const PRESET_SAVE_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot save the preset from here. Nothing was sent; your settings are still here.',
+  serializeFailed: 'The preset could not be prepared. Nothing was sent; your settings are still here.',
+  issueFailed: 'The preset could not be saved. Nothing was sent; your settings are still here.',
+  issuanceUnresolved: 'An earlier Save as preset is not resolved yet and may still save its preset, so nothing new was started. Your settings are still here; review the earlier save first.',
+});
+
+function presetSaveRecoveryPanel(form) {
+  const existing = form.querySelector('[data-creation-recovery]');
+  if (existing) return existing;
+  const panel = form.ownerDocument.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  const actions = form.querySelector('.processing-preset-name-form-actions');
+  if (actions) form.insertBefore(panel, actions);
+  else form.append(panel);
+  return panel;
+}
+
+// The JSON body Save as preset sends: exactly what the unkeyed request sent.
+function presetSaveIntent(root, displayName, config) {
+  return createCreationIntent({
+    action: PRESET_SAVE_URL,
+    method: 'POST',
+    encoding: 'json',
+    json: JSON.stringify({ operationType: root.dataset.processingOperation, displayName, config }),
+  });
+}
+
+// ID-07-F1b (F5) — the committed result a status, close or recovery answer
+// carries (`creation.result`), when the answer has no domain body of its own:
+// a Check result after a lost response is settled from that authoritative
+// record rather than repeating the mutation.
+function committedCreationResult(payload, context) {
+  const result = payload?.creation?.result ?? context?.op?.outcome?.result ?? null;
+  if (result?.state !== 'available') return null;
+  return result.result && typeof result.result === 'object' ? result.result : null;
+}
+
+// ID-07-F1b (F4) — whether Save as preset still holds its submitted name and
+// settings (sending, unresolved, or a result the user has not settled yet):
+// reopening the dialog must not reset them or hide the recovery panel.
+function presetSaveHeld(root) {
+  const session = root.__ccPresetSaveSession;
+  try {
+    return Boolean(session && (session.busy() || session.unresolved() || session.retainsDraft()));
+  } catch {
+    return false;
+  }
+}
+
+function bindPresetCreation(root) {
+  const form = root.querySelector('[data-processing-preset-name-form]');
+  const operationType = form?.getAttribute('data-creation-operation');
+  const scope = form?.getAttribute('data-creation-scope');
+  const windowObject = root.ownerDocument?.defaultView || globalThis;
+  if (!operationType || !scope || typeof windowObject.fetch !== 'function') return null;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(
+      form.getAttribute('data-creation-session') || `${scope}:save`, { operationType, scope },
+    );
+  } catch {
+    return null;
+  }
+  const panel = presetSaveRecoveryPanel(form);
+  const nameInput = () => form.querySelector('[data-processing-preset-name-input]');
+  const serialize = () => presetSaveIntent(root, nameInput()?.value.trim() || '', collectPresetConfig(root));
+  let retired = false;
+  const host = {
+    serialize,
+    requiresDiscovery: form.hasAttribute('data-creation-discover'),
+    // The dialog's settings are always present; an empty name is the
+    // untouched Save as preset form.
+    draftDirty: () => (nameInput()?.value.trim() || '') !== '',
+    csrfToken: () => root.dataset.csrf || '',
+    onCreated: async (payload, _response, context) => {
+      // The controller calls this only while the dialog still holds exactly
+      // the submitted name and settings, so the draft settles as before.
+      const sentConfig = JSON.stringify(collectPresetConfig(root));
+      hidePresetNameForm(root);
+      retired = true;
+      // A delivery answer carries `preset`; a Check result carries the
+      // committed preset as its authoritative creation result.
+      const presetId = payload?.preset?.id ?? committedCreationResult(payload, context)?.id;
+      try {
+        await loadPresets(root);
+      } catch {
+        setStatus(root, 'The preset was saved, but the preset list could not be refreshed. Reopen the dialog to see it.');
+        return { refreshed: false };
+      }
+      if (presetId !== undefined && root.__ccPresets?.has(String(presetId))) {
+        selectPresetOption(root, presetId);
+        syncCreatorCrateDropdownFromNative?.(root.querySelector('[data-processing-preset-select]'));
+        root.__ccPreservedWatermarkArchiveConfig = {};
+        settleSavedPresetDraft(root, sentConfig);
+        markPresetChanged(root);
+      }
+      updatePresetActionState(root);
+      showError(root, '');
+      setStatus(root, 'Preset saved.');
+      return { refreshed: true };
+    },
+    formRetired: () => retired,
+    // Newer edits are kept and not saved; the list still shows the result.
+    refresh: async () => {
+      try {
+        await loadPresets(root);
+        return { refreshed: true };
+      } catch {
+        return { refreshed: false };
+      }
+    },
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      hidePresetNameForm(root);
+      showError(root, '');
+      setStatus(root, '');
+    },
+    onRejected: (outcome, payload) => {
+      const detail = Object.values(outcome?.fields || payload?.errors || {}).join(' ');
+      showError(root, detail || outcome?.message || 'The preset could not be saved. Your settings were kept.');
+    },
+    onUnresolved: () => showError(root, ''),
+    onUndispatched: (reason) => showError(root, PRESET_SAVE_UNDISPATCHED[reason] || PRESET_SAVE_UNDISPATCHED.issueFailed),
+    render: (view) => {
+      renderCreationRecovery(panel, view, (id) => runCreationAction(session, id));
+      // An earlier save that still needs the user (found after a reload, or
+      // left while the name form was closed) is shown with its form.
+      if (!panel.hidden && form.hidden) {
+        form.hidden = false;
+        form.setAttribute('data-processing-preset-name-mode', 'save');
+        const label = form.querySelector('[data-processing-preset-name-label]');
+        if (label) label.textContent = 'New preset name';
+      }
+    },
+  };
+  session.attach(host);
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  root.__ccPresetSaveSession = session;
+  root.__ccPresetSaveRerender = rerender;
+  root.addEventListener('input', rerender);
+  root.addEventListener('change', rerender);
+  if (host.requiresDiscovery) {
+    // Earlier unresolved saves are looked for once the dialog is first
+    // opened (a Save pressed before that waits for it).
+    const dialog = root.closest?.('dialog');
+    const start = () => { session.discover().catch(() => {}); };
+    if (!dialog || dialog.open || typeof windowObject.MutationObserver !== 'function') start();
+    else {
+      const observer = new windowObject.MutationObserver(() => {
+        if (!dialog.open) return;
+        observer.disconnect();
+        start();
+      });
+      observer.observe(dialog, { attributes: true, attributeFilter: ['open'] });
+    }
+  }
+  return session;
+}
+
+// ID-07.3 — Import presets runs through the shared creation controller
+// (processing.preset.import): one ticket per intentional import (each chosen
+// file), the exact normalized bundle retained for a same-ticket retry, and an
+// uncertain outcome kept on the import recovery panel (Check / Retry /
+// Cancel) instead of being reported as a failure. A replay of a lost answer
+// reports the original import summary; it never imports the bundle again.
+const PRESET_IMPORT_URL = '/processing/presets/import';
+const PRESET_IMPORT_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot import presets from here. Nothing was sent.',
+  serializeFailed: 'The preset bundle could not be prepared. Nothing was sent.',
+  issueFailed: 'The presets could not be imported. Nothing was sent.',
+  issuanceUnresolved: 'An earlier preset import is not resolved yet and may still import its presets, so nothing new was started. Review the earlier import first.',
+});
+
+function presetImportRecoveryPanel(button) {
+  const actions = button.closest('.form-actions') || button.parentElement;
+  const existing = actions?.parentElement?.querySelector('[data-processing-preset-import-recovery]');
+  if (existing) return existing;
+  const panel = button.ownerDocument.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('data-processing-preset-import-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  if (actions?.parentElement) actions.after(panel);
+  else button.after(panel);
+  return panel;
+}
+
+function bindPresetImportCreation(root) {
+  const button = root.querySelector('[data-processing-preset-import]');
+  const operationType = button?.getAttribute('data-creation-operation');
+  const scope = button?.getAttribute('data-creation-scope');
+  const windowObject = root.ownerDocument?.defaultView || globalThis;
+  if (!operationType || !scope || typeof windowObject.fetch !== 'function') return null;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(
+      button.getAttribute('data-creation-session') || `${scope}:import`, { operationType, scope },
+    );
+  } catch {
+    return null;
+  }
+  const panel = presetImportRecoveryPanel(button);
+  // The import's "draft" is the bundle of the file last chosen; it is the
+  // intent the next submit() captures. Nothing is staged until a file is.
+  let staged = null;
+  let retired = true;
+  const host = {
+    serialize: () => (staged === null ? null : createCreationIntent({
+      action: PRESET_IMPORT_URL,
+      method: 'POST',
+      encoding: 'json',
+      json: staged,
+    })),
+    requiresDiscovery: button.hasAttribute('data-creation-discover'),
+    draftDirty: () => staged !== null,
+    csrfToken: () => root.dataset.csrf || '',
+    onCreated: async (payload, _response, context) => {
+      staged = null;
+      retired = true;
+      // A Check result has no domain body: the original counts come from the
+      // committed import it carries.
+      const summary = Number.isSafeInteger(payload?.imported)
+        ? payload : (committedCreationResult(payload, context) ?? payload);
+      try {
+        await loadPresets(root);
+      } catch {
+        setStatus(root, 'The presets were imported, but the preset list could not be refreshed. Reopen the dialog to see them.');
+        return { refreshed: false };
+      }
+      updatePresetActionState(root);
+      showError(root, '');
+      setStatus(root, presetImportSummary(summary, null));
+      return { refreshed: true };
+    },
+    formRetired: () => retired,
+    refresh: async () => {
+      try {
+        await loadPresets(root);
+        updatePresetActionState(root);
+        return { refreshed: true };
+      } catch {
+        return { refreshed: false };
+      }
+    },
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      staged = null;
+      retired = true;
+      showError(root, '');
+      setStatus(root, '');
+    },
+    onRejected: (outcome, payload) => {
+      const detail = Object.values(outcome?.fields || payload?.errors || {}).join(' ');
+      showError(root, detail || outcome?.message || 'The preset bundle file could not be imported.');
+    },
+    onUnresolved: () => showError(root, ''),
+    onUndispatched: (reason) => showError(root, PRESET_IMPORT_UNDISPATCHED[reason] || PRESET_IMPORT_UNDISPATCHED.issueFailed),
+    render: (view) => {
+      renderCreationRecovery(panel, view, (id) => runCreationAction(session, id));
+      // An earlier import that still needs the user (found after a reload)
+      // is shown with the Import presets action it belongs to.
+      if (!panel.hidden) {
+        const disclosure = panel.closest('details');
+        if (disclosure && !disclosure.open) disclosure.open = true;
+      }
+    },
+  };
+  session.attach(host);
+  if (host.requiresDiscovery) {
+    const dialog = root.closest?.('dialog');
+    const start = () => { session.discover().catch(() => {}); };
+    if (!dialog || dialog.open || typeof windowObject.MutationObserver !== 'function') start();
+    else {
+      const observer = new windowObject.MutationObserver(() => {
+        if (!dialog.open) return;
+        observer.disconnect();
+        start();
+      });
+      observer.observe(dialog, { attributes: true, attributeFilter: ['open'] });
+    }
+  }
+  return {
+    session,
+    stage(bundle) {
+      staged = JSON.stringify(bundle);
+      retired = false;
+    },
+  };
+}
+
 async function renameSelectedPreset(root, displayName) {
   const id = root.querySelector('[data-processing-preset-select]')?.value;
   if (!id) return;
@@ -1702,6 +2029,8 @@ async function deleteSelectedPreset(root, presetId) {
 function bindPresetActions(root) {
   if (isBound(root, 'presetActions')) return;
   markBound(root, 'presetActions');
+  const saveSession = bindPresetCreation(root);
+  const importSession = bindPresetImportCreation(root);
 
   root.querySelector('[data-processing-preset-export]')?.addEventListener('click', () => {
     if (root.__ccPresetBusy) return;
@@ -1721,7 +2050,7 @@ function bindPresetActions(root) {
     if (!root.__ccPresetBusy) importInput?.click?.();
   });
   importInput?.addEventListener('change', () => {
-    void importPresetFile(root, importInput.files?.[0]);
+    void importPresetFile(root, importInput.files?.[0], importSession);
   });
 
   root.querySelector('[data-processing-preset-save]')?.addEventListener('click', () => {
@@ -1787,6 +2116,12 @@ function bindPresetActions(root) {
       if (mode === 'rename') {
         await renameSelectedPreset(root, displayName);
         setStatus(root, 'Preset renamed.');
+      } else if (saveSession) {
+        // session.submit() captures the intent synchronously, before any
+        // await; success, refusal and recovery are settled by the host.
+        setStatus(root, '');
+        await saveSession.submit();
+        return;
       } else {
         await createPresetFromForm(root, displayName);
         setStatus(root, 'Preset saved.');
@@ -2702,12 +3037,12 @@ function bindPreviewApply(root) {
 
 // ─── Dialog lifecycle ────────────────────────────────────────────────────
 
-function resetDialogState(root) {
+function resetDialogState(root, { keepPresetName = false } = {}) {
   invalidatePreview(root);
   clearPlan(root);
   showError(root, '');
   setStatus(root, '');
-  hidePresetNameForm(root);
+  if (!keepPresetName) hidePresetNameForm(root);
   syncWatermarkFormatSettings(root);
 }
 
@@ -2729,7 +3064,10 @@ function onDialogOpen(root) {
     }
     return;
   }
-  if (!root.__ccProcessingJob && !submission && !root.__ccProcessingBusy) {
+  // ID-07-F1b (F4): an unresolved Save as preset keeps its submitted name,
+  // settings and preset selection, and its recovery panel, across reopen.
+  const presetSaveIsHeld = presetSaveHeld(root);
+  if (!root.__ccProcessingJob && !submission && !root.__ccProcessingBusy && !presetSaveIsHeld) {
     resetFields(root);
     if (root.dataset.processingOperation === 'archive') resetArchiveEditor(root);
     if (root.dataset.processingOperation === 'workflow-prompt') {
@@ -2746,11 +3084,14 @@ function onDialogOpen(root) {
   }
   applyDefaultScope(root);
   updateScopeDisplay(root);
-  resetDialogState(root);
+  resetDialogState(root, { keepPresetName: presetSaveIsHeld });
+  if (presetSaveIsHeld) root.__ccPresetSaveRerender?.();
   populateRenameFields(root);
   loadPresets(root);
   loadWatermarkResourceSelects(root);
-  if (root.dataset.processingOperation === 'workflow-prompt') ensureInitialWorkflowRow(root);
+  // A held Save as preset keeps exactly its submitted rules, empty groups
+  // included: a starter row would make the draft differ from the submission.
+  if (root.dataset.processingOperation === 'workflow-prompt' && !presetSaveIsHeld) ensureInitialWorkflowRow(root);
   if (root.__ccProcessingJob) {
     setBusy(root, true);
     void pollProcessingJob(root);

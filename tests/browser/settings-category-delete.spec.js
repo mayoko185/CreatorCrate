@@ -267,6 +267,8 @@ async function open(page, { width = 1280, height = 900, javaScriptEnabled = true
     const pathname = new URL(request.url()).pathname;
     if (request.method() === 'POST' && DELETE_PATH.test(pathname)) control.posts.push(request);
     else if (request.method() === 'POST') control.otherPosts.push(pathname);
+    // ID-07.2b: the Add form's creation-recovery discovery is not a list read.
+    else if (pathname.startsWith('/creation-operations')) control.creationRequests = (control.creationRequests || 0) + 1;
     else if (request.method() === 'GET' && request.resourceType() === 'fetch') control.reads_.push({ pathname, method: request.method(), search: new URL(request.url()).search });
   });
   page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) control.navigations += 1; });
@@ -824,7 +826,10 @@ test('F3-B2: pending Delete at a narrow viewport — Enter in Add is refused and
   expect(errors).toEqual([]);
 });
 
-test('F3-B3: with nothing held, Add stays native; after a confirmed Delete it still adds once', async ({ page }) => {
+// ID-07.2b: Add is scripted (keyed, settings.asset-category-default.create)
+// whenever nothing is held; its success still lands on the notice URL and a
+// refusal is shown on its field with the draft kept.
+test('F3-B3: with nothing held, Add submits; after a confirmed Delete it still adds once', async ({ page }) => {
   const [target, other] = seed(['Target F3 normal', 'Other F3 normal']);
   fixtures += 1;
   app.locals.projectService.create({ title: `Category F3 Normal ${fixtures}`, description: '', notes: '', status: 'in-progress' });
@@ -837,11 +842,11 @@ test('F3-B3: with nothing held, Add stays native; after a confirmed Delete it st
   await page.waitForURL(`${baseURL}${URL_PATH}?notice=category_added`);
   await expect(page.locator('body')).toContainText('Asset category default added.');
   expect(slugExists(first)).toBe(true);
-  // Native validation is unchanged: an invalid slug re-renders with errors.
+  // Validation is unchanged: an invalid slug is refused with its field message.
   await addName(page).fill('Bad F3');
   await addSlug(page).fill('Bad Slug!');
   await addButton(page).click();
-  await expect(page.locator('#add-category-errors')).toBeVisible();
+  await expect(page.locator('#add-directorySlug-error')).toBeVisible();
   await expect(addName(page)).toHaveValue('Bad F3');
 
   await page.evaluate(() => { window.__sameDocument = true; });
@@ -855,7 +860,9 @@ test('F3-B3: with nothing held, Add stays native; after a confirmed Delete it st
   await addSlug(page).fill(second);
   await addName(page).focus();
   await page.keyboard.press('Enter');
-  await page.waitForURL(`${baseURL}${URL_PATH}?notice=category_added`);
+  // The page already shows ?notice=category_added, so wait for the new row.
+  await expect(page.locator(`[data-category-slug="${second}"]`)).toHaveCount(1);
+  await expect(page).toHaveURL(`${baseURL}${URL_PATH}?notice=category_added`);
   expect(slugExists(second)).toBe(true);
   expect(other.exists()).toBe(true);
   expect(addPosts(control)).toEqual([LIST_PATH, LIST_PATH, LIST_PATH]);

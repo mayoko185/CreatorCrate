@@ -1,4 +1,11 @@
 import { requestAppConfirmation } from './confirm-dialog.js';
+import {
+  createCreationIntent,
+  creationIntentsEqual,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './creation-operation.js';
 import { enhanceDedicatedReorder, NOTES_REORDER_INTERACTIVE_SELECTOR } from './dedicated-reorder.js';
 import { isEnhancementBound, markEnhancementBound } from './dom.js';
 import { syncCreatorCrateDropdownFromNative } from './dropdowns.js';
@@ -7,6 +14,20 @@ import { captureRegionFocus, restoreRegionFocus } from './settings-fetch-save.js
 const MANAGER = '[data-release-signatures-manager]';
 const ITEM = '[data-release-signature-item]';
 const URL = '/settings/release-signatures';
+const ADD_SESSION_KEY = 'release-signatures:add';
+const SAVING_MESSAGE = 'Saving signatures.';
+
+// ID-07.2a — Add signature runs through the shared creation controller
+// (releases.signature.create): one ticket per intentional Add, the exact
+// submitted values retained for a same-ticket retry, and an uncertain
+// outcome kept on the recovery panel (Check / Retry / Cancel) with the draft
+// intact instead of being reported as a failure.
+const ADD_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the signature from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The signature could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The signature could not be added. Nothing was sent; your draft is still here.',
+  issuanceUnresolved: 'An earlier Add is not resolved yet and may still add its signature, so nothing new was started. Your draft is still here; review the earlier Add first.',
+});
 
 function validConfiguration(value) {
   return value?.version === 1 && Array.isArray(value.entries)
@@ -256,6 +277,136 @@ async function mutate(manager, method, url, payload, successMessage, savedId = n
   }
 }
 
+function addRecoveryPanel(form) {
+  const existing = form.querySelector('[data-creation-recovery]');
+  if (existing) return existing;
+  const panel = form.ownerDocument.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  const actions = form.querySelector('.release-signature-add-actions');
+  if (actions) form.insertBefore(panel, actions);
+  else form.append(panel);
+  return panel;
+}
+
+function bindAddCreation(manager, form) {
+  const operationType = form?.getAttribute('data-creation-operation');
+  const scope = form?.getAttribute('data-creation-scope');
+  const windowObject = manager.ownerDocument.defaultView || globalThis;
+  if (!operationType || !scope || typeof windowObject.fetch !== 'function') return null;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(
+      form.getAttribute('data-creation-session') || ADD_SESSION_KEY, { operationType, scope },
+    );
+  } catch {
+    return null;
+  }
+  const panel = addRecoveryPanel(form);
+  const control = (name) => form.elements.namedItem(name);
+  const intentOf = (name, body) => createCreationIntent({
+    action: URL, method: 'POST', encoding: 'json', json: JSON.stringify({ name, body }),
+  });
+  const serialize = () => intentOf(control('name').value, control('body').value);
+  // The untouched Add form (blank), so a recovered operation whose original
+  // values are gone can tell newer edits from an untouched form.
+  const baseline = intentOf('', '');
+  let retired = false;
+  const clearDraft = () => {
+    control('name').value = '';
+    control('body').value = '';
+  };
+  const refreshFrom = async (payload) => {
+    reconcile(manager, validConfiguration(payload) ? payload : await loadConfiguration());
+  };
+  const host = {
+    serialize,
+    requiresDiscovery: form.hasAttribute('data-creation-discover'),
+    draftDirty: () => {
+      try { return !creationIntentsEqual(baseline, serialize()); } catch { return true; }
+    },
+    csrfToken: () => manager.querySelector('[name="_csrf"]')?.value || '',
+    onCreated: async (payload) => {
+      // The controller calls this only while the form still holds exactly
+      // the submitted values, so the draft is retired as before.
+      clearDraft();
+      retired = true;
+      try {
+        await refreshFrom(payload);
+      } catch {
+        setStatus(manager, 'The signature was added, but the list could not be refreshed. Reload to see it.', true);
+        return { refreshed: false };
+      }
+      setStatus(manager, 'Signature added.');
+      return { refreshed: true };
+    },
+    formRetired: () => retired,
+    // A newer draft is kept and not saved; the list still shows the result.
+    refresh: async () => {
+      try {
+        await refreshFrom(null);
+        return { refreshed: true };
+      } catch {
+        return { refreshed: false };
+      }
+    },
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      clearDraft();
+      setStatus(manager, '');
+    },
+    onRejected: (outcome, payload) => {
+      const detail = Object.values(outcome?.fields || payload?.errors || {}).join(' ');
+      setStatus(manager, detail || outcome?.message || 'Could not save signatures. Your current edits were kept.', true);
+    },
+    onUnresolved: () => setStatus(manager, ''),
+    onUndispatched: (reason) => setStatus(manager, ADD_UNDISPATCHED[reason] || ADD_UNDISPATCHED.issueFailed, true),
+    render: (view) => renderCreationRecovery(panel, view, (id) => runCreationAction(session, id)),
+  };
+  session.attach(host);
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener('input', rerender);
+  form.addEventListener('change', rerender);
+  if (host.requiresDiscovery) {
+    // Earlier unresolved Adds are looked for once the dialog is first opened
+    // (an Add pressed before that waits for it).
+    const dialog = manager.closest('dialog');
+    const start = () => { session.discover().catch(() => {}); };
+    if (!dialog || dialog.open || typeof windowObject.MutationObserver !== 'function') start();
+    else {
+      const observer = new windowObject.MutationObserver(() => {
+        if (!dialog.open) return;
+        observer.disconnect();
+        start();
+      });
+      observer.observe(dialog, { attributes: true, attributeFilter: ['open'] });
+    }
+  }
+  return session;
+}
+
+async function submitAdd(manager, session) {
+  if (manager.hasAttribute('aria-busy')) return;
+  manager.setAttribute('aria-busy', 'true');
+  setStatus(manager, SAVING_MESSAGE);
+  try {
+    // session.submit() captures the intent synchronously, before any await.
+    await session.submit();
+  } catch {
+    setStatus(manager, ADD_UNDISPATCHED.issueFailed, true);
+  } finally {
+    const status = manager.closest('dialog')?.querySelector('[data-dialog-status]');
+    // Refused or still unresolved: the recovery panel speaks for the Add.
+    if (status?.textContent === SAVING_MESSAGE) setStatus(manager, '');
+    manager.removeAttribute('aria-busy');
+    manager.dispatchEvent(new manager.ownerDocument.defaultView.Event('release-signatures-mutation-settled'));
+  }
+}
+
 export function enhanceReleaseSignatureManagers(scope = globalThis.document) {
   const managers = [...(scope?.querySelectorAll?.(MANAGER) || [])];
   if (scope?.matches?.(MANAGER)) managers.unshift(scope);
@@ -268,8 +419,13 @@ export function enhanceReleaseSignatureManagers(scope = globalThis.document) {
     let activeEdit;
     let discardOnSettle = false;
     const dialog = manager.closest('dialog');
+    const addSession = bindAddCreation(manager, manager.querySelector('[data-release-signature-add-form]'));
     const discardDraft = () => {
-      manager.querySelector('[data-release-signature-add-form]')?.reset();
+      // An Add whose outcome still needs the user keeps its draft for the
+      // reopened dialog (the recovery panel stays with it).
+      let keepAdd = false;
+      try { keepAdd = addSession?.retainsDraft() === true; } catch { keepAdd = true; }
+      if (!keepAdd) manager.querySelector('[data-release-signature-add-form]')?.reset();
       manager.querySelectorAll('[data-release-signature-edit-form]').forEach((form) => form.reset());
       const defaultForm = manager.querySelector('[data-release-signature-default-form]');
       defaultForm?.reset();
@@ -286,7 +442,7 @@ export function enhanceReleaseSignatureManagers(scope = globalThis.document) {
     });
     manager.addEventListener('input', (event) => {
       const edit = event.target.closest?.('[data-release-signature-edit-form]');
-      if (edit?.dataset.signatureId === activeEdit?.id) activeEdit.resetByClose.delete(event.target.name);
+      if (edit && activeEdit && edit.dataset.signatureId === activeEdit.id) activeEdit.resetByClose.delete(event.target.name);
     });
     const saveEdit = async (id) => {
       const card = [...manager.querySelectorAll(ITEM)].find((item) => item.dataset.signatureId === id);
@@ -337,6 +493,10 @@ export function enhanceReleaseSignatureManagers(scope = globalThis.document) {
       const form = (add || remove).closest('form');
       if (add) {
         if (!form.reportValidity()) return;
+        if (addSession) {
+          await submitAdd(manager, addSession);
+          return;
+        }
         const payload = { name: form.elements.namedItem('name').value, body: form.elements.namedItem('body').value };
         const success = await mutate(manager, 'POST', URL, payload, 'Signature added.');
         if (success && add && form.elements.namedItem('name').value === payload.name

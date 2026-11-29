@@ -13,6 +13,10 @@
   {% set platformChoices = platformOptions %}
   {# Project Assets saves its selected-assets dialog in place; the Releases handoff stays native. #}
   {% set asyncCreate = not releaseCreateForm.selectedAssetsFlow or releaseCreateForm.selectedAssetsFormId %}
+  {#- ID-06.2: the selected-asset dialogs create through the shared creation controller under the project-scoped type; the Releases handoff (307 preparation) keeps its native form, which script takes over (release-create-dialog.js). An unusable selection offers no Create, so it opts nothing in. #}
+  {% set selectedAssetsProjectId = releaseCreateForm.selectedProjectId %}
+  {% set selectedAssetsKeyed = releaseCreateForm.selectedAssetsFlow and selectedAssetsProjectId and not releaseCreateForm.selectedAssetsInvalid %}
+  {% set selectedAssetsHandoff = selectedAssetsKeyed and not releaseCreateForm.selectedAssetsFormId %}
   {% call dialog.render('release-create-dialog', 'New Release', open, '', 'release-create-form', 'project-form-dialog app-dialog--refined') %}
     <div class="app-dialog-body project-edit-dialog-body">
       <form id="release-create-form" method="post" action="/releases" class="app-dialog-form project-form project-edit-dialog-form"
@@ -20,13 +24,23 @@
             {%- if releaseCreateForm.selectedAssetsFormId %}
             data-release-create-selection-form="{{ releaseCreateForm.selectedAssetsFormId }}"
             {%- endif %}
+            {%- if asyncCreate and not releaseCreateForm.selectedAssetsFlow %}
+            {#- ID-06.1: standard creation (Dashboard, Releases) through the shared creation controller; the selected-assets dialog joins in ID-06.2. #}
+            data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover
+            {%- endif %}
+            {%- if selectedAssetsKeyed %}
+            data-creation-operation="releases.selected-assets-release.create" data-creation-scope="project:{{ selectedAssetsProjectId }}" data-creation-session="releases:selected-assets:project:{{ selectedAssetsProjectId }}" data-creation-discover
+            {%- endif %}
+            {%- if selectedAssetsHandoff %}
+            data-release-create-handoff
+            {%- endif %}
             {%- if asyncCreate %}
             data-dialog-pending-message="Creating release…"
             data-dialog-error-message="Release could not be created."
             data-dialog-network-error-message="Could not confirm whether the release was created. Check Releases before creating it again."
             {%- endif %} novalidate>
         <input type="hidden" name="_csrf" value="{{ csrfToken }}">
-        <input type="hidden" name="returnTo" value="{{ releaseCreateForm.selectedAssetsReturnTo or releaseCreateForm.invocationReturnTo or returnTo }}"{% if releaseCreateForm.selectedAssetsReturnTo or releaseCreateForm.invocationReturnTo %} data-dialog-return-location{% endif %}>
+        <input type="hidden" name="returnTo" value="{{ releaseCreateForm.selectedAssetsReturnTo or releaseCreateForm.invocationReturnTo or returnTo }}"{% if releaseCreateForm.selectedAssetsReturnTo or releaseCreateForm.invocationReturnTo %} data-dialog-return-location{% endif %}{% if selectedAssetsHandoff and releaseCreateForm.selectedAssetsReturnTo %} data-dialog-return-fixed{% endif %}>
         {% if releaseCreateForm.selectedAssetsFlow %}
           <input type="hidden" name="releaseCreateFlow" value="selected-assets">
         {% endif %}
@@ -39,6 +53,9 @@
         {% if asyncCreate %}
           {# An in-place dialog saves asynchronously; the shared binder writes its errors here. #}
           <div class="error-summary" role="alert" data-dialog-error{% if not errors.general %} hidden{% endif %}><p data-dialog-error-text>{{ errors.general }}</p></div>
+        {% elif selectedAssetsHandoff %}
+          {# ID-06.2: also the summary a script-submitted refusal is written to. #}
+          <div class="error-summary" role="alert" data-release-create-error-summary data-dialog-error{% if not errors.general %} hidden{% endif %}><p data-dialog-error-text>{{ errors.general }}</p></div>
         {% elif errors.general or releaseCreateForm.selectedAssetsInvalid %}
           <div class="error-summary" role="alert">
             {% if errors.general %}<p>{{ errors.general }}</p>{% endif %}

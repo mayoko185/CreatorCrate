@@ -86,9 +86,22 @@ describe('migration 049 — creation operations', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
     const index = files.indexOf(MIGRATION);
     expect(files[index - 1]).toBe('048_add_project_related_note_order.sql');
-    // ID-04 adds the only later migration (Notes result identity); the
-    // upgrade and rollback checks below apply migrations through 049 only.
-    expect(files.slice(index + 1)).toEqual(['050_add_note_creation_operations.sql']);
+    // ID-04 (Notes), ID-06.1 (Release), ID-07.1a (Book), ID-07.1b (Chapter) and ID-07.2a
+    // (Release signature result identity)
+    // add the only later migrations; the upgrade and rollback checks below
+    // apply migrations through 049 only.
+    expect(files.slice(index + 1)).toEqual([
+      '050_add_note_creation_operations.sql',
+      '051_add_release_creation_operations.sql',
+      '052_add_book_creation_operations.sql',
+      '053_add_chapter_creation_operations.sql',
+      '054_add_release_signature_creation_operations.sql',
+      '055_add_settings_creation_operations.sql',
+      '056_add_project_asset_category_creation_operations.sql',
+      '057_add_project_option_creation_operations.sql',
+      '058_add_processing_preset_creation_operations.sql',
+      '059_add_processing_preset_import_batches.sql',
+    ]);
   });
 
   it('clean install: ledger, constraints, indexes, triggers and generation exist', () => {

@@ -1,4 +1,13 @@
-import { setAppDialogBaseline } from './app-dialogs.js';
+import {
+  appDialogFeedback, clearAppDialogFormErrors, setAppDialogBaseline, showAppDialogFormErrors, vetoAppDialogReturn,
+} from './app-dialogs.js';
+import {
+  captureFormIntent,
+  creationIntentsEqual,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './creation-operation.js';
 import { DASHBOARD_RELEASE_CREATED_EVENT, refreshDashboard } from './dashboard.js';
 import { initializeCreatorCrateDropdown } from './dropdowns.js';
 import { beginReleasesDefaultsLiveRefresh, refreshReleasesLiveRegion } from './live-regions.js';
@@ -16,7 +25,7 @@ import { removeStatusRetry, showStatusRetry } from './status-retry.js';
 // from the assets selected when it opened and adopts only the page's release
 // information (project-assets-release-sync.js), so selections, pending order
 // and filters stay exactly as they were. The Releases handoff dialog keeps its
-// native submission and is left alone.
+// native form, which enhanceReleaseCreateHandoff (below) takes over.
 export const RELEASE_CREATE_DIALOG_ID = 'release-create-dialog';
 
 const DASHBOARD_REFRESH_FAILURE_MESSAGE = 'The dashboard could not refresh. Reload the page to see it.';
@@ -34,14 +43,39 @@ const SELECTION_INPUT_SELECTOR = 'input[type="hidden"][name="selectedAssetIds"]'
 const NO_SELECTION_MESSAGE = 'No assets selected. Close this dialog and select the assets for this release.';
 const TOOLBAR_TRIGGER_SELECTOR =`.page-heading [data-dialog-open="${RELEASE_CREATE_DIALOG_ID}"]`;
 
+// ID-06.1: the created Release a creation answer names. A delivery carries
+// the dialog's existing `release` field; a result recovered through status,
+// Close or recovery carries only the shared `creation.result` (the Release
+// adapter's resolved result), which names the same Release.
+function createdRelease(payload) {
+  if (payload?.release && typeof payload.release === 'object') return payload.release;
+  const result = payload?.creation?.result;
+  return result?.state === 'available' && result.result && typeof result.result === 'object' ? result.result : null;
+}
+
 function createdReleaseUrl(payload) {
-  const url = payload?.release?.url;
+  const url = createdRelease(payload)?.url;
   return typeof url === 'string' && /^\/releases\/\d+$/.test(url) ? url : null;
 }
 
+function createdReleaseMessage(payload) {
+  const title = createdRelease(payload)?.title;
+  return typeof title === 'string' && title ? `Release “${title}” created.` : 'Release created.';
+}
+
+// ID-06.2: also a recovered selected-asset result (`creation.result`).
 function createdReleaseManageAssetsUrl(payload) {
-  const url = payload?.release?.manageAssetsUrl;
+  const url = createdRelease(payload)?.manageAssetsUrl;
   return typeof url === 'string' && /^\/releases\/\d+\/assets$/.test(url) ? url : null;
+}
+
+// ID-06.2: a refused selection is said in the route's own words (which asset,
+// and to update the selection on Project Assets), as before keyed creation;
+// the shared refusal description of the operation names only its outcome.
+function selectionRefusalMessage(payload) {
+  const errors = payload?.errors;
+  const selection = errors && typeof errors === 'object' ? (errors.assetIds || errors.assets) : null;
+  return selection && typeof payload?.message === 'string' && payload.message ? payload.message : null;
 }
 
 function feedbackText(document) {
@@ -102,8 +136,11 @@ function clearSelection(form) {
 }
 
 function loadSelection(document, form, dialog, selectionFormId) {
+  showSelection(form, dialog, selectedAssetIds(document, selectionFormId));
+}
+
+function showSelection(form, dialog, ids) {
   clearSelection(form);
-  const ids = selectedAssetIds(document, selectionFormId);
   ids.forEach((id) => {
     const input = document.createElement('input');
     input.type = 'hidden';
@@ -247,6 +284,16 @@ export function enhanceReleaseCreateDialog(scope = globalThis.document) {
   if (selectionFormId) {
     bindProjectAssetsReleaseSync(document);
     document.addEventListener(PROJECT_EDIT_SAVED_EVENT, (event) => adoptSavedProjectTitle(form, dialogState, event.detail));
+    const previousFailure = dialogState.onFailedSubmit;
+    dialogState.onFailedSubmit = (payload, response) => {
+      const message = selectionRefusalMessage(payload);
+      if (message) {
+        showAppDialogFormErrors(dialog, form, payload.errors, message);
+        const status = dialog.querySelector('[data-dialog-status]');
+        if (status) status.textContent = message;
+      }
+      return previousFailure?.(payload, response);
+    };
   }
 
   // A refused create keeps exactly what the user entered (schedule,
@@ -265,18 +312,57 @@ export function enhanceReleaseCreateDialog(scope = globalThis.document) {
     ));
   }
 
+  // ID-06-F2 (F1): whether the selection the form holds was re-entered from
+  // the page for an operation recovered after a reload, rather than being the
+  // selection this page submitted or opened with. Only a re-entered selection
+  // follows the page: each retained open takes the page's current selection
+  // again, so a mistaken one can be corrected on Project Assets, and Discard
+  // draft removes it. The original submission stays in the operation itself.
+  let selectionReentered = false;
   const previousOnOpen = dialogState.onOpen;
   dialogState.onOpen = (...args) => {
     const result = previousOnOpen?.(...args);
     syncProjectSummary(form);
+    selectionReentered = false;
     if (selectionFormId) loadSelection(document, form, dialog, selectionFormId);
+    return result;
+  };
+  // ID-06-F1 (F1): while an operation needs the user the binder keeps the
+  // draft and skips onOpen. A draft this page submitted (or opened) keeps the
+  // selection it holds. An operation recovered after a reload has no such
+  // draft: the form holds no selection yet, so it takes the page's current
+  // one exactly as a fresh open does, and Verify re-entered values sends it.
+  // ID-06-F2 (F1): a re-entered selection is taken from the page again at
+  // every retained open, so a correction made there is what is sent.
+  const previousOnOpenRetained = dialogState.onOpenRetained;
+  dialogState.onOpenRetained = (...args) => {
+    const result = previousOnOpenRetained?.(...args);
+    syncProjectSummary(form);
+    if (selectionFormId && (selectionReentered || !form.querySelector(SELECTION_INPUT_SELECTOR))) {
+      loadSelection(document, form, dialog, selectionFormId);
+      selectionReentered = true;
+    }
     return result;
   };
   const previousOnClose = dialogState.onClose;
   dialogState.onClose = (...args) => {
     syncProjectSummary(form);
+    selectionReentered = false;
     if (selectionFormId) clearSelection(form);
     return previousOnClose?.(...args);
+  };
+  // ID-06-F2 (F1): Discard draft returns the form to its untouched baseline,
+  // which for a recovered operation holds no selection, so the re-entered
+  // one goes with the rest of the draft (the next open re-enters the page's).
+  // A selection this page submitted or opened with stays, as before.
+  const previousOnCreationDiscard = dialogState.onCreationDiscard;
+  dialogState.onCreationDiscard = (...args) => {
+    const result = previousOnCreationDiscard?.(...args);
+    if (selectionFormId && selectionReentered) {
+      showSelection(form, dialog, []);
+      selectionReentered = false;
+    }
+    return result;
   };
 
   // A create in flight may already have written the release, so the dialog
@@ -292,11 +378,14 @@ export function enhanceReleaseCreateDialog(scope = globalThis.document) {
     const result = previousSuccess?.(payload);
     if (result === true) return true;
     const url = createdReleaseUrl(payload);
-    const releaseId = payload?.release?.id ?? null;
+    const releaseId = createdRelease(payload)?.id ?? null;
     // After the binder records the fresh defaults, shows the message and
     // closes the dialog.
     Promise.resolve().then(() => {
       removeStatusRetry(dialogState, RETRY_KEY);
+      // ID-06.1: a result recovered by status, Close or recovery carries no
+      // message of its own; it is presented as the created Release it is.
+      if (typeof payload?.message !== 'string' || !payload.message) appDialogFeedback(document, createdReleaseMessage(payload));
       appendViewLink(document, url);
       if (selectionFormId) {
         appendLink(document, createdReleaseManageAssetsUrl(payload), 'Manage Release Assets', 'data-release-create-manage-assets');
@@ -309,4 +398,266 @@ export function enhanceReleaseCreateDialog(scope = globalThis.document) {
     return result;
   };
   return dialogState;
+}
+
+// ── ID-06.1 / ID-06.2: native New Release forms taken over by script ───────
+//
+// Project Detail's "Create release record" opens the standalone New Release
+// page (/releases/new), and the selected-assets 307 preparation
+// (POST /projects/:id/assets/create-release → POST /releases?new=assets)
+// opens the Releases handoff dialog. Both are native forms. With script
+// (fetch available) their Create goes through the shared creation controller
+// (creation-operation.js): ticket first, then the exact captured submission
+// with `Idempotency-Key`, the shared recovery panel for an unconfirmed
+// outcome, and discovery of earlier unresolved submissions on load (so a
+// reopened form never starts a second creation beside one that may still
+// complete). Their presentation is the page's own: a created Release is
+// opened exactly where the native submission redirects (the standalone form:
+// /releases/:id; the handoff: Manage Release Assets, /releases/:id/assets); a
+// refusal shows the field messages in place, as the native rerender does.
+// Without fetch the native (unkeyed) submission is unchanged.
+const STANDALONE_FORM_SELECTOR = 'form[data-release-create-standalone][data-creation-operation][data-creation-scope]';
+const HANDOFF_FORM_SELECTOR = 'form[data-release-create-handoff][data-creation-operation][data-creation-scope]';
+const STANDALONE_SESSION_KEY = 'releases:create';
+const SELECTED_ASSETS_SESSION_PREFIX = 'releases:selected-assets:';
+const STANDALONE_PENDING_MESSAGE = 'Creating release…';
+const STANDALONE_REFUSED_MESSAGE = 'Release could not be created.';
+const STANDALONE_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The submission could not be started. Nothing was sent; your draft is still here.',
+  issuanceUnresolved: 'An earlier submission here is not resolved yet and may still create it, so nothing new was started. Your draft is still here; review the earlier submission first.',
+});
+
+function nativeFormRecoveryPanel(document, form) {
+  const container = form.parentNode;
+  const existing = container?.querySelector?.(':scope > [data-creation-recovery][data-release-create-recovery]');
+  if (existing) return existing;
+  const panel = document.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('data-release-create-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  container?.insertBefore(panel, form);
+  return panel;
+}
+
+// `scopeFor` (optional) names the creation scope the form's current values
+// target; when it differs from the attached session's, and that session holds
+// nothing that still needs the user, the submission moves to that scope's
+// session. Only the scope the page was rendered for runs discovery.
+function bindNativeReleaseCreateForm(document, form, {
+  summary, status, sessionKeyFor, scopeFor = null, successUrl, dialogState = null,
+}) {
+  const windowObject = document.defaultView || globalThis;
+  if (typeof windowObject.fetch !== 'function' || typeof windowObject.FormData !== 'function') return null;
+  const operationType = form.getAttribute('data-creation-operation');
+  const renderedScope = form.getAttribute('data-creation-scope');
+  let registry;
+  let session;
+  const sessionOf = (scope) => registry.session(sessionKeyFor(scope), { operationType, scope });
+  try {
+    registry = creationOperationRegistry(windowObject);
+    session = sessionOf(renderedScope);
+  } catch {
+    return null;
+  }
+  form.__creatorCrateReleaseCreateNative = true;
+
+  // The binder's error presentation reads the summary through this scope.
+  const errorScope = {
+    querySelector: (selector) => (summary?.matches?.(selector) ? summary : summary?.querySelector?.(selector) ?? null),
+  };
+  const panel = nativeFormRecoveryPanel(document, form);
+  const setStatus = (message) => { if (status) status.textContent = message || ''; };
+  const clearErrors = () => clearAppDialogFormErrors(errorScope, form);
+  const showErrors = (fields, message) => showAppDialogFormErrors(errorScope, form, fields || {}, message);
+  const submitControls = () => [
+    ...document.querySelectorAll(`button[type="submit"][form="${form.id}"]`),
+    ...form.querySelectorAll('button[type="submit"]'),
+  ];
+  const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData });
+  // The untouched form (its rendered defaults), so a recovered operation whose
+  // original values are gone can tell newer edits from an untouched form.
+  let baseline = null;
+  const captureBaseline = () => {
+    try { baseline = serialize(); } catch { baseline = null; }
+  };
+  captureBaseline();
+  let retired = false;
+  const discovers = form.hasAttribute('data-creation-discover');
+
+  const host = {
+    serialize,
+    get requiresDiscovery() { return discovers && session.scope === renderedScope; },
+    draftDirty: () => {
+      if (!baseline) return true;
+      try {
+        return !creationIntentsEqual(baseline, serialize());
+      } catch {
+        return true;
+      }
+    },
+    csrfToken: () => form.querySelector('input[name="_csrf"]')?.value || '',
+    onCreated: (payload) => {
+      setStatus('');
+      clearErrors();
+      // The created Release opens where the native submission redirects. The
+      // submitted draft is retired first, so a page restored by Back offers
+      // the fresh form, not the Release just created.
+      form.reset();
+      captureBaseline();
+      retired = true;
+      const url = successUrl(payload);
+      if (url) {
+        try { windowObject.location.assign(url); } catch { /* The recovery panel still links the Release. */ }
+      }
+      return { refreshed: true };
+    },
+    formRetired: () => retired,
+    refresh: () => ({ refreshed: true }),
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      form.reset();
+      clearErrors();
+      captureBaseline();
+    },
+    onRejected: (outcome, payload) => {
+      setStatus('');
+      showErrors(outcome?.fields, selectionRefusalMessage(payload)
+        || outcome?.message || payload?.message || STANDALONE_REFUSED_MESSAGE);
+    },
+    onUnresolved: () => setStatus(''),
+    onUndispatched: (reason) => {
+      setStatus('');
+      showErrors({}, STANDALONE_UNDISPATCHED[reason] || STANDALONE_UNDISPATCHED.issueFailed);
+    },
+    render: (view) => renderCreationRecovery(panel, view, (id) => runCreationAction(session, id)),
+  };
+
+  const sessionHoldsNothing = () => {
+    try {
+      return !session.busy() && !session.unresolved() && !session.retainsDraft();
+    } catch {
+      return false;
+    }
+  };
+  const followScope = () => {
+    if (!scopeFor) return;
+    const wanted = scopeFor();
+    if (!wanted || wanted === session.scope || !sessionHoldsNothing()) return;
+    let next;
+    try { next = sessionOf(wanted); } catch { return; }
+    session.detach(host);
+    session = next;
+    session.attach(host);
+  };
+
+  let submitting = false;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    submitting = true;
+    retired = false;
+    clearErrors();
+    setStatus(STANDALONE_PENDING_MESSAGE);
+    form.setAttribute('aria-busy', 'true');
+    const controls = submitControls().filter((control) => !control.disabled);
+    controls.forEach((control) => { control.disabled = true; });
+    const settle = (outcome) => {
+      submitting = false;
+      form.removeAttribute('aria-busy');
+      controls.forEach((control) => { control.disabled = false; });
+      if (outcome?.kind === 'refused' || outcome?.kind === 'terminal' || outcome?.kind === 'unresolved') setStatus('');
+      if (outcome?.kind === 'rejected' || outcome?.kind === 'undispatched') {
+        form.querySelector('[aria-invalid="true"]')?.focus?.({ preventScroll: true });
+      }
+    };
+    followScope();
+    // session.submit() captures the intent synchronously, before any await.
+    let pending;
+    try {
+      pending = session.submit();
+    } catch {
+      pending = Promise.resolve({ kind: 'undispatched', reason: 'serialization-failed' });
+    }
+    Promise.resolve(pending).then(settle, () => settle(null));
+  });
+
+  if (dialogState) {
+    // A create in flight may already have written the release, so the
+    // dialog stays open until its outcome is known; while its operation
+    // still needs the user, a close keeps the whole draft (the original
+    // attachment payload included) for the reopened dialog.
+    const previousBeforeClose = dialogState.beforeClose;
+    dialogState.beforeClose = (context) => {
+      if (submitting) return false;
+      return previousBeforeClose ? previousBeforeClose(context) : true;
+    };
+    const previousRetainsDraft = dialogState.retainsDraft;
+    dialogState.retainsDraft = () => {
+      try {
+        if (session.retainsDraft() === true) return true;
+      } catch { /* the host's own answer */ }
+      return previousRetainsDraft?.() === true;
+    };
+    // ID-06-F1 (F2): the handoff dialog's dismissal returns to the page the
+    // selection came from. While its operation is unresolved (or otherwise
+    // keeps the draft), the dismissal only closes the dialog, so the retained
+    // draft and recovery come back when it is reopened here; otherwise the
+    // return navigation is unchanged.
+    vetoAppDialogReturn(document, dialogState.dialog?.id || RELEASE_CREATE_DIALOG_ID, () => (
+      session.busy() || session.unresolved() || session.retainsDraft() === true
+    ));
+  }
+
+  session.attach(host);
+  // A changed draft changes what the recovery panel says (never the operation).
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener('input', rerender);
+  form.addEventListener('change', rerender);
+  if (discovers) session.discover().catch(() => {});
+  return session;
+}
+
+export function enhanceReleaseCreateStandalone(scope = globalThis.document) {
+  const document = scope?.nodeType === 9 ? scope : scope?.ownerDocument;
+  const form = document?.querySelector?.(STANDALONE_FORM_SELECTOR);
+  if (!form || form.__creatorCrateReleaseCreateNative) return null;
+  const session = bindNativeReleaseCreateForm(document, form, {
+    summary: document.querySelector('[data-release-create-error-summary]'),
+    status: document.querySelector('[data-release-create-status]'),
+    sessionKeyFor: () => form.getAttribute('data-creation-session') || STANDALONE_SESSION_KEY,
+    successUrl: createdReleaseUrl,
+  });
+  // ID-06.1's bound marker of the standalone form.
+  if (session) form.__creatorCrateReleaseCreateStandalone = true;
+  return session;
+}
+
+// ID-06.2 — the Releases handoff dialog of the selected-assets flow, under
+// the project-scoped selected-asset type. Its Project stays selectable as
+// before; a submission for another Project goes to that Project's scope, so
+// the domain decides it exactly as the native submission's rerender did.
+export function enhanceReleaseCreateHandoff(scope = globalThis.document) {
+  const document = scope?.nodeType === 9 ? scope : scope?.ownerDocument;
+  const dialog = document?.getElementById?.(RELEASE_CREATE_DIALOG_ID);
+  const form = dialog?.querySelector?.(HANDOFF_FORM_SELECTOR);
+  if (!form || form.__creatorCrateReleaseCreateNative) return null;
+  const projectScope = () => {
+    const checked = form.querySelector('input[name="projectId"]:checked')?.value
+      ?? form.querySelector('select[name="projectId"]')?.value ?? '';
+    return /^[1-9][0-9]*$/.test(checked) ? `project:${checked}` : null;
+  };
+  return bindNativeReleaseCreateForm(document, form, {
+    summary: dialog.querySelector('[data-release-create-error-summary]'),
+    status: dialog.querySelector('[data-dialog-status]'),
+    sessionKeyFor: (creationScope) => `${SELECTED_ASSETS_SESSION_PREFIX}${creationScope}`,
+    scopeFor: projectScope,
+    successUrl: createdReleaseManageAssetsUrl,
+    dialogState: dialog.__creatorCrateAppDialogState || null,
+  });
 }

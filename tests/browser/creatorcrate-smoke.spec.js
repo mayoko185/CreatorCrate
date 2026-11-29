@@ -3098,8 +3098,11 @@ async function createBrowserTag(page, baseURL, name) {
   const response = await page.goto(`${baseURL}/settings/tags`, { waitUntil: 'domcontentloaded' });
   expect(response?.status()).toBe(200);
   await page.locator('#tag-name').fill(name);
+  // ID-07.2b: the scripted (keyed) Create and the native form both finish on
+  // the success notice URL; the pathname alone already matches beforehand.
   await Promise.all([
-    page.waitForURL((url) => new URL(url).pathname === '/settings/tags'),
+    page.waitForURL((url) => new URL(url).pathname === '/settings/tags'
+      && new URL(url).searchParams.get('notice') === 'tag_created'),
     page.getByRole('button', { name: 'Create Tag', exact: true }).click(),
   ]);
 }

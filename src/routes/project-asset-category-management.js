@@ -12,6 +12,16 @@ import {
 import { StorageError } from '../storage/path-manager.js';
 import { buildProjectAssetBrowserPreferenceModel } from '../services/asset-browser-preference-presenter.js';
 import { isProjectArchived } from '../services/project-state.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import {
+  RELEASE_CATEGORY_CREATE_OPERATION,
+  releaseCategoryCreationScope,
+} from '../services/release-creation-operations.js';
+import {
+  PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
+  projectDisabledCategoryCreationScope,
+} from '../services/project-asset-category-creation-operations.js';
 import {
   PROJECT_ASSET_CATEGORY_NOTICES,
   buildAssetsRedirectUrl,
@@ -32,6 +42,7 @@ export function createProjectAssetCategoryManagementRouter({
   releaseService,
   projectAssetCategoryService,
   assetBrowserPreferenceService,
+  creationOperationOrchestrator = null,
 } = {}) {
   if (!assetBrowserPreferenceService || typeof assetBrowserPreferenceService.resolveEffectiveCategory !== 'function') {
     throw new Error('createProjectAssetCategoryManagementRouter requires an assetBrowserPreferenceService dependency.');
@@ -104,9 +115,9 @@ function renderCategoryAssetsPage(req, res, next, project, {
   }).catch(next);
 }
 
-function sendEnhancedCategoryManagementResponse(req, res, next, project, {
-  status = 200,
-  message,
+// The server-rendered Manage Categories dialog body, as the enhanced answers
+// carry it. `callback(error, html)`; a model failure is reported the same way.
+function renderCategoryManagementFragment(req, res, project, {
   notice = null,
   addValues = { enabled: true },
   addErrors = {},
@@ -114,11 +125,7 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
   preferenceSubmittedValue,
   preferenceError = null,
   enabledControl = null,
-  errors,
-  values,
-  categoryId,
-  focus,
-} = {}) {
+} = {}, callback) {
   let categoryManagement;
   let categoryManagementReturnUrl;
   try {
@@ -142,7 +149,7 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
       getPageDefaultsService(req),
     );
   } catch (err) {
-    return next(err);
+    return callback(err);
   }
 
   return res.render('partials/project-asset-category-management.njk', {
@@ -151,6 +158,32 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
     categoryManagement,
     categoryManagementReturnUrl,
     _csrf: res.locals._csrf,
+  }, callback);
+}
+
+function sendEnhancedCategoryManagementResponse(req, res, next, project, {
+  status = 200,
+  message,
+  notice = null,
+  addValues = { enabled: true },
+  addErrors = {},
+  nameEdit = null,
+  preferenceSubmittedValue,
+  preferenceError = null,
+  enabledControl = null,
+  errors,
+  values,
+  categoryId,
+  focus,
+} = {}) {
+  return renderCategoryManagementFragment(req, res, project, {
+    notice,
+    addValues,
+    addErrors,
+    nameEdit,
+    preferenceSubmittedValue,
+    preferenceError,
+    enabledControl,
   }, (renderError, html) => {
     if (renderError) return next(renderError);
 
@@ -229,7 +262,119 @@ router.post('/:projectId/asset-categories/default', (req, res, next) => {
 
 
 
+// ID-07.2c — keyed disabled-category creation
+// (projects.asset-category.disabled.create,
+// project-asset-category-creation-operations.js). JSON only: the scripted
+// Manage Categories Add form is the one keyed caller, and only while its
+// Enabled switch is off (an enabled category creates its directory and stays
+// the unkeyed code below). The category, its identity row and the receipt
+// commit together; a same-ticket retry replays the original (also after the
+// Project's storage became unavailable) instead of reporting a slug conflict.
+// Eligibility is decided at execution, so a replay is independent of the
+// current state. Every keyed answer is the shared typed contract plus the
+// existing enhanced fields where they apply: a committed delivery (first or
+// replayed) carries the refreshed dialog body (`html`), `message`,
+// `categoryId` and `focus`, as the unkeyed enhanced success always did; a
+// refusal with field messages carries `errors` and the dialog body rendered
+// with the draft and those errors. Every other outcome carries no body, so
+// the client keeps the draft on its recovery panel. The activity is recorded
+// once, after the delivery that itself committed.
+function disabledCategoryCreationPresentation(req) {
+  return (disposition) => {
+    if (disposition.disposition === 'committed') {
+      if (disposition.result?.state !== 'available') return null;
+      const created = disposition.result.result;
+      return {
+        message: PROJECT_ASSET_CATEGORY_NOTICES.category_added.text,
+        created,
+        categoryId: created.id,
+        focus: 'add-displayName',
+      };
+    }
+    if (disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') {
+      const fields = disposition.fields && typeof disposition.fields === 'object' ? { ...disposition.fields } : null;
+      if (!fields || Object.keys(fields).length === 0) return null;
+      return {
+        message: 'Could not add the category. Fix the fields below and try again.',
+        errors: fields,
+        values: {
+          displayName: req.body?.displayName,
+          directorySlug: req.body?.directorySlug,
+          enabled: false,
+        },
+        focus: fields.directorySlug && !fields.displayName ? 'add-directorySlug' : 'add-displayName',
+      };
+    }
+    return null;
+  };
+}
+
+// The dialog body a keyed JSON answer carries (see above), rendered after the
+// delivery committed or was refused. A rendering failure only loses the body:
+// the typed answer is always sent.
+function withDisabledCategoryManagementBody(req, res, projectId, body, send) {
+  const kind = body?.creation?.disposition;
+  let options = null;
+  if (kind === 'committed' && body.created) {
+    options = {};
+  } else if ((kind === 'rejected' || kind === 'input-invalid') && body.errors) {
+    options = { addValues: body.values, addErrors: body.errors };
+  } else if (kind === 'rejected' && body.creation.outcomeCode === 'PROJECT_ARCHIVED') {
+    options = { notice: resolveProjectAssetCategoryNotice('category_archived') };
+  }
+  let project = null;
+  try {
+    project = options ? projectService.findById(projectId) : null;
+  } catch {
+    project = null;
+  }
+  if (!project) return send(body);
+  return renderCategoryManagementFragment(req, res, project, options, (renderError, html) => (
+    send(renderError || typeof html !== 'string' ? body : { ...body, html })
+  ));
+}
+
+function deliverDisabledCategoryCreation(req, res, next, projectId) {
+  if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+  const sendJson = res.json.bind(res);
+  res.json = (body) => {
+    res.json = sendJson;
+    try {
+      withDisabledCategoryManagementBody(req, res, projectId, body, sendJson);
+    } catch {
+      if (!res.headersSent) sendJson(body);
+    }
+    return res;
+  };
+  try {
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
+      scope: projectDisabledCategoryCreationScope(projectId),
+      input: separateCreationTransport(req.body || {}),
+      presentation: disabledCategoryCreationPresentation(req),
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        projectAssetCategoryService.recordCategoryCreatedActivity?.(projectId, disposition.result.result);
+      },
+      // Not reached: this path runs only for a request that carries a key.
+      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
+    });
+  } catch (error) {
+    res.json = sendJson;
+    return next(error);
+  }
+}
+
 router.post('/:projectId/asset-categories', (req, res, next) => {
+  if (extractCreationTicket(req).present) {
+    const projectId = parseId(req.params.projectId);
+    if (projectId === null) return next(createNotFound());
+    return deliverDisabledCategoryCreation(req, res, next, projectId);
+  }
   const project = loadCategoryProject(req, next);
   if (!project) return;
   const enhanced = isEnhancedAssetRequest(req);
@@ -373,28 +518,80 @@ router.post('/:projectId/asset-categories/reorder', (req, res, next) => {
   }
 });
 
-router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res, next) => {
-  const project = loadCategoryProject(req, next);
-  if (!project) return;
-  const categoryId = parseId(req.params.categoryId);
-  if (categoryId === null) return next(createNotFound());
-
-  if (isProjectArchived(project)) {
+// ID-06.3 — keyed category Release creation (releases.category-release.create,
+// release-creation-operations.js). Tickets are required: no rendered or
+// scripted caller of this route exists. The Release, its attachments, its
+// identity row and the receipt commit together; a same-ticket retry replays
+// the original Release (also after the category's membership changed) and
+// redirects to its Manage Release Assets page again. The activity is
+// recorded once, after the delivery that itself committed.
+function categoryReleaseRefusal(req, res, next, project, disposition) {
+  if (disposition.disposition !== 'rejected') return undefined;
+  if (disposition.outcomeCode === 'PROJECT_ARCHIVED') {
     return renderCategoryAssetsPage(req, res, next, project, {
       status: 409,
       notice: resolveProjectAssetCategoryNotice('category_archived'),
     });
   }
-
-  try {
-    const release = releaseService.createReleaseFromCategory(project.id, categoryId);
-    return res.redirect(`/releases/${release.id}/assets`);
-  } catch (err) {
-    if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) {
-      return next(createNotFound());
-    }
-    return next(err);
+  if (disposition.outcomeCode === 'PROJECT_NOT_FOUND' || disposition.outcomeCode === 'CATEGORY_NOT_FOUND') {
+    next(createNotFound());
+    return true;
   }
+  return undefined;
+}
+
+router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res, next) => {
+  const project = loadCategoryProject(req, next);
+  if (!project) return;
+  const categoryId = parseId(req.params.categoryId);
+  if (categoryId === null) return next(createNotFound());
+  const json = req.accepts(['html', 'json']) === 'json';
+
+  // Without a ticket, the existing validation answers first (missing or
+  // foreign category 404, archived Project 409); a valid unkeyed request is
+  // then refused (428) by the shared delivery below, never executed. With a
+  // ticket, eligibility is decided at execution so a replay is independent
+  // of the current state.
+  if (!extractCreationTicket(req).present) {
+    let owned;
+    try {
+      owned = projectAssetCategoryService.list(project.id).some((category) => category.id === categoryId);
+    } catch (err) {
+      if (err instanceof ProjectNotFoundError) return next(createNotFound());
+      return next(err);
+    }
+    if (!owned) return next(createNotFound());
+    if (isProjectArchived(project)) {
+      return renderCategoryAssetsPage(req, res, next, project, {
+        status: 409,
+        notice: resolveProjectAssetCategoryNotice('category_archived'),
+      });
+    }
+  }
+
+  if (!creationOperationOrchestrator) {
+    return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
+  }
+  return runCreationDelivery({
+    orchestrator: creationOperationOrchestrator,
+    req,
+    res,
+    operationType: RELEASE_CATEGORY_CREATE_OPERATION,
+    scope: releaseCategoryCreationScope(project.id, categoryId),
+    input: separateCreationTransport(req.body || {}),
+    native: json ? null : {
+      fallbackLocation: `/projects/${project.id}/assets`,
+      render: (disposition) => categoryReleaseRefusal(req, res, next, project, disposition),
+    },
+    afterDelivery: (disposition) => {
+      if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+      if (disposition.result?.state !== 'available') return;
+      const release = disposition.result.result;
+      releaseService.recordReleaseCreatedActivity(release, { assetCount: release.assetCount });
+    },
+    // Not reached: the adapter requires a key, so an unkeyed request is 428.
+    legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+  });
 });
 
 router.post('/:projectId/asset-categories/:categoryId/name', (req, res, next) => {

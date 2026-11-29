@@ -9,7 +9,9 @@ import { enhanceReleaseArchive } from './client/release-archive.js';
 import { enhanceReleaseDelete } from './client/release-delete.js';
 import { enhanceReleasePublishDialog } from './client/release-publish-dialog.js';
 import { enhanceProjectCreateDialog } from './client/project-create-dialog.js';
-import { enhanceReleaseCreateDialog } from './client/release-create-dialog.js';
+import {
+  enhanceReleaseCreateDialog, enhanceReleaseCreateHandoff, enhanceReleaseCreateStandalone,
+} from './client/release-create-dialog.js';
 // WP9a/WP9b: the Asset Library Filters & Defaults explicit-save transport.
 // It binds the combined dialog's #asset-viewer-defaults-form, which opts in
 // with data-defaults-explicit-save and carries no legacy autosave marker.
@@ -86,8 +88,9 @@ import { enhanceBookCoverUploads } from './client/book-cover-upload.js';
 import { enhanceBookEditFetchSave } from './client/book-edit-fetch-save.js';
 import { enhanceBookDefaultsFetchSave } from './client/book-defaults-fetch-save.js';
 import { enhanceBookTransfer } from './client/book-transfer.js';
-import { enhanceBookCreateDialog } from './client/book-create-dialog.js';
+import { enhanceBookCreateDialog, enhanceBookCreateStandalone } from './client/book-create-dialog.js';
 import { enhanceBookEditShelfDialog } from './client/book-edit-shelf-dialog.js';
+import { enhanceSettingsCreationForms } from './client/settings-creation-forms.js';
 import { enhanceChapterDialogs, enhancePageDeletionNotice } from './client/chapter-dialogs.js';
 import { enhanceBookDetailDelete } from './client/dialog-record-delete.js';
 import { enhancePageDeletionUndo } from './client/page-deletion-undo.js';
@@ -354,13 +357,17 @@ if (typeof document !== 'undefined') {
     enhanceRemoveMissingAssets(document);
     enhanceReleaseScheduleDefaults(document);
     enhanceReleaseCreateDialog(document);
+    enhanceReleaseCreateStandalone(document);
+    enhanceReleaseCreateHandoff(document);
     enhanceReleaseEditDialog(document);
     enhanceReleaseArchive(document);
     enhanceReleaseDelete(document);
     enhanceReleasePublishDialog(document);
     enhanceProjectCreateDialog(document);
     enhanceBookCreateDialog(document);
+    enhanceBookCreateStandalone(document);
     enhanceBookEditShelfDialog(document);
+    enhanceSettingsCreationForms(document);
     enhanceChapterDialogs(document);
     enhancePageDeletionNotice(document);
     enhancePageDeletionUndo(document);

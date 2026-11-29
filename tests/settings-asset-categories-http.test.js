@@ -242,7 +242,8 @@ describe('settings — asset category defaults HTTP', () => {
       expect(detailsForm).toContain('name="directorySlug"');
       expect(detailsForm.replace(/<noscript>[\s\S]*?<\/noscript>/, '')).not.toContain('>Save details</button>');
       expect(detailsForm).toMatch(/<noscript>[\s\S]*?>Save details<\/button>[\s\S]*?<\/noscript>/);
-      const addForm = res.text.match(/<form method="post" action="\/settings\/asset-categories" class="project-form category-management-form" novalidate data-category-slug-autofill-form>[\s\S]*?<\/form>/)?.[0] || '';
+      // ID-07.2b: the Add form also opts in to the shared creation controller.
+      const addForm = res.text.match(/<form method="post" action="\/settings\/asset-categories" class="project-form category-management-form" novalidate data-category-slug-autofill-form\s[^>]*data-creation-operation="settings\.asset-category-default\.create"[^>]*>[\s\S]*?<\/form>/)?.[0] || '';
       expect(res.text).toMatch(/<div class="settings-section category-management-section category-management-add settings-category-management-add">\s*<h3>Add category<\/h3>/);
       expect(res.text).toContain('<h3 id="settings-category-defaults-heading" tabindex="-1">Current defaults</h3>');
       expect(res.text).toContain('>Add</button>');

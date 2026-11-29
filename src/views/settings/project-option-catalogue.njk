@@ -121,7 +121,11 @@
       action="/settings/defaults/project-options/{{ editor.routeId }}/add"
       class="project-option-add-row"
       novalidate
-      data-project-option-add-form>
+      data-project-option-add-form
+      data-project-option-creation-operation="settings.project-option.create"
+      data-project-option-creation-scope="project-options:{{ editor.routeId }}"
+      data-project-option-creation-session="settings:project-options:{{ editor.routeId }}:add"
+      data-creation-discover>
       <input type="hidden" name="_csrf" value="{{ _csrf }}">
       <div class="field{% if editor.feedback.errors.name %} field-error{% endif %}">
         <label for="project-option-{{ editor.routeId }}-name">Name</label>

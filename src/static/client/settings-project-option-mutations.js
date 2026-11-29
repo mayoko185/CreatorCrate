@@ -1,6 +1,14 @@
 import { enhanceAppConfirmationControls, requestAppConfirmation } from './confirm-dialog.js';
+import {
+  captureFormIntent,
+  creationIntentsEqual,
+  creationOperationRegistry,
+  renderCreationRecovery,
+  runCreationAction,
+} from './creation-operation.js';
 import { isEnhancementBound, markEnhancementBound } from './dom.js';
 import { normalizeProjectOptionColor, enhanceProjectOptionColorPickers } from './project-option-color-picker.js';
+import { carryHeldProjectOptionAdd, registerKeyedProjectOptionAdd } from './settings-project-option-held-add.js';
 import { enhanceProjectOptionReorder } from './settings-project-option-reorder.js';
 import { enhanceSettingsFetchSave, queueSettingsFetchSave } from './settings-fetch-save.js';
 
@@ -55,10 +63,11 @@ function enhanceReplacement(region) {
   enhanceProjectOptionColorPickers(region);
 }
 
-function replaceMutationRegion(form, html) {
+function replaceMutationRegion(form, html, { keepHeldAdd = false } = {}) {
   const current = mutationRegion(form);
   const next = matchingResponseRegion(form, html);
   if (!current || !next || !current.parentNode) return null;
+  if (keepHeldAdd) carryHeldProjectOptionAdd(current, next);
   if (typeof current.replaceWith === 'function') current.replaceWith(next);
   else current.parentNode.replaceChild(next, current);
   enhanceReplacement(next);
@@ -100,8 +109,181 @@ function requestFailureMessage(type) {
     : 'Could not update this catalogue because the server response was incomplete. Reload and try again.';
 }
 
+// ── ID-07.2d: keyed Add ──────────────────────────────────────────────────
+//
+// The Add row opts in with `data-project-option-creation-operation`,
+// `-scope` and `-session`. Add then goes through the shared creation
+// controller (creation-operation.js): ticket first, then the exact captured
+// submission with `Idempotency-Key`; an uncertain outcome (lost response,
+// 5xx, network failure) stays on the recovery panel (Check / Retry / Cancel)
+// with the draft intact; a confirmed creation (first delivery or replay)
+// swaps in the refreshed editor region exactly as the unkeyed enhanced
+// success does; a genuine refusal (a name already in use) swaps in the
+// server-rendered region with its field message and the draft name kept.
+const ADD_UNDISPATCHED = Object.freeze({
+  noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
+  serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
+  issueFailed: 'The submission could not be started. Nothing was sent; your draft is still here.',
+  issuanceUnresolved: 'An earlier submission here is not resolved yet and may still add the option, so nothing new was started. Your draft is still here; review the earlier submission first.',
+});
+
+// While a keyed Add is in flight the draft is held read-only rather than
+// disabled: the controller compares the live draft with the submitted values
+// when the answer arrives, and a disabled control is not part of the form's
+// values.
+function setKeyedAddPending(form, pending) {
+  const region = mutationRegion(form);
+  form.toggleAttribute?.('aria-busy', pending);
+  form.querySelectorAll?.('button').forEach((control) => { control.disabled = pending; });
+  form.querySelectorAll?.('input[type="text"]').forEach((control) => { control.readOnly = pending; });
+  if (region) region.toggleAttribute?.('data-project-option-mutation-pending', pending);
+}
+
+// The form that sent a session's latest keyed submission. A swapped-in
+// region binds its fresh Add form (a new host) synchronously, so whether the
+// submitted draft was retired is a question about that form, not about the
+// host currently attached.
+const submittedForms = new WeakMap();
+
+function ensureRecoveryPanel(form) {
+  const existing = form.querySelector('[data-creation-recovery]');
+  if (existing) return existing;
+  const panel = form.ownerDocument.createElement('div');
+  panel.setAttribute('data-creation-recovery', '');
+  panel.setAttribute('role', 'status');
+  panel.setAttribute('aria-live', 'polite');
+  panel.setAttribute('hidden', '');
+  panel.className = 'creation-recovery-panel';
+  form.append(panel);
+  return panel;
+}
+
+function bindKeyedAddForm(form) {
+  const operationType = form.getAttribute('data-project-option-creation-operation');
+  const scope = form.getAttribute('data-project-option-creation-scope');
+  const sessionKey = form.getAttribute('data-project-option-creation-session');
+  const windowObject = form.ownerDocument?.defaultView || globalThis;
+  const routeId = mutationRegion(form)?.dataset?.settingsProjectOptionEditor;
+  if (!operationType || !scope || !sessionKey || !routeId || typeof windowObject.fetch !== 'function'
+    || typeof windowObject.FormData !== 'function') return false;
+  let session;
+  try {
+    session = creationOperationRegistry(windowObject).session(sessionKey, { operationType, scope });
+  } catch {
+    return false;
+  }
+  const panel = ensureRecoveryPanel(form);
+  const initialColor = form.querySelector('[data-project-option-color-value]')?.value || null;
+  const serialize = () => captureFormIntent(form, { FormData: windowObject.FormData, encoding: 'urlencoded' });
+  // The form as the page rendered it, so a recovered operation whose
+  // original values are gone can tell newer edits from an untouched form.
+  let baseline = null;
+  try { baseline = serialize(); } catch { baseline = null; }
+  const draftDirty = () => {
+    try { return !creationIntentsEqual(baseline, serialize()); } catch { return true; }
+  };
+  // The region as the native success renders it, for a confirmed creation
+  // whose answer carried no region (a status check, or a render failure).
+  const refreshFromServer = async () => {
+    const url = new windowObject.URL('/settings/defaults', windowObject.location.href);
+    url.searchParams.set('catalogue', routeId);
+    url.searchParams.set('notice', 'project_option_added');
+    const response = await windowObject.fetch(url.toString(), {
+      method: 'GET', credentials: 'same-origin', headers: { Accept: 'text/html' },
+    });
+    if (!response?.ok) throw new Error('The Project option editor could not be refreshed.');
+    if (!replaceMutationRegion(form, await response.text())) {
+      throw new Error('The Project option editor could not be refreshed.');
+    }
+  };
+  const host = {
+    serialize,
+    // ID-07-F1a (F2): after a page reload, earlier unresolved submissions of
+    // this session are found again (server listing plus stored operation
+    // ids, never draft contents) and offered for Check / Cancel.
+    requiresDiscovery: form.hasAttribute('data-creation-discover'),
+    draftDirty,
+    csrfToken: () => form.querySelector('[name="_csrf"]')?.value || '',
+    // Called only while the form still holds exactly the submitted values.
+    onCreated: async (payload) => {
+      try {
+        if (typeof payload?.html !== 'string' || !replaceMutationRegion(form, payload.html)) await refreshFromServer();
+      } catch {
+        return { refreshed: false };
+      }
+      return { refreshed: true };
+    },
+    // The submitted draft is gone once the region was replaced by a fresh one.
+    formRetired: () => (submittedForms.get(session) || form).isConnected === false,
+    // A newer draft is never thrown away by a refresh.
+    refresh: async () => {
+      if (draftDirty()) return { refreshed: false };
+      try {
+        await refreshFromServer();
+      } catch {
+        return { refreshed: false };
+      }
+      return { refreshed: true };
+    },
+    reviewChanges: null,
+    allowCreateAnother: false,
+    resetDraft: () => {
+      form.reset?.();
+      if (initialColor) restoreColor(form, initialColor);
+    },
+    onRejected: (outcome, payload) => {
+      if (typeof payload?.html === 'string' && replaceMutationRegion(form, payload.html)) return;
+      setClientError(mutationRegion(form), payload?.message || outcome?.message || 'The option was not added.');
+    },
+    onUnresolved: () => {},
+    onUndispatched: (reason) => setClientError(
+      mutationRegion(form),
+      ADD_UNDISPATCHED[reason] || ADD_UNDISPATCHED.issueFailed,
+    ),
+    render: (view) => renderCreationRecovery(panel, view, (id) => {
+      submittedForms.set(session, form);
+      return runCreationAction(session, id);
+    }),
+  };
+  session.attach(host);
+  registerKeyedProjectOptionAdd(form, session);
+  const rerender = () => { if (session.current) host.render(session.view()); };
+  form.addEventListener('input', rerender);
+  form.addEventListener('change', rerender);
+  if (host.requiresDiscovery) session.discover().catch(() => {});
+
+  let submitting = false;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (submitting || regionRequestPending(mutationRegion(form))) return;
+    submitting = true;
+    let pending;
+    try {
+      // session.submit() captures the intent synchronously.
+      submittedForms.set(session, form);
+      pending = session.submit();
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    setKeyedAddPending(form, true);
+    Promise.resolve(pending)
+      .catch(() => setClientError(mutationRegion(form), ADD_UNDISPATCHED.issueFailed))
+      .finally(() => {
+        submitting = false;
+        setKeyedAddPending(form, false);
+        form.dispatchEvent(new windowObject.Event('project-option-creation-settled'));
+      });
+  });
+  return true;
+}
+
 function bindMutationForm(form) {
   if (isEnhancementBound(form, 'projectOptionMutationBound')) return false;
+  if (form.matches(ADD_FORM) && form.hasAttribute('data-project-option-creation-operation')
+    && bindKeyedAddForm(form)) {
+    markEnhancementBound(form, 'projectOptionMutationBound');
+    return true;
+  }
   const queueControl = form.matches(COLOR_FORM)
     ? form.querySelector('[data-project-option-color-value]')
     : form.querySelector('[name="_csrf"]');
@@ -116,7 +298,7 @@ function bindMutationForm(form) {
     setClientError(mutationRegion(form), requestFailureMessage(type));
   };
   const reconcile = (html, type) => {
-    const next = replaceMutationRegion(form, html);
+    const next = replaceMutationRegion(form, html, { keepHeldAdd: true });
     if (!next) finishWithoutReplacement(type);
   };
   const bound = enhanceSettingsFetchSave({ querySelectorAll: () => [queueControl] }, {

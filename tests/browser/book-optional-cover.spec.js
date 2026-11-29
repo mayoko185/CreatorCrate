@@ -33,7 +33,14 @@ for (const javaScriptEnabled of [false, true]) {
       const submitted = await response;
       // Without JavaScript the shelf's link leads to the native standalone form.
       expect(submitted.status()).toBe(javaScriptEnabled ? 201 : 302);
-      expect(submitted.request().postDataBuffer().toString()).toContain('filename=""\r\nContent-Type: application/octet-stream');
+      const wire = submitted.request().postDataBuffer().toString();
+      if (javaScriptEnabled) {
+        // ID-07.1a: the keyed coverless creation sends no empty cover part.
+        expect(submitted.request().headers()['idempotency-key']).toMatch(/^cco1\./);
+        expect(wire).not.toContain('name="cover"');
+      } else {
+        expect(wire).toContain('filename=""\r\nContent-Type: application/octet-stream');
+      }
       await expect(page).toHaveURL(javaScriptEnabled ? /\/notes$/ : /\/notes\/books\/\d+$/);
       expect(db.prepare('SELECT title FROM books').all()).toEqual([{ title: 'Native optional cover' }]);
       expect(db.prepare('SELECT * FROM managed_assets').all()).toEqual([]);

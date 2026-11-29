@@ -133,8 +133,13 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     const add = manager.locator('[data-release-signature-add-form]');
     await add.locator('[name="name"]').fill('Second');
     await add.locator('[name="body"]').fill('line one\n<&>"');
+    // ID-07.2a: Add is keyed, so a refusal is the typed rejected disposition
+    // (an untyped 422 would be an unconfirmed outcome, not a refusal).
     await page.route('**/settings/release-signatures', route => route.fulfill({
-      status: 422, contentType: 'application/json', body: JSON.stringify({ status: 'error', errors: { name: 'Rejected name.' } }),
+      status: 422, contentType: 'application/json', body: JSON.stringify({
+        status: 'error', code: 'CREATION_REJECTED', errors: { name: 'Rejected name.' },
+        creation: { disposition: 'rejected', replayed: false, outcomeCode: 'SIGNATURE_INVALID', fields: { name: 'Rejected name.' } },
+      }),
     }), { times: 1 });
     await add.locator('[data-release-signature-add]').click();
     await expect(manager.locator('[data-dialog-status]')).toHaveText('Rejected name.');

@@ -44,7 +44,7 @@
       {% endif %}
       {% set addEnabled = true %}
       {% if management.addValues.enabled is defined %}{% set addEnabled = management.addValues.enabled %}{% endif %}
-      <form method="post" action="/projects/{{ project.id }}/asset-categories" class="project-form category-management-form project-category-management-form" id="project-category-management-add-form" novalidate data-category-slug-autofill-form>
+      <form method="post" action="/projects/{{ project.id }}/asset-categories" class="project-form category-management-form project-category-management-form" id="project-category-management-add-form" novalidate data-category-slug-autofill-form data-disabled-category-creation-operation="projects.asset-category.disabled.create" data-disabled-category-creation-scope="project:{{ project.id }}:asset-categories" data-disabled-category-creation-session="project-asset-categories:{{ project.id }}:add" data-creation-discover>
         <input type="hidden" name="_csrf" value="{{ _csrf }}">
         <input type="hidden" name="returnTo" value="{{ categoryManagementReturnUrl }}">
         <div class="project-category-management-add-row">

@@ -53,8 +53,11 @@ function normalizeTagInput(input) {
   };
 }
 
+/** The field message of a Tag name already in use (normalized-name uniqueness). */
+export const TAG_NAME_TAKEN_MESSAGE = 'A tag with this name already exists.';
+
 function throwDuplicateTagName() {
-  throw new TagValidationError({ name: 'A tag with this name already exists.' });
+  throw new TagValidationError({ name: TAG_NAME_TAKEN_MESSAGE });
 }
 
 /**
@@ -114,6 +117,13 @@ export function createTagService({ tagRepository, applicationLogger = null } = {
       const created = persistTagMutation(() => tagRepository.create(values));
       logActivity('tag.created', created.id);
       return created;
+    },
+
+    // ID-07.2b: a keyed creation runs createTag over a scoped handle without
+    // a logger; the route records the activity here once, after the delivery
+    // that itself committed (never on a replay).
+    recordTagCreatedActivity(tag) {
+      if (Number.isSafeInteger(tag?.id)) logActivity('tag.created', tag.id);
     },
 
     renameTag(id, input) {

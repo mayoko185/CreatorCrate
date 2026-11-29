@@ -73,6 +73,21 @@ function validateId(id) {
   return id;
 }
 
+/**
+ * The validated catalogue held by a stored app_meta value (`undefined`: none
+ * stored yet, the empty catalogue). Pure: ID-07.2a's creation adapter reads
+ * the catalogue through it over a read-only handle.
+ */
+export function parseReleaseSignatureDocument(stored) {
+  if (stored === undefined) return { version: VERSION, entries: [], defaultId: null };
+  try {
+    const document = validateDocument(JSON.parse(stored));
+    return { ...document, entries: document.entries.map((entry) => ({ ...entry })) };
+  } catch (cause) {
+    throw new ReleaseSignatureIntegrityError(cause);
+  }
+}
+
 export function createReleaseSignatureSettingsService({ db, appMetaRepository } = {}) {
   if (!db || typeof db.transaction !== 'function'
     || !appMetaRepository || typeof appMetaRepository.getValue !== 'function'
@@ -81,14 +96,7 @@ export function createReleaseSignatureSettingsService({ db, appMetaRepository } 
   }
 
   function read() {
-    const stored = appMetaRepository.getValue(RELEASE_SIGNATURES_KEY);
-    if (stored === undefined) return { version: VERSION, entries: [], defaultId: null };
-    try {
-      const document = validateDocument(JSON.parse(stored));
-      return { ...document, entries: document.entries.map((entry) => ({ ...entry })) };
-    } catch (cause) {
-      throw new ReleaseSignatureIntegrityError(cause);
-    }
+    return parseReleaseSignatureDocument(appMetaRepository.getValue(RELEASE_SIGNATURES_KEY));
   }
 
   function write(document) {

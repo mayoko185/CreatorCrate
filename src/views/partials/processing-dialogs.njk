@@ -120,7 +120,9 @@
   </{% if embedded %}div{% else %}section{% endif %}>
 {% endmacro %}
 
-{% macro presetSection(prefix, label='Preset') %}
+{#- ID-07.2e: `operation` (convert | workflow-prompt | watermark) opts the
+    Save as preset name form into keyed creation (processing.preset.create). -#}
+{% macro presetSection(prefix, label='Preset', operation=null) %}
   <section class="settings-section processing-dialog-section">
     <h3>{{ label }}</h3>
     <div class="processing-dialog-section-body">
@@ -145,7 +147,9 @@
         <button type="button" class="button button-small" data-processing-preset-save>Save as preset</button>
         <button type="button" class="button button-small button-secondary" data-processing-preset-update disabled aria-disabled="true">Update preset</button>
       </div>
-      <form class="processing-preset-name-form" data-processing-preset-name-form hidden>
+      <form class="processing-preset-name-form" data-processing-preset-name-form hidden{% if operation %}
+            data-creation-operation="processing.preset.create" data-creation-scope="processing-presets:{{ operation }}"
+            data-creation-session="processing-presets:{{ operation }}:save" data-creation-discover{% endif %}>
         <div class="field">
           <label for="{{ prefix }}-preset-name-input" data-processing-preset-name-label>New preset name</label>
           <input id="{{ prefix }}-preset-name-input" type="text" maxlength="200" required autocomplete="off" data-processing-preset-name-input>
@@ -160,7 +164,9 @@
         <div class="notes-workspace-disclosure-content">
           <div class="form-actions">
             <button type="button" class="button button-small button-secondary" data-processing-preset-rename disabled aria-disabled="true">Rename preset</button>
-            <button type="button" class="button button-small button-secondary" data-processing-preset-import>Import presets</button>
+            <button type="button" class="button button-small button-secondary" data-processing-preset-import{% if operation %}
+                    data-creation-operation="processing.preset.import" data-creation-scope="processing-presets:{{ operation }}"
+                    data-creation-session="processing-presets:{{ operation }}:import" data-creation-discover{% endif %}>Import presets</button>
             <button type="button" class="button button-small button-secondary" data-processing-preset-export disabled aria-disabled="true">Export presets</button>
             <button type="button" class="button button-small button-danger" data-processing-preset-delete disabled aria-disabled="true">Delete preset</button>
             <input type="file" accept="application/json,.json" data-processing-preset-import-input hidden>
@@ -251,7 +257,7 @@
   <p id="processing-convert-description" class="app-dialog-description">Convert selected assets to a different image format.</p>
   <div class="app-dialog-body processing-dialog-body">
 
-    {{ presetSection('convert') }}
+    {{ presetSection('convert', operation='convert') }}
     {{ scopeSection('convert', processingCategoryOptions) }}
 
     <section class="settings-section processing-dialog-section">
@@ -299,7 +305,7 @@
   <p id="processing-workflow-description" class="app-dialog-description">Edit PNG workflow metadata prompts for selected assets.</p>
   <div class="app-dialog-body processing-dialog-body">
 
-    {{ presetSection('workflow') }}
+    {{ presetSection('workflow', operation='workflow-prompt') }}
     {{ scopeSection('workflow', processingCategoryOptions) }}
 
     <p class="help-text">Rules run in Remove → Replace → Prepend → Append order, regardless of the order added below. Within each type, row order matters.</p>
@@ -373,7 +379,7 @@
   <p id="processing-watermark-description" class="app-dialog-description">Apply a global Watermark PNG to selected assets, with optional resize.</p>
   <div class="app-dialog-body processing-dialog-body">
 
-    {{ presetSection('watermark') }}
+    {{ presetSection('watermark', operation='watermark') }}
 
     <section class="settings-section processing-dialog-section">
       <h3>Watermark source</h3>

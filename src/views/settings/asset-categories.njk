@@ -51,7 +51,10 @@
         {% endif %}
         {% set addEnabled = true %}
         {% if addValues.enabled is defined %}{% set addEnabled = addValues.enabled %}{% endif %}
-        <form method="post" action="/settings/asset-categories" class="project-form category-management-form" novalidate data-category-slug-autofill-form>
+        <form method="post" action="/settings/asset-categories" class="project-form category-management-form" novalidate data-category-slug-autofill-form
+              data-settings-creation-form data-settings-creation-success="/settings/asset-categories?notice=category_added"
+              data-creation-operation="settings.asset-category-default.create" data-creation-scope="asset-category-defaults"
+              data-creation-session="settings:asset-category-defaults:create" data-creation-discover>
           <input type="hidden" name="_csrf" value="{{ _csrf }}">
           <div class="field-row category-management-add-row">
             <div class="field {% if addErrors.displayName %}field-error{% endif %}">

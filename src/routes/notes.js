@@ -34,6 +34,8 @@ import {
   notePageCreationScope,
   projectNoteCreationScope,
 } from '../services/note-creation-operations.js';
+import { BOOK_CREATE_OPERATION, BOOK_CREATE_SCOPE } from '../services/book-creation-operations.js';
+import { CHAPTER_CREATE_OPERATION, chapterCreationScope } from '../services/chapter-creation-operations.js';
 import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
 import {
   CREATION_RECOVERY_PATH,
@@ -120,6 +122,54 @@ function keyedPageCreationPresentation(disposition, presentPage) {
   }
   if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
     return { message: 'Fix the highlighted fields and try again.', errors: disposition.fields };
+  }
+  return null;
+}
+
+// ID-07.1a — the existing created-Book JSON fields (read by the New Book
+// dialog) for a keyed delivery, merged into the shared creation body. A
+// replay shows the original Book as it is now; a deleted original is never
+// replaced.
+function keyedBookCreationPresentation(disposition) {
+  if (disposition.disposition === 'committed') {
+    const result = disposition.result;
+    if (result?.state === 'available') {
+      const book = result.result;
+      return {
+        message: disposition.replayed === true ? `Book “${book.title}” was already created.` : `Book “${book.title}” created.`,
+        book: { id: book.id, title: book.title, url: book.url },
+        values: { title: '' },
+      };
+    }
+    if (result?.state === 'deleted') return { message: 'This Book was created, but it has since been deleted.' };
+    return null;
+  }
+  if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+    return { message: disposition.fields.general || 'Fix the highlighted fields and try again.', errors: disposition.fields };
+  }
+  return null;
+}
+
+// ID-07.1b — the existing created-Chapter JSON fields (read by the New Chapter
+// dialog) for a keyed delivery, merged into the shared creation body. A replay
+// shows the original Chapter as it is now; a deleted original is never
+// replaced.
+function keyedChapterCreationPresentation(disposition) {
+  if (disposition.disposition === 'committed') {
+    const result = disposition.result;
+    if (result?.state === 'available') {
+      const chapter = result.result;
+      return {
+        message: disposition.replayed === true ? `Chapter “${chapter.title}” was already created.` : `Chapter “${chapter.title}” created.`,
+        chapter: { id: chapter.id, title: chapter.title, bookId: chapter.bookId, url: chapter.url },
+        values: { title: '' },
+      };
+    }
+    if (result?.state === 'deleted') return { message: 'This Chapter was created, but it has since been deleted.' };
+    return null;
+  }
+  if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+    return { message: disposition.fields.general || 'Fix the highlighted fields and try again.', errors: disposition.fields };
   }
   return null;
 }
@@ -837,6 +887,43 @@ export function createNotesRouter({
     }
   });
 
+  // ID-07.1a keyed coverless Book creation (the shelf New Book dialog and the
+  // standalone New Book form, with script): fixed scope `books`. The cover
+  // upload is not part of this operation type, so a keyed request carrying a
+  // cover is refused before anything is admitted (the ticket stays unused).
+  // The activity is recorded after the delivery that itself committed (never
+  // on a replay, status read, recovery or Close).
+  function deliverBookCreation(req, res, { cover }) {
+    const json = isEnhancedBookCreateRequest(req);
+    const native = json ? null : { fallbackLocation: '/notes' };
+    if (cover) {
+      const message = 'A cover image cannot be sent with this submission.';
+      return sendCreationDisposition(req, res, { disposition: 'input-invalid', fields: { cover: message } }, {
+        native, presentation: () => ({ message, errors: { cover: message } }),
+      });
+    }
+    if (!creationOperationOrchestrator) {
+      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
+    }
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: BOOK_CREATE_OPERATION,
+      scope: BOOK_CREATE_SCOPE,
+      input: separateCreationTransport(req.body || {}),
+      native,
+      presentation: keyedBookCreationPresentation,
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        bookService.recordBookCreatedActivity(disposition.result.result);
+      },
+      // Not reached: this path runs only for a request that carries a key.
+      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native }),
+    });
+  }
+
   // Book routes are registered before the legacy dynamic /:id Note routes.
   router.get('/books/new', async (_req, res, next) => {
     try {
@@ -854,6 +941,9 @@ export function createNotesRouter({
     try {
       const cover = res.locals.bookCoverUpload;
       delete res.locals.bookCoverUpload;
+      // ID-07.1a: a keyed request is coverless Book creation (notes.book.create);
+      // an unkeyed one, with or without a cover, runs the existing code below.
+      if (extractCreationTicket(req).present) return deliverBookCreation(req, res, { cover });
       const book = cover
         ? await createBookWithUploadedCover(req, res, { bookService, managedImageService }, cover.bytes)
         : bookService.createBook({ title: body.title });
@@ -1230,6 +1320,34 @@ export function createNotesRouter({
     }
   });
 
+  // ID-07.1b keyed Chapter creation (Book Detail's New Chapter dialog and the
+  // standalone New Chapter form, with script). The activity is recorded after
+  // the delivery that itself committed (never on a replay, status read,
+  // recovery or Close).
+  function deliverChapterCreation(req, res, { bookId, wantsJson }) {
+    const native = wantsJson ? null : { fallbackLocation: `/notes/books/${bookId}` };
+    if (!creationOperationOrchestrator) {
+      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
+    }
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: CHAPTER_CREATE_OPERATION,
+      scope: chapterCreationScope(bookId),
+      input: separateCreationTransport(req.body || {}),
+      native,
+      presentation: keyedChapterCreationPresentation,
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        chapterService.recordChapterCreatedActivity(disposition.result.result);
+      },
+      // Not reached: this path runs only for a request that carries a key.
+      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native }),
+    });
+  }
+
   router.get('/books/:bookId/chapters/new', async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
@@ -1249,6 +1367,11 @@ export function createNotesRouter({
     if (bookId === null) return next(createNotFound());
     const body = req.body || {};
     const wantsJson = req.accepts(['html', 'json']) === 'json';
+    // ID-07.1b: a keyed request is a durable Chapter creation
+    // (notes.chapter.create, scope `book:<id>`); the parent Book is checked
+    // inside the creation transaction, so its removal is a definitive refusal.
+    // An unkeyed one runs the existing code below unchanged.
+    if (extractCreationTicket(req).present) return deliverChapterCreation(req, res, { bookId, wantsJson });
 
     try {
       bookService.getBook(bookId);

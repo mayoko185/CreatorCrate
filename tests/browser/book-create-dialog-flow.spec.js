@@ -381,6 +381,8 @@ for (const [label, respond] of [
     await route.fulfill({ status: 500, contentType: 'application/json', body: '{"status":"error","message":"Internal server error."}' });
   }],
 ]) {
+  // ID-07.1a: a coverless Create is keyed, so its unconfirmed outcome is the
+  // shared creation recovery panel, not the earlier unconfirmed wording.
   test(`${label} reports an unconfirmed create and never retries`, async ({ page }) => {
     await withBooksApp(async (origin) => {
       await page.goto(`${origin}/notes`);
@@ -391,7 +393,8 @@ for (const [label, respond] of [
       await toolbarTrigger(page).click();
       await dialog.locator('#title').fill('Unknown');
       await createButton(dialog).click();
-      await expect(dialog.locator('[data-dialog-error-text]')).toContainText('Could not confirm whether the Book was created');
+      await expect(dialog.locator('[data-creation-recovery]')).toContainText("We couldn't confirm whether your submission was completed.");
+      await expect(dialog.locator('[data-dialog-error-text]')).not.toContainText('Could not confirm whether the Book was created');
       await expect(dialog.locator('[data-dialog-error-text]')).not.toContainText('could not be created');
       await expect(dialog.locator('#title')).toHaveValue('Unknown');
       await expect(page.locator('[data-dialog-feedback]')).toBeHidden();

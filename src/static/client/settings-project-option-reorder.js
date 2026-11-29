@@ -1,5 +1,6 @@
 import { isEnhancementBound, markEnhancementBound } from './dom.js';
 import { enhanceProjectOptionColorPickers } from './project-option-color-picker.js';
+import { carryHeldProjectOptionAdd } from './settings-project-option-held-add.js';
 import { enhanceDedicatedReorder, NOTES_REORDER_INTERACTIVE_SELECTOR } from './dedicated-reorder.js';
 import {
   captureRegionFocus, restoreRegionFocus, enhanceSettingsFetchSave, queueSettingsFetchSave,
@@ -59,6 +60,7 @@ export function enhanceProjectOptionReorder(scope = globalThis.document) {
       if (!next) { restore(); return; }
       const focus = captureRegionFocus(region);
       const announcement = live.textContent;
+      carryHeldProjectOptionAdd(region, next);
       region.replaceWith(next);
       enhanceProjectOptionReorder(next);
       enhanceProjectOptionColorPickers(next);

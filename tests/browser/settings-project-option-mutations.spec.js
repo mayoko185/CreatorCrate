@@ -39,7 +39,11 @@ test('WP6B2 add, color, delete and authoritative catalogue reconciliation', asyn
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => {
       if (request.method() === 'POST' && request.url().includes('/project-options/')) {
-        posts.push({ url: request.url(), body: new URLSearchParams(request.postData() || '') });
+        posts.push({
+          url: request.url(),
+          body: new URLSearchParams(request.postData() || ''),
+          key: request.headers()['idempotency-key'] ?? null,
+        });
       }
     });
     await page.goto(`${base}/settings/defaults`);
@@ -84,7 +88,9 @@ test('WP6B2 add, color, delete and authoritative catalogue reconciliation', asyn
     await expect(card('status', 'client-review')).toBeVisible();
     expect(delayedAdds).toBe(1);
     const statusAdd = posts.find(post => post.url.endsWith('/project-options/status/add'));
-    expect([...statusAdd.body.keys()]).toEqual(['_csrf', 'name', 'color']);
+    // ID-07.2d: Add is keyed (CSRF travels as a header with the ticket).
+    expect([...statusAdd.body.keys()]).toEqual(['name', 'color']);
+    expect(statusAdd.key).toEqual(expect.any(String));
     expect(statusAdd.body.get('name')).toBe('Client Review');
     expect(statusAdd.body.get('color')).toBe('#D946EF');
     expect(statusAdd.body.has('value')).toBe(false);
@@ -107,11 +113,14 @@ test('WP6B2 add, color, delete and authoritative catalogue reconciliation', asyn
     await expect(add('status').locator('[name="name"]')).toHaveValue('Client Review');
     await expect(card('project-type', 'storyboard')).toBeVisible();
 
-    // A network failure never invents success and leaves the recoverable Add draft.
+    // A network failure never invents success and leaves the recoverable Add draft
+    // (ID-07.2d: on the keyed Add's recovery panel).
     await page.route('**/project-options/status/add', route => route.abort());
     await add('status').locator('[name="name"]').fill('Network Draft');
     await add('status').locator('button[type="submit"]').click();
-    await expect(feedback('status')).toContainText('network request failed');
+    await expect(add('status').locator('[data-creation-recovery]')).toBeVisible();
+    await expect(add('status').locator('[data-creation-recovery]'))
+      .toContainText("We couldn't confirm whether your submission was completed.");
     await expect(add('status').locator('[name="name"]')).toHaveValue('Network Draft');
     await expect(card('status', 'network-draft')).toHaveCount(0);
     await page.unrouteAll();

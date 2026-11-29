@@ -15,13 +15,15 @@
     <a class="button button-secondary" href="{% if selectedProjectId %}/projects/{{ selectedProjectId }}{% else %}/releases{% endif %}">Cancel</a>
   {% endcall %}
 
-  {% if errors.general %}
-    <div class="error-summary" role="alert">
-      <p>{{ errors.general }}</p>
-    </div>
-  {% endif %}
+  {# ID-06.1: also the summary a script-submitted refusal is written to (release-create-dialog.js). #}
+  <div class="error-summary" role="alert" data-release-create-error-summary data-dialog-error{% if not errors.general %} hidden{% endif %}>
+    <p data-dialog-error-text>{{ errors.general }}</p>
+  </div>
+  <p class="sr-only" role="status" aria-live="polite" data-release-create-status></p>
 
-  <form id="release-form" method="post" action="{{ submitUrl }}" class="project-form" data-release-create-fresh="{{ 'true' if isFreshCreate else 'false' }}" data-release-schedule-defaults="{{ 'fresh' if scheduleDefaulted else 'keep' }}" novalidate>
+  {# ID-06.1: with script, Create goes through the shared creation controller (standard Release creation); without it the native submission is unchanged. #}
+  <form id="release-form" method="post" action="{{ submitUrl }}" class="project-form" data-release-create-fresh="{{ 'true' if isFreshCreate else 'false' }}" data-release-schedule-defaults="{{ 'fresh' if scheduleDefaulted else 'keep' }}"
+        data-release-create-standalone data-creation-operation="releases.release.create" data-creation-scope="releases" data-creation-session="releases:create" data-creation-discover novalidate>
     <input type="hidden" name="_csrf" value="{{ _csrf }}">
     {% for assetId in values.selectedAssetIds %}
       <input type="hidden" name="selectedAssetIds" value="{{ assetId }}">

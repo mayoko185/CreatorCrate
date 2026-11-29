@@ -65,9 +65,10 @@ function expectNewBookDialog(html, open) {
   expect(/<dialog\b[^>]*\sopen(?:\s|>)/.test(dialog)).toBe(open);
   expect(dialog).not.toContain('data-dialog-backdrop-static');
   // Hosted closed on the shelf it saves in place; rendered open it stays native.
+  // ID-07.1a: both opt into coverless durable creation under one session.
   expect(dialog).toMatch(open
-    ? /data-dialog-form data-dialog-async="false" data-dialog-reset-on-close(?: data-dialog-reset-values="[^"]+")? novalidate/
-    : /data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="[^"]+" data-dialog-error-message="[^"]+" novalidate/);
+    ? /data-dialog-form data-dialog-async="false" data-dialog-reset-on-close(?: data-dialog-reset-values="[^"]+")?\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover novalidate/
+    : /data-dialog-form data-dialog-async="true" data-dialog-reset-on-close data-dialog-pending-message="[^"]+" data-dialog-error-message="[^"]+"\s+data-creation-operation="notes\.book\.create" data-creation-scope="books" data-creation-session="notes:books:create" data-creation-discover novalidate/);
   expect(dialog.match(/<form\b/g)).toHaveLength(1);
   expect(html.match(/<form\b[^>]*id="book-form"/g)).toHaveLength(1);
   expect(dialog).toContain('<form id="book-form" method="post" action="/notes/books"');
@@ -137,7 +138,10 @@ function expectNewChapterDialog(html, bookId, open, hasBookCover = false) {
   for (const part of ['header', 'body', 'footer']) expect(dialog).toContain('class="app-dialog-' + part + '"');
   expect(/<dialog\b[^>]*\sopen(?:\s|>)/.test(dialog)).toBe(open);
   expect(dialog).not.toContain('data-dialog-backdrop-static');
-  expect(dialog).toContain(`data-dialog-form data-dialog-async="${open ? 'false' : 'true'}" data-dialog-reset-on-close`);
+  // ID-07.1b: the standalone form is the same async creation form (with
+  // script, through the creation controller); without script it submits natively.
+  expect(dialog).toContain('data-dialog-form data-dialog-async="true" data-dialog-reset-on-close');
+  expect(/<form id="chapter-form"[^>]*\sdata-chapter-standalone[\s>]/.test(dialog)).toBe(open);
   expect(dialog).toContain('<form id="chapter-form" method="post" action="/notes/books/' + bookId + '/chapters"');
   expect(dialog).toMatch(/name="_csrf"[^>]+value="[^"]+"/);
   expect(dialog.match(/<form\b/g)).toHaveLength(1);

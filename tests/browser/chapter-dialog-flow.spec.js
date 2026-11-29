@@ -352,53 +352,65 @@ test('a failed refresh after a confirmed edit still shows the saved title', asyn
   });
 });
 
+// ID-07.1b: New Chapter is keyed (notes.chapter.create), so an unknown outcome
+// is the shared creation recovery panel, not the earlier unconfirmed wording,
+// and a Book removed before the submission is refused before anything is sent.
 test('refusals and uncertain outcomes stay in the dialog and report only what is known', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Failure Book' });
-    const hostPath = `/notes/books/${book.id}`;
-    const postPath = `${hostPath}/chapters`;
-    await page.goto(origin + hostPath);
-    const log = track(page, postPath, hostPath);
-    await markDocument(page);
-    const dialog = page.locator('#chapter-create-dialog');
-    const title = dialog.locator('[name="title"]');
-    const summary = dialog.locator('[data-dialog-error]');
-    const submit = () => dialog.getByRole('button', { name: 'Create', exact: true }).click();
+    const open = async (book) => {
+      const hostPath = `/notes/books/${book.id}`;
+      await page.goto(origin + hostPath);
+      await page.waitForFunction(() => {
+        const state = document.getElementById('chapter-create-dialog')?.__creatorCrateAppDialogState;
+        return state?.chapterDialogBound === true && Boolean(state.creation);
+      });
+      const log = track(page, `${hostPath}/chapters`, hostPath);
+      await markDocument(page);
+      const dialog = page.locator('#chapter-create-dialog');
+      await newChapterTrigger(page).click();
+      await dialog.locator('[name="title"]').fill('Keep Me');
+      return { dialog, log, postPath: `${hostPath}/chapters` };
+    };
+    const submit = (dialog) => dialog.getByRole('button', { name: 'Create', exact: true }).click();
 
-    await newChapterTrigger(page).click();
-    await title.fill('Keep Me');
+    // What the server refused is reported as such, and the dialog stays usable.
+    const gone = app.locals.bookService.createBook({ title: 'Failure Book' });
+    const refused = await open(gone);
+    app.locals.bookService.deleteBook(gone.id);
+    await submit(refused.dialog);
+    const summary = refused.dialog.locator('[data-dialog-error]');
+    await expect(summary).toContainText('This Book is no longer available.');
+    await expect(summary).not.toContainText('Could not confirm');
+    await expect(refused.dialog.locator('[name="title"]')).toHaveValue('Keep Me');
+    await expect(refused.dialog.getByRole('button', { name: 'Create', exact: true })).toBeEnabled();
+    expect(refused.log.posts).toHaveLength(0);
+    await page.keyboard.press('Escape');
+    await expect(refused.dialog).toBeHidden();
+    await expect(newChapterTrigger(page)).toBeFocused();
+    expect(refused.log.navigations).toEqual([]);
+    expect(await documentKept(page)).toBe(true);
 
-    // An unknown outcome is said to be unknown, and the host is only read.
+    // An unknown outcome is said to be unknown; nothing leaks and the draft stays.
     for (const handler of [
       (route) => route.abort(),
       (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<html>login</html>' }),
       (route) => route.fulfill({ status: 500, contentType: 'text/html', body: '<html>SQLITE secret</html>' }),
       (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":' }),
     ]) {
-      await page.unrouteAll();
+      const book = app.locals.bookService.createBook({ title: 'Unknown Book' });
+      const { dialog, log, postPath } = await open(book);
       await page.route((url) => url.pathname === postPath, handler);
-      const getsBefore = log.gets.length;
-      await submit();
-      await expect(summary).toContainText('Could not confirm whether the Chapter was created');
-      await expect(summary).not.toContainText('secret');
-      await expect(title).toHaveValue('Keep Me');
-      await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeEnabled();
-      await expect.poll(() => log.gets.length).toBe(getsBefore + 1);
+      await submit(dialog);
+      const panel = dialog.locator('[data-creation-recovery]');
+      await expect(panel).toContainText("We couldn't confirm whether your submission was completed.");
+      await expect(dialog).not.toContainText('secret');
+      await expect(dialog.locator('[data-dialog-error]')).not.toContainText('Could not confirm whether the Chapter was created');
+      await expect(dialog.locator('[name="title"]')).toHaveValue('Keep Me');
+      expect(log.posts.length).toBeGreaterThanOrEqual(1);
+      expect(log.navigations).toEqual([]);
+      expect(await documentKept(page)).toBe(true);
+      await page.unrouteAll();
     }
-
-    // What the server refused is reported as such, and the dialog stays usable.
-    await page.unrouteAll();
-    app.locals.bookService.deleteBook(book.id);
-    await submit();
-    await expect(summary).toContainText('This Book is no longer available.');
-    await expect(summary).not.toContainText('Could not confirm');
-    await expect(title).toHaveValue('Keep Me');
-    await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeEnabled();
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect(newChapterTrigger(page)).toBeFocused();
-    expect(log.navigations).toEqual([]);
-    expect(await documentKept(page)).toBe(true);
   });
 });
 

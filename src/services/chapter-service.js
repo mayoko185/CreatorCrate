@@ -221,6 +221,12 @@ export function createChapterService({
       return created;
     },
 
+    // ID-07.1b: the `chapter.created` activity of a keyed creation, recorded
+    // by the route after the delivery that itself committed.
+    recordChapterCreatedActivity(chapter) {
+      logActivity('chapter.created', { bookId: chapter.bookId, chapterId: chapter.id });
+    },
+
     updateChapter(id, input) {
       const existing = requireChapter(id);
       const updated = chapterRepository.update(id, normalizeUpdateInput(input, existing.title));

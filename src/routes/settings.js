@@ -32,6 +32,22 @@ import {
 import { presentProjectOptionCatalogue } from '../services/project-option-presenter.js';
 import { ReleaseSignatureValidationError } from '../services/release-signature-settings-service.js';
 import {
+  RELEASE_SIGNATURE_CREATE_OPERATION,
+  RELEASE_SIGNATURE_CREATION_SCOPE,
+} from '../services/release-signature-creation-operations.js';
+import {
+  ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
+  ASSET_CATEGORY_DEFAULT_CREATION_SCOPE,
+  TAG_CREATE_OPERATION,
+  TAG_CREATION_SCOPE,
+} from '../services/settings-creation-operations.js';
+import {
+  PROJECT_OPTION_CREATE_OPERATION,
+  projectOptionCreationScope,
+} from '../services/project-option-creation-operations.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import {
   PreviewCategoryValidationError,
   PREVIEW_CATEGORY_DISABLED_VALUE,
 } from '../services/preview-category-settings-service.js';
@@ -1304,6 +1320,27 @@ function buildMovedOrder(categories, id, direction) {
   return reordered;
 }
 
+// ID-07.2b — keyed Settings creation (settings-creation-operations.js): the
+// JSON answer of a scripted Create tag / Add category default. A committed
+// delivery (first or replayed) names the page the existing native success
+// redirects to, so the page refreshes exactly as before; a refusal carries
+// the existing field `errors` map, so a genuine naming conflict is shown on
+// its field with the draft kept. Every other outcome is the shared typed
+// contract only (the client keeps the draft on its recovery panel).
+function settingsCreationPresentation(successLocation) {
+  return (disposition) => {
+    if (disposition.disposition === 'committed') {
+      return disposition.result?.state === 'available'
+        ? { redirect: successLocation, created: disposition.result.result }
+        : null;
+    }
+    if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+      return { errors: { ...disposition.fields } };
+    }
+    return null;
+  };
+}
+
 export function createSettingsRouter({
   appName,
   db,
@@ -1331,6 +1368,7 @@ export function createSettingsRouter({
   applicationLogRepository,
   applicationLogDefaultPageSize,
   applicationLogger,
+  creationOperationOrchestrator = null,
 } = {}) {
   if (!assetBrowserPreferenceService) {
     throw new Error('createSettingsRouter requires an assetBrowserPreferenceService dependency.');
@@ -1372,8 +1410,43 @@ export function createSettingsRouter({
       next(error);
     }
   });
-  router.post('/release-signatures', signatureMutation((req) =>
-    releaseSignatureSettingsService.add(req.body)));
+  // ID-07.2a — keyed signature addition (releases.signature.create,
+  // release-signature-creation-operations.js). The catalogue document, the
+  // identity row and the receipt commit together; a same-ticket retry
+  // replays the original signature. Every keyed JSON answer also carries the
+  // current catalogue (`version`, `entries`, `defaultId`), as the unkeyed
+  // answer always did, so Manage Signatures reconciles the same way; a
+  // refusal carries the existing `errors` map. Unkeyed requests run the
+  // existing code unchanged.
+  const addSignature = signatureMutation((req) => releaseSignatureSettingsService.add(req.body));
+  const signatureCreationPresentation = (disposition) => {
+    if (disposition.disposition === 'committed') {
+      const signature = disposition.result?.state === 'available' ? disposition.result.result : null;
+      return { ...releaseSignatureSettingsService.getConfiguration(), ...(signature ? { signature } : {}) };
+    }
+    if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+      return { errors: { ...disposition.fields } };
+    }
+    return null;
+  };
+  router.post('/release-signatures', (req, res, next) => {
+    if (!extractCreationTicket(req).present) return addSignature(req, res, next);
+    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    try {
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType: RELEASE_SIGNATURE_CREATE_OPERATION,
+        scope: RELEASE_SIGNATURE_CREATION_SCOPE,
+        input: separateCreationTransport(req.body),
+        presentation: signatureCreationPresentation,
+        legacy: () => addSignature(req, res, next),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
   router.patch('/release-signatures/:id', signatureMutation((req) =>
     releaseSignatureSettingsService.edit(req.params.id, req.body)));
   router.delete('/release-signatures/:id', signatureMutation((req) =>
@@ -1564,8 +1637,97 @@ export function createSettingsRouter({
     } catch (error) { next(error); }
   });
 
-  router.post('/defaults/project-options/:catalogue/add', (req, res) => {
+  // ID-07.2d — keyed Project option addition (settings.project-option.create,
+  // project-option-creation-operations.js). JSON only: the scripted Add row
+  // is the one keyed caller. The catalogue document, the identity row and
+  // the receipt commit together; a same-ticket retry replays the original
+  // option instead of reporting the name as taken. Every keyed answer is the
+  // shared typed contract plus, where it applies, the editor region the
+  // unkeyed enhanced answer always swapped in (`html`): a committed delivery
+  // (first or replayed) carries the region with the "Option added." notice
+  // (what the native redirect renders); a refusal with field messages
+  // carries `errors` and the region rendered with the draft name and those
+  // errors (the existing validation feedback). Every other outcome carries
+  // no region, so the client keeps the draft on its recovery panel. The
+  // activity is recorded once, after the delivery that itself committed.
+  // Unkeyed requests run the existing code below unchanged.
+  function withProjectOptionEditorRegion(req, res, definition, body, send) {
+    const kind = body?.creation?.disposition;
+    let options = null;
+    if (kind === 'committed' && body.created) {
+      options = { feedback: { code: 'SUCCESS', variant: 'success', text: PROJECT_OPTION_SUCCESS_NOTICES.project_option_added } };
+    } else if ((kind === 'rejected' || kind === 'input-invalid') && body.errors) {
+      options = {
+        feedback: {
+          code: 'VALIDATION_ERROR',
+          variant: 'error',
+          text: Object.values(body.errors)[0] || 'The submitted option is invalid.',
+          errors: { ...body.errors },
+        },
+        addDraft: { name: typeof req.body?.name === 'string' ? req.body.name : '' },
+      };
+    }
+    if (!options) return send(body);
+    let editor;
+    try {
+      editor = buildProjectOptionEditor(req, definition, options);
+    } catch {
+      return send(body);
+    }
+    return res.render('settings/project-option-catalogue.njk', { editor }, (renderError, html) => (
+      send(renderError || typeof html !== 'string' ? body : { ...body, html })
+    ));
+  }
+
+  function deliverProjectOptionCreation(req, res, next, definition) {
+    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    const sendJson = res.json.bind(res);
+    res.json = (body) => {
+      res.json = sendJson;
+      try {
+        withProjectOptionEditorRegion(req, res, definition, body, sendJson);
+      } catch {
+        if (!res.headersSent) sendJson(body);
+      }
+      return res;
+    };
+    try {
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType: PROJECT_OPTION_CREATE_OPERATION,
+        scope: projectOptionCreationScope(definition.routeId),
+        input: separateCreationTransport(req.body || {}),
+        presentation: (disposition) => {
+          if (disposition.disposition === 'committed') {
+            return disposition.result?.state === 'available' ? { created: disposition.result.result } : null;
+          }
+          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+            return { errors: { ...disposition.fields } };
+          }
+          return null;
+        },
+        afterDelivery: (disposition) => {
+          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+          if (disposition.result?.state !== 'available') return;
+          logSettingsActivity(applicationLogger, 'settings.project_option.added', {
+            catalogue: definition.routeId,
+            value: disposition.result.result.value,
+          });
+        },
+        // Not reached: this path runs only for a request that carries a key.
+        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
+      });
+    } catch (error) {
+      res.json = sendJson;
+      return next(error);
+    }
+  }
+
+  router.post('/defaults/project-options/:catalogue/add', (req, res, next) => {
     const definition = requireProjectOptionCatalogue(req.params.catalogue);
+    if (extractCreationTicket(req).present) return deliverProjectOptionCreation(req, res, next, definition);
     try {
       const option = getProjectOptionCatalogueService(req).addOption(definition.kind, {
         name: req.body?.name,
@@ -1850,6 +2012,30 @@ export function createSettingsRouter({
     }
   });
 
+  // ID-07.2b — keyed Settings creation: JSON only (the scripted forms are
+  // the one keyed caller). The entity, its identity row and the receipt
+  // commit together; a same-ticket retry replays the original. Unkeyed
+  // requests run the existing route code unchanged.
+  function deliverSettingsCreation(req, res, next, { operationType, scope, successLocation, afterDelivery = null }) {
+    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    try {
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType,
+        scope,
+        input: separateCreationTransport(req.body || {}),
+        presentation: settingsCreationPresentation(successLocation),
+        afterDelivery,
+        // Not reached: this path runs only for a request that carries a key.
+        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+
   router.get('/tags', (req, res) => {
     renderTagsPage(req, res, {
       appName,
@@ -1858,6 +2044,20 @@ export function createSettingsRouter({
   });
 
   router.post('/tags', (req, res, next) => {
+    if (extractCreationTicket(req).present) {
+      return deliverSettingsCreation(req, res, next, {
+        operationType: TAG_CREATE_OPERATION,
+        scope: TAG_CREATION_SCOPE,
+        successLocation: '/settings/tags?notice=tag_created',
+        // The activity is recorded once, after the delivery that itself
+        // committed (never on a replay, status read, recovery or Close).
+        afterDelivery: (disposition) => {
+          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+          if (disposition.result?.state !== 'available') return;
+          getTagService(req).recordTagCreatedActivity(disposition.result.result);
+        },
+      });
+    }
     const submittedName = typeof req.body?.name === 'string' ? req.body.name : '';
 
     try {
@@ -2326,7 +2526,14 @@ export function createSettingsRouter({
     }
   });
 
-  router.post('/asset-categories', (req, res) => {
+  router.post('/asset-categories', (req, res, next) => {
+    if (extractCreationTicket(req).present) {
+      return deliverSettingsCreation(req, res, next, {
+        operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
+        scope: ASSET_CATEGORY_DEFAULT_CREATION_SCOPE,
+        successLocation: '/settings/asset-categories?notice=category_added',
+      });
+    }
     const addValues = { displayName: req.body?.displayName, directorySlug: req.body?.directorySlug, enabled: true };
     try {
       addValues.enabled = parseEnabledField(req.body?.enabled, { defaultValue: true });

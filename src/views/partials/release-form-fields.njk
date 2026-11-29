@@ -169,8 +169,10 @@
   <div class="release-form-section-body">
 {% endif %}
     {# In the dialog's two-column row, Platforms and its error form one grid item. #}
-    {# The group's error id names the field, not its first checkbox. #}
-    {% if releaseFormDialog %}<div class="field release-platforms-field" data-dialog-field="selectedPlatforms" data-dialog-error-ref="{{ idPrefix }}selectedPlatforms-error">{% endif %}
+    {# The group's error id names the field, not its first checkbox. The
+       standalone page keeps the same field wrapper (without the dialog's grid
+       classes) so a script-submitted refusal is shown on Platforms too. #}
+    <div{% if releaseFormDialog %} class="field release-platforms-field"{% endif %} data-dialog-field="selectedPlatforms" data-dialog-error-ref="{{ idPrefix }}selectedPlatforms-error">
     <input type="hidden" name="selectedPlatformsPresent" value="1">
     {{ dropdown.multiSelect({
       id: releasePlatformsDropdownId,
@@ -192,7 +194,7 @@
       ]
     }) }}
     {% if errors.selectedPlatforms %}<span class="field-error-message" id="{{ idPrefix }}selectedPlatforms-error">{{ errors.selectedPlatforms }}</span>{% endif %}
-    {% if releaseFormDialog %}</div>{% endif %}
+    </div>
 {% if not releaseFormDialog %}
   </div>
 </div>

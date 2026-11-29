@@ -253,21 +253,26 @@ test('validation and network failures keep the draft and controls; dismissal sta
     await expect(form.locator('input[name="plannedDate"]')).toHaveValue('2027-08-09');
     expect(db.prepare('SELECT COUNT(*) AS count FROM releases').get().count).toBe(1);
 
-    // An uncertain network outcome is reported, never retried, and leaves
-    // the dialog usable.
+    // An uncertain network outcome is reported, never retried automatically,
+    // and leaves the dialog usable. ID-06.1: the shared creation controller
+    // keeps the original operation and the draft until it is resolved; here
+    // it is cancelled atomically, after which dismissal is local again.
     await form.getByLabel('Title').fill('Network Release');
     await form.getByLabel('Release link').fill('https://example.com/network');
     await page.route((url) => url.pathname === '/releases', (route) => (
       route.request().method() === 'POST' ? route.abort('failed') : route.continue()
     ), { times: 1 });
     await submit.click();
-    await expect(dialog.locator('[data-dialog-status]')).toHaveText('Could not confirm whether the release was created. Check Releases before creating it again.');
+    const recovery = dialog.locator('[data-creation-recovery]');
+    await expect(recovery).toContainText("We couldn't confirm whether your submission was completed. Your draft is still here.");
     await expect(dialog).toBeVisible();
     await expect(submit).toBeEnabled();
     await expect(form.getByLabel('Title')).toHaveValue('Network Release');
     await expect(page.locator('[data-dialog-feedback]')).toBeHidden();
     await page.waitForTimeout(500);
     expect(posts).toHaveLength(3);
+    await recovery.locator('[data-creation-action="close"]').click();
+    await expect(recovery).toContainText('The original submission was cancelled and will not run.');
 
     // Escape, backdrop and Close all dismiss locally and reset the draft.
     await page.keyboard.press('Escape');

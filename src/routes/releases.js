@@ -38,6 +38,14 @@ import {
   readSubmittedSocialPlatforms,
 } from './release-create-form.js';
 import { renderDashboardPage } from './dashboard-render.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import {
+  RELEASE_CREATE_OPERATION,
+  RELEASE_CREATE_SCOPE,
+  RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
+  releaseSelectedAssetsCreationScope,
+} from '../services/release-creation-operations.js';
 
 const SORT_OPTIONS = ['updated', 'created', 'planned', 'title'];
 const PAGE_SIZE = 25;
@@ -93,9 +101,82 @@ const RELEASE_CREATE_RESET_VALUES = Object.freeze({
   patreonUrl: '',
 });
 
+// ID-06.1 — the existing New Release JSON fields of a keyed delivery, merged
+// into the shared creation body (status, code and creation stay the shared
+// contract's). A result recovered later (status, Close, recovery) carries the
+// same identity in `creation.result`.
+function keyedReleaseCreationPresentation(disposition) {
+  if (disposition.disposition === 'committed') {
+    const result = disposition.result;
+    if (result?.state === 'available') {
+      const release = result.result;
+      return {
+        message: disposition.replayed === true
+          ? `Release “${release.title}” was already created.`
+          : `Release “${release.title}” created.`,
+        release: { id: release.id, projectId: release.projectId, title: release.title, url: release.url },
+        values: RELEASE_CREATE_RESET_VALUES,
+      };
+    }
+    if (result?.state === 'deleted') return { message: 'This release was created, but it has since been deleted.' };
+    return null;
+  }
+  if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+    return { message: disposition.fields.general || 'Fix the highlighted fields and try again.', errors: disposition.fields };
+  }
+  return null;
+}
+
 function assetCountLabel(assetIds) {
   const count = new Set(assetIds).size;
+  return assetCountText(count);
+}
+
+function assetCountText(count) {
   return `${count} asset${count === 1 ? '' : 's'}`;
+}
+
+// ID-06.2 — the existing selected-assets New Release JSON fields of a keyed
+// delivery (message, `release` with its Manage Release Assets location, and
+// the host-project reset values), merged into the shared creation body. A
+// refused selection reads as the legacy route words it.
+function keyedSelectedAssetsReleaseCreationPresentation(disposition, projectService) {
+  if (disposition.disposition === 'committed') {
+    const result = disposition.result;
+    if (result?.state === 'available') {
+      const release = result.result;
+      return {
+        message: disposition.replayed === true
+          ? `Release “${release.title}” was already created.`
+          : `Release “${release.title}” created with ${assetCountText(release.assetCount)}.`,
+        release: {
+          id: release.id,
+          projectId: release.projectId,
+          title: release.title,
+          url: release.url,
+          manageAssetsUrl: release.manageAssetsUrl,
+        },
+        values: {
+          ...RELEASE_CREATE_RESET_VALUES,
+          projectId: String(release.projectId),
+          title: projectService.findById(release.projectId)?.title ?? '',
+        },
+      };
+    }
+    if (result?.state === 'deleted') return { message: 'This release was created, but it has since been deleted.' };
+    return null;
+  }
+  if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+    const errors = disposition.fields;
+    const selectionError = errors.assetIds || errors.assets;
+    return {
+      message: errors.general
+        || (selectionError && `${selectionError} Update the selection on Project Assets and try again.`)
+        || 'Fix the highlighted fields and try again.',
+      errors,
+    };
+  }
+  return null;
 }
 
 function readSelectedAssetsReleaseReturnLocation(candidate, projectId) {
@@ -147,10 +228,72 @@ export function retainReleaseAssetSaveRawBody(req, _res, buf, encoding) {
   }
 }
 
-export function createReleasesRouter({ appName, db, releaseService, projectService, workflowQueryService }) {
+export function createReleasesRouter({
+  appName, db, releaseService, projectService, workflowQueryService, creationOperationOrchestrator = null,
+}) {
   const router = express.Router();
   // Pending one-time Manage Assets Save confirmations, owned by this router.
   const assetsSavedConfirmations = createReleaseAssetsSavedConfirmations();
+
+  // ID-06.1 keyed standard Release creation: the shared orchestration and
+  // receipt contract (release-creation-operations.js), with the existing
+  // created-Release JSON fields added to the shared body so the New Release
+  // dialogs present a keyed result exactly as before. The activity is
+  // recorded here, after the delivery that itself committed (never on a
+  // replay, status read, recovery or Close).
+  function deliverStandardReleaseCreation(req, res) {
+    const json = wantsJson(req);
+    if (!creationOperationOrchestrator) {
+      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
+    }
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: RELEASE_CREATE_OPERATION,
+      scope: RELEASE_CREATE_SCOPE,
+      input: separateCreationTransport(req.body || {}),
+      native: json ? null : { fallbackLocation: '/releases' },
+      presentation: keyedReleaseCreationPresentation,
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        releaseService.recordReleaseCreatedActivity(disposition.result.result);
+      },
+      // Not reached: this path runs only for a request that carries a key.
+      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+    });
+  }
+
+  // ID-06.2 keyed selected-asset Release creation (the Project Assets dialog
+  // and the Releases handoff dialog): scope `project:<submitted projectId>`,
+  // which must be the scope the ticket was issued for. The activity carries
+  // the attachment count of the Release this delivery created.
+  function deliverSelectedAssetsReleaseCreation(req, res) {
+    const json = wantsJson(req);
+    if (!creationOperationOrchestrator) {
+      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
+    }
+    const projectId = parseStrictInt(req.body?.projectId);
+    return runCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
+      // An unreadable Project names no scope; the ticket then cannot verify.
+      scope: projectId === null ? '' : releaseSelectedAssetsCreationScope(projectId),
+      input: separateCreationTransport(req.body || {}),
+      native: json ? null : { fallbackLocation: '/releases' },
+      presentation: (disposition) => keyedSelectedAssetsReleaseCreationPresentation(disposition, projectService),
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        const release = disposition.result.result;
+        releaseService.recordReleaseCreatedActivity(release, { assetCount: release.assetCount });
+      },
+      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+    });
+  }
 
   // GET /releases — release-record list.
   router.get('/', (req, res, next) => {
@@ -495,6 +638,19 @@ export function createReleasesRouter({ appName, db, releaseService, projectServi
         next(err);
         return;
       }
+    }
+
+    // ID-06.1: a keyed submission is a standard Release creation operation
+    // (the Dashboard and Releases New Release dialogs and the standalone New
+    // Release form); ID-06.2: a keyed submission of selected-asset shape (any
+    // of releaseCreateFlow / selectedAssetIds) is a selected-asset Release
+    // creation operation, whose canonicalization refuses any other flow. An
+    // unkeyed one runs the existing code below unchanged; no key is
+    // synthesized for it.
+    if (extractCreationTicket(req).present) {
+      return selectedAssetsIntent
+        ? deliverSelectedAssetsReleaseCreation(req, res)
+        : deliverStandardReleaseCreation(req, res);
     }
 
     // The New Release dialogs submit with Accept: application/json and stay on

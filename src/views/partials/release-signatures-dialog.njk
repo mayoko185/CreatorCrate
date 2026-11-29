@@ -74,7 +74,9 @@
       <section class="settings-section project-form-section project-edit-dialog-section" aria-labelledby="release-signatures-add-heading">
         <h3 id="release-signatures-add-heading">Add signature</h3>
         <div class="project-edit-dialog-section-body">
-          <form method="dialog" class="project-form release-signature-add-form" data-release-signature-add-form>
+          <form method="dialog" class="project-form release-signature-add-form" data-release-signature-add-form
+                data-creation-operation="releases.signature.create" data-creation-scope="release-signatures"
+                data-creation-session="release-signatures:add" data-creation-discover>
             <input type="hidden" name="_csrf" value="{{ csrfToken }}">
             <div class="release-signature-add-fields">
               <div class="field">

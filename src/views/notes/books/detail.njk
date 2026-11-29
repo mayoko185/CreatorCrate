@@ -246,22 +246,27 @@
   {% set values = chapterCreateForm.values %}
   {% set errors = chapterCreateForm.errors %}
   {% set chapterTitleId = 'chapter-create-title' %}
-  {# Opened from Book Detail the dialog saves in place. A directly visited
-     /notes/books/:id/chapters/new (and its validation render) stays native. #}
-  {% set chapterCreateAsync = not chapterCreateDialogOpen %}
+  {# Opened from Book Detail the dialog saves in place. ID-07.1b: a directly
+     visited /notes/books/:id/chapters/new (and its validation render) is Book
+     Detail with this dialog open (data-chapter-standalone); with script it is
+     saved through the creation controller like the hosted dialog and then
+     goes where its native submission redirects (chapter-dialogs.js). Without
+     script it submits natively, unkeyed, unchanged. Both share one creation
+     session per Book. #}
+  {% set chapterCreateStandalone = chapterCreateDialogOpen %}
   {% call dialog.render('chapter-create-dialog', 'New Chapter', chapterCreateDialogOpen, '', '', 'project-form-dialog app-dialog--refined') %}
     <form id="chapter-form" method="post" action="{{ chapterCreateForm.submitUrl }}" class="app-dialog-form project-form project-edit-dialog-form"
-          data-dialog-form data-dialog-async="{{ 'true' if chapterCreateAsync else 'false' }}" data-dialog-reset-on-close{% if errors.title or errors.general %} data-dialog-reset-values="{{ { title: '' } | dump }}"{% endif %}{% if chapterCreateAsync %} data-dialog-pending-message="Creating Chapter…" data-dialog-error-message="Chapter could not be created."{% endif %} novalidate>
+          data-dialog-form data-dialog-async="true" data-dialog-reset-on-close{% if errors.title or errors.general %} data-dialog-reset-values="{{ { title: '' } | dump }}"{% endif %} data-dialog-pending-message="Creating Chapter…" data-dialog-error-message="Chapter could not be created."{% if chapterCreateStandalone %} data-chapter-standalone{% endif %}
+          data-creation-operation="notes.chapter.create" data-creation-scope="book:{{ book.id }}" data-creation-session="notes:chapters:book:{{ book.id }}" data-creation-discover data-creation-scope-unavailable-message="This Book is no longer available." novalidate>
       <input type="hidden" name="_csrf" value="{{ _csrf }}">
       <div class="app-dialog-body">
-        {% if chapterCreateAsync %}
-          <div class="error-summary" role="alert" data-dialog-error hidden><p data-dialog-error-text></p></div>
-        {% elif errors.general %}
+        {% if errors.general %}
           <div class="error-summary" role="alert"><p>{{ errors.general }}</p></div>
         {% endif %}
+        <div class="error-summary" role="alert" data-dialog-error hidden><p data-dialog-error-text></p></div>
         {% include "notes/chapters/form-fields.njk" %}
       </div>
-      {% if chapterCreateAsync %}<div class="app-dialog-status" data-dialog-status role="status" aria-live="polite"></div>{% endif %}
+      <div class="app-dialog-status" data-dialog-status role="status" aria-live="polite"></div>
       <footer class="app-dialog-footer">
         <button class="button button-primary" type="submit" data-dialog-submit><span class="project-create-submit-icon" aria-hidden="true">{{ icons.icon('plus') }}</span>Create</button>
       </footer>

@@ -197,7 +197,11 @@ test('validation rerenders keep checkbox state, retained drafts, blanks, explici
     await page.goto(`${origin}/releases/new?projectId=${project.id}`);
     const form = page.locator('#release-form');
     const controls = scheduleControls(form);
-    const submit = () => page.getByRole('button', { name: 'Create', exact: true }).click();
+    // ID-06.1: with script the standalone form creates through the shared
+    // creation controller and validates in place; a native post still reaches
+    // the validation rerender this test covers.
+    await page.waitForFunction(() => document.getElementById('release-form')?.__creatorCrateReleaseCreateStandalone === true);
+    const submit = () => Promise.all([page.waitForEvent('load'), form.evaluate((element) => element.submit())]);
     const selectedProject = form.locator('input[name="projectId"][type="radio"]:checked');
 
     const checkedRoundTrip = async () => {

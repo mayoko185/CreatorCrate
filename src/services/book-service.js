@@ -298,6 +298,12 @@ export function createBookService({
       return created;
     },
 
+    // ID-07.1a: the `book.created` activity of a keyed creation, recorded by
+    // the route after the delivery that itself committed.
+    recordBookCreatedActivity(book) {
+      logActivity('book.created', { bookId: book.id });
+    },
+
     createBookWithManagedPrimaryImage(input, managedAssetId) {
       const normalized = normalizeInput(input);
       const created = bookPrimaryImageService.saveBookWithManagedPrimaryImage(

@@ -62,6 +62,20 @@ function categoryReleasePath(projectId, categoryId) {
   return `/projects/${projectId}/asset-categories/${categoryId}/create-release`;
 }
 
+// ID-06.3: category Release creation requires a creation ticket, so these
+// apps get the app data root and CSRF pepper the creation ledger needs.
+const KEYED_APP_OPTIONS = (ctx) => ({ appDataRoot: ctx.appDataRoot, authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+
+// ID-06.3: category Release creation requires a creation ticket.
+async function issueCategoryReleaseTicket(agent, csrfToken, projectId, categoryId) {
+  const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrfToken).send({
+    operationType: 'releases.category-release.create',
+    scope: `project:${projectId}:category:${categoryId}`,
+  });
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
+  return res.body.creation.ticket;
+}
+
 function hasNestedForms(html) {
   let depth = 0;
   for (const tag of html.match(/<\/?form\b[^>]*>/gi) || []) {
@@ -294,7 +308,7 @@ describe('project asset categories — HTTP', () => {
   describe('create release from category', () => {
     it('creates one release with the category assets and redirects to asset management', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, KEYED_APP_OPTIONS(ctx));
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Category Release');
       const [category] = listProjectCategories(ctx.db, projectId);
@@ -316,11 +330,13 @@ describe('project asset categories — HTTP', () => {
         categoryId: category.id,
       });
 
+      const ticket = await issueCategoryReleaseTicket(agent, csrfToken, projectId, category.id);
       const res = await agent
         .post(categoryReleasePath(projectId, category.id))
+        .set('Idempotency-Key', ticket)
         .type('form')
         .send({ _csrf: csrfToken })
-        .expect(302);
+        .expect(303);
 
       const releaseId = Number(res.headers.location.match(/^\/releases\/(\d+)\/assets$/)?.[1]);
       expect(Number.isInteger(releaseId)).toBe(true);
@@ -384,15 +400,18 @@ describe('project asset categories — HTTP', () => {
       expect(ctx.db.prepare('SELECT COUNT(*) AS count FROM releases WHERE project_id = ?').get(projectId).count).toBe(0);
     });
 
-    it('allows repeated valid POSTs to create separate releases', async () => {
+    it('allows repeated valid POSTs under separate tickets to create separate releases', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, KEYED_APP_OPTIONS(ctx));
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Repeated Category Release');
       const [category] = listProjectCategories(ctx.db, projectId);
 
-      const first = await agent.post(categoryReleasePath(projectId, category.id)).type('form').send({ _csrf: csrfToken }).expect(302);
-      const second = await agent.post(categoryReleasePath(projectId, category.id)).type('form').send({ _csrf: csrfToken }).expect(302);
+      const post = async () => agent.post(categoryReleasePath(projectId, category.id))
+        .set('Idempotency-Key', await issueCategoryReleaseTicket(agent, csrfToken, projectId, category.id))
+        .type('form').send({ _csrf: csrfToken }).expect(303);
+      const first = await post();
+      const second = await post();
       const firstId = Number(first.headers.location.match(/^\/releases\/(\d+)\/assets$/)?.[1]);
       const secondId = Number(second.headers.location.match(/^\/releases\/(\d+)\/assets$/)?.[1]);
 
@@ -400,32 +419,39 @@ describe('project asset categories — HTTP', () => {
       expect(ctx.db.prepare('SELECT COUNT(*) AS count FROM releases WHERE project_id = ?').get(projectId).count).toBe(2);
     });
 
-    it('passes unexpected service failures to the existing generic error handler', async () => {
+    it('answers an unexpected creation failure with a controlled 500 that leaks nothing and writes nothing', async () => {
       ctx = setupTmp();
-      const releaseService = {
-        createReleaseFromCategory: vi.fn(() => {
-          throw new Error('internal release creation detail');
-        }),
-      };
-      const app = createApp(
-        { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { releaseService, authConfig: AUTH_CONFIG },
-      );
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, KEYED_APP_OPTIONS(ctx));
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Category Release Failure');
       const [category] = listProjectCategories(ctx.db, projectId);
+      const ticket = await issueCategoryReleaseTicket(agent, csrfToken, projectId, category.id);
+      ctx.db.exec("CREATE TEMP TRIGGER fail_release BEFORE INSERT ON releases BEGIN SELECT RAISE(ABORT, 'internal release creation detail'); END");
 
       const res = await agent
         .post(categoryReleasePath(projectId, category.id))
         .set('Accept', 'text/html')
+        .set('Idempotency-Key', ticket)
         .type('form')
         .send({ _csrf: csrfToken })
         .expect(500);
 
-      expect(releaseService.createReleaseFromCategory).toHaveBeenCalledWith(projectId, category.id);
-      expect(res.text).toContain('Something went wrong.');
       expect(res.text).not.toContain('internal release creation detail');
       expect(ctx.db.prepare('SELECT COUNT(*) AS count FROM releases WHERE project_id = ?').get(projectId).count).toBe(0);
+    });
+
+    it('refuses a valid unkeyed POST with 428 and creates nothing', async () => {
+      ctx = setupTmp();
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG });
+      const { agent, csrfToken } = await authenticate(app);
+      const projectId = await createProject(agent, csrfToken, 'Unkeyed Category Release');
+      const [category] = listProjectCategories(ctx.db, projectId);
+
+      await agent.post(categoryReleasePath(projectId, category.id)).type('form').send({ _csrf: csrfToken }).expect(428);
+      const json = await agent.post(categoryReleasePath(projectId, category.id))
+        .set('Accept', 'application/json').type('form').send({ _csrf: csrfToken }).expect(428);
+      expect(json.body.code).toBe('CREATION_KEY_REQUIRED');
+      expect(ctx.db.prepare('SELECT COUNT(*) AS count FROM releases').get().count).toBe(0);
     });
   });
 

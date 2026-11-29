@@ -9,6 +9,13 @@ import {
   PROCESSING_PRESET_OPERATION_TYPES,
   ProcessingPresetServiceError,
 } from '../services/processing-preset-service.js';
+import {
+  PROCESSING_PRESET_CREATE_OPERATION,
+  PROCESSING_PRESET_IMPORT_OPERATION,
+  processingPresetCreationScope,
+} from '../services/processing-preset-creation-operations.js';
+import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
+import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const FORBIDDEN_PATH_KEYS = new Set(['watermarkPath', 'scaleMapPath', 'projectRoot']);
@@ -406,6 +413,7 @@ export function createProcessingRouter({
   processingRecoveryGate,
   alreadyCoordinatedProcessingExecutor,
   applicationLogger = null,
+  creationOperationOrchestrator = null,
 } = {}) {
   if (!watermarkService || typeof watermarkService.listWatermarks !== 'function') throw new TypeError('watermarkService is required');
   if (!watermarkDefaultService || typeof watermarkDefaultService.getDefaultWatermarkId !== 'function'
@@ -581,6 +589,53 @@ export function createProcessingRouter({
       return res.json({ ok: true, presets: processingPresetService.listPresets({ operationType }) });
     } catch (error) { return handleError(error, res, next); }
   });
+  // ID-07.2e — keyed Save as preset (processing.preset.create,
+  // processing-preset-creation-operations.js). JSON only: the scripted name
+  // form of the Convert, Workflow Prompt and Watermark dialogs is the one
+  // keyed caller. The preset row, its identity row and the receipt commit
+  // together; a same-ticket retry replays the original preset instead of
+  // reporting its name as taken. A committed delivery (first or replayed)
+  // carries `preset` (the existing answer's field) while the preset still
+  // exists; a refusal with field messages carries `errors`. Every other
+  // outcome is the shared typed contract only (the client keeps the draft on
+  // its recovery panel). The activity is recorded once, after the delivery
+  // that itself committed. Unkeyed requests run the existing code below
+  // unchanged.
+  router.post('/processing/presets', (req, res, next) => {
+    if (!extractCreationTicket(req).present) return next();
+    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    try {
+      const input = separateCreationTransport(req.body || {});
+      const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType: PROCESSING_PRESET_CREATE_OPERATION,
+        scope: processingPresetCreationScope(operationType),
+        input,
+        presentation: (disposition) => {
+          if (disposition.disposition === 'committed') {
+            return disposition.result?.state === 'available' ? { preset: disposition.result.result } : null;
+          }
+          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+            return { errors: { ...disposition.fields } };
+          }
+          return null;
+        },
+        afterDelivery: (disposition) => {
+          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+          if (disposition.result?.state !== 'available') return;
+          const preset = disposition.result.result;
+          logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
+        },
+        // Not reached: this path runs only for a request that carries a key.
+        legacy: () => next(),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
   router.post('/processing/presets', (req, res, next) => {
     try {
       const body = assertResourceRequest(req.body, ['operationType', 'displayName', 'config', 'watermarkId']);
@@ -589,6 +644,54 @@ export function createProcessingRouter({
       logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
       return res.status(201).json({ ok: true, preset });
     } catch (error) { return handleError(error, res, next); }
+  });
+  // ID-07.3 — keyed Import presets (processing.preset.import,
+  // processing-preset-creation-operations.js). JSON only: the scripted Import
+  // presets action of the Convert, Workflow Prompt and Watermark dialogs is
+  // the one keyed caller. The imported presets, their batch and the receipt
+  // commit together; a same-ticket retry replays the original import instead
+  // of importing the bundle again. A committed delivery (first or replayed)
+  // carries the existing answer's fields (`imported`, `renamed`, `presets`)
+  // while the batch is readable; a refusal with field messages carries
+  // `errors`. Every other outcome is the shared typed contract only. The
+  // activity is recorded once, after the delivery that itself committed.
+  // Unkeyed requests run the existing code below unchanged.
+  router.post('/processing/presets/import', (req, res, next) => {
+    if (!extractCreationTicket(req).present) return next();
+    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    try {
+      const input = separateCreationTransport(req.body || {});
+      const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
+      return runCreationDelivery({
+        orchestrator: creationOperationOrchestrator,
+        req,
+        res,
+        operationType: PROCESSING_PRESET_IMPORT_OPERATION,
+        scope: processingPresetCreationScope(operationType),
+        input,
+        presentation: (disposition) => {
+          if (disposition.disposition === 'committed') {
+            if (disposition.result?.state !== 'available') return null;
+            const { imported, renamed, presets } = disposition.result.result;
+            return { imported, renamed, presets };
+          }
+          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+            return { errors: { ...disposition.fields } };
+          }
+          return null;
+        },
+        afterDelivery: (disposition) => {
+          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+          if (disposition.result?.state !== 'available') return;
+          const { imported, renamed, operationType: type } = disposition.result.result;
+          if (imported > 0) logAction('info', 'processing.preset.imported', { imported, renamed, operationType: type });
+        },
+        // Not reached: this path runs only for a request that carries a key.
+        legacy: () => next(),
+      });
+    } catch (error) {
+      return next(error);
+    }
   });
   router.post('/processing/presets/import', (req, res, next) => {
     try {

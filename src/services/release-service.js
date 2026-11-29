@@ -720,6 +720,20 @@ export function createReleaseService({
     },
 
     /**
+     * ID-06.1: the `release.created` activity of a standard Release created
+     * through a keyed creation operation. The keyed execution runs over a
+     * transaction-scoped service without a logger; the route records the
+     * activity here once, after the delivery that itself committed. ID-06.2:
+     * a selected-asset Release reports the attachments it was created with.
+     *
+     * @param {{ id: number, projectId: number }} release
+     * @param {{ assetCount?: number }} [options]
+     */
+    recordReleaseCreatedActivity(release, { assetCount = 0 } = {}) {
+      logActivity('release.created', { id: release.id, project_id: release.projectId }, { assetCount });
+    },
+
+    /**
      * Create a release from normal release-form metadata and a submitted set
      * of selected project assets. Asset validation completes before the
      * repository transaction creates anything; the repository then inserts

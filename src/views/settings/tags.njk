@@ -27,7 +27,10 @@
           </div>
         {% endif %}
 
-        <form id="create-tag-form" method="post" action="/settings/tags" class="project-form" novalidate>
+        <form id="create-tag-form" method="post" action="/settings/tags" class="project-form" novalidate
+              data-settings-creation-form data-settings-creation-success="/settings/tags?notice=tag_created"
+              data-creation-operation="settings.tag.create" data-creation-scope="tags"
+              data-creation-session="settings:tags:create" data-creation-discover>
           <input type="hidden" name="_csrf" value="{{ _csrf }}">
           <div class="field settings-tags-name-field{% if errors.name %} field-error{% endif %}">
             <label for="tag-name">Tag name <span class="required" aria-label="required">*</span></label>

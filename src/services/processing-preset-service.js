@@ -242,6 +242,62 @@ function publicRecord(record) {
   };
 }
 
+/** The public form of a stored preset row (the existing list/create answer). */
+export function presentProcessingPresetRecord(record) {
+  return publicRecord(record);
+}
+
+function mapPresetRepositoryError(cause) {
+  if (cause?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    throw new ProcessingPresetServiceError('A preset with that operation type and display name already exists.', { code: 'PRESET_NAME_CONFLICT', cause });
+  }
+  throw cause;
+}
+
+/**
+ * Save as preset: the one creation rule, shared by the service's
+ * `createPreset` and the keyed creation adapter (ID-07.2e), which runs it
+ * over a repository built on its transaction-scoped write handle. The
+ * operation type, name and configuration are validated and normalized
+ * exactly as before; a NOCASE name collision is `PRESET_NAME_CONFLICT`.
+ */
+export function createProcessingPresetRecord(repository, { operationType, displayName, config } = {}) {
+  const normalizedOperation = normalizeOperationType(operationType);
+  try {
+    return publicRecord(repository.create({ operationType: normalizedOperation, displayName: normalizeDisplayName(displayName), configVersion: CONFIG_VERSION, configJson: stableJson(normalizeConfig(normalizedOperation, config)), watermarkId: null }));
+  } catch (cause) { mapPresetRepositoryError(cause); }
+}
+
+/**
+ * Bundle import: the one import rule, shared by the service's
+ * `importPresetBundle` and the keyed import creation adapter (ID-07.3), which
+ * runs it over a repository built on its transaction-scoped write handle.
+ * Bundle versions, validation, normalization, collision renaming (the
+ * repository's NOCASE-index-driven ` (n)` suffixes) and bundle order are
+ * exactly as before; the answer is `{ imported, renamed, presets }`.
+ */
+export function importProcessingPresetBundleRecords(repository, bundle = {}) {
+  if (typeof repository.importPresets !== 'function') {
+    throw new ProcessingPresetServiceError('Processing preset bundle import is unavailable.', { code: 'PRESET_IMPORT_UNAVAILABLE' });
+  }
+  const normalized = normalizePresetBundle(bundle);
+  try {
+    const records = repository.importPresets({
+      operationType: normalized.operationType,
+      presets: normalized.presets.map((preset) => ({
+        displayName: preset.displayName,
+        configVersion: CONFIG_VERSION,
+        configJson: stableJson(preset.config),
+      })),
+    });
+    const presets = records.map(publicRecord);
+    const renamed = presets.reduce((count, preset, index) => (
+      count + (preset.displayName === normalized.presets[index].displayName ? 0 : 1)
+    ), 0);
+    return { imported: presets.length, renamed, presets };
+  } catch (cause) { mapPresetRepositoryError(cause); }
+}
+
 function seededWorkflow(positive = [], negative = []) {
   return { positive, negative };
 }
@@ -334,31 +390,10 @@ export function createProcessingPresetService({ repository, watermarkService } =
     },
     getPreset(id) { return publicRecord(requireRecord(id)); },
     createPreset({ operationType, displayName, config } = {}) {
-      const normalizedOperation = normalizeOperationType(operationType);
-      try {
-        return publicRecord(repository.create({ operationType: normalizedOperation, displayName: normalizeDisplayName(displayName), configVersion: CONFIG_VERSION, configJson: stableJson(normalizeConfig(normalizedOperation, config)), watermarkId: null }));
-      } catch (cause) { mapRepositoryError(cause); }
+      return createProcessingPresetRecord(repository, { operationType, displayName, config });
     },
     importPresetBundle(bundle = {}) {
-      if (typeof repository.importPresets !== 'function') {
-        throw new ProcessingPresetServiceError('Processing preset bundle import is unavailable.', { code: 'PRESET_IMPORT_UNAVAILABLE' });
-      }
-      const normalized = normalizePresetBundle(bundle);
-      try {
-        const records = repository.importPresets({
-          operationType: normalized.operationType,
-          presets: normalized.presets.map((preset) => ({
-            displayName: preset.displayName,
-            configVersion: CONFIG_VERSION,
-            configJson: stableJson(preset.config),
-          })),
-        });
-        const presets = records.map(publicRecord);
-        const renamed = presets.reduce((count, preset, index) => (
-          count + (preset.displayName === normalized.presets[index].displayName ? 0 : 1)
-        ), 0);
-        return { imported: presets.length, renamed, presets };
-      } catch (cause) { mapRepositoryError(cause); }
+      return importProcessingPresetBundleRecords(repository, bundle);
     },
     renamePreset(id, displayName) {
       return renamePresetWithOutcome(id, displayName).preset;

@@ -71,6 +71,14 @@ import { createAssetBrowserPreferenceService } from './services/asset-browser-pr
 import { createNoteDeletionSnapshotRepository } from './data/note-deletion-snapshot-repository.js';
 import { createNoteService } from './services/note-service.js';
 import { createNoteCreationAdapters } from './services/note-creation-operations.js';
+import { createReleaseCreationAdapters } from './services/release-creation-operations.js';
+import { createBookCreationAdapters } from './services/book-creation-operations.js';
+import { createChapterCreationAdapters } from './services/chapter-creation-operations.js';
+import { createReleaseSignatureCreationAdapters } from './services/release-signature-creation-operations.js';
+import { createSettingsCreationAdapters } from './services/settings-creation-operations.js';
+import { createProjectAssetCategoryCreationAdapters } from './services/project-asset-category-creation-operations.js';
+import { createProjectOptionCreationAdapters } from './services/project-option-creation-operations.js';
+import { createProcessingPresetCreationAdapters } from './services/processing-preset-creation-operations.js';
 import { createCreationOperationRepository } from './data/creation-operation-repository.js';
 import { createCreationOperationService } from './services/creation-operation-service.js';
 import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
@@ -574,14 +582,39 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   });
   // ID-02: transactional orchestration over the same connection. ID-04
   // registers the production Notes adapters (POST /notes accepts an optional
-  // key; WP04A-3: POST /notes/projects/:projectId requires one); every other creation
-  // path is unkeyed. `opts.creationOperationAdapters` adds isolated test
-  // adapters only.
+  // key; POST /notes/projects/:projectId requires one) and ID-06.1
+  // the standard Release adapter (POST /releases accepts an optional key);
+  // ID-07.1a coverless Book creation (POST /notes/books accepts an optional
+  // key) and ID-07.1b Chapter creation (POST /notes/books/:bookId/chapters
+  // accepts an optional key); ID-07.2a Release signature creation
+  // (POST /settings/release-signatures accepts an optional key); ID-07.2b
+  // Settings Tag and Default Asset category creation (POST /settings/tags and
+  // POST /settings/asset-categories accept an optional key); ID-07.2c
+  // disabled Project category creation (POST /projects/:projectId/
+  // asset-categories accepts an optional key, for a disabled category only);
+  // ID-07.2d Project Status / Project Type option addition (POST
+  // /settings/defaults/project-options/:catalogue/add accepts an optional
+  // key); ID-07.2e Save as preset (POST /processing/presets accepts an
+  // optional key); every other creation path is unkeyed.
+  // `opts.creationOperationAdapters` adds isolated test adapters only.
   app.locals.creationOperationOrchestrator = createCreationOperationOrchestrator({
     db,
     repository: creationOperationRepository,
     service: app.locals.creationOperationService,
-    adapters: [...createNoteCreationAdapters(), ...(opts.creationOperationAdapters || [])],
+    adapters: [
+      ...createNoteCreationAdapters(),
+      ...createReleaseCreationAdapters(),
+      ...createBookCreationAdapters(),
+      ...createChapterCreationAdapters(),
+      ...createReleaseSignatureCreationAdapters(),
+      ...createSettingsCreationAdapters(),
+      ...createProjectOptionCreationAdapters(),
+      ...createProcessingPresetCreationAdapters(),
+      // ID-07.2c: disabled Project categories (database-only), registered
+      // with the Project category routes they serve.
+      ...(projectsRoot ? createProjectAssetCategoryCreationAdapters({ projectsRoot }) : []),
+      ...(opts.creationOperationAdapters || []),
+    ],
     applicationLogger,
   });
 
@@ -1169,6 +1202,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     processingRecoveryGate,
     alreadyCoordinatedProcessingExecutor,
     applicationLogger,
+    creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
   }));
 
   app.use('/projects', createProcessingRecoveryRouter({
@@ -1225,6 +1259,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       releaseService,
       projectAssetCategoryService,
       assetBrowserPreferenceService,
+      creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
     }));
 
     if (typeof workflowQueryService.getProjectAssetViewer === 'function') {
@@ -1257,7 +1292,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.use('/downloads', createDownloadsRouter({ downloadsRoot: opts.downloadsRoot }));
 
   app.use('/releases', createSocialPrepActivationRouter({ socialPrepService }));
-  app.use('/releases', createReleasesRouter({ appName, db, releaseService, projectService, workflowQueryService }));
+  app.use('/releases', createReleasesRouter({
+    appName, db, releaseService, projectService, workflowQueryService,
+    creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
+  }));
 
   // Compatibility route for bookmarks and integrations using the former
   // release-management URL. It redirects to canonical /releases.
@@ -1321,6 +1359,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     autoScanIntervalMinutes: opts.autoScanIntervalMinutes,
     appMetaRepository,
     releaseSignatureSettingsService,
+    creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
     authSettings: opts.authSettings,
     assetBrowserPreferenceService,
     previewCategorySettingsService,
