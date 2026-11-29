@@ -1,0 +1,22 @@
+[package]
+name = "creatorcrate-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+description = "CreatorCrate bundled native worker"
+
+[[bin]]
+name = "creatorcrate-native-worker"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.154"
+
+# Filesystem qualification is Linux-only: the only qualified native artifact is
+# the Linux AMD64 executable.
+[target.'cfg(target_os = "linux")'.dependencies]
+cap-std = "4.0.3"
+# Already in the tree through cap-std with these features; used directly for
+# renameat2(RENAME_NOREPLACE), which cap-std does not expose, and geteuid.
+rustix = { version = "1.1.6", features = ["fs", "process"] }

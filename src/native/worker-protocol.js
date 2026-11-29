@@ -1,0 +1,252 @@
+// Node side of the private protocol spoken by the bundled Rust worker
+// (native/creatorcrate-native/src/protocol.rs) over its stdin and stdout.
+// This module only encodes, decodes and validates messages; it never spawns,
+// supervises or schedules the worker, and nothing in production imports it.
+//
+// Frame: 4-byte big-endian payload length, then that many bytes of UTF-8 JSON
+// holding one object with a string `type`. The worker writes diagnostics only
+// to stderr, so stdout can be decoded as frames without filtering.
+
+export const WORKER_PROTOCOL = Object.freeze({
+  version: 1,
+  headerBytes: 4,
+  // Must equal MAX_MESSAGE_BYTES in protocol.rs; applies in both directions.
+  maxMessageBytes: 64 * 1024,
+  workerName: 'creatorcrate-native-worker',
+});
+
+const MAX_REQUEST_ID = Number.MAX_SAFE_INTEGER;
+const { headerBytes, maxMessageBytes } = WORKER_PROTOCOL;
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+// The only `id` spelling the worker accepts as a request id (a JSON number it
+// reads as an unsigned integer). Checked against the source text because
+// JSON.parse rounds, for example, 9007199254740990.5 to an exact integer.
+const REQUEST_ID_SOURCE = /^(?:0|[1-9][0-9]*)$/;
+// Only these types define `id`; on any other type (notably `hello`) an `id`
+// is an unknown field, which the contract says must be ignored.
+const ID_BEARING_TYPES = new Set(['ping', 'pong', 'error']);
+
+export class WorkerProtocolError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'WorkerProtocolError';
+    this.code = code;
+  }
+}
+
+// An error frame sent by the worker, as opposed to a violation detected here.
+export class WorkerErrorResponse extends Error {
+  constructor({ code, message, id }) {
+    super(`worker error ${code}: ${message}`);
+    this.name = 'WorkerErrorResponse';
+    this.code = code;
+    this.id = id;
+  }
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isRequestId(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= MAX_REQUEST_ID;
+}
+
+function assertRequestId(id, what) {
+  if (!isRequestId(id)) {
+    throw new WorkerProtocolError('malformed_message', `${what} must be an integer from 0 to 2^53-1`);
+  }
+}
+
+export function encodeFrame(message) {
+  if (!isPlainObject(message) || typeof message.type !== 'string') {
+    throw new WorkerProtocolError('malformed_message', 'a message must be an object with a string "type"');
+  }
+  const payload = Buffer.from(JSON.stringify(message), 'utf8');
+  if (payload.length > maxMessageBytes) {
+    throw new WorkerProtocolError(
+      'message_too_large',
+      `message of ${payload.length} bytes exceeds the ${maxMessageBytes}-byte limit`,
+    );
+  }
+  const frame = Buffer.allocUnsafe(headerBytes + payload.length);
+  frame.writeUInt32BE(payload.length, 0);
+  payload.copy(frame, headerBytes);
+  return frame;
+}
+
+// Copies as much of `chunk` from `offset` as fits after `filled`; returns the count.
+function copyInto(target, filled, chunk, offset) {
+  const count = Math.min(target.length - filled, chunk.length - offset);
+  target.set(chunk.subarray(offset, offset + count), filled);
+  return count;
+}
+
+// Incremental decoder for the worker's stdout. Chunks may split or combine
+// frames arbitrarily. An unfinished frame is copied into a fixed header buffer
+// and then into a payload buffer of exactly the declared length, so the decoder
+// never keeps a view of a caller's chunk and retains at most one header plus one
+// maximum-size payload between pushes. A declared length over the limit is
+// rejected as soon as the four header bytes are available, before any payload
+// byte is copied. Any error leaves the decoder failed, because the stream
+// position is no longer known.
+export class FrameDecoder {
+  #header = Buffer.alloc(headerBytes);
+  #headerFilled = 0;
+  #payload = null;
+  #payloadFilled = 0;
+  #failure = null;
+
+  push(chunk) {
+    this.#assertUsable();
+    const messages = [];
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.#payload === null) {
+        const copied = copyInto(this.#header, this.#headerFilled, chunk, offset);
+        this.#headerFilled += copied;
+        offset += copied;
+        if (this.#headerFilled < headerBytes) break;
+        const length = this.#header.readUInt32BE(0);
+        if (length > maxMessageBytes) {
+          this.#fail('message_too_large', `frame of ${length} bytes exceeds the ${maxMessageBytes}-byte limit`);
+        }
+        this.#payload = Buffer.alloc(length);
+        this.#payloadFilled = 0;
+      }
+      const copied = copyInto(this.#payload, this.#payloadFilled, chunk, offset);
+      this.#payloadFilled += copied;
+      offset += copied;
+      if (this.#payloadFilled < this.#payload.length) break;
+      const payload = this.#payload;
+      this.#reset();
+      messages.push(this.#parse(payload));
+    }
+    return messages;
+  }
+
+  // Call when the stream ends. Throws if it ended inside a frame.
+  end() {
+    this.#assertUsable();
+    const buffered = this.#headerFilled + this.#payloadFilled;
+    if (buffered > 0) {
+      this.#fail('truncated_message', `stream ended with ${buffered} bytes of an incomplete frame`);
+    }
+  }
+
+  #reset() {
+    this.#headerFilled = 0;
+    this.#payload = null;
+    this.#payloadFilled = 0;
+  }
+
+  #assertUsable() {
+    if (this.#failure) throw this.#failure;
+  }
+
+  #fail(code, message) {
+    this.#reset();
+    this.#failure = new WorkerProtocolError(code, message);
+    throw this.#failure;
+  }
+
+  #parse(payload) {
+    const idSources = new WeakMap();
+    let message;
+    try {
+      message = JSON.parse(utf8.decode(payload), function captureIdSource(key, value, context) {
+        if (key === 'id' && typeof value === 'number') idSources.set(this, context.source);
+        return value;
+      });
+    } catch (err) {
+      this.#fail('malformed_message', `frame is not valid UTF-8 JSON: ${err.message}`);
+    }
+    if (!isPlainObject(message) || typeof message.type !== 'string') {
+      this.#fail('malformed_message', 'frame is not an object with a string "type"');
+    }
+    const idSource = ID_BEARING_TYPES.has(message.type) ? idSources.get(message) : undefined;
+    if (idSource !== undefined && !REQUEST_ID_SOURCE.test(idSource)) {
+      this.#fail('malformed_message', `frame id ${idSource} is not written as a non-negative integer`);
+    }
+    return message;
+  }
+}
+
+export function helloMessage(protocol = WORKER_PROTOCOL.version) {
+  return { type: 'hello', protocol };
+}
+
+export function pingMessage(id, payload) {
+  assertRequestId(id, 'a request id');
+  if (payload !== undefined && typeof payload !== 'string') {
+    throw new WorkerProtocolError('malformed_message', 'a ping payload must be a string');
+  }
+  // JSON.stringify escapes a lone surrogate, but the worker rejects the escape.
+  if (payload !== undefined && !payload.isWellFormed()) {
+    throw new WorkerProtocolError('malformed_message', 'a ping payload must not contain unpaired UTF-16 surrogates');
+  }
+  return payload === undefined ? { type: 'ping', id } : { type: 'ping', id, payload };
+}
+
+// `expectedId` is the outstanding request id, or null while no request id
+// applies (the handshake). An error with a null id is uncorrelated and is
+// surfaced as is; an error carrying another request's id is a violation.
+function throwIfWorkerError(message, expectedId) {
+  if (message.type !== 'error') return;
+  if (typeof message.code !== 'string' || typeof message.message !== 'string'
+    || !(message.id === null || isRequestId(message.id))) {
+    throw new WorkerProtocolError('malformed_message', 'worker sent a malformed error message');
+  }
+  if (message.id !== null && message.id !== expectedId) {
+    throw new WorkerProtocolError(
+      'correlation_mismatch',
+      `error id ${message.id} does not match ${expectedId === null ? 'the handshake' : `request id ${expectedId}`}`,
+    );
+  }
+  throw new WorkerErrorResponse(message);
+}
+
+// Validates the worker's reply to `hello` and returns its identity.
+export function readHelloReply(message) {
+  throwIfWorkerError(message, null);
+  if (message.type !== 'hello') {
+    throw new WorkerProtocolError('handshake_required', `expected "hello" from the worker, received "${message.type}"`);
+  }
+  if (message.protocol !== WORKER_PROTOCOL.version) {
+    throw new WorkerProtocolError(
+      'incompatible_protocol',
+      `worker protocol ${JSON.stringify(message.protocol)} is not supported; expected protocol ${WORKER_PROTOCOL.version}`,
+    );
+  }
+  const { worker } = message;
+  const fields = ['name', 'version', 'target', 'profile'];
+  if (!isPlainObject(worker) || fields.some((field) => typeof worker[field] !== 'string' || worker[field] === '')) {
+    throw new WorkerProtocolError('malformed_message', 'worker "hello" has no complete identity');
+  }
+  if (worker.name !== WORKER_PROTOCOL.workerName) {
+    throw new WorkerProtocolError('incompatible_protocol', `unexpected worker "${worker.name}"`);
+  }
+  return Object.freeze({ protocol: message.protocol, ...Object.fromEntries(fields.map((f) => [f, worker[f]])) });
+}
+
+// Validates the reply to the ping with `expectedId`; returns the echoed payload.
+export function readPingReply(message, expectedId) {
+  assertRequestId(expectedId, 'the expected request id');
+  throwIfWorkerError(message, expectedId);
+  if (message.type !== 'pong') {
+    throw new WorkerProtocolError('unsupported_message', `expected "pong", received "${message.type}"`);
+  }
+  if (!isRequestId(message.id)) {
+    throw new WorkerProtocolError('malformed_message', `pong id ${JSON.stringify(message.id)} is not a valid request id`);
+  }
+  if (message.id !== expectedId) {
+    throw new WorkerProtocolError(
+      'correlation_mismatch',
+      `reply id ${message.id} does not match request id ${expectedId}`,
+    );
+  }
+  if (message.payload !== undefined && typeof message.payload !== 'string') {
+    throw new WorkerProtocolError('malformed_message', 'pong payload must be a string');
+  }
+  return message.payload;
+}

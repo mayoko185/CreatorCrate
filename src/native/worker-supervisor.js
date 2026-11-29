@@ -1,0 +1,543 @@
+// Connection and process-lifetime supervision for the bundled Rust worker
+// (native/). It only starts the worker in its private protocol mode, validates
+// the handshake, carries the qualification ping, detects failure, keeps a
+// bounded stderr tail and shuts the process down with verified exit. Native job
+// execution, scheduling, filesystem work and recovery belong to the worker, not
+// here. Nothing in production starts it; see src/native/qualify-worker.js.
+//
+// There are deliberately no retries, restarts, heartbeats or request queues:
+// any connection failure ends the connection and terminates the process.
+
+import { spawn } from 'node:child_process';
+import { constants as fsConstants } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  FrameDecoder, WorkerErrorResponse,
+  encodeFrame, helloMessage, pingMessage, readHelloReply, readPingReply,
+} from './worker-protocol.js';
+
+const PROTOCOL_FLAG = '--protocol-stdio';
+const REPOSITORY_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+export const NATIVE_WORKER_DEFAULTS = Object.freeze({
+  startupTimeoutMs: 5000,
+  requestTimeoutMs: 5000,
+  gracefulExitTimeoutMs: 2000,
+  terminateTimeoutMs: 2000,
+  killTimeoutMs: 2000,
+  stderrLimitBytes: 16 * 1024,
+});
+
+// After the process exits or its output closes, the other half of that event
+// and any final frame (such as an error explaining the exit) usually follow
+// within the same few ticks. Waiting briefly classifies the failure correctly.
+const DRAIN_MS = 250;
+
+// The Docker image installs the worker at /app/native/bin; a direct install
+// places it at the same path relative to the repository.
+export function bundledWorkerPath(platform = process.platform) {
+  const name = platform === 'win32' ? 'creatorcrate-native-worker.exe' : 'creatorcrate-native-worker';
+  return path.join(REPOSITORY_ROOT, 'native', 'bin', name);
+}
+
+export class NativeWorkerError extends Error {
+  constructor(code, message, { cause } = {}) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'NativeWorkerError';
+    this.code = code;
+  }
+}
+
+function describeExit({ code, signal }) {
+  if (signal) return `signal ${signal}`;
+  return code === null ? 'no exit status' : `exit status ${code}`;
+}
+
+// Node clamps a timer delay above 2^31 - 1 ms to 1 ms (with a
+// TimeoutOverflowWarning), so a larger deadline would expire almost at once.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+function timeoutMs(name, value) {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+    throw new TypeError(`${name} must be an integer number of milliseconds from 1 to ${MAX_TIMEOUT_MS}`);
+  }
+  return value;
+}
+
+// Resolves to a race-free boolean: true if `promise` settled within `ms`.
+function settlesWithin(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise.then(() => true),
+    new Promise((resolve) => { timer = setTimeout(resolve, ms, false); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+// Checked before spawning so the common deployment mistakes get specific
+// errors; spawn failures are still handled because the file can change.
+async function resolveExecutable(executable) {
+  const resolved = path.resolve(executable ?? bundledWorkerPath());
+  let info;
+  try {
+    info = await stat(resolved);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+      throw new NativeWorkerError('executable_missing', `native worker executable not found: ${resolved}`, { cause: err });
+    }
+    throw new NativeWorkerError('executable_invalid', `native worker executable ${resolved} cannot be inspected: ${err.message}`, { cause: err });
+  }
+  if (!info.isFile()) {
+    throw new NativeWorkerError('executable_invalid', `native worker executable ${resolved} is not a regular file`);
+  }
+  if (process.platform !== 'win32') {
+    try {
+      await access(resolved, fsConstants.X_OK);
+    } catch (err) {
+      throw new NativeWorkerError('executable_not_executable', `native worker ${resolved} is not executable by this user`, { cause: err });
+    }
+  }
+  return resolved;
+}
+
+function handshakeError(err) {
+  const code = err.code === 'incompatible_protocol' ? 'incompatible_worker' : 'invalid_handshake';
+  const source = err instanceof WorkerErrorResponse ? 'the worker rejected the handshake' : 'invalid handshake reply';
+  return new NativeWorkerError(code, `${source}: ${err.message}`, { cause: err });
+}
+
+class NativeWorkerConnection {
+  #executable;
+  #options;
+  #child = null;
+  #handlers = null;
+  #decoder = new FrameDecoder();
+  #state = 'starting';
+  #identity = null;
+  #failure = null;
+  #startup = null;
+  #startupTimer = null;
+  #pending = null;
+  #nextId = 1;
+  #stderrTail = Buffer.alloc(0);
+  #stderrBytes = 0;
+  #exit = null;
+  #exited;
+  #resolveExited;
+  #streamsClosed;
+  #resolveStreamsClosed;
+  #stdoutEnded = false;
+  #streamError = null;
+  #drainTimer = null;
+  #termination = null;
+  #awaitingLateExit = false;
+  #closing = null;
+
+  constructor(executable, options) {
+    this.#executable = executable;
+    this.#options = options;
+    this.#exited = new Promise((resolve) => { this.#resolveExited = resolve; });
+    this.#streamsClosed = new Promise((resolve) => { this.#resolveStreamsClosed = resolve; });
+  }
+
+  get executable() { return this.#executable; }
+  get pid() { return this.#child?.pid; }
+  get state() { return this.#state; }
+  get identity() { return this.#identity; }
+  get failure() { return this.#failure; }
+  // Set only from the child's 'exit' event (or a spawn that created no process).
+  get exit() { return this.#exit; }
+  get exited() { return this.#exited; }
+
+  diagnostics() {
+    return {
+      stderr: this.#stderrTail.toString('utf8'),
+      stderrBytes: this.#stderrBytes,
+      stderrTruncated: this.#stderrBytes > this.#stderrTail.length,
+    };
+  }
+
+  async start() {
+    const ready = new Promise((resolve, reject) => { this.#startup = { resolve, reject }; });
+    try {
+      this.#child = spawn(this.#executable, [...this.#options.leadingArgs, PROTOCOL_FLAG], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      throw new NativeWorkerError('spawn_failed', `could not start ${this.#executable}: ${err.message}`, { cause: err });
+    }
+    this.#options.hooks?.spawned?.(this.#child);
+    this.#attach();
+    const { startupTimeoutMs } = this.#options;
+    this.#startupTimer = setTimeout(() => this.#fail(new NativeWorkerError(
+      'startup_timeout',
+      `worker did not complete the handshake within ${startupTimeoutMs} ms`,
+    )), startupTimeoutMs);
+    this.#child.stdin.write(encodeFrame(helloMessage()));
+    let error = null;
+    try {
+      await ready;
+    } catch (err) {
+      error = err;
+    }
+    // `ready` resolves on the handshake, but output delivered with it (such
+    // as an unsolicited message in the same chunk) can fail the connection
+    // before this continuation runs. A failed connection is never returned.
+    error ??= this.#failure;
+    if (!error) return;
+    try {
+      error.exit = await this.#terminate();
+    } catch (terminationError) {
+      terminationError.cause = error;
+      terminationError.diagnostics = this.diagnostics();
+      throw terminationError;
+    } finally {
+      this.#state = 'closed';
+    }
+    error.diagnostics = this.diagnostics();
+    throw error;
+  }
+
+  // Sends one qualification ping. Only one may be outstanding: the exchange
+  // proves the connection works and is not a general request channel.
+  ping(payload, { timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs } = {}) {
+    if (this.#state !== 'ready') return Promise.reject(this.#unavailableError());
+    if (this.#pending) {
+      return Promise.reject(new NativeWorkerError('request_in_progress', 'a qualification ping is already outstanding'));
+    }
+    const id = this.#nextId;
+    let frame;
+    try {
+      timeoutMs('timeoutMs', requestTimeoutMs);
+      frame = encodeFrame(pingMessage(id, payload));
+    } catch (err) {
+      return Promise.reject(new NativeWorkerError('invalid_request', err.message, { cause: err }));
+    }
+    this.#nextId += 1;
+    return new Promise((resolve, reject) => {
+      const started = performance.now();
+      // A late reply would leave the stream position unknown, so a timeout ends the connection.
+      const timer = setTimeout(() => this.#fail(new NativeWorkerError(
+        'request_timeout',
+        `no reply to qualification ping ${id} within ${requestTimeoutMs} ms`,
+      )), requestTimeoutMs);
+      this.#pending = {
+        id,
+        timer,
+        resolve: (echoed) => resolve({ id, payload: echoed, roundTripMs: performance.now() - started }),
+        reject,
+      };
+      this.#child.stdin.write(frame);
+    });
+  }
+
+  // Closes the worker's input so it exits at end of input, then escalates.
+  // Resolves only once the process has actually exited; safe to call repeatedly.
+  // If exit was not confirmed by the SIGKILL deadline, calls reject with
+  // termination_unconfirmed until the process is seen to exit; later calls
+  // then resolve with that exit, marked `lateExit`.
+  close() {
+    this.#closing ??= (async () => {
+      if (this.#state === 'ready') this.#state = 'closing';
+      this.#settlePending((p) => p.reject(new NativeWorkerError('closed', 'the native worker connection was closed')));
+      try {
+        return await this.#terminate();
+      } finally {
+        this.#state = 'closed';
+      }
+    })();
+    return this.#closing;
+  }
+
+  #unavailableError() {
+    if (this.#failure) {
+      return new NativeWorkerError('not_connected', `the native worker connection failed: ${this.#failure.message}`, { cause: this.#failure });
+    }
+    return new NativeWorkerError('closed', 'the native worker connection is closed');
+  }
+
+  #isActive() {
+    return this.#state === 'starting' || this.#state === 'ready';
+  }
+
+  #attach() {
+    const child = this.#child;
+    const h = {
+      error: (err) => this.#onProcessError(err),
+      exit: (code, signal) => this.#onExit(code, signal),
+      close: () => this.#resolveStreamsClosed(),
+      stdoutData: (chunk) => this.#onData(chunk),
+      stdoutEnd: () => this.#onStdoutEnd(),
+      streamError: (err) => this.#onStreamError(err),
+      stderrData: (chunk) => this.#recordStderr(chunk),
+      // stderr is diagnostics only; its failure must not affect the connection.
+      stderrError: () => {},
+    };
+    this.#handlers = h;
+    child.on('error', h.error);
+    child.on('exit', h.exit);
+    child.on('close', h.close);
+    child.stdout.on('data', h.stdoutData);
+    child.stdout.on('end', h.stdoutEnd);
+    child.stdout.on('error', h.streamError);
+    child.stdin.on('error', h.streamError);
+    child.stderr.on('data', h.stderrData);
+    child.stderr.on('error', h.stderrError);
+  }
+
+  #detach() {
+    const child = this.#child;
+    const h = this.#handlers;
+    if (!child || !h) return;
+    this.#handlers = null;
+    child.off('error', h.error);
+    child.off('exit', h.exit);
+    child.off('close', h.close);
+    child.stdout.off('data', h.stdoutData);
+    child.stdout.off('end', h.stdoutEnd);
+    child.stdout.off('error', h.streamError);
+    child.stdin.off('error', h.streamError);
+    child.stderr.off('data', h.stderrData);
+    child.stderr.off('error', h.stderrError);
+    // Destroying without an error emits no further 'error' events.
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }
+
+  #recordStderr(chunk) {
+    const limit = this.#options.stderrLimitBytes;
+    this.#stderrBytes += chunk.length;
+    const combined = chunk.length >= limit ? chunk.subarray(chunk.length - limit) : Buffer.concat([this.#stderrTail, chunk]);
+    // Copy so the tail never retains a large chunk's backing buffer.
+    this.#stderrTail = Buffer.from(combined.subarray(Math.max(0, combined.length - limit)));
+  }
+
+  #onProcessError(err) {
+    if (this.#child.pid === undefined) {
+      // The spawn created no process, so there is nothing left to terminate.
+      this.#recordExit(null, null);
+      this.#resolveStreamsClosed();
+      this.#fail(new NativeWorkerError('spawn_failed', `could not start ${this.#executable}: ${err.message}`, { cause: err }));
+      return;
+    }
+    this.#fail(new NativeWorkerError('process_error', `worker process error: ${err.message}`, { cause: err }));
+  }
+
+  #recordExit(code, signal) {
+    if (this.#exit) return;
+    this.#exit = Object.freeze({ pid: this.#child?.pid, code, signal });
+    // Publish the late-exit result before `exited` notifies anyone, so a
+    // close() made on seeing the exit never returns the stale rejection.
+    if (this.#awaitingLateExit) this.#settleLateExit();
+    this.#resolveExited(this.#exit);
+  }
+
+  #onExit(code, signal) {
+    this.#recordExit(code, signal);
+    this.#connectionLost();
+  }
+
+  #onStdoutEnd() {
+    this.#stdoutEnded = true;
+    if (this.#isActive()) {
+      try {
+        this.#decoder.end();
+      } catch (err) {
+        this.#fail(new NativeWorkerError('protocol_error', `worker output ended inside a frame: ${err.message}`, { cause: err }));
+        return;
+      }
+    }
+    this.#connectionLost();
+  }
+
+  #onStreamError(err) {
+    this.#streamError ??= err;
+    this.#connectionLost();
+  }
+
+  // Exit, end of output and a broken pipe arrive in no fixed order; classify
+  // once both exit and end of output are known, or after a short drain.
+  #connectionLost() {
+    if (!this.#isActive()) return;
+    if (this.#exit && this.#stdoutEnded) {
+      this.#classifyLoss();
+      return;
+    }
+    this.#drainTimer ??= setTimeout(() => this.#classifyLoss(), DRAIN_MS);
+  }
+
+  #classifyLoss() {
+    if (!this.#isActive()) return;
+    const starting = this.#state === 'starting';
+    if (this.#exit) {
+      this.#fail(new NativeWorkerError(
+        starting ? 'exited_before_handshake' : 'worker_exited',
+        `worker exited with ${describeExit(this.#exit)} ${starting ? 'before completing the handshake' : 'unexpectedly'}`,
+      ));
+    } else if (this.#streamError) {
+      this.#fail(new NativeWorkerError('stream_error', `worker communication failed: ${this.#streamError.message}`, { cause: this.#streamError }));
+    } else {
+      this.#fail(new NativeWorkerError('stream_closed', 'worker closed its output while still running'));
+    }
+  }
+
+  #onData(chunk) {
+    if (!this.#isActive()) return;
+    let messages;
+    try {
+      messages = this.#decoder.push(chunk);
+    } catch (err) {
+      this.#fail(this.#state === 'starting'
+        ? handshakeError(err)
+        : new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
+      return;
+    }
+    for (const message of messages) {
+      if (!this.#isActive()) return;
+      this.#onMessage(message);
+    }
+  }
+
+  #onMessage(message) {
+    if (this.#state === 'starting') {
+      try {
+        this.#identity = readHelloReply(message);
+      } catch (err) {
+        this.#fail(handshakeError(err));
+        return;
+      }
+      clearTimeout(this.#startupTimer);
+      this.#startupTimer = null;
+      this.#state = 'ready';
+      this.#startup.resolve();
+      return;
+    }
+    const pending = this.#pending;
+    if (!pending) {
+      this.#fail(new NativeWorkerError('unexpected_message', `worker sent "${message.type}" with no request outstanding`));
+      return;
+    }
+    let echoed;
+    try {
+      echoed = readPingReply(message, pending.id);
+    } catch (err) {
+      const code = err instanceof WorkerErrorResponse ? 'worker_error' : 'protocol_error';
+      this.#fail(new NativeWorkerError(code, `qualification ping ${pending.id} failed: ${err.message}`, { cause: err }));
+      return;
+    }
+    this.#settlePending((p) => p.resolve(echoed));
+  }
+
+  #settlePending(settle) {
+    const pending = this.#pending;
+    if (!pending) return;
+    this.#pending = null;
+    clearTimeout(pending.timer);
+    settle(pending);
+  }
+
+  // Ends the connection after the first failure; later failures are consequences.
+  #fail(error) {
+    if (!this.#isActive()) return;
+    const starting = this.#state === 'starting';
+    this.#failure = error;
+    this.#state = 'failed';
+    clearTimeout(this.#startupTimer);
+    this.#startupTimer = null;
+    this.#settlePending((p) => p.reject(error));
+    if (starting) {
+      this.#startup.reject(error);
+    } else {
+      // Nobody awaits termination here; close() or `exited` observe it.
+      this.#terminate().catch(() => {});
+    }
+  }
+
+  #terminate() {
+    this.#termination ??= this.#runTermination();
+    return this.#termination;
+  }
+
+  // A signal request is not proof of exit: each step waits for the child's
+  // 'exit' event, and the result reports which step the process exited after.
+  async #runTermination() {
+    const { gracefulExitTimeoutMs, terminateTimeoutMs, killTimeoutMs } = this.#options;
+    let escalation = 'none';
+    if (!this.#exit) {
+      this.#child.stdin.end();
+      if (!(await settlesWithin(this.#exited, gracefulExitTimeoutMs))) {
+        escalation = null;
+        for (const [signal, ms] of [['SIGTERM', terminateTimeoutMs], ['SIGKILL', killTimeoutMs]]) {
+          this.#child.kill(signal);
+          if (await settlesWithin(this.#exited, ms)) {
+            escalation = signal;
+            break;
+          }
+        }
+      }
+    }
+    if (!this.#exit) {
+      const error = new NativeWorkerError(
+        'termination_unconfirmed',
+        `worker process ${this.pid} did not exit after SIGKILL within ${killTimeoutMs} ms`,
+      );
+      error.diagnostics = this.diagnostics();
+      this.#awaitingLateExit = true;
+      throw error;
+    }
+    return this.#finishTermination({ escalation });
+  }
+
+  // The listeners stay attached until the process exits, because the 'exit'
+  // event is the only proof of termination. When it arrives this releases
+  // them and replaces the cached failure, so a later close() reports the exit
+  // instead of the stale rejection. The rejection already delivered stands:
+  // exit was not confirmed in time.
+  #settleLateExit() {
+    this.#awaitingLateExit = false;
+    this.#termination = this.#finishTermination({ escalation: 'SIGKILL', lateExit: true });
+    this.#closing = null;
+  }
+
+  async #finishTermination(details) {
+    // Let the pipes deliver any remaining stderr before releasing them.
+    await settlesWithin(this.#streamsClosed, DRAIN_MS);
+    this.#release();
+    return Object.freeze({ ...this.#exit, ...details });
+  }
+
+  #release() {
+    clearTimeout(this.#startupTimer);
+    clearTimeout(this.#drainTimer);
+    this.#startupTimer = null;
+    this.#drainTimer = null;
+    this.#detach();
+  }
+}
+
+// Starts the worker and resolves once its handshake has been validated. On any
+// startup failure the process is terminated before the returned promise
+// rejects; the error carries `exit` and `diagnostics` where available.
+//
+// `leadingArgs` (arguments before the protocol flag) exists so tests can run a
+// script fixture through the Node executable; the bundled worker takes none.
+// `hooks.spawned(child)` is a test-only observer.
+export async function startNativeWorker(options = {}) {
+  const settings = { ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, ...options };
+  for (const name of ['startupTimeoutMs', 'requestTimeoutMs', 'gracefulExitTimeoutMs', 'terminateTimeoutMs', 'killTimeoutMs']) {
+    timeoutMs(name, settings[name]);
+  }
+  if (!Number.isSafeInteger(settings.stderrLimitBytes) || settings.stderrLimitBytes <= 0) {
+    throw new TypeError('stderrLimitBytes must be a positive integer');
+  }
+  if (!Array.isArray(settings.leadingArgs) || settings.leadingArgs.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('leadingArgs must be an array of strings');
+  }
+  const executable = await resolveExecutable(options.executable);
+  const connection = new NativeWorkerConnection(executable, settings);
+  await connection.start();
+  return connection;
+}

@@ -12,6 +12,16 @@ variables, Docker Compose, persistent-storage layout, security posture for
 operators, and day-to-day commands are documented in [README.md](README.md)
 and are deliberately not repeated here.
 
+The approved native Rust migration is documented separately under
+[docs/native/](docs/native/): the target
+[architecture](docs/native/NATIVE-ARCHITECTURE.md), the staged
+[roadmap](docs/native/NATIVE-MIGRATION-ROADMAP.md), the governing
+[decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md) and verified
+[progress](docs/native/NATIVE-MIGRATION-PROGRESS.md). Those documents describe a
+planned target, not the running system. No native Rust component is part of
+the production architecture described here; this document is updated as each
+migrated responsibility actually ships.
+
 Two conventions are used throughout:
 
 - **Enforced** means a rule the code or the test suite fails on. Enforcement

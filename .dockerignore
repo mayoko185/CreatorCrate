@@ -18,3 +18,5 @@ data/
 compose.yaml
 Dockerfile
 README.md
+native/target/
+native/bin/
