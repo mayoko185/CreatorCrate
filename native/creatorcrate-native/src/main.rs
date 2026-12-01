@@ -6,8 +6,21 @@ use std::path::Path;
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
+mod archive;
+#[cfg(target_os = "linux")]
+mod codec;
+#[cfg(target_os = "linux")]
 mod fs_qualification;
+// Off Linux the job engine has no workload, so parts of it are unused.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod jobs;
 mod protocol;
+#[cfg(target_os = "linux")]
+mod staging;
+#[cfg(target_os = "linux")]
+mod watermark;
+#[cfg(target_os = "linux")]
+mod workspace;
 
 const NAME: &str = "creatorcrate-native-worker";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,6 +30,18 @@ const PROFILE: &str = env!("CREATORCRATE_NATIVE_PROFILE");
 /// Private mode for CreatorCrate's own Node.js process; deliberately absent
 /// from the usage text because it is not an operator interface.
 const PROTOCOL_FLAG: &str = "--protocol-stdio";
+/// Follows the protocol flag, with an input root and a workspace root, to
+/// compose the explicit job-qualification session: a job engine with the
+/// initial qualification limits and the private staging workload, authorized
+/// for those two disposable directories only. Not an operator interface, so
+/// absent from the usage text; ordinary protocol sessions have no job engine.
+#[cfg(target_os = "linux")]
+const JOBS_FLAG: &str = "--qualify-jobs";
+/// Optionally follows the two job roots, with the Node.js executable and the
+/// codec adapter script, to add the codec and the `archive` and `watermark`
+/// workloads to that session. Not an operator interface either.
+#[cfg(target_os = "linux")]
+const CODEC_FLAG: &str = "--codec";
 #[cfg(target_os = "linux")]
 const QUALIFY_FS_FLAG: &str = "--qualify-filesystem";
 #[cfg(target_os = "linux")]
@@ -68,7 +93,31 @@ fn run(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match args {
-        [flag] if flag == PROTOCOL_FLAG => Ok(protocol::serve(input, out, err, &IDENTITY)),
+        [flag] if flag == PROTOCOL_FLAG => Ok(protocol::serve(input, out, err, &IDENTITY, None)),
+        #[cfg(target_os = "linux")]
+        [flag, jobs, input_root, workspace_root] if flag == PROTOCOL_FLAG && jobs == JOBS_FLAG => {
+            serve_jobs(
+                Path::new(input_root),
+                Path::new(workspace_root),
+                None,
+                input,
+                out,
+                err,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        [flag, jobs, input_root, workspace_root, codec, node, adapter]
+            if flag == PROTOCOL_FLAG && jobs == JOBS_FLAG && codec == CODEC_FLAG =>
+        {
+            serve_jobs(
+                Path::new(input_root),
+                Path::new(workspace_root),
+                Some((Path::new(node), Path::new(adapter))),
+                input,
+                out,
+                err,
+            )
+        }
         [flag] if flag == "--version" || flag == "-V" => {
             writeln!(out, "{}", version_line())?;
             Ok(0)
@@ -110,13 +159,86 @@ fn run(
     }
 }
 
+/// Runs a job-qualification session whose staging work may read only beneath
+/// `input_root` and allocate workspaces only beneath `workspace_root`. With
+/// `codec` (the Node.js executable and the adapter script) the session also
+/// runs `archive` and `watermark` jobs. When the session ends, for whatever reason, queued
+/// jobs are cancelled and running bodies are asked to stop; the process exits
+/// only after every body has returned, its codec processes have been reaped,
+/// and it has cleaned up and settled.
+#[cfg(target_os = "linux")]
+fn serve_jobs(
+    input_root: &Path,
+    workspace_root: &Path,
+    codec: Option<(&Path, &Path)>,
+    input: &mut impl Read,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    let staging =
+        match staging::Staging::open(input_root, workspace_root, staging::Limits::QUALIFICATION) {
+            Ok(staging) => std::sync::Arc::new(staging),
+            Err(e) => {
+                writeln!(err, "{NAME}: cannot open the staging roots: {e}")?;
+                return Ok(1);
+            }
+        };
+    let codec = match codec
+        .map(|(node, adapter)| {
+            codec::Codec::node(node, adapter, codec::Codec::QUALIFICATION_DEADLINE)
+        })
+        .transpose()
+    {
+        Ok(codec) => codec.map(std::sync::Arc::new),
+        Err(e) => {
+            writeln!(err, "{NAME}: cannot use the codec: {e}")?;
+            return Ok(1);
+        }
+    };
+    let engine = match jobs::Engine::new(jobs::Limits::QUALIFICATION) {
+        Ok(engine) => engine,
+        Err(e) => {
+            writeln!(err, "{NAME}: cannot start job engine: {e}")?;
+            return Ok(1);
+        }
+    };
+    let jobs = protocol::Jobs {
+        engine: &engine,
+        staging: &staging,
+        codec: codec.as_ref(),
+    };
+    let code = protocol::serve(input, out, err, &IDENTITY, Some(&jobs));
+    Ok(if settle_jobs(&engine, err) { code } else { 1 })
+}
+
+/// Shuts the engine down and waits for its execution threads. Settlement is
+/// reported, and true returned, only when the engine confirms it; an internal
+/// engine failure aborts the process before this returns.
+#[cfg(target_os = "linux")]
+fn settle_jobs(engine: &jobs::Engine, err: &mut impl Write) -> bool {
+    let summary = engine.shutdown();
+    if !summary.settled() {
+        let _ = writeln!(
+            err,
+            "{NAME}: waiting for {} running job(s) to settle",
+            summary.running
+        );
+    }
+    let settled = engine.join().settled();
+    let outcome = if settled { "settled" } else { "did not settle" };
+    let _ = writeln!(err, "{NAME}: job engine {outcome}");
+    settled
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    // stderr stays unlocked between writes so job engine threads can report
+    // an internal failure while the protocol session is running.
     match run(
         &args,
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        &mut io::stderr(),
     ) {
         Ok(code) => ExitCode::from(code),
         Err(_) => ExitCode::FAILURE,
@@ -183,6 +305,19 @@ mod tests {
             &["--version", "extra"],
             &["-V", "--build-info"],
             &["--protocol-stdio", "extra"],
+            &["--qualify-jobs"],
+            &["--qualify-jobs", "--protocol-stdio"],
+            // The job composition requires both authorized roots.
+            &["--protocol-stdio", "--qualify-jobs"],
+            &["--protocol-stdio", "--qualify-jobs", "/in"],
+            &[
+                "--protocol-stdio",
+                "--qualify-jobs",
+                "/in",
+                "/work",
+                "extra",
+            ],
+            &["--qualify-jobs", "/in", "/work"],
             &["--version", "--protocol-stdio"],
             &["--protocol"],
             &["--qualify-filesystem"],
@@ -236,6 +371,41 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.is_empty());
         assert!(err.contains("protocol session started"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn job_qualification_session_settles_its_engine_when_input_ends() {
+        let scratch = workspace::tests::Scratch::new();
+        let (input, work) = (scratch.subdir("in"), scratch.subdir("work"));
+        let (input, work) = (input.to_str().unwrap(), work.to_str().unwrap());
+        let (code, out, err) = invoke(&["--protocol-stdio", "--qualify-jobs", input, work]);
+        assert_eq!(code, 0);
+        assert!(out.is_empty());
+        assert!(err.contains("protocol session started"));
+        assert!(err.ends_with("job engine settled\n"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn job_qualification_session_requires_separate_existing_roots() {
+        let scratch = workspace::tests::Scratch::new();
+        let input = scratch.subdir("in");
+        let nested = input.join("work");
+        std::fs::create_dir(&nested).unwrap();
+        let missing = scratch.path.join("missing");
+        for (a, b) in [(&input, &missing), (&missing, &input), (&input, &nested)] {
+            let (code, out, err) = invoke(&[
+                "--protocol-stdio",
+                "--qualify-jobs",
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+            ]);
+            assert_eq!(code, 1);
+            assert!(out.is_empty());
+            assert!(err.contains("cannot open the staging roots"), "{err}");
+            assert!(!err.contains("protocol session started"), "{err}");
+        }
     }
 
     #[cfg(unix)]

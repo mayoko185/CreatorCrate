@@ -6,6 +6,11 @@
 // Frame: 4-byte big-endian payload length, then that many bytes of UTF-8 JSON
 // holding one object with a string `type`. The worker writes diagnostics only
 // to stderr, so stdout can be decoded as frames without filtering.
+//
+// Job requests need the `jobs` capability, requested in `hello` and granted
+// only by the worker's job-qualification composition. The worker owns every
+// job decision; these helpers only shape requests and check that replies are
+// well-formed and correlated.
 
 export const WORKER_PROTOCOL = Object.freeze({
   version: 1,
@@ -15,16 +20,33 @@ export const WORKER_PROTOCOL = Object.freeze({
   workerName: 'creatorcrate-native-worker',
 });
 
+export const JOB_CAPABILITY = 'jobs';
+// Request type -> reply type.
+const JOB_REQUESTS = new Map([
+  ['job_submit', 'job'],
+  ['job_query', 'job'],
+  ['job_cancel', 'job'],
+  ['engine_query', 'engine'],
+  ['engine_drain', 'engine'],
+  ['engine_shutdown', 'engine'],
+]);
+
 const MAX_REQUEST_ID = Number.MAX_SAFE_INTEGER;
 const { headerBytes, maxMessageBytes } = WORKER_PROTOCOL;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-// The only `id` spelling the worker accepts as a request id (a JSON number it
-// reads as an unsigned integer). Checked against the source text because
-// JSON.parse rounds, for example, 9007199254740990.5 to an exact integer.
-const REQUEST_ID_SOURCE = /^(?:0|[1-9][0-9]*)$/;
-// Only these types define `id`; on any other type (notably `hello`) an `id`
-// is an unknown field, which the contract says must be ignored.
-const ID_BEARING_TYPES = new Set(['ping', 'pong', 'error']);
+// The only spelling of an identifier the worker writes: a JSON number it
+// reads as an unsigned integer. Checked against the source text because
+// JSON.parse rounds, for example, 9007199254740990.5 to an exact integer and
+// reads 1.0 and 1e0 as 1.
+const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
+// Top-level identifier fields and the message types that define them; on any
+// other type (notably `hello`) such a field is unknown and must be ignored.
+const IDENTIFIER_FIELDS = new Map([
+  ['id', new Set(['ping', 'pong', 'error', 'job', 'engine'])],
+  ['job_id', new Set(['job'])],
+]);
+const JOB_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
+const ADMISSION_STATES = new Set(['open', 'draining', 'stopping']);
 
 export class WorkerProtocolError extends Error {
   constructor(code, message) {
@@ -50,6 +72,15 @@ function isPlainObject(value) {
 
 function isRequestId(value) {
   return Number.isSafeInteger(value) && value >= 0 && value <= MAX_REQUEST_ID;
+}
+
+// Native job IDs start at 1.
+function isJobId(value) {
+  return isRequestId(value) && value > 0;
+}
+
+function isCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
 }
 
 function assertRequestId(id, what) {
@@ -151,11 +182,14 @@ export class FrameDecoder {
   }
 
   #parse(payload) {
-    const idSources = new WeakMap();
+    const sources = new WeakMap();
     let message;
     try {
-      message = JSON.parse(utf8.decode(payload), function captureIdSource(key, value, context) {
-        if (key === 'id' && typeof value === 'number') idSources.set(this, context.source);
+      message = JSON.parse(utf8.decode(payload), function captureIdentifierSource(key, value, context) {
+        if (IDENTIFIER_FIELDS.has(key) && typeof value === 'number') {
+          if (!sources.has(this)) sources.set(this, new Map());
+          sources.get(this).set(key, context.source);
+        }
         return value;
       });
     } catch (err) {
@@ -164,16 +198,40 @@ export class FrameDecoder {
     if (!isPlainObject(message) || typeof message.type !== 'string') {
       this.#fail('malformed_message', 'frame is not an object with a string "type"');
     }
-    const idSource = ID_BEARING_TYPES.has(message.type) ? idSources.get(message) : undefined;
-    if (idSource !== undefined && !REQUEST_ID_SOURCE.test(idSource)) {
-      this.#fail('malformed_message', `frame id ${idSource} is not written as a non-negative integer`);
+    for (const [field, source] of sources.get(message) ?? []) {
+      if (IDENTIFIER_FIELDS.get(field).has(message.type) && !INTEGER_SOURCE.test(source)) {
+        this.#fail('malformed_message', `frame ${field} ${source} is not written as a non-negative integer`);
+      }
     }
     return message;
   }
 }
 
-export function helloMessage(protocol = WORKER_PROTOCOL.version) {
-  return { type: 'hello', protocol };
+function assertCapabilities(capabilities) {
+  if (!Array.isArray(capabilities) || capabilities.some((name) => typeof name !== 'string' || name === '')
+    || new Set(capabilities).size !== capabilities.length) {
+    throw new WorkerProtocolError('malformed_message', 'capabilities must be an array of distinct non-empty strings');
+  }
+}
+
+// Without `capabilities` the message is the original handshake.
+export function helloMessage(protocol = WORKER_PROTOCOL.version, capabilities = undefined) {
+  if (capabilities === undefined) return { type: 'hello', protocol };
+  assertCapabilities(capabilities);
+  return { type: 'hello', protocol, capabilities: [...capabilities] };
+}
+
+// `fields` are passed to the worker unexamined apart from the reserved `type`
+// and `id`: the worker validates job requests and decides their outcome.
+export function jobRequestMessage(id, type, fields = {}) {
+  assertRequestId(id, 'a request id');
+  if (!JOB_REQUESTS.has(type)) {
+    throw new WorkerProtocolError('malformed_message', `"${type}" is not a job request type`);
+  }
+  if (!isPlainObject(fields) || Object.hasOwn(fields, 'type') || Object.hasOwn(fields, 'id')) {
+    throw new WorkerProtocolError('malformed_message', 'job request fields must be an object without "type" or "id"');
+  }
+  return { ...fields, type, id };
 }
 
 export function pingMessage(id, payload) {
@@ -190,14 +248,15 @@ export function pingMessage(id, payload) {
 
 // `expectedId` is the outstanding request id, or null while no request id
 // applies (the handshake). An error with a null id is uncorrelated and is
-// surfaced as is; an error carrying another request's id is a violation.
-function throwIfWorkerError(message, expectedId) {
+// surfaced as is unless `correlated` requires the expected id; an error
+// carrying another request's id is a violation.
+function throwIfWorkerError(message, expectedId, { correlated = false } = {}) {
   if (message.type !== 'error') return;
   if (typeof message.code !== 'string' || typeof message.message !== 'string'
     || !(message.id === null || isRequestId(message.id))) {
     throw new WorkerProtocolError('malformed_message', 'worker sent a malformed error message');
   }
-  if (message.id !== null && message.id !== expectedId) {
+  if ((correlated || message.id !== null) && message.id !== expectedId) {
     throw new WorkerProtocolError(
       'correlation_mismatch',
       `error id ${message.id} does not match ${expectedId === null ? 'the handshake' : `request id ${expectedId}`}`,
@@ -206,8 +265,10 @@ function throwIfWorkerError(message, expectedId) {
   throw new WorkerErrorResponse(message);
 }
 
-// Validates the worker's reply to `hello` and returns its identity.
-export function readHelloReply(message) {
+// Validates the worker's reply to `hello` and returns its identity. When
+// `capabilities` were requested, the identity also lists those granted, which
+// must be a subset of the request.
+export function readHelloReply(message, { capabilities: requested } = {}) {
   throwIfWorkerError(message, null);
   if (message.type !== 'hello') {
     throw new WorkerProtocolError('handshake_required', `expected "hello" from the worker, received "${message.type}"`);
@@ -226,7 +287,20 @@ export function readHelloReply(message) {
   if (worker.name !== WORKER_PROTOCOL.workerName) {
     throw new WorkerProtocolError('incompatible_protocol', `unexpected worker "${worker.name}"`);
   }
-  return Object.freeze({ protocol: message.protocol, ...Object.fromEntries(fields.map((f) => [f, worker[f]])) });
+  const identity = { protocol: message.protocol, ...Object.fromEntries(fields.map((f) => [f, worker[f]])) };
+  if (requested === undefined) return Object.freeze(identity);
+  assertCapabilities(requested);
+  const granted = message.capabilities;
+  try {
+    assertCapabilities(granted);
+  } catch {
+    throw new WorkerProtocolError('malformed_message', 'worker "hello" has no valid capabilities list');
+  }
+  const unrequested = granted.find((name) => !requested.includes(name));
+  if (unrequested !== undefined) {
+    throw new WorkerProtocolError('malformed_message', `worker granted unrequested capability "${unrequested}"`);
+  }
+  return Object.freeze({ ...identity, capabilities: Object.freeze([...granted]) });
 }
 
 // Validates the reply to the ping with `expectedId`; returns the echoed payload.
@@ -249,4 +323,91 @@ export function readPingReply(message, expectedId) {
     throw new WorkerProtocolError('malformed_message', 'pong payload must be a string');
   }
   return message.payload;
+}
+
+// Returns why a `job` reply does not match the worker's reply contract for
+// `request`, as [code, reason], or null.
+function jobReplyProblem(message, request) {
+  const { job_id: jobId, kind, project, state, stop_requested: stopRequested, progress, failure } = message;
+  if (!isJobId(jobId)) return ['malformed_message', 'job_id is not an integer from 1 to 2^53-1'];
+  if (typeof kind !== 'string' || kind === '') return ['malformed_message', 'kind is not a non-empty string'];
+  if (typeof project !== 'string' || project === '') return ['malformed_message', 'project is not a non-empty string'];
+  if (!JOB_STATES.has(state)) return ['malformed_message', `state ${JSON.stringify(state)} is not a job state`];
+  if (typeof stopRequested !== 'boolean') return ['malformed_message', 'stop_requested is not a boolean'];
+  if (stopRequested && state !== 'running') return ['malformed_message', `stop_requested is set on a ${state} job`];
+  if (!isPlainObject(progress) || !isCount(progress.completed) || !isCount(progress.total)
+    || progress.completed > progress.total) {
+    return ['malformed_message', 'progress is not a completed count within its total'];
+  }
+  if (state === 'failed' ? typeof failure !== 'string' : failure !== undefined) {
+    return ['malformed_message', 'failure must be a string exactly when the job failed'];
+  }
+  if (request.type === 'job_submit' && state !== 'queued') {
+    return ['malformed_message', `a newly admitted job is reported as ${state}`];
+  }
+  if (request.type !== 'job_submit' && jobId !== request.job_id) {
+    return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
+  }
+  return null;
+}
+
+// Returns why an `engine` reply does not match the worker's reply contract
+// for request type `requestType`, as [code, reason], or null.
+function engineReplyProblem(message, requestType) {
+  const { admission, queued, running, stopping, retained, settled, codec_active: codecActive } = message;
+  if (!ADMISSION_STATES.has(admission)) {
+    return ['malformed_message', `admission ${JSON.stringify(admission)} is not an admission state`];
+  }
+  if (![queued, running, stopping, retained].every(isCount) || stopping > running) {
+    return ['malformed_message', 'queued, running, stopping and retained are not consistent counts'];
+  }
+  // Codec grants are held only by running jobs.
+  if (codecActive !== undefined && (!isCount(codecActive) || codecActive > running)) {
+    return ['malformed_message', 'codec_active is not a count within running'];
+  }
+  if (settled !== (queued === 0 && running === 0)) {
+    return ['malformed_message', 'settled does not match the queued and running counts'];
+  }
+  if (requestType === 'engine_drain' && admission === 'open') {
+    return ['malformed_message', 'admission is still open after a drain'];
+  }
+  if (requestType === 'engine_shutdown' && (admission !== 'stopping' || queued !== 0)) {
+    return ['malformed_message', 'the engine is not stopping with an empty queue after a shutdown'];
+  }
+  return null;
+}
+
+// Validates the reply to `request`, a job request built by jobRequestMessage,
+// and returns the reply's fields without `type` and `id`. A worker error frame
+// carrying the request's id is thrown as WorkerErrorResponse; any other error
+// frame is a correlation failure, never a rejection of this request. These
+// checks only refuse replies outside the worker's reply contract: the worker
+// alone decides job state.
+export function readJobReply(message, request) {
+  if (!isPlainObject(request)) {
+    throw new WorkerProtocolError('malformed_message', 'the job request must be an object');
+  }
+  const { id: expectedId, type: requestType } = request;
+  assertRequestId(expectedId, 'the expected request id');
+  const replyType = JOB_REQUESTS.get(requestType);
+  if (replyType === undefined) {
+    throw new WorkerProtocolError('malformed_message', `"${requestType}" is not a job request type`);
+  }
+  throwIfWorkerError(message, expectedId, { correlated: true });
+  if (message.type !== replyType) {
+    throw new WorkerProtocolError('unsupported_message', `expected "${replyType}", received "${message.type}"`);
+  }
+  if (!isRequestId(message.id)) {
+    throw new WorkerProtocolError('malformed_message', `${replyType} id ${JSON.stringify(message.id)} is not a valid request id`);
+  }
+  if (message.id !== expectedId) {
+    throw new WorkerProtocolError('correlation_mismatch', `reply id ${message.id} does not match request id ${expectedId}`);
+  }
+  const problem = replyType === 'job' ? jobReplyProblem(message, request) : engineReplyProblem(message, requestType);
+  if (problem) {
+    const [code, reason] = problem;
+    throw new WorkerProtocolError(code, `worker sent an invalid "${replyType}" reply: ${reason}`);
+  }
+  const { type, id, ...fields } = message;
+  return Object.freeze(fields);
 }

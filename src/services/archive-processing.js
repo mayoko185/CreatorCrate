@@ -359,6 +359,23 @@ export function deriveArchivePlans({ sources, options, projectSlug }) {
   return plans;
 }
 
+// Destroys `stream` and resolves once its destruction has completed, which releases what it
+// holds (a file stream closes its descriptor asynchronously). `closed` records completion
+// and 'close' announces it; a stream that does not announce it (emitClose: false, or not a
+// Node.js stream) is not waited for.
+function destroyCompletely(stream) {
+  stream.destroy();
+  if (stream.closed || stream._readableState?.emitClose !== true) return Promise.resolve();
+  return new Promise((resolve) => { stream.once('close', resolve); });
+}
+
+// Every ZIP/CBZ entry is deflated and carries the same fixed timestamp, so output does not
+// depend on when or where it was built.
+const ZIP_ENTRY_MTIME = new Date('1980-01-01T00:00:00.000Z');
+function zipEntryOptions() {
+  return { compress: true, mtime: ZIP_ENTRY_MTIME };
+}
+
 async function writeZipArchive(filePath, entries, descriptor) {
   const { default: yazl } = await import('yazl');
   await new Promise((resolve, reject) => {
@@ -380,10 +397,7 @@ async function writeZipArchive(filePath, entries, descriptor) {
     zip.outputStream.pipe(output);
     try {
       for (const entry of entries) {
-        zip.addBuffer(entry.buffer, entry.name, {
-          compress: true,
-          mtime: new Date('1980-01-01T00:00:00.000Z'),
-        });
+        zip.addBuffer(entry.buffer, entry.name, zipEntryOptions());
       }
       zip.end();
     } catch (err) {
@@ -391,6 +405,67 @@ async function writeZipArchive(filePath, entries, descriptor) {
       finish(err);
     }
   });
+}
+
+/**
+ * Streams a ZIP container of `entries` ({ name, open }) to the writable `output`, in order,
+ * with the entry encoding of writeArchiveFile (deflate, fixed timestamp). Entry contents are
+ * never held whole: each `open()` returns a readable stream and is called only when the
+ * encoder reaches that entry, and output backpressure paces reading. Because sizes and CRCs
+ * are learned while streaming, each entry's local header defers them to a data descriptor
+ * (general purpose bit 3); names, order, compression and central directory metadata match
+ * writeArchiveFile. Resolves once the container has been written to `output`. If encoding
+ * or the output fails, no further entry is opened, the entry stream being read is
+ * destroyed, and once that destruction has completed the promise rejects with the first
+ * failure.
+ */
+export async function streamZipArchive(output, entries) {
+  const { default: yazl } = await import('yazl');
+  const { pipeline } = await import('node:stream/promises');
+  const zip = new yazl.ZipFile();
+  let failure = null;
+  // The entry stream yazl is reading; yazl itself never destroys it when its output fails.
+  let active = null;
+  const written = pipeline(zip.outputStream, output).catch(async (err) => {
+    failure ??= err;
+    // Destroyed without an error: the failure is already reported once.
+    if (active) await destroyCompletely(active);
+    throw err;
+  });
+  // A stream records its failure as it happens, but yazl can finish an entry and open the
+  // next one before the pipeline reports it, so the streams themselves are asked too.
+  const failed = () => failure ?? zip.outputStream.errored ?? output.errored
+    ?? (zip.outputStream.destroyed || output.destroyed ? new Error('the archive output was closed') : null);
+  // yazl reports entry and stream failures as 'error' events on the ZipFile; ending the
+  // output stream with that error rejects the pipeline instead of leaving it waiting.
+  zip.on('error', (err) => zip.outputStream.destroy(err));
+  try {
+    for (const entry of entries) {
+      zip.addReadStreamLazy(entry.name, zipEntryOptions(), (callback) => {
+        const refusal = failed();
+        if (refusal) {
+          callback(refusal);
+          return;
+        }
+        let stream;
+        try {
+          stream = entry.open();
+        } catch (err) {
+          callback(err);
+          return;
+        }
+        // yazl pipes the stream without listening for its errors.
+        stream.once('error', (err) => zip.emit('error', err));
+        active = stream;
+        stream.once('close', () => { if (active === stream) active = null; });
+        callback(null, stream);
+      });
+    }
+    zip.end();
+  } catch (err) {
+    zip.outputStream.destroy(err);
+  }
+  await written;
 }
 
 /**

@@ -8,8 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { WORKER_PROTOCOL } from '../src/native/worker-protocol.js';
-import { NativeWorkerError, bundledWorkerPath, startNativeWorker } from '../src/native/worker-supervisor.js';
+import { WORKER_PROTOCOL, WorkerErrorResponse } from '../src/native/worker-protocol.js';
+import { CODEC_ADAPTER, NativeWorkerError, bundledWorkerPath, startNativeWorker } from '../src/native/worker-supervisor.js';
 
 const FIXTURE = fileURLToPath(new URL('./helpers/native-worker-fixture.js', import.meta.url));
 const QUALIFY = fileURLToPath(new URL('../src/native/qualify-worker.js', import.meta.url));
@@ -573,11 +573,148 @@ describe('native worker qualification entry point failures', () => {
   });
 
   it('rejects unexpected arguments as a usage error', async () => {
-    for (const args of [['--worker'], ['extra'], ['--worker', 'a', 'b']]) {
+    for (const args of [['--worker'], ['extra'], ['--worker', 'a', 'b'], ['--staging'], ['--bytes', '1'],
+      ['--staging', 'd', '--bytes', '0'], ['--staging', 'd', '--bytes', '1k'], ['--staging', 'd', '--staging', 'e'],
+      ['--archive', 'd', '--staging', 'e'], ['--entries', '2'], ['--staging', 'd', '--entries', '2'],
+      ['--archive', 'd', '--entries', '0'], ['--archive', 'd', '--entries', '1001'], ['--archive']]) {
       const result = await runQualify(args);
       expect(result.status).toBe(2);
       expect(result.stdout).toBe('');
       expect(result.stderr).toMatch(/^usage: /);
     }
+  });
+});
+
+describe('native worker supervisor job requests', () => {
+  const submitFields = { submission: 1, job: { kind: 'stage_file', project: 'p', input: 'a.bin' } };
+  // The fixture never opens these; only the real worker binds its roots.
+  const roots = { inputRoot: '/fixture/in', workspaceRoot: '/fixture/work' };
+
+  it('starts the job composition and relays job requests after the capability is granted', async () => {
+    let spawnargs;
+    const worker = await startFixture('jobs', { qualifyJobs: roots, hooks: { spawned: (child) => { spawnargs = child.spawnargs; } } });
+    expect(spawnargs.slice(-4)).toEqual(['--protocol-stdio', '--qualify-jobs', '/fixture/in', '/fixture/work']);
+    expect(worker.jobs).toBe(true);
+    expect(worker.identity.capabilities).toEqual(['jobs']);
+
+    const reply = await worker.jobRequest('job_submit', submitFields);
+    expect(reply).toMatchObject({ job_id: 1, state: 'queued', stop_requested: false });
+    expect(reply).not.toHaveProperty('type');
+    expect(reply).not.toHaveProperty('id');
+    expect(await worker.jobRequest('engine_query')).toMatchObject({ admission: 'open', settled: true });
+
+    // A worker rejection answers only that request.
+    const rejected = await rejectionOf(worker.jobRequest('job_query', { job_id: 404 }));
+    expect(rejected).toBeInstanceOf(WorkerErrorResponse);
+    expect(rejected.code).toBe('unknown_job');
+    expect(worker.state).toBe('ready');
+    expect(await worker.ping('after')).toMatchObject({ payload: 'after' });
+
+    expectWorkerError(await rejectionOf(worker.jobRequest('frobnicate')), 'invalid_request');
+    expect(await worker.close()).toMatchObject({ code: 0, escalation: 'none' });
+    expectWorkerError(await rejectionOf(worker.jobRequest('engine_query')), 'closed');
+  });
+
+  it('keeps one outstanding request across pings and job requests', async () => {
+    const worker = await startFixture('jobs', { qualifyJobs: roots });
+    const first = worker.jobRequest('engine_query');
+    expectWorkerError(await rejectionOf(worker.ping('second')), 'request_in_progress');
+    expectWorkerError(await rejectionOf(worker.jobRequest('engine_query')), 'request_in_progress');
+    expect((await first).admission).toBe('open');
+    await worker.close();
+  });
+
+  it('refuses job requests on an ordinary protocol session', async () => {
+    let spawnargs;
+    const worker = await startFixture('normal', { hooks: { spawned: (child) => { spawnargs = child.spawnargs; } } });
+    expect(spawnargs.at(-1)).toBe('--protocol-stdio');
+    expect(worker.jobs).toBe(false);
+    expect(worker.identity).not.toHaveProperty('capabilities');
+    expectWorkerError(await rejectionOf(worker.jobRequest('engine_query')), 'capability_unavailable');
+    expect(worker.state).toBe('ready');
+    expect(await worker.ping('still')).toMatchObject({ payload: 'still' });
+    await worker.close();
+  });
+
+  it('fails startup and terminates the worker when the job capability is withheld', async () => {
+    const err = await rejectionOf(startFixture('jobs-denied', { qualifyJobs: roots }));
+    expectWorkerError(err, 'capability_unavailable');
+    expect(err.exit).toMatchObject({ code: 0, escalation: 'none' });
+    expect(pidGone(err.exit.pid)).toBe(true);
+    for (const qualifyJobs of ['yes', true, null, {}, { inputRoot: '/in' }, { inputRoot: '/in', workspaceRoot: '' }]) {
+      await expect(startFixture('jobs', { qualifyJobs })).rejects.toThrow(TypeError);
+    }
+  });
+
+  it('adds the fixed codec to the job composition only when asked', async () => {
+    const started = async (codec) => {
+      let spawnargs;
+      const worker = await startFixture('jobs', {
+        qualifyJobs: { ...roots, codec }, hooks: { spawned: (child) => { spawnargs = child.spawnargs; } },
+      });
+      await worker.close();
+      return spawnargs;
+    };
+    // This process's own Node.js runs the adapter next to the supervisor.
+    expect((await started(true)).slice(-7)).toEqual([
+      '--protocol-stdio', '--qualify-jobs', '/fixture/in', '/fixture/work', '--codec', process.execPath, CODEC_ADAPTER,
+    ]);
+    expect(CODEC_ADAPTER).toBe(fileURLToPath(new URL('../src/native/codec-adapter.js', import.meta.url)));
+    const explicit = { node: path.resolve('/opt/node'), adapter: path.resolve('/opt/adapter.js') };
+    expect((await started(explicit)).slice(-3)).toEqual(['--codec', explicit.node, explicit.adapter]);
+    expect((await started(false)).slice(-4)).toEqual(['--protocol-stdio', '--qualify-jobs', '/fixture/in', '/fixture/work']);
+    for (const codec of ['yes', null, {}, { node: 'node', adapter: '/a.js' }, { node: '/node', adapter: 'a.js' }]) {
+      await expect(startFixture('jobs', { qualifyJobs: { ...roots, codec } })).rejects.toThrow(TypeError);
+    }
+  });
+
+  it('ends the connection on an uncorrelated job reply', async () => {
+    const worker = await startFixture('jobs-wrong-id', { qualifyJobs: roots });
+    expectWorkerError(await rejectionOf(worker.jobRequest('job_query', { job_id: 1 })), 'protocol_error');
+    expect(worker.state).toBe('failed');
+    expect(await worker.close()).toMatchObject({ code: 0 });
+  });
+
+  const jobFields = '"kind":"stage_file","project":"p","stop_requested":false,"progress":{"completed":0,"total":1}';
+  const jobReply = (jobId, state = 'queued') => `{"type":"job","id":$ID,"job_id":${jobId},"state":"${state}",${jobFields}}`;
+
+  it('ends the connection on a malformed, mistyped or uncorrelated job reply', async () => {
+    const cases = [
+      ['job_query', jobReply('9007199254740990.5')],
+      ['job_query', jobReply('1.0')],
+      ['job_query', jobReply('1e0')],
+      ['job_query', jobReply('9007199254740992')],
+      ['job_query', jobReply('0')],
+      ['job_query', jobReply('1', 'paused')],
+      ['job_query', '{"type":"job","id":$ID,"job_id":1,"state":"queued"}'],
+      ['job_query', jobReply('2')],
+      ['job_submit', jobReply('1', 'succeeded')],
+      ['job_query', '{"type":"engine","id":$ID,"admission":"open","queued":0,"running":0,"stopping":0,"retained":0,"settled":true}'],
+      ['engine_query', '{"type":"engine","id":$ID,"admission":"open","queued":1,"running":0,"stopping":0,"retained":0,"settled":true}'],
+      ['job_query', '{"type":"error","id":null,"code":"unknown_job","message":"m"}'],
+      ['job_query', '{"type":"error","id":99,"code":"unknown_job","message":"m"}'],
+    ];
+    for (const [type, reply] of cases) {
+      const worker = await startFixture('jobs', { qualifyJobs: roots });
+      const err = await rejectionOf(worker.jobRequest(type, { job_id: 1, reply }));
+      expectWorkerError(err, 'protocol_error');
+      expect(err.cause).not.toBeInstanceOf(WorkerErrorResponse);
+      expect(worker.state, reply).toBe('failed');
+      expectWorkerError(await rejectionOf(worker.ping('after')), 'not_connected');
+      expect(await worker.close()).toMatchObject({ code: 0 });
+    }
+  });
+
+  it('rejects only the affected request on a correlated worker rejection', async () => {
+    const worker = await startFixture('jobs', { qualifyJobs: roots });
+    const reply = '{"type":"error","id":$ID,"code":"duplicate_submission","message":"m","job_id":1}';
+    const rejected = await rejectionOf(worker.jobRequest('job_submit', { ...submitFields, reply }));
+    expect(rejected).toBeInstanceOf(WorkerErrorResponse);
+    expect(rejected).toMatchObject({ code: 'duplicate_submission', id: 1 });
+    expect(rejected).not.toHaveProperty('jobId');
+    expect(worker.state).toBe('ready');
+    expect(await worker.jobRequest('job_query', { job_id: 1, reply: jobReply('1', 'running') })).toMatchObject({ state: 'running' });
+    expect(await worker.ping('after')).toMatchObject({ payload: 'after' });
+    await worker.close();
   });
 });

@@ -90,6 +90,31 @@ Where storage lacks a preferred primitive, record the actual limitation and eval
 
 Containment prefers established maintained functionality, such as `cap-std`, over bespoke path-walking infrastructure ([NAD-025](NATIVE-ARCHITECTURE-DECISIONS.md)). `openat2` is not universally required. Use the Rust standard library wherever sufficient, and `rustix` or an equivalent established library for a concrete missing native capability. No general-purpose custom security framework.
 
+## Native source organization
+
+Approved convention ([NAD-028](NATIVE-ARCHITECTURE-DECISIONS.md)). `native/` is the permanent native workspace; `native/creatorcrate-native/` is its primary crate and builds the existing `creatorcrate-native-worker` executable. One primary crate is the default; another crate needs concrete justification from reuse, isolation, compilation or maintainability.
+
+Modules are grouped by responsibility as the implementation grows. The groups below illustrate responsibilities, not a required directory inventory, and no empty placeholder is created ahead of real code:
+
+| Responsibility | Owns |
+|---|---|
+| Protocol | Transport, dispatch and typed request/reply contracts. |
+| Jobs | Admission, scheduling, lifecycle, execution, project and codec grants, conflicts and settlement. |
+| Filesystem | The one reusable implementation of contained access, workspaces, staging, publication, copy, move, rename, replacement, removal, directory operations, cleanup and filesystem error classification. |
+| Codecs | Format-specific rendering and codec process supervision, including the narrow transitional JavaScript adapters. |
+| Processing | Archive, Watermark and Conversion orchestration built from the shared operations. |
+| Recovery | Physical recovery decisions, acting through the shared filesystem operations. |
+| Persistence | Native-owned transactional persistence under [Persistence, recovery and upgrade](#persistence-recovery-and-upgrade). |
+| Domain modules | Assets, projects, scanner and media responsibilities, using the shared operations instead of duplicating them. |
+
+Dependencies run from callers to shared services: processing, recovery and domain modules use jobs, filesystem and codecs; filesystem and codecs depend on no caller and never branch on the calling feature. No circular dependency between groups, no catch-all module, no speculative interface and no arbitrary fragmentation. Entry points (`main.rs` and the protocol dispatch) stay small and compose the session.
+
+Tests are inline Rust unit tests beside the code, integration tests where a boundary needs them, and qualification code that exercises the actual implementation (for example `src/native/qualify-worker.js` and the cross-process Node suites), never a parallel reimplementation.
+
+`src/native/` is the thin Node/native integration (worker supervision, protocol codec, qualification entry point) and the transitional codec adapter boundary. It is not a second core and holds no job, filesystem or recovery authority.
+
+**Current state.** Stage 02 delivered flat modules in the primary crate: `protocol.rs`, `jobs.rs`, `workspace.rs` and `staging.rs` (the shared contained-input and private-stage slice), `codec.rs`, `archive.rs`, `watermark.rs` and `fs_qualification.rs`, composed by `main.rs`. They are not moved during Stage 02. Stage 03 planning assesses this actual source and establishes the shared filesystem organization before dependent implementation; a behavior-preserving regrouping of existing modules requires its own approved scope and independent review.
+
 ## Simplicity and proportionate protection
 
 Use Rust standard filesystem APIs, established maintained filesystem libraries, ordinary operating-system functionality, small shared functions and proportionate error handling ([NAD-018](NATIVE-ARCHITECTURE-DECISIONS.md)). Recovery exists only where an actual product risk requires it.

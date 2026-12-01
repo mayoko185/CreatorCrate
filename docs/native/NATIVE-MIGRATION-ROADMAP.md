@@ -34,6 +34,8 @@ For **every** stage, commit readiness requires approved scope, independent revie
 
 Every stage follows the simplicity and proportionate-protection requirements in [NATIVE-ARCHITECTURE.md](NATIVE-ARCHITECTURE.md#simplicity-and-proportionate-protection). A stage resolves its own responsibilities and does not absorb those assigned to later stages.
 
+Native source follows the [native source organization](NATIVE-ARCHITECTURE.md#native-source-organization) convention ([NAD-028](NATIVE-ARCHITECTURE-DECISIONS.md)) incrementally: one primary crate by default, modules grouped by responsibility when that responsibility grows, and no move of accepted modules as a side effect of other work. A behavior-preserving regrouping of existing modules is its own approved scope with independent review.
+
 ## Stage 1 — Native foundation
 
 **Starts from:** A clean, committed and pushed baseline with local `main` matching live remote `main`, the approved master documents, and the approved Docker-primary deployment direction. The verified Stage 1 starting commit is recorded in [NATIVE-MIGRATION-PROGRESS.md](NATIVE-MIGRATION-PROGRESS.md).
@@ -89,7 +91,7 @@ Do not demand exhaustive protocol-level proof for every ordinary system call or 
 
 ## Stage 3 — Complete native filesystem operations
 
-**Starts from:** Accepted Stage 2 workspace/reader slice and Stage 1 topology qualification.
+**Starts from:** Accepted Stage 2 workspace/reader slice and Stage 1 topology qualification. Stage 3 planning assesses the actual completed Stage 2 source and establishes the shared filesystem module organization (NAD-028) before dependent implementation.
 **Objective and owner:** Rust provides the complete operation implementations, with isolated verification before durable production activation.
 
 - **Packages:** `3.1` contained reads, range streams and enumeration; `3.2` staging, publication and complete Copy; `3.3` file/directory movement, restore and ordered batches; `3.4` authorized replacement, removal and controlled cleanup. Extend the Stage 2 implementation. Keep `rename_no_replace` internal to those operations.

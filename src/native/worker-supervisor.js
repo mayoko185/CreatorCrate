@@ -1,9 +1,11 @@
 // Connection and process-lifetime supervision for the bundled Rust worker
 // (native/). It only starts the worker in its private protocol mode, validates
-// the handshake, carries the qualification ping, detects failure, keeps a
-// bounded stderr tail and shuts the process down with verified exit. Native job
-// execution, scheduling, filesystem work and recovery belong to the worker, not
-// here. Nothing in production starts it; see src/native/qualify-worker.js.
+// the handshake, carries the qualification ping and, in the job-qualification
+// composition, job requests, detects failure, keeps a bounded stderr tail and
+// shuts the process down with verified exit. Native job admission, scheduling,
+// lifecycle, cancellation and outcomes belong to the worker: this module relays
+// one request at a time and keeps no job state. Nothing in production starts
+// it; see src/native/qualify-worker.js.
 //
 // There are deliberately no retries, restarts, heartbeats or request queues:
 // any connection failure ends the connection and terminates the process.
@@ -14,12 +16,19 @@ import { access, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  FrameDecoder, WorkerErrorResponse,
-  encodeFrame, helloMessage, pingMessage, readHelloReply, readPingReply,
+  FrameDecoder, JOB_CAPABILITY, WorkerErrorResponse,
+  encodeFrame, helloMessage, jobRequestMessage, pingMessage, readHelloReply, readJobReply, readPingReply,
 } from './worker-protocol.js';
 
 const PROTOCOL_FLAG = '--protocol-stdio';
+// Selects the worker's explicit job-qualification composition; followed by the
+// input root and the workspace root it authorizes.
+const JOBS_FLAG = '--qualify-jobs';
+// Follows the job roots, with the Node.js executable and the codec adapter
+// script the worker may run as its fixed codec.
+const CODEC_FLAG = '--codec';
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+export const CODEC_ADAPTER = fileURLToPath(new URL('./codec-adapter.js', import.meta.url));
 
 export const NATIVE_WORKER_DEFAULTS = Object.freeze({
   startupTimeoutMs: 5000,
@@ -120,6 +129,7 @@ class NativeWorkerConnection {
   #startupTimer = null;
   #pending = null;
   #nextId = 1;
+  #jobs = false;
   #stderrTail = Buffer.alloc(0);
   #stderrBytes = 0;
   #exit = null;
@@ -145,6 +155,8 @@ class NativeWorkerConnection {
   get pid() { return this.#child?.pid; }
   get state() { return this.#state; }
   get identity() { return this.#identity; }
+  // True once the worker granted the job capability.
+  get jobs() { return this.#jobs; }
   get failure() { return this.#failure; }
   // Set only from the child's 'exit' event (or a spawn that created no process).
   get exit() { return this.#exit; }
@@ -160,8 +172,13 @@ class NativeWorkerConnection {
 
   async start() {
     const ready = new Promise((resolve, reject) => { this.#startup = { resolve, reject }; });
+    const { leadingArgs, qualifyJobs } = this.#options;
+    const jobArgs = qualifyJobs ? [JOBS_FLAG, qualifyJobs.inputRoot, qualifyJobs.workspaceRoot] : [];
+    const { codec } = qualifyJobs || {};
+    if (codec) jobArgs.push(CODEC_FLAG, codec.node, codec.adapter);
+    const args = [...leadingArgs, PROTOCOL_FLAG, ...jobArgs];
     try {
-      this.#child = spawn(this.#executable, [...this.#options.leadingArgs, PROTOCOL_FLAG], {
+      this.#child = spawn(this.#executable, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -175,7 +192,7 @@ class NativeWorkerConnection {
       'startup_timeout',
       `worker did not complete the handshake within ${startupTimeoutMs} ms`,
     )), startupTimeoutMs);
-    this.#child.stdin.write(encodeFrame(helloMessage()));
+    this.#child.stdin.write(encodeFrame(helloMessage(undefined, this.#requestedCapabilities())));
     let error = null;
     try {
       await ready;
@@ -200,18 +217,59 @@ class NativeWorkerConnection {
     throw error;
   }
 
-  // Sends one qualification ping. Only one may be outstanding: the exchange
-  // proves the connection works and is not a general request channel.
+  #requestedCapabilities() {
+    return this.#options.qualifyJobs ? [JOB_CAPABILITY] : undefined;
+  }
+
+  // Sends one qualification ping and resolves with the echoed payload. A
+  // worker error frame in reply ends the connection.
   ping(payload, { timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs } = {}) {
+    return this.#request({
+      label: (id) => `qualification ping ${id}`,
+      build: (id) => pingMessage(id, payload),
+      read: readPingReply,
+      requestTimeoutMs,
+      fatalWorkerErrors: true,
+      settle: (id, echoed, roundTripMs) => ({ id, payload: echoed, roundTripMs }),
+    });
+  }
+
+  // Relays one job request (`job_submit`, `job_query`, `job_cancel`,
+  // `engine_query`, `engine_drain` or `engine_shutdown`) and resolves with the
+  // worker's reply fields. A worker rejection of the request, such as
+  // `capacity_reached` or `unknown_job`, rejects with WorkerErrorResponse and
+  // leaves the connection usable; a malformed or uncorrelated reply ends it.
+  // Requires the granted job capability.
+  jobRequest(type, fields = {}, { timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs } = {}) {
+    if (this.#state === 'ready' && !this.#jobs) {
+      return Promise.reject(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability'));
+    }
+    // The reply is checked against the request as encoded, not against `fields`.
+    let request;
+    return this.#request({
+      label: (id) => `job request ${id} (${type})`,
+      build: (id) => {
+        request = jobRequestMessage(id, type, fields);
+        return request;
+      },
+      read: (message) => readJobReply(message, request),
+      requestTimeoutMs,
+      fatalWorkerErrors: false,
+      settle: (id, reply) => reply,
+    });
+  }
+
+  // Only one request may be outstanding; there is no request queue.
+  #request({ label, build, read, requestTimeoutMs, fatalWorkerErrors, settle }) {
     if (this.#state !== 'ready') return Promise.reject(this.#unavailableError());
     if (this.#pending) {
-      return Promise.reject(new NativeWorkerError('request_in_progress', 'a qualification ping is already outstanding'));
+      return Promise.reject(new NativeWorkerError('request_in_progress', 'a request is already outstanding'));
     }
     const id = this.#nextId;
     let frame;
     try {
       timeoutMs('timeoutMs', requestTimeoutMs);
-      frame = encodeFrame(pingMessage(id, payload));
+      frame = encodeFrame(build(id));
     } catch (err) {
       return Promise.reject(new NativeWorkerError('invalid_request', err.message, { cause: err }));
     }
@@ -221,12 +279,15 @@ class NativeWorkerConnection {
       // A late reply would leave the stream position unknown, so a timeout ends the connection.
       const timer = setTimeout(() => this.#fail(new NativeWorkerError(
         'request_timeout',
-        `no reply to qualification ping ${id} within ${requestTimeoutMs} ms`,
+        `no reply to ${label(id)} within ${requestTimeoutMs} ms`,
       )), requestTimeoutMs);
       this.#pending = {
         id,
+        label: label(id),
+        read,
+        fatalWorkerErrors,
         timer,
-        resolve: (echoed) => resolve({ id, payload: echoed, roundTripMs: performance.now() - started }),
+        resolve: (value) => resolve(settle(id, value, performance.now() - started)),
         reject,
       };
       this.#child.stdin.write(frame);
@@ -404,10 +465,17 @@ class NativeWorkerConnection {
   #onMessage(message) {
     if (this.#state === 'starting') {
       try {
-        this.#identity = readHelloReply(message);
+        this.#identity = readHelloReply(message, { capabilities: this.#requestedCapabilities() });
       } catch (err) {
         this.#fail(handshakeError(err));
         return;
+      }
+      if (this.#options.qualifyJobs) {
+        if (!this.#identity.capabilities.includes(JOB_CAPABILITY)) {
+          this.#fail(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability'));
+          return;
+        }
+        this.#jobs = true;
       }
       clearTimeout(this.#startupTimer);
       this.#startupTimer = null;
@@ -420,15 +488,20 @@ class NativeWorkerConnection {
       this.#fail(new NativeWorkerError('unexpected_message', `worker sent "${message.type}" with no request outstanding`));
       return;
     }
-    let echoed;
+    let value;
     try {
-      echoed = readPingReply(message, pending.id);
+      value = pending.read(message, pending.id);
     } catch (err) {
-      const code = err instanceof WorkerErrorResponse ? 'worker_error' : 'protocol_error';
-      this.#fail(new NativeWorkerError(code, `qualification ping ${pending.id} failed: ${err.message}`, { cause: err }));
+      const rejected = err instanceof WorkerErrorResponse;
+      if (rejected && !pending.fatalWorkerErrors) {
+        this.#settlePending((p) => p.reject(err));
+        return;
+      }
+      const code = rejected ? 'worker_error' : 'protocol_error';
+      this.#fail(new NativeWorkerError(code, `${pending.label} failed: ${err.message}`, { cause: err }));
       return;
     }
-    this.#settlePending((p) => p.resolve(echoed));
+    this.#settlePending((p) => p.resolve(value));
   }
 
   #settlePending(settle) {
@@ -522,11 +595,35 @@ class NativeWorkerConnection {
 // startup failure the process is terminated before the returned promise
 // rejects; the error carries `exit` and `diagnostics` where available.
 //
-// `leadingArgs` (arguments before the protocol flag) exists so tests can run a
-// script fixture through the Node executable; the bundled worker takes none.
-// `hooks.spawned(child)` is a test-only observer.
+// `qualifyJobs: { inputRoot, workspaceRoot }` starts the worker's explicit
+// job-qualification composition, which may read inputs only beneath
+// `inputRoot` and allocates its private workspaces only beneath
+// `workspaceRoot`: two existing disposable directories, neither inside the
+// other. Jobs name inputs relative to `inputRoot`; the worker opens, stages
+// and cleans up, and this module never touches those paths. `codec: true`
+// adds the worker's codec and its `archive` and `watermark` workloads, run as
+// this process's own Node.js executable with src/native/codec-adapter.js;
+// `codec: { node, adapter }` names other absolute paths (tests). Jobs never
+// choose them. Startup
+// fails with `capability_unavailable` unless the job capability is
+// granted. `leadingArgs` (arguments before the protocol flag) exists so tests
+// can run a script fixture through the Node executable; the bundled worker
+// takes none. `hooks.spawned(child)` is a test-only observer.
 export async function startNativeWorker(options = {}) {
-  const settings = { ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, ...options };
+  const settings = { ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, qualifyJobs: false, ...options };
+  const { qualifyJobs } = settings;
+  if (qualifyJobs !== false && !(qualifyJobs !== null && typeof qualifyJobs === 'object'
+    && [qualifyJobs.inputRoot, qualifyJobs.workspaceRoot].every((root) => typeof root === 'string' && root !== ''))) {
+    throw new TypeError('qualifyJobs must be false or { inputRoot, workspaceRoot } with non-empty paths');
+  }
+  if (qualifyJobs && qualifyJobs.codec !== undefined && qualifyJobs.codec !== false) {
+    const codec = qualifyJobs.codec === true ? { node: process.execPath, adapter: CODEC_ADAPTER } : qualifyJobs.codec;
+    if (codec === null || typeof codec !== 'object'
+      || ![codec.node, codec.adapter].every((file) => typeof file === 'string' && path.isAbsolute(file))) {
+      throw new TypeError('qualifyJobs.codec must be true, false or { node, adapter } with absolute paths');
+    }
+    settings.qualifyJobs = { ...qualifyJobs, codec: { node: codec.node, adapter: codec.adapter } };
+  }
   for (const name of ['startupTimeoutMs', 'requestTimeoutMs', 'gracefulExitTimeoutMs', 'terminateTimeoutMs', 'killTimeoutMs']) {
     timeoutMs(name, settings[name]);
   }

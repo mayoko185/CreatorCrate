@@ -13,6 +13,12 @@ const identity = { name: 'creatorcrate-native-worker', version: '0.0.0', target:
 const send = (message) => process.stdout.write(encodeFrame(message));
 const sendHello = (overrides = {}) => send({ type: 'hello', protocol: 1, worker: identity, ...overrides });
 const helloFrame = () => encodeFrame({ type: 'hello', protocol: 1, worker: identity });
+const sendRaw = (text) => {
+  const body = Buffer.from(text);
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.length, 0);
+  process.stdout.write(Buffer.concat([header, body]));
+};
 // Keeps the process alive regardless of stdin.
 const stayAlive = () => setInterval(() => {}, 1 << 30);
 const STAYS_AFTER_EOF = new Set(['silent', 'ignore-eof', 'ignore-term', 'close-stdout', 'close-stdin']);
@@ -22,6 +28,9 @@ const onHello = {
   incompatible: () => sendHello({ protocol: 2 }),
   'wrong-name': () => sendHello({ worker: { ...identity, name: 'some-other-worker' } }),
   'echo-hello': () => send({ type: 'hello', protocol: 1 }),
+  jobs: () => sendHello({ capabilities: ['jobs'] }),
+  'jobs-wrong-id': () => sendHello({ capabilities: ['jobs'] }),
+  'jobs-denied': () => sendHello({ capabilities: [] }),
   // A valid hello and an unsolicited pong in a single write, so the
   // supervisor receives both in one stdout chunk.
   'hello-pong': () => process.stdout.write(Buffer.concat([helloFrame(), encodeFrame({ type: 'pong', id: 1 })])),
@@ -80,6 +89,26 @@ if (mode === 'close-stdin') {
         greeted = true;
         if (onHello[mode]) onHello[mode]();
         else sendHello();
+        continue;
+      }
+      // Canned job replies exercise the supervisor's transport only; the real
+      // job engine is covered by the Rust tests and the job process tests. A
+      // string `reply` field is sent verbatim, with $ID replaced by the
+      // request id, so tests can deliver replies JSON.stringify cannot write.
+      if (mode.startsWith('jobs') && message.type !== 'ping') {
+        if (typeof message.reply === 'string') {
+          sendRaw(message.reply.replaceAll('$ID', String(message.id)));
+        } else if (message.type === 'job_query' && message.job_id === 404) {
+          send({ type: 'error', id: message.id, code: 'unknown_job', message: 'job 404 was not issued by this worker session' });
+        } else if (message.type.startsWith('engine_')) {
+          const admission = { engine_drain: 'draining', engine_shutdown: 'stopping' }[message.type] ?? 'open';
+          send({ type: 'engine', id: message.id, admission, queued: 0, running: 0, stopping: 0, retained: 0, settled: true });
+        } else {
+          send({
+            type: 'job', id: mode === 'jobs-wrong-id' ? message.id + 1 : message.id, job_id: 1, kind: 'stage_file',
+            project: 'p', state: 'queued', stop_requested: false, progress: { completed: 0, total: 1 },
+          });
+        }
         continue;
       }
       if (message.type !== 'ping') continue;

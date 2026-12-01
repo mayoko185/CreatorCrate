@@ -1,0 +1,1331 @@
+//! Shared native filesystem slice: contained roots, contained regular-file
+//! input, Rust-owned private workspaces, bounded streaming, private staged
+//! output and owned cleanup. Native operations call these functions directly;
+//! nothing here knows which feature or job is calling.
+//!
+//! Containment comes from `cap-std` directory capabilities: every path is
+//! resolved beneath a directory handle that the composition opened once, so a
+//! request can name a relative path but never widen its authority. Each
+//! function does one ordinary operation and reports what the operating system
+//! said; there are no repeated metadata checks or identity proofs.
+//!
+//! Nothing here publishes into a public namespace, replaces, or records
+//! durable recovery state: a completed stage is private input for a later
+//! native operation.
+
+use std::cell::Cell;
+use std::fmt::{self, Display};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
+use rustix::fs::OFlags;
+
+/// Streaming buffer size. It bounds the memory a stream uses regardless of
+/// file size while keeping system calls per byte low.
+pub const CHUNK_BYTES: usize = 1024 * 1024;
+/// Bound on a relative path supplied by a request; it also keeps every reply
+/// that echoes a path far below the protocol frame limit.
+pub const MAX_PATH_BYTES: usize = 1024;
+/// The common file-name limit of local Linux filesystems and SMB.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+/// Names tried before workspace allocation gives up. Each name is fresh, so
+/// only a parent being filled with colliding names concurrently exhausts it.
+const WORKSPACE_NAME_ATTEMPTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsErrorKind {
+    /// The path is not an acceptable contained relative path.
+    InvalidPath,
+    /// A path that leads outside its authorized root.
+    Escape,
+    Missing,
+    Denied,
+    /// The input is not a regular file, or a path component is not a
+    /// directory.
+    WrongType,
+    /// A byte bound was reached.
+    LimitExceeded,
+    /// The filesystem no longer matches what the operation established
+    /// earlier, such as an input that changed length while it was read or a
+    /// workspace whose name no longer refers to it.
+    Changed,
+    /// A workspace area holds residue of a workspace that could not be
+    /// removed, so it creates no further workspaces.
+    Residue,
+    /// Any other operating-system failure, including unavailable storage.
+    Io,
+}
+
+#[derive(Debug)]
+pub struct FsError {
+    /// The classification native operations branch on. The staging
+    /// workload reports only the message, so nothing in the worker reads it
+    /// yet.
+    #[allow(dead_code)]
+    pub kind: FsErrorKind,
+    message: String,
+    source: Option<io::Error>,
+}
+
+impl FsError {
+    pub fn new(kind: FsErrorKind, message: impl Into<String>) -> FsError {
+        FsError {
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// The operating-system error behind this failure, if there was one.
+    pub fn io_error(&self) -> Option<&io::Error> {
+        self.source.as_ref()
+    }
+}
+
+impl Display for FsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FsError {}
+
+/// The operating-system error as reported, with its `ErrorKind`.
+pub fn describe(error: &io::Error) -> String {
+    format!("{:?}: {error}", error.kind())
+}
+
+/// cap-std reports a path that would leave the directory capability, whether
+/// detected by `openat2(RESOLVE_BENEATH)` or by its own resolution, as
+/// `PermissionDenied` without an OS error code.
+pub fn is_containment_escape(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+}
+
+/// Classifies an operating-system error from operation `what`.
+pub fn classify(what: impl Display, error: io::Error) -> FsError {
+    let (kind, meaning) = if is_containment_escape(&error) {
+        (FsErrorKind::Escape, "leads outside its authorized root")
+    } else {
+        match error.kind() {
+            ErrorKind::NotFound => (FsErrorKind::Missing, "not found"),
+            ErrorKind::PermissionDenied => (FsErrorKind::Denied, "permission denied"),
+            ErrorKind::NotADirectory => (
+                FsErrorKind::WrongType,
+                "a path component is not a directory",
+            ),
+            _ => (FsErrorKind::Io, "failed"),
+        }
+    };
+    FsError {
+        kind,
+        message: format!("{what}: {meaning} ({})", describe(&error)),
+        source: Some(error),
+    }
+}
+
+/// Validates a request-supplied relative path: 1 to `MAX_PATH_BYTES` bytes of
+/// `/`-separated components, each a plain name of at most
+/// `MAX_COMPONENT_BYTES` bytes. Absolute paths, empty components, `.`, `..`,
+/// NUL, backslashes (a separator to SMB servers) and control characters are
+/// refused. Syntax only: no filesystem access, so it is safe on the
+/// responsive control path. Containment itself is enforced when the path is
+/// opened beneath a capability.
+pub fn relative_path(path: &str) -> Result<&Path, FsError> {
+    // An oversized path is not echoed, so the report stays bounded.
+    let shown = if path.len() <= MAX_PATH_BYTES {
+        format!("path {path:?}")
+    } else {
+        "path".to_owned()
+    };
+    let invalid = |reason: &str| {
+        FsError::new(
+            FsErrorKind::InvalidPath,
+            format!("{shown} is invalid: {reason}"),
+        )
+    };
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return Err(invalid(&format!("it must be 1 to {MAX_PATH_BYTES} bytes")));
+    }
+    if path.starts_with('/') {
+        return Err(invalid("it is absolute"));
+    }
+    if path.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(invalid("it contains a control character or backslash"));
+    }
+    for component in path.split('/') {
+        match component {
+            "" => return Err(invalid("it has an empty component")),
+            "." | ".." => return Err(invalid("it has a \".\" or \"..\" component")),
+            name if name.len() > MAX_COMPONENT_BYTES => {
+                return Err(invalid(&format!(
+                    "a component exceeds {MAX_COMPONENT_BYTES} bytes"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(Path::new(path))
+}
+
+/// A single plain file name, for names created inside a workspace.
+fn plain_name(name: &str) -> Result<&str, FsError> {
+    relative_path(name)?;
+    if name.contains('/') {
+        return Err(FsError::new(
+            FsErrorKind::InvalidPath,
+            format!("{name:?} is not a single file name"),
+        ));
+    }
+    Ok(name)
+}
+
+/// An authorized root. Only the composition binds one, from a path it was
+/// given; requests then name relative paths beneath it.
+pub struct ContainedRoot {
+    dir: Dir,
+}
+
+impl ContainedRoot {
+    /// Binds `path` as an authorized root. This is the only use of ambient
+    /// authority in the slice.
+    pub fn open_ambient(path: &Path) -> io::Result<ContainedRoot> {
+        Ok(ContainedRoot::from_dir(Dir::open_ambient_dir(
+            path,
+            ambient_authority(),
+        )?))
+    }
+
+    pub fn from_dir(dir: Dir) -> ContainedRoot {
+        ContainedRoot { dir }
+    }
+
+    pub fn into_dir(self) -> Dir {
+        self.dir
+    }
+
+    /// Opens the regular file at relative `path` for reading.
+    ///
+    /// The type is checked on the opened handle, not by a separate path
+    /// lookup. The open is non-blocking so a FIFO or similar special file
+    /// cannot hold the call waiting for a peer; it is then refused as the
+    /// wrong type. `O_NOCTTY` keeps a terminal from becoming the controlling
+    /// terminal. Non-blocking mode is cleared again for the regular file, so
+    /// ordinary reads behave normally on every filesystem.
+    pub fn open_regular_file(&self, path: &str) -> Result<InputFile, FsError> {
+        let relative = relative_path(path)?;
+        let what = format_args!("open input {path}");
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+        let file = self
+            .dir
+            .open_with(relative, &options)
+            .map_err(|e| classify(&what, e))?;
+        let metadata = file.metadata().map_err(|e| classify(&what, e))?;
+        if !metadata.is_file() {
+            return Err(FsError::new(
+                FsErrorKind::WrongType,
+                format!("open input {path}: not a regular file"),
+            ));
+        }
+        let flags = rustix::fs::fcntl_getfl(&file).map_err(|e| classify(&what, e.into()))?;
+        rustix::fs::fcntl_setfl(&file, flags - OFlags::NONBLOCK)
+            .map_err(|e| classify(&what, e.into()))?;
+        Ok(InputFile {
+            file,
+            len: metadata.len(),
+        })
+    }
+}
+
+/// An open contained regular file and its length when opened.
+pub struct InputFile {
+    file: File,
+    len: u64,
+}
+
+impl InputFile {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl Read for InputFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl io::Seek for InputFile {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+/// Whether a stream continues after a chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Streamed {
+    pub bytes: u64,
+    /// The chunk callback stopped the stream before end of input.
+    pub stopped: bool,
+}
+
+/// Streams `source` to end of input through `buffer`, handing each chunk read
+/// to `chunk`. A short read is an ordinary chunk; interrupted reads are
+/// retried. More than `max_bytes` is `LimitExceeded`. The callback writes the
+/// chunk, reports progress and decides whether to stop, so cancellation is
+/// observed between chunks and never inside a system call.
+pub fn stream(
+    source: &mut impl Read,
+    what: &str,
+    max_bytes: u64,
+    buffer: &mut [u8],
+    mut chunk: impl FnMut(&[u8]) -> Result<Flow, FsError>,
+) -> Result<Streamed, FsError> {
+    let mut bytes = 0u64;
+    loop {
+        let n = match source.read(buffer) {
+            Ok(0) => {
+                return Ok(Streamed {
+                    bytes,
+                    stopped: false,
+                });
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(classify(format_args!("read {what} at byte {bytes}"), e)),
+        };
+        bytes += n as u64;
+        if bytes > max_bytes {
+            return Err(FsError::new(
+                FsErrorKind::LimitExceeded,
+                format!("read {what}: more than {max_bytes} bytes"),
+            ));
+        }
+        if chunk(&buffer[..n])? == Flow::Stop {
+            return Ok(Streamed {
+                bytes,
+                stopped: true,
+            });
+        }
+    }
+}
+
+/// An authorized parent directory in which Rust allocates private
+/// workspaces.
+///
+/// If a workspace cannot be removed, the area records it and refuses every
+/// later allocation, so repeated work cannot pile up unremoved residue behind
+/// a failure nobody has dealt with. Clearing that state is deliberately not
+/// automatic.
+pub struct WorkspaceArea {
+    dir: Dir,
+    /// Where the area is, for residue reports only; never used for access.
+    location: PathBuf,
+    prefix: &'static str,
+    workspace_bytes: u64,
+    residue: Mutex<Option<String>>,
+}
+
+impl WorkspaceArea {
+    /// `prefix` starts every workspace name; `workspace_bytes` bounds the
+    /// bytes written to the stages of each workspace.
+    pub fn new(
+        dir: Dir,
+        location: PathBuf,
+        prefix: &'static str,
+        workspace_bytes: u64,
+    ) -> WorkspaceArea {
+        WorkspaceArea {
+            dir,
+            location,
+            prefix,
+            workspace_bytes,
+            residue: Mutex::new(None),
+        }
+    }
+
+    /// What is known about the first workspace that could not be removed:
+    /// where it remains, or that where it is now is unknown.
+    pub fn residue(&self) -> Option<String> {
+        self.residue_lock().clone()
+    }
+
+    fn residue_lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        // The guarded value is a plain report, valid whatever panicked.
+        self.residue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `<prefix>-<pid>-<n>`, where `n` is the current time in nanoseconds,
+    /// raised where needed so it strictly increases within this process.
+    /// Uniqueness is a convenience; exclusive creation is the guarantee.
+    fn next_name(&self) -> String {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let previous = LAST
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(nanos.max(last + 1))
+            })
+            .unwrap_or_default();
+        format!(
+            "{}-{}-{}",
+            self.prefix,
+            std::process::id(),
+            nanos.max(previous + 1)
+        )
+    }
+
+    /// Creates a new, empty workspace with a fresh name.
+    pub fn create(&self) -> Result<Workspace<'_>, FsError> {
+        let names: Vec<String> = (0..WORKSPACE_NAME_ATTEMPTS)
+            .map(|_| self.next_name())
+            .collect();
+        self.create_from(names)
+    }
+
+    /// Creates the workspace under the first of `names` that does not exist.
+    /// `mkdir` is exclusive, so an existing directory of that name, whoever
+    /// made it, is skipped and never adopted.
+    fn create_from(
+        &self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<Workspace<'_>, FsError> {
+        if let Some(residue) = self.residue() {
+            return Err(FsError::new(
+                FsErrorKind::Residue,
+                format!(
+                    "workspace area refuses new workspaces: an earlier workspace could not be removed: {residue}"
+                ),
+            ));
+        }
+        for name in names {
+            match self.dir.create_dir(&name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(classify(format_args!("create workspace {name}"), e)),
+            }
+            // From here the directory is ours: dropping the workspace removes
+            // it, including when the open below fails.
+            let mut workspace = Workspace {
+                area: self,
+                name,
+                dir: None,
+                used: Cell::new(0),
+                removed: false,
+            };
+            let what = format!("open workspace {}", workspace.name);
+            workspace.dir = Some(
+                self.dir
+                    .open_dir(&workspace.name)
+                    .map_err(|e| classify(what, e))?,
+            );
+            return Ok(workspace);
+        }
+        Err(FsError::new(
+            FsErrorKind::Io,
+            format!("create workspace: {WORKSPACE_NAME_ATTEMPTS} candidate names already existed"),
+        ))
+    }
+}
+
+/// A private workspace that Rust created exclusively and owns. It is removed,
+/// with everything in it, by `remove` or, as a fallback, when dropped; its
+/// contents are removed through its own handle, and its name in the area only
+/// while that name still refers to it.
+pub struct Workspace<'a> {
+    area: &'a WorkspaceArea,
+    name: String,
+    /// `None` only before the directory is opened and after removal.
+    dir: Option<Dir>,
+    used: Cell<u64>,
+    removed: bool,
+}
+
+impl Workspace<'_> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The workspace directory capability: paths beneath it stay inside the
+    /// workspace.
+    pub fn dir(&self) -> &Dir {
+        self.dir
+            .as_ref()
+            .expect("a live workspace holds its directory")
+    }
+
+    /// Where the workspace is, for reports.
+    pub fn location(&self) -> PathBuf {
+        self.area.location.join(&self.name)
+    }
+
+    /// Bytes counted against the workspace bound so far: everything its
+    /// stage writers accepted, including bytes of a failed write.
+    pub fn used(&self) -> u64 {
+        self.used.get()
+    }
+
+    /// Creates the stage `name` exclusively; it may hold at most `limit`
+    /// bytes, within the workspace's own bound.
+    pub fn create_stage(&self, name: &str, limit: u64) -> Result<StageWriter<'_>, FsError> {
+        let name = plain_name(name)?;
+        let file = self
+            .dir()
+            .open_with(name, OpenOptions::new().write(true).create_new(true))
+            .map_err(|e| classify(format_args!("create stage {name}"), e))?;
+        Ok(StageWriter {
+            workspace: self,
+            file,
+            name: name.to_owned(),
+            limit,
+            written: 0,
+            failure: None,
+        })
+    }
+
+    /// Opens a completed stage of this workspace for reading.
+    pub fn open_stage(&self, stage: &Stage) -> Result<File, FsError> {
+        if stage.workspace != self.name {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                format!("stage {} belongs to another workspace", stage.name),
+            ));
+        }
+        self.dir()
+            .open(&stage.name)
+            .map_err(|e| classify(format_args!("open stage {}", stage.name), e))
+    }
+
+    /// Removes the workspace and everything in it. Every stage writer has
+    /// been dropped by now, since each borrows the workspace. A failure is
+    /// recorded in the area, which then refuses new workspaces.
+    pub fn remove(mut self) -> Result<(), FsError> {
+        self.remove_owned()
+    }
+
+    fn remove_owned(&mut self) -> Result<(), FsError> {
+        if self.removed {
+            return Ok(());
+        }
+        self.removed = true;
+        let location = self.location().display().to_string();
+        let outcome = match self.dir.take() {
+            Some(dir) => remove_held(&self.area.dir, &self.name, dir),
+            // Created but never opened: with no handle, nothing under the
+            // name can be shown to be ours, so only an empty directory is
+            // removed. A missing name proves nothing either.
+            None => match self.area.dir.remove_dir(&self.name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    Err(Unremoved::Displaced("its name no longer exists"))
+                }
+                other => other.map_err(Unremoved::Unlocated),
+            },
+        };
+        let (report, error) = match outcome {
+            Ok(()) => return Ok(()),
+            Err(Unremoved::AtName(e)) => {
+                let mut error = classify(format_args!("remove workspace {location}"), e);
+                error
+                    .message
+                    .push_str("; its remaining contents stay there");
+                (format!("it remains at {location}"), error)
+            }
+            Err(Unremoved::Unlocated(e)) => {
+                let detail = format!("originally created at {location}; current location unknown");
+                let report = format!("workspace {} {detail} ({})", self.name, describe(&e));
+                (
+                    report,
+                    classify(format_args!("remove workspace {detail}"), e),
+                )
+            }
+            Err(Unremoved::Displaced(why)) => {
+                let detail = format!(
+                    "it moved away from {location} ({why}), so it was not removed and where it is now is unknown"
+                );
+                let error = FsError::new(
+                    FsErrorKind::Changed,
+                    format!("remove workspace {}: {detail}", self.name),
+                );
+                (format!("workspace {}: {detail}", self.name), error)
+            }
+        };
+        self.area.residue_lock().get_or_insert(report);
+        Err(error)
+    }
+}
+
+/// Why a workspace was not removed.
+enum Unremoved {
+    /// Failed after the workspace's name was shown to refer to it, so it
+    /// remains under that name.
+    AtName(io::Error),
+    /// Failed before the name was shown to refer to the workspace, so where
+    /// it is now is unknown.
+    Unlocated(io::Error),
+    /// The workspace's name in its area no longer refers to the workspace.
+    Displaced(&'static str),
+}
+
+/// Removes the workspace held by `dir`, named `name` in `area`.
+///
+/// The contents go first, through the held handle, so only what is inside
+/// the workspace itself is removed, wherever the workspace now is. The empty
+/// directory can then only be removed by name, so that name must still refer
+/// to the held directory: one moved away is reported, never assumed gone, and
+/// whatever now has its name is left alone. The final `rmdir` is not
+/// recursive, so if a concurrent rename swaps something in between the check
+/// and the removal, at most an empty directory can be removed in its place,
+/// never content. The handle is held until then, so its identity cannot be
+/// reused by another directory.
+fn remove_held(area: &Dir, name: &str, dir: Dir) -> Result<(), Unremoved> {
+    let contents = remove_contents(&dir);
+    let held = rustix::fs::fstat(&dir).map_err(|e| Unremoved::Unlocated(e.into()))?;
+    match rustix::fs::statat(area, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino) => {}
+        Ok(_) => {
+            return Err(Unremoved::Displaced(
+                "its name now refers to something else",
+            ));
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            return Err(Unremoved::Displaced("its name no longer exists"));
+        }
+        Err(e) => return Err(Unremoved::Unlocated(contents.err().unwrap_or(e.into()))),
+    }
+    contents.map_err(Unremoved::AtName)?;
+    area.remove_dir(name).map_err(Unremoved::AtName)
+}
+
+/// Removes every entry of `dir` through `dir` itself; subdirectories are
+/// removed recursively beneath it without following symbolic links.
+fn remove_contents(dir: &Dir) -> io::Result<()> {
+    for entry in dir.entries()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dir.remove_dir_all(entry.file_name())?;
+        } else {
+            entry.remove_file()?;
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Workspace<'_> {
+    // Fallback for an unwinding or abandoned workspace: the same owned
+    // removal, and a failure is still recorded as residue in the area.
+    fn drop(&mut self) {
+        let _ = self.remove_owned();
+    }
+}
+
+/// A stage being written. Dropping it without `finish` leaves an incomplete
+/// file that is never reported as a stage and is removed with the workspace.
+pub struct StageWriter<'w> {
+    workspace: &'w Workspace<'w>,
+    file: File,
+    name: String,
+    limit: u64,
+    written: u64,
+    /// The first failed write. A failed write may have moved none, some or
+    /// all of its bytes, so the file no longer has known content; the length
+    /// check in `finish` cannot tell, since a write that moved nothing leaves
+    /// it matching.
+    failure: Option<(FsErrorKind, String)>,
+}
+
+impl StageWriter<'_> {
+    /// Writes all of `bytes`, within the stage and workspace bounds. A
+    /// partial write is continued. Any failure leaves the stage incomplete
+    /// for good: later writes and `finish` fail too.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), FsError> {
+        if let Some(failure) = &self.failure {
+            return Err(self.failed(format!("write stage {}", self.name), failure));
+        }
+        let result = self.write_within_bounds(bytes);
+        if let Err(error) = &result {
+            self.failure = Some((error.kind, error.message.clone()));
+        }
+        result
+    }
+
+    fn failed(&self, what: String, (kind, message): &(FsErrorKind, String)) -> FsError {
+        FsError::new(*kind, format!("{what}: an earlier write failed: {message}"))
+    }
+
+    fn write_within_bounds(&mut self, bytes: &[u8]) -> Result<(), FsError> {
+        let len = bytes.len() as u64;
+        let used = self.workspace.used.get();
+        if self.written + len > self.limit {
+            return Err(FsError::new(
+                FsErrorKind::LimitExceeded,
+                format!(
+                    "write stage {}: exceeds its {}-byte limit",
+                    self.name, self.limit
+                ),
+            ));
+        }
+        if used + len > self.workspace.area.workspace_bytes {
+            return Err(FsError::new(
+                FsErrorKind::LimitExceeded,
+                format!(
+                    "write stage {}: workspace exceeds its {}-byte limit",
+                    self.name, self.workspace.area.workspace_bytes
+                ),
+            ));
+        }
+        // Counted before writing: bytes of a failed write may be on disk.
+        self.workspace.used.set(used + len);
+        self.file.write_all(bytes).map_err(|e| {
+            classify(
+                format_args!("write stage {} at byte {}", self.name, self.written),
+                e,
+            )
+        })?;
+        self.written += len;
+        Ok(())
+    }
+
+    /// Completes the stage. `sync_data` is where the operating system reports
+    /// write-back failures deferred since `write` returned, notably on network
+    /// storage; it is used to detect those errors, not as a durability
+    /// promise. The length on the open handle must equal what was written.
+    /// Dropping the handle afterwards cannot report a close error, so none is
+    /// claimed.
+    pub fn finish(self) -> Result<Stage, FsError> {
+        let what = format!("complete stage {}", self.name);
+        if let Some(failure) = &self.failure {
+            return Err(self.failed(what, failure));
+        }
+        self.file.sync_data().map_err(|e| classify(&what, e))?;
+        let len = self.file.metadata().map_err(|e| classify(&what, e))?.len();
+        if len != self.written {
+            return Err(FsError::new(
+                FsErrorKind::Changed,
+                format!(
+                    "{what}: holds {len} bytes after {} were written",
+                    self.written
+                ),
+            ));
+        }
+        drop(self.file);
+        Ok(Stage {
+            workspace: self.workspace.name.clone(),
+            name: self.name,
+            len,
+        })
+    }
+}
+
+/// A completed, closed private stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage {
+    workspace: String,
+    name: String,
+    len: u64,
+}
+
+impl Stage {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicU32;
+
+    /// A fresh, exclusively created directory under the test temporary
+    /// directory, removed on drop.
+    pub(crate) struct Scratch {
+        pub(crate) path: PathBuf,
+    }
+
+    impl Scratch {
+        pub(crate) fn new() -> Scratch {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "creatorcrate-workspace-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Scratch { path }
+        }
+
+        pub(crate) fn dir(&self) -> Dir {
+            Dir::open_ambient_dir(&self.path, ambient_authority()).unwrap()
+        }
+
+        pub(crate) fn subdir(&self, name: &str) -> PathBuf {
+            let path = self.path.join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        }
+
+        pub(crate) fn names(&self, sub: &str) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.path.join(sub))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn area(scratch: &Scratch, workspace_bytes: u64) -> WorkspaceArea {
+        WorkspaceArea::new(
+            scratch.dir(),
+            scratch.path.clone(),
+            "test-ws",
+            workspace_bytes,
+        )
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn relative_paths_are_validated_by_syntax() {
+        for good in ["a", "a/b/c.bin", "with space", "ünï/çödé", &"n".repeat(255)] {
+            assert!(relative_path(good).is_ok(), "{good:?}");
+        }
+        let long = "a/".repeat(MAX_PATH_BYTES / 2) + "a";
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a/./b",
+            ".",
+            "a//b",
+            "a/",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            &"n".repeat(256),
+            &long,
+        ] {
+            let error = relative_path(bad).unwrap_err();
+            assert_eq!(error.kind, FsErrorKind::InvalidPath, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn contained_regular_files_open_with_their_length() {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(scratch.path.join("in/sub")).unwrap();
+        std::fs::write(scratch.path.join("in/sub/file.bin"), b"twelve bytes").unwrap();
+        let root = ContainedRoot::open_ambient(&scratch.path.join("in")).unwrap();
+        let mut input = root.open_regular_file("sub/file.bin").unwrap();
+        assert_eq!(input.len(), 12);
+        let mut read = Vec::new();
+        input.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"twelve bytes");
+        // Non-blocking mode was cleared on the regular file.
+        let flags = rustix::fs::fcntl_getfl(&input.file).unwrap();
+        assert!(!flags.contains(OFlags::NONBLOCK));
+    }
+
+    #[test]
+    fn contained_input_refuses_escapes_missing_paths_and_other_types() {
+        let scratch = Scratch::new();
+        let input = scratch.subdir("in");
+        std::fs::write(scratch.path.join("secret"), b"outside").unwrap();
+        std::fs::create_dir(input.join("dir")).unwrap();
+        std::fs::write(input.join("file"), b"f").unwrap();
+        std::os::unix::fs::symlink("../secret", input.join("up-link")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", input.join("abs-link")).unwrap();
+        std::os::unix::fs::symlink("file", input.join("in-link")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            input.join("fifo"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let root = ContainedRoot::open_ambient(&input).unwrap();
+        let cases = [
+            ("../secret", FsErrorKind::InvalidPath),
+            ("/etc/passwd", FsErrorKind::InvalidPath),
+            ("up-link", FsErrorKind::Escape),
+            ("abs-link", FsErrorKind::Escape),
+            ("missing", FsErrorKind::Missing),
+            ("missing/deeper", FsErrorKind::Missing),
+            ("file/child", FsErrorKind::WrongType),
+            ("dir", FsErrorKind::WrongType),
+            // A FIFO with no writer would block an ordinary open forever.
+            ("fifo", FsErrorKind::WrongType),
+        ];
+        for (path, kind) in cases {
+            let error = root.open_regular_file(path).err().unwrap();
+            assert_eq!(error.kind, kind, "{path}: {error}");
+        }
+        // A link that stays inside the root is an ordinary contained input.
+        assert_eq!(root.open_regular_file("in-link").unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read(scratch.path.join("secret")).unwrap(),
+            b"outside"
+        );
+    }
+
+    /// Requires an unprivileged identity: root bypasses mode bits.
+    #[test]
+    fn unreadable_input_is_reported_as_denied() {
+        let scratch = Scratch::new();
+        let input = scratch.subdir("in");
+        std::fs::write(input.join("locked"), b"x").unwrap();
+        set_mode(&input.join("locked"), 0o000);
+        let root = ContainedRoot::open_ambient(&input).unwrap();
+        let error = root.open_regular_file("locked").err().unwrap();
+        set_mode(&input.join("locked"), 0o600);
+        assert_eq!(error.kind, FsErrorKind::Denied, "{error}");
+    }
+
+    #[test]
+    fn workspaces_are_created_exclusively_and_skip_existing_names() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, 1024);
+        std::fs::create_dir(scratch.path.join("taken")).unwrap();
+        std::fs::write(scratch.path.join("taken/foreign"), b"keep").unwrap();
+        let workspace = area
+            .create_from(["taken".to_owned(), "fresh".to_owned()])
+            .unwrap();
+        assert_eq!(workspace.name(), "fresh");
+        assert_eq!(scratch.names(""), ["fresh", "taken"]);
+        workspace.remove().unwrap();
+        // The colliding directory was neither adopted nor touched.
+        assert_eq!(scratch.names(""), ["taken"]);
+        assert_eq!(scratch.names("taken"), ["foreign"]);
+
+        let error = area.create_from(["taken".to_owned()]).err().unwrap();
+        assert_eq!(error.kind, FsErrorKind::Io);
+        let first = area.create().unwrap();
+        let second = area.create().unwrap();
+        assert_ne!(first.name(), second.name());
+        let parts: Vec<&str> = first
+            .name()
+            .strip_prefix("test-ws-")
+            .unwrap()
+            .split('-')
+            .collect();
+        assert_eq!(parts[0], std::process::id().to_string());
+        assert!(
+            parts.len() == 2 && parts[1].parse::<u64>().is_ok(),
+            "{}",
+            first.name()
+        );
+    }
+
+    #[test]
+    fn stages_complete_with_their_content_and_cleanup_spares_siblings() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path.join("sibling"), b"keep").unwrap();
+        let area = area(&scratch, 1 << 20);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", 100).unwrap();
+        writer.write(b"hello ").unwrap();
+        writer.write(b"stage").unwrap();
+        let stage = writer.finish().unwrap();
+        assert_eq!((stage.name.as_str(), stage.len()), ("out", 11));
+        let mut read = Vec::new();
+        workspace
+            .open_stage(&stage)
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, b"hello stage");
+
+        // Exclusive: an existing stage name is refused and left intact.
+        let collision = workspace.create_stage("out", 100).err().unwrap();
+        assert_eq!(
+            collision.io_error().unwrap().kind(),
+            ErrorKind::AlreadyExists
+        );
+        for bad in ["a/b", "..", ""] {
+            assert_eq!(
+                workspace.create_stage(bad, 1).err().unwrap().kind,
+                FsErrorKind::InvalidPath
+            );
+        }
+        let other = area.create().unwrap();
+        assert_eq!(
+            other.open_stage(&stage).err().unwrap().kind,
+            FsErrorKind::InvalidPath
+        );
+        drop(other);
+
+        workspace.remove().unwrap();
+        assert_eq!(scratch.names(""), ["sibling"]);
+        assert_eq!(
+            std::fs::read(scratch.path.join("sibling")).unwrap(),
+            b"keep"
+        );
+        assert!(area.residue().is_none());
+    }
+
+    #[test]
+    fn stage_and_workspace_bounds_are_enforced() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, 10);
+        let workspace = area.create().unwrap();
+        let mut a = workspace.create_stage("a", 6).unwrap();
+        a.write(b"12345").unwrap();
+        assert_eq!(a.write(b"67").unwrap_err().kind, FsErrorKind::LimitExceeded);
+        assert_eq!(a.written, 5);
+        // A refused write fails the writer like any other failed write.
+        assert_eq!(a.finish().unwrap_err().kind, FsErrorKind::LimitExceeded);
+        let mut b = workspace.create_stage("b", 100).unwrap();
+        b.write(b"1234").unwrap();
+        // 5 + 4 bytes are used; two more exceed the workspace's 10.
+        assert_eq!(b.write(b"xy").unwrap_err().kind, FsErrorKind::LimitExceeded);
+        assert_eq!(workspace.used.get(), 9);
+        drop(b);
+        // Failed stages stay counted until the workspace is removed, so only
+        // one byte is left for a new stage.
+        let mut c = workspace.create_stage("c", 100).unwrap();
+        assert_eq!(c.write(b"12").unwrap_err().kind, FsErrorKind::LimitExceeded);
+        let mut d = workspace.create_stage("d", 100).unwrap();
+        d.write(b"1").unwrap();
+        assert_eq!(d.finish().unwrap().len(), 1);
+        drop(c);
+        // The incomplete stages were never reported; removal takes them along.
+        drop(workspace);
+        assert!(scratch.names("").is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_an_incomplete_stage_that_is_removed() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"partial").unwrap();
+        // Replacing the handle with a read-only one makes the next write fail
+        // with a real operating-system error.
+        writer.file = workspace.dir().open("out").unwrap();
+        let error = writer.write(b"more").unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Io, "{error}");
+        assert!(
+            error.to_string().contains("write stage out at byte 7"),
+            "{error}"
+        );
+        drop(writer);
+        workspace.remove().unwrap();
+        assert!(scratch.names("").is_empty());
+    }
+
+    #[test]
+    fn a_write_that_failed_without_transferring_bytes_never_completes() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"partial").unwrap();
+        // A read-only handle fails the next write before any byte moves, so
+        // the file length still equals the bytes recorded as written.
+        writer.file = workspace.dir().open("out").unwrap();
+        writer.write(b"more").unwrap_err();
+        assert_eq!(writer.file.metadata().unwrap().len(), writer.written);
+        let error = writer.finish().err().unwrap();
+        assert!(
+            error.to_string().contains("an earlier write failed"),
+            "{error}"
+        );
+        assert_eq!(workspace.used.get(), 11);
+        workspace.remove().unwrap();
+        assert!(scratch.names("").is_empty());
+    }
+
+    #[test]
+    fn a_failed_writer_cannot_be_resumed_into_a_completed_stage() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"abc").unwrap();
+        let writable = std::mem::replace(&mut writer.file, workspace.dir().open("out").unwrap());
+        writer.write(b"lost").unwrap_err();
+        // Even with a working handle again, the writer stays failed.
+        writer.file = writable;
+        let again = writer.write(b"def").unwrap_err();
+        assert!(
+            again.to_string().contains("an earlier write failed"),
+            "{again}"
+        );
+        assert_eq!(writer.file.metadata().unwrap().len(), writer.written);
+        assert!(writer.finish().is_err());
+        workspace.remove().unwrap();
+    }
+
+    #[test]
+    fn a_partially_transferred_failed_write_never_completes_and_stays_accounted() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        // A non-blocking pipe accepts only its capacity, then refuses the
+        // rest: a real partial transfer followed by an error.
+        let (mut reader, pipe) = io::pipe().unwrap();
+        let pipe = std::os::fd::OwnedFd::from(pipe);
+        let flags = rustix::fs::fcntl_getfl(&pipe).unwrap();
+        rustix::fs::fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).unwrap();
+        writer.file = File::from_std(std::fs::File::from(pipe));
+        let bytes = vec![7u8; 4 * CHUNK_BYTES];
+        let error = writer.write(&bytes).unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Io, "{error}");
+        let mut transferred = vec![0u8; bytes.len()];
+        let n = reader.read(&mut transferred).unwrap();
+        assert!(n > 0 && n < bytes.len(), "{n}");
+        // The reserved bytes stay counted until the workspace is removed.
+        assert_eq!(workspace.used.get(), bytes.len() as u64);
+        assert!(writer.write(b"x").is_err());
+        assert!(writer.finish().is_err());
+        assert_eq!(workspace.used.get(), bytes.len() as u64);
+        workspace.remove().unwrap();
+        assert!(scratch.names("").is_empty());
+    }
+
+    #[test]
+    fn finish_rejects_a_stage_whose_length_differs_from_what_was_written() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"0123456789").unwrap();
+        writer.file.set_len(4).unwrap();
+        let error = writer.finish().unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Changed, "{error}");
+    }
+
+    struct Chunks(Vec<io::Result<Vec<u8>>>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.0.remove(0)?;
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn stream_handles_short_and_interrupted_reads_limits_errors_and_stops() {
+        let mut buffer = [0u8; 8];
+        let interrupted = || Err(io::Error::from(ErrorKind::Interrupted));
+        let mut source = Chunks(vec![Ok(b"ab".to_vec()), interrupted(), Ok(b"cde".to_vec())]);
+        let mut seen = Vec::new();
+        let streamed = stream(&mut source, "src", 5, &mut buffer, |chunk| {
+            seen.push(chunk.to_vec());
+            Ok(Flow::Continue)
+        })
+        .unwrap();
+        assert_eq!(
+            streamed,
+            Streamed {
+                bytes: 5,
+                stopped: false
+            }
+        );
+        assert_eq!(seen, [b"ab".to_vec(), b"cde".to_vec()]);
+
+        let mut source = Chunks(vec![Ok(b"abc".to_vec()), Ok(b"def".to_vec())]);
+        let error = stream(&mut source, "src", 5, &mut buffer, |_| Ok(Flow::Continue)).unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::LimitExceeded);
+
+        let mut source = Chunks(vec![
+            Ok(b"abc".to_vec()),
+            Err(io::Error::other("device gone")),
+        ]);
+        let error =
+            stream(&mut source, "src", 100, &mut buffer, |_| Ok(Flow::Continue)).unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Io);
+        assert!(error.to_string().contains("read src at byte 3"), "{error}");
+
+        let mut source = Chunks(vec![Ok(b"abc".to_vec()), Ok(b"def".to_vec())]);
+        let streamed = stream(&mut source, "src", 100, &mut buffer, |_| Ok(Flow::Stop)).unwrap();
+        assert_eq!(
+            streamed,
+            Streamed {
+                bytes: 3,
+                stopped: true
+            }
+        );
+    }
+
+    /// Requires an unprivileged identity: a read-only area denies removing
+    /// the workspace's own entry.
+    #[test]
+    fn a_workspace_that_cannot_be_removed_stops_further_allocation() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"data").unwrap();
+        writer.finish().unwrap();
+        let name = workspace.name().to_owned();
+        set_mode(&scratch.path, 0o500);
+        let error = workspace.remove().unwrap_err();
+        set_mode(&scratch.path, 0o700);
+        assert_eq!(error.kind, FsErrorKind::Denied, "{error}");
+        let location = scratch.path.join(&name).display().to_string();
+        assert!(error.to_string().contains(&location), "{error}");
+        assert!(!error.to_string().contains("unknown"), "{error}");
+        assert_eq!(area.residue(), Some(format!("it remains at {location}")));
+        assert_eq!(scratch.names(""), [name.clone()]);
+
+        let refused = area.create().err().unwrap();
+        assert_eq!(refused.kind, FsErrorKind::Residue);
+        assert!(refused.to_string().contains(&location), "{refused}");
+        assert_eq!(scratch.names(""), [name]);
+    }
+
+    /// A workspace holding one stage, renamed to `moved`, with an unrelated
+    /// directory holding `foreign.txt` created under its original name.
+    fn displace_and_replace(scratch: &Scratch, workspace: &Workspace) {
+        let mut writer = workspace.create_stage("out", u64::MAX).unwrap();
+        writer.write(b"owned").unwrap();
+        writer.finish().unwrap();
+        let original = scratch.path.join(workspace.name());
+        std::fs::rename(&original, scratch.path.join("moved")).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("foreign.txt"), b"foreign").unwrap();
+    }
+
+    fn assert_replacement_kept_and_area_fenced(
+        scratch: &Scratch,
+        area: &WorkspaceArea,
+        name: &str,
+    ) {
+        assert_eq!(
+            std::fs::read(scratch.path.join(name).join("foreign.txt")).unwrap(),
+            b"foreign"
+        );
+        // The displaced workspace was emptied through its own handle but is
+        // not claimed as removed.
+        assert!(scratch.path.join("moved").is_dir());
+        assert!(scratch.names("moved").is_empty());
+        let residue = area.residue().expect("displacement is recorded as residue");
+        assert!(residue.contains("unknown"), "{residue}");
+        assert_eq!(area.create().err().unwrap().kind, FsErrorKind::Residue);
+    }
+
+    #[test]
+    fn a_renamed_and_replaced_workspace_never_removes_the_replacement() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let name = workspace.name().to_owned();
+        displace_and_replace(&scratch, &workspace);
+        let error = workspace.remove().unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Changed, "{error}");
+        assert!(
+            error.to_string().contains("refers to something else"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("stay there"), "{error}");
+        assert_replacement_kept_and_area_fenced(&scratch, &area, &name);
+    }
+
+    #[test]
+    fn dropping_a_renamed_and_replaced_workspace_never_removes_the_replacement() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        let name = workspace.name().to_owned();
+        displace_and_replace(&scratch, &workspace);
+        drop(workspace);
+        assert_replacement_kept_and_area_fenced(&scratch, &area, &name);
+    }
+
+    #[test]
+    fn a_workspace_moved_away_from_its_name_is_not_reported_as_removed() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let workspace = area.create().unwrap();
+        std::fs::rename(
+            scratch.path.join(workspace.name()),
+            scratch.path.join("moved"),
+        )
+        .unwrap();
+        let error = workspace.remove().unwrap_err();
+        assert_eq!(error.kind, FsErrorKind::Changed, "{error}");
+        assert!(error.to_string().contains("no longer exists"), "{error}");
+        assert!(scratch.path.join("moved").is_dir());
+        assert!(area.residue().is_some());
+    }
+
+    #[test]
+    fn a_workspace_that_was_never_opened_removes_only_an_empty_directory() {
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        // As after a failed open: the name was created, but no handle is
+        // held, so whatever is now under it cannot be shown to be ours.
+        std::fs::create_dir(scratch.path.join("unopened")).unwrap();
+        std::fs::write(scratch.path.join("unopened/foreign.txt"), b"foreign").unwrap();
+        drop(Workspace {
+            area: &area,
+            name: "unopened".to_owned(),
+            dir: None,
+            used: Cell::new(0),
+            removed: false,
+        });
+        assert_eq!(
+            std::fs::read(scratch.path.join("unopened/foreign.txt")).unwrap(),
+            b"foreign"
+        );
+        let residue = area.residue().unwrap();
+        assert!(residue.contains("current location unknown"), "{residue}");
+        assert_eq!(area.create().err().unwrap().kind, FsErrorKind::Residue);
+
+        let clean = area_named(&scratch, "empty");
+        drop(Workspace {
+            area: &clean.0,
+            name: "empty".to_owned(),
+            dir: None,
+            used: Cell::new(0),
+            removed: false,
+        });
+        assert!(!clean.1.exists());
+        assert!(clean.0.residue().is_none());
+    }
+
+    /// An area in its own subdirectory holding one empty directory `name`.
+    fn area_named(scratch: &Scratch, name: &str) -> (WorkspaceArea, PathBuf) {
+        let root = scratch.subdir("sub");
+        std::fs::create_dir(root.join(name)).unwrap();
+        let dir = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+        (
+            WorkspaceArea::new(dir, root.clone(), "test-ws", u64::MAX),
+            root.join(name),
+        )
+    }
+}

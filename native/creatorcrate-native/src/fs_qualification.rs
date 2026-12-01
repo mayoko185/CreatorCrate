@@ -8,27 +8,28 @@
 //! not CreatorCrate's production filesystem operations, which belong to later
 //! migration stages.
 //!
-//! Every effect stays inside one fresh run directory created exclusively under
-//! the supplied root, which is removed afterwards; nothing else under the root
-//! is read or changed.
+//! Every effect stays inside one fresh run directory, a private workspace
+//! created exclusively under the supplied root and removed afterwards; nothing
+//! else under the root is read or changed. The run directory, escape
+//! classification and streaming use the shared `workspace` functions.
 
 use std::ffi::OsStr;
 use std::fmt::Display;
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions, Permissions, PermissionsExt};
 use rustix::fs::RenameFlags;
 use rustix::io::Errno;
 
+use crate::workspace::{self, CHUNK_BYTES, Flow, WorkspaceArea, describe};
+
 /// 512 MiB: slightly larger than the 509,519,333-byte archive in the observed
 /// production incident, without needing multi-gigabyte fixtures.
 pub const DEFAULT_LARGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
-/// Streaming buffer for the large-file copy and verification. It bounds the
-/// memory used regardless of file size.
-const CHUNK_BYTES: usize = 1024 * 1024;
+const RUN_PREFIX: &str = "creatorcrate-fs-qualification";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -132,12 +133,6 @@ macro_rules! ensure {
     };
 }
 
-/// The operating-system error as reported, with its `ErrorKind`; any
-/// interpretation is the caller's.
-fn describe(error: &io::Error) -> String {
-    format!("{:?}: {error}", error.kind())
-}
-
 /// An operation the check needs to succeed.
 fn step<T>(result: io::Result<T>, what: impl Display) -> Result<T, Finding> {
     result.map_err(|e| fail(format!("{what}: {}", describe(&e))))
@@ -161,11 +156,10 @@ fn kind(expected: ErrorKind) -> impl Fn(&io::Error) -> bool {
     move |e| e.kind() == expected
 }
 
-/// cap-std reports a path that would leave the directory capability, whether
-/// detected by `openat2(RESOLVE_BENEATH)` or by its own resolution, as
+/// cap-std's report of a path that would leave the directory capability:
 /// `PermissionDenied` "a path led outside of the filesystem".
 fn escape(e: &io::Error) -> bool {
-    e.kind() == ErrorKind::PermissionDenied && e.raw_os_error().is_none()
+    workspace::is_containment_escape(e)
 }
 
 fn errno(expected: Errno) -> impl Fn(&io::Error) -> bool {
@@ -911,7 +905,7 @@ fn large_file_copy(work: &Dir, bytes: u64) -> CheckResult {
     let wrote = rate(bytes, started);
 
     let started = Instant::now();
-    let source = step(work.open("large.src"), "open large.src")?;
+    let mut source = step(work.open("large.src"), "open large.src")?;
     let mut copy = step(
         work.open_with(
             "large.copy",
@@ -919,13 +913,14 @@ fn large_file_copy(work: &Dir, bytes: u64) -> CheckResult {
         ),
         "create large.copy",
     )?;
-    let copied = step(
-        io::copy(
-            &mut BufReader::with_capacity(CHUNK_BYTES, source),
-            &mut copy,
-        ),
-        "stream large.src to large.copy",
-    )?;
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let copied = workspace::stream(&mut source, "large.src", bytes, &mut buffer, |chunk| {
+        copy.write_all(chunk)
+            .map_err(|e| workspace::classify("write large.copy", e))?;
+        Ok(Flow::Continue)
+    })
+    .map_err(|e| fail(format!("stream large.src to large.copy: {e}")))?
+    .bytes;
     step(copy.sync_all(), "flush large.copy")?;
     drop(copy);
     ensure!(copied == bytes, "copy streamed {copied} of {bytes} bytes");
@@ -1124,17 +1119,6 @@ fn filesystem_type(dir: &Dir) -> String {
     }
 }
 
-fn run_name() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "creatorcrate-fs-qualification-{}-{nanos}",
-        std::process::id()
-    )
-}
-
 /// Runs every check inside a fresh run directory under `root` and writes a
 /// report. Exit status 0 only when every check passes, the report is written
 /// and the run directory is removed; 1 otherwise, including when a capability
@@ -1159,23 +1143,34 @@ fn qualify_reporting(
             return Ok(1);
         }
     };
-    let name = run_name();
-    if let Err(e) = root_dir.create_dir(&name) {
-        writeln!(out, "run directory: cannot create {name}: {}", describe(&e))?;
-        writeln!(out, "RESULT: FAIL")?;
-        return Ok(1);
-    }
+    // The checks write directly through the run directory's capability, so
+    // its byte bound does not apply to them.
+    let area = WorkspaceArea::new(root_dir, root.to_path_buf(), RUN_PREFIX, u64::MAX);
+    let run = match area.create() {
+        Ok(run) => run,
+        Err(e) => {
+            writeln!(out, "run directory: cannot create: {e}")?;
+            writeln!(out, "RESULT: FAIL")?;
+            return Ok(1);
+        }
+    };
+    let name = run.name().to_owned();
 
     // From here the run directory exists and is ours, so every outcome,
     // including a report that can no longer be written, attempts its removal.
-    let checks = run_checks(&root_dir, &name, options, out);
-    let cleanup = match root_dir.remove_dir_all(&name) {
+    let checks = run_checks(run.dir(), &name, options, out);
+    let cleanup = match run.remove() {
         Ok(()) => Ok(format!("cleanup: removed {name}")),
-        Err(e) => Err(format!(
-            "cleanup: could not remove {}: {}; qualification fixtures may remain there",
-            root.join(&name).display(),
-            describe(&e)
-        )),
+        Err(e) => Err(match e.io_error() {
+            Some(io) => format!(
+                "cleanup: could not remove {}: {}; qualification fixtures may remain there",
+                root.join(&name).display(),
+                describe(io)
+            ),
+            // The run directory moved away from its name, so that path is
+            // not where any fixtures are.
+            None => format!("cleanup: {e}"),
+        }),
     };
     let passed = matches!(checks, Ok(true)) && cleanup.is_ok();
     let cleanup_line = cleanup.unwrap_or_else(|line| line);
@@ -1201,20 +1196,13 @@ fn qualify_reporting(
 /// Reports the environment and runs every check in the run directory `name`.
 /// Returns whether every check passed, or the error that stopped the report.
 fn run_checks(
-    root_dir: &Dir,
+    run_dir: &Dir,
     name: &str,
     options: &Options,
     out: &mut impl Write,
 ) -> io::Result<bool> {
-    let run_dir = match root_dir.open_dir(name) {
-        Ok(dir) => dir,
-        Err(e) => {
-            writeln!(out, "run directory: cannot open {name}: {}", describe(&e))?;
-            return Ok(false);
-        }
-    };
     writeln!(out, "run directory: {name}")?;
-    writeln!(out, "filesystem: {}", filesystem_type(&run_dir))?;
+    writeln!(out, "filesystem: {}", filesystem_type(run_dir))?;
     writeln!(
         out,
         "identity: uid {} gid {}",
@@ -1606,6 +1594,42 @@ mod tests {
             std::fs::read(scratch.path.join("unrelated.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn a_run_directory_moved_away_fails_without_removing_its_replacement() {
+        let scratch = Scratch::new();
+        let root = scratch.path.clone();
+        let mut out = AfterRunDirectory {
+            written: Vec::new(),
+            announced: false,
+            on_run_directory: || {
+                let run = root.join(&root_names(&root)[0]);
+                std::fs::rename(&run, root.join("moved")).unwrap();
+                std::fs::create_dir(&run).unwrap();
+                std::fs::write(run.join("foreign.txt"), b"foreign").unwrap();
+            },
+            refuse_after: false,
+        };
+        let code = qualify(&scratch.path, &small_options(), &mut out).unwrap();
+        let written = String::from_utf8(out.written).unwrap();
+        assert_eq!(code, 1, "{written}");
+        let run = written
+            .lines()
+            .find_map(|l| l.strip_prefix("run directory: "))
+            .unwrap()
+            .to_owned();
+        assert!(
+            written.contains(&format!("\ncleanup: remove workspace {run}: it moved away")),
+            "{written}"
+        );
+        assert!(!written.contains("may remain there"), "{written}");
+        assert!(written.ends_with("\nRESULT: FAIL\n"), "{written}");
+        assert_eq!(
+            std::fs::read(scratch.path.join(&run).join("foreign.txt")).unwrap(),
+            b"foreign"
+        );
+        assert!(root_names(&scratch.path.join("moved")).is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FrameDecoder, WORKER_PROTOCOL, WorkerErrorResponse, WorkerProtocolError,
-  encodeFrame, helloMessage, pingMessage, readHelloReply, readPingReply,
+  JOB_CAPABILITY, encodeFrame, helloMessage, jobRequestMessage, pingMessage, readHelloReply, readJobReply, readPingReply,
 } from '../src/native/worker-protocol.js';
 
 const { headerBytes, maxMessageBytes } = WORKER_PROTOCOL;
@@ -338,5 +338,175 @@ describe('reply validation', () => {
     for (const id of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expectProtocolError(() => readPingReply(error(id), 1), 'malformed_message');
     }
+  });
+});
+
+describe('job capability and job requests', () => {
+  const identity = { name: 'creatorcrate-native-worker', version: '1.2.3', target: 't', profile: 'debug' };
+  const hello = (extra = {}) => ({ type: 'hello', protocol: 1, worker: identity, ...extra });
+  const job = (extra = {}) => ({
+    type: 'job', id: 3, job_id: 7, kind: 'stage_file', project: 'p', state: 'running',
+    stop_requested: false, progress: { completed: 1, total: 4 }, ...extra,
+  });
+  const engine = (extra = {}) => ({
+    type: 'engine', id: 3, admission: 'open', queued: 0, running: 1, stopping: 0, retained: 2, settled: false, ...extra,
+  });
+
+  it('requests capabilities only when asked, keeping the original hello otherwise', () => {
+    expect(helloMessage()).toEqual({ type: 'hello', protocol: 1 });
+    expect(helloMessage(undefined, [JOB_CAPABILITY])).toEqual({ type: 'hello', protocol: 1, capabilities: ['jobs'] });
+    for (const capabilities of ['jobs', [''], ['jobs', 'jobs'], [1], null]) {
+      expectProtocolError(() => helloMessage(1, capabilities), 'malformed_message');
+    }
+  });
+
+  it('reports granted capabilities, which must be a requested subset', () => {
+    const requested = { capabilities: ['jobs'] };
+    expect(readHelloReply(hello({ capabilities: ['jobs'] }), requested)).toEqual({ protocol: 1, ...identity, capabilities: ['jobs'] });
+    expect(readHelloReply(hello({ capabilities: [] }), requested).capabilities).toEqual([]);
+    expect(Object.isFrozen(readHelloReply(hello({ capabilities: ['jobs'] }), requested).capabilities)).toBe(true);
+    // Without a request the identity keeps its original shape.
+    expect(readHelloReply(hello({ capabilities: ['jobs'] }))).toEqual({ protocol: 1, ...identity });
+    for (const capabilities of [undefined, 'jobs', [3], ['jobs', 'jobs']]) {
+      expectProtocolError(() => readHelloReply(hello({ capabilities }), requested), 'malformed_message');
+    }
+    expectProtocolError(() => readHelloReply(hello({ capabilities: ['other'] }), requested), 'malformed_message');
+  });
+
+  it('shapes job requests without interpreting their fields', () => {
+    expect(jobRequestMessage(4, 'job_submit', { submission: 1, job: { kind: 'x' } }))
+      .toEqual({ type: 'job_submit', id: 4, submission: 1, job: { kind: 'x' } });
+    expect(jobRequestMessage(5, 'engine_query')).toEqual({ type: 'engine_query', id: 5 });
+    expectProtocolError(() => jobRequestMessage(1, 'ping'), 'malformed_message');
+    expectProtocolError(() => jobRequestMessage(1, 'job_query', { id: 2 }), 'malformed_message');
+    expectProtocolError(() => jobRequestMessage(1, 'job_query', { type: 'x' }), 'malformed_message');
+    expectProtocolError(() => jobRequestMessage(1, 'job_query', []), 'malformed_message');
+    expectProtocolError(() => jobRequestMessage(-1, 'job_query'), 'malformed_message');
+  });
+
+  const query = (extra = {}) => ({ type: 'job_query', id: 3, job_id: 7, ...extra });
+  const request = (type, extra = {}) => ({ type, id: 3, ...extra });
+
+  it('returns correlated job and engine replies without transport fields', () => {
+    const reply = readJobReply(job(), query());
+    expect(reply).toEqual({
+      job_id: 7, kind: 'stage_file', project: 'p', state: 'running',
+      stop_requested: false, progress: { completed: 1, total: 4 },
+    });
+    expect(Object.isFrozen(reply)).toBe(true);
+    expect(readJobReply(job({ stop_requested: true }), request('job_cancel', { job_id: 7 })).stop_requested).toBe(true);
+    expect(readJobReply(job({ state: 'queued', job_id: 9 }), request('job_submit', { submission: 1 })).job_id).toBe(9);
+    expect(readJobReply(job({ state: 'failed', failure: 'boom' }), query()).failure).toBe('boom');
+    for (const state of ['succeeded', 'cancelled']) expect(readJobReply(job({ state }), query()).state).toBe(state);
+    expect(readJobReply(engine(), request('engine_query'))).toMatchObject({ admission: 'open', settled: false });
+    expect(readJobReply(engine({ admission: 'draining' }), request('engine_drain')).admission).toBe('draining');
+    expect(readJobReply(engine({ admission: 'stopping', queued: 0, running: 0, settled: true }), request('engine_shutdown')))
+      .toMatchObject({ settled: true });
+    expectProtocolError(() => readJobReply(job(), request('frobnicate')), 'malformed_message');
+    expectProtocolError(() => readJobReply(job(), null), 'malformed_message');
+  });
+
+  it('refuses a reply of the wrong type or for another request or job', () => {
+    expectProtocolError(() => readJobReply(job({ id: 4 }), request('job_cancel', { job_id: 7 })), 'correlation_mismatch');
+    expectProtocolError(() => readJobReply(engine(), request('job_submit')), 'unsupported_message');
+    expectProtocolError(() => readJobReply(job(), request('engine_query')), 'unsupported_message');
+    expectProtocolError(() => readJobReply({ type: 'pong', id: 3 }, query()), 'unsupported_message');
+    expectProtocolError(() => readJobReply(job({ job_id: 8 }), query()), 'correlation_mismatch');
+    expectProtocolError(() => readJobReply(job({ job_id: 8 }), request('job_cancel', { job_id: 7 })), 'correlation_mismatch');
+  });
+
+  it('refuses job replies with missing or invalid essential fields', () => {
+    const invalid = [
+      { job_id: undefined }, { job_id: '7' }, { job_id: 0 }, { job_id: -1 }, { job_id: 1.5 },
+      { job_id: Number.MAX_SAFE_INTEGER + 1 },
+      { kind: undefined }, { kind: '' }, { project: undefined }, { project: 3 }, { project: '' },
+      { state: undefined }, { state: 'paused' }, { state: 'Running' }, { state: 3 },
+      { stop_requested: undefined }, { stop_requested: 1 },
+      // A stop request is reported only while running.
+      { state: 'cancelled', stop_requested: true }, { state: 'queued', stop_requested: true },
+      { progress: undefined }, { progress: [] }, { progress: { completed: 1 } },
+      { progress: { completed: -1, total: 4 } }, { progress: { completed: 5, total: 4 } },
+      { progress: { completed: 0.5, total: 4 } },
+      // Failure information is present exactly when the job failed.
+      { state: 'failed' }, { state: 'failed', failure: 3 }, { failure: 'boom' }, { state: 'succeeded', failure: 'boom' },
+    ];
+    for (const fields of invalid) {
+      expectProtocolError(() => readJobReply(job(fields), query()), 'malformed_message');
+    }
+    // A newly admitted job is queued, never already running or terminal.
+    for (const state of ['running', 'succeeded', 'failed', 'cancelled']) {
+      const fields = state === 'failed' ? { state, failure: 'x' } : { state };
+      expectProtocolError(() => readJobReply(job(fields), request('job_submit')), 'malformed_message');
+    }
+  });
+
+  it('refuses engine replies with invalid summary fields', () => {
+    const invalid = [
+      { admission: undefined }, { admission: 'closed' }, { queued: undefined }, { queued: -1 }, { running: '1' },
+      { stopping: 1.5 }, { retained: undefined }, { stopping: 2 }, { settled: 'no' }, { settled: true },
+      { queued: 0, running: 0, settled: false },
+      { codec_active: -1 }, { codec_active: '1' }, { codec_active: 2 }, { codec_active: null },
+    ];
+    expect(readJobReply(engine({ codec_active: 1 }), request('engine_query'))).toMatchObject({ codec_active: 1 });
+    for (const fields of invalid) {
+      expectProtocolError(() => readJobReply(engine(fields), request('engine_query')), 'malformed_message');
+    }
+    expectProtocolError(() => readJobReply(engine(), request('engine_drain')), 'malformed_message');
+    expectProtocolError(() => readJobReply(engine({ admission: 'draining' }), request('engine_shutdown')), 'malformed_message');
+    expectProtocolError(
+      () => readJobReply(engine({ admission: 'stopping', queued: 1, running: 0 }), request('engine_shutdown')),
+      'malformed_message',
+    );
+  });
+
+  it('surfaces only a correlated job rejection as a worker error', () => {
+    const rejection = { type: 'error', id: 3, code: 'duplicate_submission', message: 'm' };
+    let caught;
+    try {
+      readJobReply(rejection, request('job_submit'));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(WorkerErrorResponse);
+    expect(caught).toMatchObject({ code: 'duplicate_submission', id: 3 });
+    // A duplicate rejection never names an existing job, even if a reply did.
+    expect(caught).not.toHaveProperty('jobId');
+    try {
+      readJobReply({ ...rejection, job_id: 7 }, request('job_submit'));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(WorkerErrorResponse);
+    expect(caught).not.toHaveProperty('jobId');
+    expect(() => readJobReply({ ...rejection, code: 'capacity_reached' }, request('job_submit')))
+      .toThrow(WorkerErrorResponse);
+    expectProtocolError(() => readJobReply({ ...rejection, id: null }, request('job_submit')), 'correlation_mismatch');
+    expectProtocolError(() => readJobReply({ ...rejection, id: 9 }, request('job_submit')), 'correlation_mismatch');
+    expectProtocolError(() => readJobReply({ ...rejection, id: undefined }, query()), 'malformed_message');
+    expectProtocolError(() => readJobReply({ ...rejection, code: 3 }, query()), 'malformed_message');
+    // Outside job requests an uncorrelated error is still surfaced as is.
+    expect(() => readPingReply({ ...rejection, id: null }, 3)).toThrow(WorkerErrorResponse);
+    expect(() => readHelloReply({ ...rejection, id: null, code: 'incompatible_protocol' })).toThrow(WorkerErrorResponse);
+  });
+
+  it('checks the spelling of job and engine reply ids on the wire', () => {
+    const jobFrame = (jobId) => rawFrame(`{"type":"job","id":1,"job_id":${jobId},"kind":"k","project":"p",`
+      + '"state":"queued","stop_requested":false,"progress":{"completed":0,"total":1}}');
+    for (const jobId of ['9007199254740990.5', '1.0', '1e0', '1E2', '-0', '1.5']) {
+      expect(() => new FrameDecoder().push(jobFrame(jobId)), jobId).toThrow(WorkerProtocolError);
+    }
+    expect(new FrameDecoder().push(jobFrame('9007199254740991'))[0].job_id).toBe(Number.MAX_SAFE_INTEGER);
+    expect(new FrameDecoder().push(jobFrame('1'))[0].job_id).toBe(1);
+    // Out of range or non-numeric spellings decode but fail reply validation.
+    const tooLarge = new FrameDecoder().push(jobFrame('9007199254740992'))[0];
+    expectProtocolError(() => readJobReply(tooLarge, { type: 'job_query', id: 1, job_id: 9007199254740992 }), 'malformed_message');
+    expect(() => new FrameDecoder().push(rawFrame('{"type":"job","id":1.0,"job_id":1}'))).toThrow(WorkerProtocolError);
+    expect(new FrameDecoder().push(rawFrame('{"type":"engine","id":2,"admission":"open","settled":true}')))
+      .toEqual([{ type: 'engine', id: 2, admission: 'open', settled: true }]);
+    // job_id is not an identifier of other message types, so its spelling there is ignored.
+    expect(new FrameDecoder().push(rawFrame('{"type":"error","id":1,"code":"c","message":"m","job_id":1.0}'))[0])
+      .toMatchObject({ code: 'c' });
+    // A nested job_id is not the reply's identifier either.
+    expect(new FrameDecoder().push(rawFrame('{"type":"pong","id":1,"x":{"job_id":1.0,"id":2.5}}'))[0].id).toBe(1);
   });
 });

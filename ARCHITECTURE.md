@@ -18,9 +18,29 @@ The approved native Rust migration is documented separately under
 [roadmap](docs/native/NATIVE-MIGRATION-ROADMAP.md), the governing
 [decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md) and verified
 [progress](docs/native/NATIVE-MIGRATION-PROGRESS.md). Those documents describe a
-planned target, not the running system. No native Rust component is part of
-the production architecture described here; this document is updated as each
-migrated responsibility actually ships.
+planned target, not the running system. Three things are kept distinct:
+
+- **Production application.** Everything this document describes runs in
+  Node.js. No native Rust component is part of it: no route, service, job,
+  startup step or recovery path starts, calls or depends on the native worker,
+  and Archive, Watermark and every other operation execute on the existing Node
+  paths described below.
+- **Dormant native foundation.** The Docker image (and a direct-install export)
+  carries one static Linux AMD64 executable, `creatorcrate-native-worker`,
+  built from [native/](native/). It contains a private stdin/stdout protocol, a
+  native job engine (admission, queue, execution, project and codec grants,
+  cancellation, drain and shutdown), contained input and private staged
+  workspaces, and supervised Archive and Watermark codec execution through
+  narrow JavaScript adapters in [src/native/](src/native/). It runs only under
+  the explicit qualification commands in
+  [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#qualifying-the-worker), on
+  disposable directories, and never writes to projects, the database or any
+  production path.
+- **Approved direction.** Native ownership of execution, filesystem operations
+  and recovery follows the staged roadmap; nothing beyond the dormant
+  foundation has shipped.
+
+This document is updated as each migrated responsibility actually ships.
 
 Two conventions are used throughout:
 
