@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::OFlags;
 use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
 
-use crate::workspace::{self, CHUNK_BYTES, Flow, FsError};
+use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, FsError};
 
 /// How often the supervision thread checks for exit, stop and deadline.
 const POLL: Duration = Duration::from_millis(10);
@@ -569,7 +569,7 @@ pub(crate) mod tests {
     }
 
     fn input(bytes: &[u8]) -> File {
-        let scratch = crate::workspace::tests::Scratch::new();
+        let scratch = crate::filesystem::workspace::tests::Scratch::new();
         let path = scratch.path.join("input");
         std::fs::write(&path, bytes).unwrap();
         let file = File::open(&path).unwrap();
@@ -655,7 +655,7 @@ pub(crate) mod tests {
 
     #[test]
     fn composition_paths_must_be_absolute_regular_files() {
-        let scratch = crate::workspace::tests::Scratch::new();
+        let scratch = crate::filesystem::workspace::tests::Scratch::new();
         let file = scratch.path.join("adapter.js");
         std::fs::write(&file, b"").unwrap();
         assert!(Codec::node(&file, &file, LONG).is_ok());
@@ -731,7 +731,7 @@ pub(crate) mod tests {
             &mut |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(FsError::new(
-                    crate::workspace::FsErrorKind::Io,
+                    crate::filesystem::workspace::FsErrorKind::Io,
                     "write stage archive.zip: injected",
                 ))
             },
@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
             &mut |_| {
                 stop.store(true, Ordering::SeqCst);
                 Err(FsError::new(
-                    crate::workspace::FsErrorKind::Io,
+                    crate::filesystem::workspace::FsErrorKind::Io,
                     "write stage archive.zip: injected",
                 ))
             },

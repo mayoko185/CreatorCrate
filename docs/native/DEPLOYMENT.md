@@ -127,6 +127,10 @@ Permission evidence differs between local and SMB storage. On local storage the 
 
 On the recorded reference environment (Samba 4.17, SMB 3.1.1, no POSIX extensions) the run ends `RESULT: FAIL` for known reasons: the share cannot create symbolic links (both symbolic-link checks `NOT ESTABLISHED`), a newly hard-linked name was briefly unreadable (`FAIL`), and permission denial is `NOT ESTABLISHED` as described above. The run directory is removed normally. See [NATIVE-MIGRATION-PROGRESS.md](NATIVE-MIGRATION-PROGRESS.md#wp-14b-f1-smb-qualification-fixture-correction) before treating such a result as a regression. Worker builds before that correction ran the permission check's `chmod` on SMB and could leave a run directory that cleanup could not remove; to remove one, wait a few seconds, run `find <run-directory> -type d -exec chmod u+w {} +`, then remove it.
 
+### Dormant shared filesystem operations
+
+The worker also contains the shared filesystem operations (reads, publication, Copy, movement, retention, replacement and removal) described in [NATIVE-ARCHITECTURE.md](NATIVE-ARCHITECTURE.md#shared-filesystem-implementation). Nothing in the application calls them and no operator command exposes them; they add no deployment step, storage requirement or mount option, and ordinary SMB project storage is unchanged. They are verified by the crate's Rust tests on disposable local and representative SMB storage during development, with results recorded in [NATIVE-MIGRATION-PROGRESS.md](NATIVE-MIGRATION-PROGRESS.md#stage-3-complete-native-filesystem-operations). The worker flags `--qualify-range-read` and `--qualify-decoder-input` are qualification-only adapters used by `tests/native-read-feasibility-process.test.js`; they are not operator interfaces and are omitted from the usage text.
+
 ## Build record
 
 Each build writes a record next to the executable:

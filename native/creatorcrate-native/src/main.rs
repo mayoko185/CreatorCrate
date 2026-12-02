@@ -10,17 +10,19 @@ mod archive;
 #[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
+mod filesystem;
+#[cfg(target_os = "linux")]
 mod fs_qualification;
 // Off Linux the job engine has no workload, so parts of it are unused.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod protocol;
 #[cfg(target_os = "linux")]
+mod read_qualification;
+#[cfg(target_os = "linux")]
 mod staging;
 #[cfg(target_os = "linux")]
 mod watermark;
-#[cfg(target_os = "linux")]
-mod workspace;
 
 const NAME: &str = "creatorcrate-native-worker";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -50,6 +52,12 @@ const LARGE_FILE_FLAG: &str = "--large-file-bytes";
 /// qualification; not an operator interface, so absent from the usage text.
 #[cfg(target_os = "linux")]
 const BLOCKING_READ_FLAG: &str = "--qualify-blocking-read";
+/// Ranged-read and decoder-input feasibility adapters for the Node
+/// qualification suite; not operator interfaces, so absent from the usage text.
+#[cfg(target_os = "linux")]
+const RANGE_READ_FLAG: &str = "--qualify-range-read";
+#[cfg(target_os = "linux")]
+const DECODER_INPUT_FLAG: &str = "--qualify-decoder-input";
 const IDENTITY: protocol::Identity = protocol::Identity {
     name: NAME,
     version: VERSION,
@@ -151,6 +159,25 @@ fn run(
                     Ok(1)
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        [flag, root, path] if flag == RANGE_READ_FLAG && path.to_str().is_some() => {
+            let path = path.to_str().unwrap_or_default();
+            read_qualification::range_read(Path::new(root), path, input, out, err)
+        }
+        #[cfg(target_os = "linux")]
+        [flag, root, path, node, adapter]
+            if flag == DECODER_INPUT_FLAG && path.to_str().is_some() =>
+        {
+            let path = path.to_str().unwrap_or_default();
+            read_qualification::decoder_input(
+                Path::new(root),
+                path,
+                Path::new(node),
+                Path::new(adapter),
+                out,
+                err,
+            )
         }
         _ => {
             write!(err, "{}", usage())?;
@@ -330,6 +357,9 @@ mod tests {
             &["--qualify-blocking-read"],
             &["--qualify-blocking-read", "/tmp"],
             &["--qualify-blocking-read", "/tmp", "a", "b"],
+            &["--qualify-range-read", "/tmp"],
+            &["--qualify-range-read", "/tmp", "a", "b"],
+            &["--qualify-decoder-input", "/tmp", "a", "/node"],
         ] {
             assert_usage_error(invoke(args));
         }
@@ -343,6 +373,8 @@ mod tests {
                 .contains("--qualify-filesystem <disposable-directory> [--large-file-bytes <n>]")
         );
         assert!(!usage().contains("--qualify-blocking-read"));
+        assert!(!usage().contains("--qualify-range-read"));
+        assert!(!usage().contains("--qualify-decoder-input"));
     }
 
     #[cfg(target_os = "linux")]
@@ -376,7 +408,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn job_qualification_session_settles_its_engine_when_input_ends() {
-        let scratch = workspace::tests::Scratch::new();
+        let scratch = filesystem::workspace::tests::Scratch::new();
         let (input, work) = (scratch.subdir("in"), scratch.subdir("work"));
         let (input, work) = (input.to_str().unwrap(), work.to_str().unwrap());
         let (code, out, err) = invoke(&["--protocol-stdio", "--qualify-jobs", input, work]);
@@ -389,7 +421,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn job_qualification_session_requires_separate_existing_roots() {
-        let scratch = workspace::tests::Scratch::new();
+        let scratch = filesystem::workspace::tests::Scratch::new();
         let input = scratch.subdir("in");
         let nested = input.join("work");
         std::fs::create_dir(&nested).unwrap();

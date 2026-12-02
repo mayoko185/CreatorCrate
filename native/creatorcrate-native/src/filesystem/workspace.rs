@@ -10,8 +10,8 @@
 //! said; there are no repeated metadata checks or identity proofs.
 //!
 //! Nothing here publishes into a public namespace, replaces, or records
-//! durable recovery state: a completed stage is private input for a later
-//! native operation.
+//! durable recovery state: a completed stage is private until `publish`
+//! gives it a public name.
 
 use std::cell::Cell;
 use std::fmt::{self, Display};
@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 
 /// Streaming buffer size. It bounds the memory a stream uses regardless of
 /// file size while keeping system calls per byte low.
@@ -39,7 +39,9 @@ const WORKSPACE_NAME_ATTEMPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsErrorKind {
-    /// The path is not an acceptable contained relative path.
+    /// The path is not an acceptable contained relative path, or the request
+    /// uses it unacceptably, such as a movement onto itself or a movement
+    /// plan that cannot run in its order.
     InvalidPath,
     /// A path that leads outside its authorized root.
     Escape,
@@ -48,8 +50,12 @@ pub enum FsErrorKind {
     /// The input is not a regular file, or a path component is not a
     /// directory.
     WrongType,
+    /// A symbolic link where the operation does not follow links.
+    Link,
     /// A byte bound was reached.
     LimitExceeded,
+    /// A requested byte window does not lie within the opened file.
+    InvalidRange,
     /// The filesystem no longer matches what the operation established
     /// earlier, such as an input that changed length while it was read or a
     /// workspace whose name no longer refers to it.
@@ -57,8 +63,25 @@ pub enum FsErrorKind {
     /// A workspace area holds residue of a workspace that could not be
     /// removed, so it creates no further workspaces.
     Residue,
-    /// Any other operating-system failure, including unavailable storage.
+    /// The storage cannot be reached, or the directory an operation works
+    /// beneath no longer exists, so nothing is known about the entry itself.
+    Unavailable,
+    /// Any other operating-system failure.
     Io,
+    /// A destination name is already taken; nothing there was changed.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    Occupied,
+    /// The storage cannot perform the operation's primitive here, such as a
+    /// hard link across filesystems or on a filesystem without them.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    Unsupported,
+    /// A directory to be removed only while empty still holds entries;
+    /// nothing in it was removed.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    NotEmpty,
+    /// A mutation failed in a way that does not establish whether it took
+    /// effect. It is never repeated blindly, and its data is kept.
+    Uncertain,
 }
 
 #[derive(Debug)]
@@ -79,6 +102,11 @@ impl FsError {
             message: message.into(),
             source: None,
         }
+    }
+
+    /// Adds detail to the message.
+    pub(super) fn append(&mut self, detail: &str) {
+        self.message.push_str(detail);
     }
 
     /// The operating-system error behind this failure, if there was one.
@@ -107,10 +135,29 @@ pub fn is_containment_escape(error: &io::Error) -> bool {
     error.kind() == ErrorKind::PermissionDenied && error.raw_os_error().is_none()
 }
 
+/// Whether `error` says the storage itself cannot be reached. A CIFS soft
+/// mount whose server is down reports `EHOSTDOWN`, which std leaves
+/// uncategorized. `EIO` is deliberately not included: local disks report it
+/// for media errors too.
+fn is_unreachable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::NotConnected
+            | ErrorKind::TimedOut
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+    ) || error.raw_os_error() == Some(rustix::io::Errno::HOSTDOWN.raw_os_error())
+}
+
 /// Classifies an operating-system error from operation `what`.
 pub fn classify(what: impl Display, error: io::Error) -> FsError {
     let (kind, meaning) = if is_containment_escape(&error) {
         (FsErrorKind::Escape, "leads outside its authorized root")
+    } else if is_unreachable(&error) {
+        (FsErrorKind::Unavailable, "storage unavailable")
     } else {
         match error.kind() {
             ErrorKind::NotFound => (FsErrorKind::Missing, "not found"),
@@ -122,6 +169,16 @@ pub fn classify(what: impl Display, error: io::Error) -> FsError {
             _ => (FsErrorKind::Io, "failed"),
         }
     };
+    failure(kind, what, meaning, error)
+}
+
+/// A failure of operation `what` with the given classification and meaning.
+pub(super) fn failure(
+    kind: FsErrorKind,
+    what: impl Display,
+    meaning: &str,
+    error: io::Error,
+) -> FsError {
     FsError {
         kind,
         message: format!("{what}: {meaning} ({})", describe(&error)),
@@ -173,8 +230,8 @@ pub fn relative_path(path: &str) -> Result<&Path, FsError> {
     Ok(Path::new(path))
 }
 
-/// A single plain file name, for names created inside a workspace.
-fn plain_name(name: &str) -> Result<&str, FsError> {
+/// A single plain file name, for names created in a directory.
+pub(super) fn plain_name(name: &str) -> Result<&str, FsError> {
     relative_path(name)?;
     if name.contains('/') {
         return Err(FsError::new(
@@ -186,9 +243,10 @@ fn plain_name(name: &str) -> Result<&str, FsError> {
 }
 
 /// An authorized root. Only the composition binds one, from a path it was
-/// given; requests then name relative paths beneath it.
+/// given; requests then name relative paths beneath it. A directory opened
+/// beneath a root through `open_directory_nofollow` is a narrower root.
 pub struct ContainedRoot {
-    dir: Dir,
+    pub(super) dir: Dir,
 }
 
 impl ContainedRoot {
@@ -219,41 +277,51 @@ impl ContainedRoot {
     /// ordinary reads behave normally on every filesystem.
     pub fn open_regular_file(&self, path: &str) -> Result<InputFile, FsError> {
         let relative = relative_path(path)?;
-        let what = format_args!("open input {path}");
+        let what = format!("open input {path}");
         let mut options = OpenOptions::new();
         options
             .read(true)
             .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
-        let file = self
-            .dir
-            .open_with(relative, &options)
+        let file = super::read::retry_transient_open(|| self.dir.open_with(relative, &options))
             .map_err(|e| classify(&what, e))?;
-        let metadata = file.metadata().map_err(|e| classify(&what, e))?;
-        if !metadata.is_file() {
-            return Err(FsError::new(
-                FsErrorKind::WrongType,
-                format!("open input {path}: not a regular file"),
-            ));
-        }
-        let flags = rustix::fs::fcntl_getfl(&file).map_err(|e| classify(&what, e.into()))?;
-        rustix::fs::fcntl_setfl(&file, flags - OFlags::NONBLOCK)
-            .map_err(|e| classify(&what, e.into()))?;
-        Ok(InputFile {
-            file,
-            len: metadata.len(),
-        })
+        InputFile::regular(file, &what)
     }
 }
 
 /// An open contained regular file and its length when opened.
 pub struct InputFile {
-    file: File,
+    pub(super) file: File,
     len: u64,
 }
 
 impl InputFile {
+    /// Accepts `file`, opened non-blocking, only if the opened handle is a
+    /// regular file, then clears non-blocking mode.
+    pub(super) fn regular(file: File, what: &str) -> Result<InputFile, FsError> {
+        let metadata = file.metadata().map_err(|e| classify(what, e))?;
+        if !metadata.is_file() {
+            return Err(FsError::new(
+                FsErrorKind::WrongType,
+                format!("{what}: not a regular file"),
+            ));
+        }
+        let flags = rustix::fs::fcntl_getfl(&file).map_err(|e| classify(what, e.into()))?;
+        rustix::fs::fcntl_setfl(&file, flags - OFlags::NONBLOCK)
+            .map_err(|e| classify(what, e.into()))?;
+        Ok(InputFile {
+            file,
+            len: metadata.len(),
+        })
+    }
+
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Hands the open file to a consumer that takes ownership of a plain
+    /// descriptor, such as a codec child's standard input.
+    pub fn into_std(self) -> std::fs::File {
+        self.file.into_std()
     }
 }
 
@@ -330,7 +398,10 @@ pub fn stream(
 /// If a workspace cannot be removed, the area records it and refuses every
 /// later allocation, so repeated work cannot pile up unremoved residue behind
 /// a failure nobody has dealt with. Clearing that state is deliberately not
-/// automatic.
+/// automatic. A workspace deliberately retained for an uncertain outcome is
+/// not a removal failure: its operation reports where it is, and the area
+/// keeps allocating. The same holds for a retention slot that holds a
+/// captured original (see `movement::capture`).
 pub struct WorkspaceArea {
     dir: Dir,
     /// Where the area is, for residue reports only; never used for access.
@@ -415,10 +486,13 @@ impl WorkspaceArea {
             ));
         }
         for name in names {
-            match self.dir.create_dir(&name) {
+            // Owner-only: a stage is published by hard link, so the public
+            // file is the stage itself and no other local identity may open
+            // or replace it by name while it is private.
+            match rustix::fs::mkdirat(&self.dir, &name, Mode::RWXU) {
                 Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(classify(format_args!("create workspace {name}"), e)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(classify(format_args!("create workspace {name}"), e.into())),
             }
             // From here the directory is ours: dropping the workspace removes
             // it, including when the open below fails.
@@ -428,6 +502,7 @@ impl WorkspaceArea {
                 dir: None,
                 used: Cell::new(0),
                 removed: false,
+                retained: Cell::new(None),
             };
             let what = format!("open workspace {}", workspace.name);
             workspace.dir = Some(
@@ -455,6 +530,11 @@ pub struct Workspace<'a> {
     dir: Option<Dir>,
     used: Cell<u64>,
     removed: bool,
+    /// Why the workspace is kept, when it holds data that ordinary removal
+    /// must not destroy, such as the only known copy of data whose
+    /// publication had an unknown outcome, or a captured original. Removal,
+    /// including on drop, then leaves it in place.
+    retained: Cell<Option<&'static str>>,
 }
 
 impl Workspace<'_> {
@@ -499,34 +579,106 @@ impl Workspace<'_> {
         })
     }
 
+    /// Streams `input`, which had `len` bytes when opened, into the new stage
+    /// `name` through `buffer` and completes it. After each chunk is written,
+    /// `on_chunk` receives the bytes staged so far and may stop the copy;
+    /// the result is then `None` and the incomplete stage is never reported.
+    /// An input that ends before `len` bytes is `Changed`; one that grows
+    /// beyond them is refused by the bound.
+    pub fn copy_into_stage(
+        &self,
+        input: &mut impl Read,
+        len: u64,
+        name: &str,
+        buffer: &mut [u8],
+        mut on_chunk: impl FnMut(u64) -> Flow,
+    ) -> Result<Option<Stage>, FsError> {
+        let mut writer = self.create_stage(name, len)?;
+        let mut done = 0u64;
+        let streamed = stream(input, "input", len, buffer, |chunk| {
+            writer.write(chunk)?;
+            done += chunk.len() as u64;
+            Ok(on_chunk(done))
+        })?;
+        if streamed.stopped {
+            return Ok(None);
+        }
+        if streamed.bytes != len {
+            return Err(FsError::new(
+                FsErrorKind::Changed,
+                format!(
+                    "input ended after {} of the {len} bytes it had when opened",
+                    streamed.bytes
+                ),
+            ));
+        }
+        writer.finish().map(Some)
+    }
+
     /// Opens a completed stage of this workspace for reading.
     pub fn open_stage(&self, stage: &Stage) -> Result<File, FsError> {
+        self.check_owns(stage)?;
+        self.dir()
+            .open(&stage.name)
+            .map_err(|e| classify(format_args!("open stage {}", stage.name), e))
+    }
+
+    pub(super) fn check_owns(&self, stage: &Stage) -> Result<(), FsError> {
         if stage.workspace != self.name {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
                 format!("stage {} belongs to another workspace", stage.name),
             ));
         }
-        self.dir()
-            .open(&stage.name)
-            .map_err(|e| classify(format_args!("open stage {}", stage.name), e))
+        Ok(())
+    }
+
+    /// Keeps the workspace and everything in it when it is removed or
+    /// dropped, because `why`. The operation that retains it reports where it
+    /// is; the area does not treat it as a removal failure.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(super) fn retain(&self, why: &'static str) {
+        self.retained.set(Some(why));
     }
 
     /// Removes the workspace and everything in it. Every stage writer has
     /// been dropped by now, since each borrows the workspace. A failure is
-    /// recorded in the area, which then refuses new workspaces.
+    /// recorded in the area, which then refuses new workspaces. A retained
+    /// workspace is left in place and reported as `Uncertain`.
     pub fn remove(mut self) -> Result<(), FsError> {
-        self.remove_owned()
+        self.remove_owned(true)
     }
 
-    fn remove_owned(&mut self) -> Result<(), FsError> {
+    /// Removes the workspace only if it is empty, whether or not it is
+    /// retained: the disposal of a retention slot that its entry has left or
+    /// never reached. The operating system's `rmdir` decides, so nothing in
+    /// the workspace, whoever put it there, is ever removed. A workspace that
+    /// is not empty is kept with its contents and reported as `Changed`; like
+    /// any retained workspace it is not residue, and the area keeps
+    /// allocating. Any other failure is residue, as for `remove`.
+    ///
+    /// Retention is never cleared for this, and no removal is attempted again
+    /// on drop, so a failed or interrupted attempt cannot fall back to
+    /// recursive removal.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(super) fn remove_empty(mut self) -> Result<(), FsError> {
+        self.remove_owned(false)
+    }
+
+    fn remove_owned(&mut self, recursive: bool) -> Result<(), FsError> {
         if self.removed {
             return Ok(());
         }
         self.removed = true;
         let location = self.location().display().to_string();
+        if let Some(why) = self.retained.get().filter(|_| recursive) {
+            return Err(FsError::new(
+                FsErrorKind::Uncertain,
+                format!("workspace kept at {location}: {why}"),
+            ));
+        }
         let outcome = match self.dir.take() {
-            Some(dir) => remove_held(&self.area.dir, &self.name, dir),
+            Some(dir) => remove_held(&self.area.dir, &self.name, dir, recursive),
             // Created but never opened: with no handle, nothing under the
             // name can be shown to be ours, so only an empty directory is
             // removed. A missing name proves nothing either.
@@ -539,6 +691,14 @@ impl Workspace<'_> {
         };
         let (report, error) = match outcome {
             Ok(()) => return Ok(()),
+            Err(Unremoved::AtName(e)) if !recursive && is_not_empty(&e) => {
+                return Err(failure(
+                    FsErrorKind::Changed,
+                    format_args!("remove workspace {location}"),
+                    "it is not empty, so it is kept with its contents",
+                    e,
+                ));
+            }
             Err(Unremoved::AtName(e)) => {
                 let mut error = classify(format_args!("remove workspace {location}"), e);
                 error
@@ -582,7 +742,14 @@ enum Unremoved {
     Displaced(&'static str),
 }
 
-/// Removes the workspace held by `dir`, named `name` in `area`.
+/// `rmdir`'s refusal of a directory that is not empty; POSIX allows either.
+pub(super) fn is_not_empty(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::DirectoryNotEmpty
+        || error.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error())
+}
+
+/// Removes the workspace held by `dir`, named `name` in `area`; its contents
+/// too only if `recursive`.
 ///
 /// The contents go first, through the held handle, so only what is inside
 /// the workspace itself is removed, wherever the workspace now is. The empty
@@ -593,8 +760,8 @@ enum Unremoved {
 /// and the removal, at most an empty directory can be removed in its place,
 /// never content. The handle is held until then, so its identity cannot be
 /// reused by another directory.
-fn remove_held(area: &Dir, name: &str, dir: Dir) -> Result<(), Unremoved> {
-    let contents = remove_contents(&dir);
+fn remove_held(area: &Dir, name: &str, dir: Dir, recursive: bool) -> Result<(), Unremoved> {
+    let contents = if recursive { remove_contents(&dir) } else { Ok(()) };
     let held = rustix::fs::fstat(&dir).map_err(|e| Unremoved::Unlocated(e.into()))?;
     match rustix::fs::statat(area, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(named) if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino) => {}
@@ -630,7 +797,7 @@ impl Drop for Workspace<'_> {
     // Fallback for an unwinding or abandoned workspace: the same owned
     // removal, and a failure is still recorded as residue in the area.
     fn drop(&mut self) {
-        let _ = self.remove_owned();
+        let _ = self.remove_owned(true);
     }
 }
 
@@ -732,12 +899,13 @@ impl StageWriter<'_> {
     }
 }
 
-/// A completed, closed private stage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A completed, closed private stage. It is deliberately not `Clone`:
+/// publication consumes it, so one stage cannot be given two public names.
+#[derive(Debug)]
 pub struct Stage {
-    workspace: String,
-    name: String,
-    len: u64,
+    pub(super) workspace: String,
+    pub(super) name: String,
+    pub(super) len: u64,
 }
 
 impl Stage {
@@ -919,6 +1087,11 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(workspace.name(), "fresh");
         assert_eq!(scratch.names(""), ["fresh", "taken"]);
+        let mode = std::fs::metadata(scratch.path.join("fresh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
         workspace.remove().unwrap();
         // The colliding directory was neither adopted nor touched.
         assert_eq!(scratch.names(""), ["taken"]);
@@ -1297,6 +1470,7 @@ pub(crate) mod tests {
             dir: None,
             used: Cell::new(0),
             removed: false,
+            retained: Cell::new(None),
         });
         assert_eq!(
             std::fs::read(scratch.path.join("unopened/foreign.txt")).unwrap(),
@@ -1313,6 +1487,7 @@ pub(crate) mod tests {
             dir: None,
             used: Cell::new(0),
             removed: false,
+            retained: Cell::new(None),
         });
         assert!(!clean.1.exists());
         assert!(clean.0.residue().is_none());

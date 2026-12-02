@@ -10,10 +10,10 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::jobs::Execution;
-use crate::workspace::{
+use crate::filesystem::workspace::{
     self, CHUNK_BYTES, ContainedRoot, Flow, FsError, FsErrorKind, Stage, Workspace, WorkspaceArea,
 };
+use crate::jobs::Execution;
 
 const WORKSPACE_PREFIX: &str = "creatorcrate-stage";
 const STAGE_NAME: &str = "stage";
@@ -151,24 +151,13 @@ fn stage_in(
     execution: &Execution,
 ) -> Result<(), FsError> {
     let mut buffer = vec![0u8; CHUNK_BYTES];
-    let mut writer = workspace.create_stage(STAGE_NAME, len)?;
-    let mut done = 0u64;
-    let streamed = workspace::stream(input, "input", len, &mut buffer, |chunk| {
-        writer.write(chunk)?;
-        done += chunk.len() as u64;
+    let staged = workspace.copy_into_stage(input, len, STAGE_NAME, &mut buffer, |done| {
         execution.progress(done, total);
-        Ok(flow(execution))
+        flow(execution)
     })?;
-    if streamed.stopped {
+    let Some(stage) = staged else {
         return Ok(());
-    }
-    if streamed.bytes != len {
-        return Err(changed(format!(
-            "input ended after {} of the {len} bytes it had when opened",
-            streamed.bytes
-        )));
-    }
-    let stage = writer.finish()?;
+    };
     if verify {
         input
             .seek(SeekFrom::Start(0))
@@ -232,8 +221,8 @@ fn changed(message: String) -> FsError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::filesystem::workspace::tests::Scratch;
     use crate::jobs::{Engine, JobState, Limits as EngineLimits, Work};
-    use crate::workspace::tests::Scratch;
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;

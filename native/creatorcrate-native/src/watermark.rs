@@ -48,9 +48,9 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 
 use crate::codec::{Codec, Operation, Ran, Report};
+use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, FsError, Stage, Workspace};
 use crate::jobs::Execution;
 use crate::staging::Staging;
-use crate::workspace::{self, CHUNK_BYTES, Flow, FsError, Stage, Workspace};
 
 /// Images per batch. The protocol frame limit bounds a request to fewer when
 /// every image carries expectations.

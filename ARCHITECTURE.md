@@ -23,22 +23,28 @@ planned target, not the running system. Three things are kept distinct:
 - **Production application.** Everything this document describes runs in
   Node.js. No native Rust component is part of it: no route, service, job,
   startup step or recovery path starts, calls or depends on the native worker,
-  and Archive, Watermark and every other operation execute on the existing Node
-  paths described below.
+  and Archive, Watermark, asset, project and every other file operation execute
+  on the existing Node paths described below. Those Node.js filesystem callers
+  remain authoritative until each is migrated under the roadmap.
 - **Dormant native foundation.** The Docker image (and a direct-install export)
   carries one static Linux AMD64 executable, `creatorcrate-native-worker`,
   built from [native/](native/). It contains a private stdin/stdout protocol, a
   native job engine (admission, queue, execution, project and codec grants,
   cancellation, drain and shutdown), contained input and private staged
   workspaces, and supervised Archive and Watermark codec execution through
-  narrow JavaScript adapters in [src/native/](src/native/). It runs only under
+  narrow JavaScript adapters in [src/native/](src/native/). The worker source
+  also contains the dormant shared filesystem operations of Stage 3 (contained
+  reads, publication and Copy, Move/Rename and ordered movement, controlled
+  retention, replacement and authorized removal), described in
+  [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#shared-filesystem-implementation);
+  nothing in the application calls them. The worker runs only under
   the explicit qualification commands in
   [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#qualifying-the-worker), on
   disposable directories, and never writes to projects, the database or any
   production path.
 - **Approved direction.** Native ownership of execution, filesystem operations
-  and recovery follows the staged roadmap; nothing beyond the dormant
-  foundation has shipped.
+  and recovery follows the staged roadmap; no production filesystem caller has
+  been migrated, and nothing beyond the dormant foundation has shipped.
 
 This document is updated as each migrated responsibility actually ships.
 

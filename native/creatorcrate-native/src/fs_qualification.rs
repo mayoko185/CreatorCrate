@@ -13,18 +13,17 @@
 //! else under the root is read or changed. The run directory, escape
 //! classification and streaming use the shared `workspace` functions.
 
-use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Instant;
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions, Permissions, PermissionsExt};
-use rustix::fs::RenameFlags;
 use rustix::io::Errno;
 
-use crate::workspace::{self, CHUNK_BYTES, Flow, WorkspaceArea, describe};
+use crate::filesystem::movement::rename_no_replace;
+use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, WorkspaceArea, describe};
 
 /// 512 MiB: slightly larger than the 509,519,333-byte archive in the observed
 /// production incident, without needing multi-gigabyte fixtures.
@@ -690,26 +689,6 @@ fn hard_link_publication(work: &Dir) -> CheckResult {
     Ok(format!(
         "closed 65,536-byte staged file linked to a free public name with complete content, which survived removal of the staging name; {collision}, incumbent and staged file preserved"
     ))
-}
-
-/// Renames `from` in `from_dir` to `to` in `to_dir` without replacing an
-/// existing `to`. Both names must be single plain components: the directory
-/// capabilities provide containment, and a single component cannot leave them
-/// (a final-component symlink is renamed itself, not followed).
-pub fn rename_no_replace(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> io::Result<()> {
-    for name in [from, to] {
-        let mut components = Path::new(name).components();
-        let plain = matches!(components.next(), Some(Component::Normal(c)) if c == OsStr::new(name))
-            && components.next().is_none();
-        if !plain {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("{name:?} is not a single plain file name"),
-            ));
-        }
-    }
-    rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE)
-        .map_err(io::Error::from)
 }
 
 fn rename_unsupported(e: &io::Error) -> bool {

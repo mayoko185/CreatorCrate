@@ -31,9 +31,9 @@ use std::io::Write as _;
 use serde_json::{Value, json};
 
 use crate::codec::{Codec, Operation, Ran};
+use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, FsError, Stage, Workspace};
 use crate::jobs::Execution;
 use crate::staging::Staging;
-use crate::workspace::{self, CHUNK_BYTES, Flow, FsError, Stage, Workspace};
 
 /// Entries per archive. The protocol frame limit bounds a request to fewer
 /// in practice.
