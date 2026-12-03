@@ -146,7 +146,7 @@ function normalizeLimit(value, fallback) {
  * @property {string} created_at
  */
 
-export function createReleaseRepository(db) {
+export function createReleaseRepository(db, { nativePendingPaths = null } = {}) {
   const findById = db.prepare(`${SELECT_ALL_WITH_PROJECT} WHERE releases.id = ?`);
   const insert = db.prepare(`
     INSERT INTO releases (project_id, title, description, notes, planned_date, planned_time, patreon_url, published_date)
@@ -438,7 +438,35 @@ export function createReleaseRepository(db) {
     UPDATE release_assets SET sort_order = ? WHERE release_id = ? AND asset_id = ?
   `);
 
+  const assetPathStmt = db.prepare('SELECT project_id, relative_path FROM assets WHERE id = ?');
+
+  // An asset whose file an unsettled native operation still protects is not a
+  // settled Release input. Only new attachments are refused; an existing one
+  // keeps its role and order. Callers run this in the insert's transaction.
+  function assertAttachable(assetIds) {
+    if (!nativePendingPaths) return;
+    const pending = [...new Set(assetIds)].filter((assetId) => {
+      const asset = assetPathStmt.get(assetId);
+      return asset && nativePendingPaths.conflicts(asset.project_id, [asset.relative_path]).length > 0;
+    });
+    if (pending.length > 0) {
+      const err = new Error(`Assets ${pending.join(', ')} have native effects that have not settled.`);
+      err.code = 'NATIVE_PATH_PENDING';
+      err.assetIds = pending;
+      throw err;
+    }
+  }
+
+  const attachOneTx = db.transaction((releaseId, assetId, role, sortOrder) => {
+    assertAttachable([assetId]);
+    return raInsertOwnershipGuarded.get(releaseId, assetId, role, sortOrder, releaseId, assetId);
+  });
+
   const replaceReleaseAssetsTx = db.transaction((releaseId, selections) => {
+    if (nativePendingPaths) {
+      const attached = new Set(raExistingByReleaseStmt.all(releaseId).map((row) => row.asset_id));
+      assertAttachable(selections.map((sel) => sel.assetId).filter((assetId) => !attached.has(assetId)));
+    }
     raDeleteByRelease.run(releaseId);
     for (const sel of selections) {
       const row = raInsertOwnershipGuarded.get(releaseId, sel.assetId, sel.role, sel.sortOrder, releaseId, sel.assetId);
@@ -463,6 +491,7 @@ export function createReleaseRepository(db) {
    * @returns {ReleaseRecord}
    */
   const createWithAssetSelectionsTx = db.transaction((input, selections) => {
+    assertAttachable(selections.map((sel) => sel.assetId));
     const release = insert.get(...buildReleaseInsertValues(input));
 
     for (const sel of selections) {
@@ -510,6 +539,7 @@ export function createReleaseRepository(db) {
     let nextOrder = existingRows.length > 0
       ? Math.max(...existingRows.map((r) => r.sort_order)) + 1
       : 0;
+    assertAttachable(assetIds.filter((assetId) => !existingIds.has(assetId)));
 
     let added = 0;
     let alreadyAssociated = 0;
@@ -1469,7 +1499,9 @@ export function createReleaseRepository(db) {
      * @throws {Error} on duplicate (same release_id + asset_id)
      */
     addReleaseAsset(releaseId, assetId, role, sortOrder) {
-      return raInsertOwnershipGuarded.get(releaseId, assetId, role, sortOrder, releaseId, assetId);
+      return nativePendingPaths
+        ? attachOneTx.immediate(releaseId, assetId, role, sortOrder)
+        : raInsertOwnershipGuarded.get(releaseId, assetId, role, sortOrder, releaseId, assetId);
     },
 
     /**
@@ -1548,7 +1580,9 @@ export function createReleaseRepository(db) {
      * @returns {ReleaseAssetRecord|undefined}
      */
     insertReleaseAsset(releaseId, assetId, role, sortOrder) {
-      return raInsertOwnershipGuarded.get(releaseId, assetId, role, sortOrder, releaseId, assetId);
+      return nativePendingPaths
+        ? attachOneTx.immediate(releaseId, assetId, role, sortOrder)
+        : raInsertOwnershipGuarded.get(releaseId, assetId, role, sortOrder, releaseId, assetId);
     },
 
     /**

@@ -37,11 +37,23 @@ planned target, not the running system. Three things are kept distinct:
   reads, publication and Copy, Move/Rename and ordered movement, controlled
   retention, replacement and authorized removal), described in
   [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#shared-filesystem-implementation);
-  nothing in the application calls them. The worker runs only under
-  the explicit qualification commands in
-  [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#qualifying-the-worker), on
-  disposable directories, and never writes to projects, the database or any
-  production path.
+  nothing in the application calls them. The dormant Stage 4 durable-effect
+  store, native recovery, legacy import and recovery communication are
+  described in
+  [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation).
+  Their Node seams (pending-path fences, the project operation coordinator
+  in the project service, and the `createApp` option
+  `nativeRecoveryComposition` with its native Recovery Details mode) are
+  optional dependencies that the production composition does not supply; the
+  candidate schema is not a migration. The worker runs only in isolated
+  execution: the explicit qualification commands in
+  [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#qualifying-the-worker), isolated
+  native persistence and mixed-process qualification, and isolated
+  interactive acceptance. There it may write to disposable databases and
+  disposable project directories. Ordinary production operation never starts
+  it; the production database, production projects and every production path
+  remain outside the dormant native integration, and no production
+  activation has occurred.
 - **Approved direction.** Native ownership of execution, filesystem operations
   and recovery follows the staged roadmap; no production filesystem caller has
   been migrated, and nothing beyond the dormant foundation has shipped.

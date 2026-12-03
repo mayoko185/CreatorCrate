@@ -8,9 +8,11 @@
 // to stderr, so stdout can be decoded as frames without filtering.
 //
 // Job requests need the `jobs` capability, requested in `hello` and granted
-// only by the worker's job-qualification composition. The worker owns every
-// job decision; these helpers only shape requests and check that replies are
-// well-formed and correlated.
+// only by the worker's job-qualification composition. The records-only
+// recovery requests need the `recovery` capability as well, granted only by
+// the recovery qualification composition. The worker owns every job and
+// recovery decision; these helpers only shape requests and check that replies
+// are well-formed and correlated.
 
 export const WORKER_PROTOCOL = Object.freeze({
   version: 1,
@@ -21,15 +23,21 @@ export const WORKER_PROTOCOL = Object.freeze({
 });
 
 export const JOB_CAPABILITY = 'jobs';
+export const RECOVERY_CAPABILITY = 'recovery';
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
   ['job_submit', 'job'],
   ['job_query', 'job'],
   ['job_cancel', 'job'],
+  ['job_release', 'job'],
   ['engine_query', 'engine'],
   ['engine_drain', 'engine'],
   ['engine_shutdown', 'engine'],
+  ['recovery_view', 'recovery_view'],
+  ['recovery_obligations', 'recovery_obligations'],
+  ['recovery_result', 'recovery_result'],
 ]);
+export const RECOVERY_REQUESTS = Object.freeze(['recovery_view', 'recovery_obligations', 'recovery_result']);
 
 const MAX_REQUEST_ID = Number.MAX_SAFE_INTEGER;
 const { headerBytes, maxMessageBytes } = WORKER_PROTOCOL;
@@ -42,9 +50,10 @@ const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
 // Top-level identifier fields and the message types that define them; on any
 // other type (notably `hello`) such a field is unknown and must be ignored.
 const IDENTIFIER_FIELDS = new Map([
-  ['id', new Set(['ping', 'pong', 'error', 'job', 'engine'])],
-  ['job_id', new Set(['job'])],
+  ['id', new Set(['ping', 'pong', 'error', 'job', 'engine', ...RECOVERY_REQUESTS])],
+  ['job_id', new Set(['job', 'recovery_result'])],
 ]);
+const DIGEST = /^[0-9a-f]{32}$/;
 const JOB_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
 const ADMISSION_STATES = new Set(['open', 'draining', 'stopping']);
 
@@ -342,6 +351,12 @@ function jobReplyProblem(message, request) {
   if (state === 'failed' ? typeof failure !== 'string' : failure !== undefined) {
     return ['malformed_message', 'failure must be a string exactly when the job failed'];
   }
+  // A retained result is reported only once the job is terminal.
+  if (message.result !== undefined
+    && (!isPlainObject(message.result) || typeof message.result.status !== 'string'
+      || state === 'queued' || state === 'running')) {
+    return ['malformed_message', "result must be a terminal job's object with a string status"];
+  }
   if (request.type === 'job_submit' && state !== 'queued') {
     return ['malformed_message', `a newly admitted job is reported as ${state}`];
   }
@@ -377,6 +392,42 @@ function engineReplyProblem(message, requestType) {
   return null;
 }
 
+// Returns why a records-only recovery reply does not match its contract for
+// `request`, as [code, reason], or null. Only the shape the client relies on
+// is checked; the worker alone decides what the records hold.
+function recoveryReplyProblem(message, request) {
+  const isNext = (value) => value === null || isCount(value);
+  if (message.type === 'recovery_view') {
+    const { page } = message;
+    if (!isPlainObject(page) || typeof page.processing_restricted !== 'boolean'
+      || !Array.isArray(page.entries) || !(page.next === null || isPlainObject(page.next))) {
+      return ['malformed_message', 'page is not a projection page'];
+    }
+    return null;
+  }
+  if (message.type === 'recovery_obligations') {
+    const { digest, total, offset, obligations, next } = message;
+    if (typeof digest !== 'string' || !DIGEST.test(digest) || !isCount(total) || offset !== (request.offset ?? 0)
+      || !Array.isArray(obligations) || !isNext(next)
+      || (next === null ? offset + obligations.length !== total : next !== offset + obligations.length)) {
+      return ['malformed_message', 'obligations page is not consistent'];
+    }
+    if (message.operation_id !== request.operation_id || message.decision !== request.decision) {
+      return ['correlation_mismatch', 'obligations page names another operation or decision'];
+    }
+    return null;
+  }
+  const { job_id: jobId, request: retained, offset, items, accepted, next } = message;
+  if (jobId !== request.job_id) return ['correlation_mismatch', `job_id ${jobId} does not match the requested job`];
+  if (!isPlainObject(retained) || !isCount(retained.items) || !isCount(retained.accepted)
+    || offset !== (request.offset ?? 0) || !Array.isArray(items) || !Array.isArray(accepted) || !isNext(next)
+    || (next === null ? offset + items.length + accepted.length !== retained.items + retained.accepted
+      : next !== offset + items.length + accepted.length)) {
+    return ['malformed_message', 'reconciliation request page is not consistent'];
+  }
+  return null;
+}
+
 // Validates the reply to `request`, a job request built by jobRequestMessage,
 // and returns the reply's fields without `type` and `id`. A worker error frame
 // carrying the request's id is thrown as WorkerErrorResponse; any other error
@@ -403,7 +454,10 @@ export function readJobReply(message, request) {
   if (message.id !== expectedId) {
     throw new WorkerProtocolError('correlation_mismatch', `reply id ${message.id} does not match request id ${expectedId}`);
   }
-  const problem = replyType === 'job' ? jobReplyProblem(message, request) : engineReplyProblem(message, requestType);
+  let problem;
+  if (replyType === 'job') problem = jobReplyProblem(message, request);
+  else if (replyType === 'engine') problem = engineReplyProblem(message, requestType);
+  else problem = recoveryReplyProblem(message, request);
   if (problem) {
     const [code, reason] = problem;
     throw new WorkerProtocolError(code, `worker sent an invalid "${replyType}" reply: ${reason}`);

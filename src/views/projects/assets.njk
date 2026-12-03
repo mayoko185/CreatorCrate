@@ -524,7 +524,7 @@
   {% endif %}
 
   {# Archived projects keep read-only Recovery Details: the GET stays available. #}
-  {{ recoveryDetails.pageEntryPoint(isArchived) }}
+  {{ recoveryDetails.pageEntryPoint(isArchived, nativeRecoveryDetails) }}
 
   <div class="notice notice--success app-dialog-feedback" data-dialog-feedback role="status" hidden>
     <p data-dialog-feedback-text></p>
@@ -1304,7 +1304,7 @@
   {% if not isArchived %}
     {% include "partials/processing-dialogs.njk" %}
   {% endif %}
-  {{ recoveryDetails.render(project, _csrf, isArchived) }}
+  {{ recoveryDetails.render(project, _csrf, isArchived, nativeRecoveryDetails) }}
   {% call dialog.render('project-asset-category-management-dialog', 'Manage Categories', categoryManagementDialogOpen, 'project-asset-category-management-description', '', 'app-dialog--refined') %}
     <p id="project-asset-category-management-description" class="app-dialog-description">
       Manage categories and asset browser defaults for <span data-project-assets-title>{{ project.title }}</span>. Changes here apply only to this project.

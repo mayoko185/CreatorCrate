@@ -13170,6 +13170,41 @@
 .processing-recovery-entry-actions {
   margin-top: var(--space-md);
 }
+.processing-recovery-entry--empty {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.processing-recovery-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  max-height: 20rem;
+  margin: var(--space-md) 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.processing-recovery-item {
+  padding: var(--space-sm);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.processing-recovery-item p {
+  margin: 0;
+}
+.processing-recovery-item-note {
+  color: var(--muted);
+}
+.processing-recovery-item .button {
+  margin-top: var(--space-sm);
+}
+.processing-recovery-review {
+  margin-top: var(--space-md);
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--border);
+}
 .processing-recovery-entry-technical {
   margin-top: var(--space-md);
   padding-top: var(--space-sm);

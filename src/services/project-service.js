@@ -96,6 +96,12 @@ const TAGS_UNCHANGED = Symbol('tags-unchanged');
  * @param {object} [deps.projectDirectoryOwnershipRepository] - Shared
  *   project-directory ownership repository (PM-1A). Defaults to a repository
  *   over `db` for direct callers.
+ * @param {object} [deps.projectOperationCoordinator] - When given, `update`
+ *   (which may rename the directory), `archive` and `deleteProject` hold the
+ *   project's operation coordination and refuse while another coordinated
+ *   operation of the project, such as a native recovery job, is active. The
+ *   native recovery composition supplies it so a job's verified directory
+ *   and archived status stay true while it runs.
  */
 export function createProjectService(
   db,
@@ -110,6 +116,7 @@ export function createProjectService(
     tagRepository,
     projectDirectoryOwnershipRepository,
     onReleaseNotificationStateChanged = null,
+    projectOperationCoordinator = null,
   } = {}
 ) {
   if (!assetCategoryService) {
@@ -353,7 +360,7 @@ export function createProjectService(
     }
   }
 
-  return {
+  const service = {
     repository,
 
     create(input, { tagIds = [] } = {}) {
@@ -898,6 +905,16 @@ export function createProjectService(
       return repository.countByStatus();
     },
   };
+
+  if (projectOperationCoordinator) {
+    // Each is synchronous end to end, so holding the coordination for the
+    // whole call covers every read, rename and commit it makes.
+    for (const name of ['update', 'archive', 'deleteProject']) {
+      const unguarded = service[name];
+      service[name] = (id, ...args) => projectOperationCoordinator.run(id, () => unguarded(id, ...args));
+    }
+  }
+  return service;
 }
 
 function makeSlug(title) {

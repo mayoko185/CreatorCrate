@@ -27,7 +27,7 @@ use std::ffi::OsStr;
 use std::io;
 
 use cap_std::fs::Dir;
-use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
 
 use super::movement::{self, Parent, Unmoved};
@@ -63,7 +63,26 @@ pub enum Outcome {
 
 /// Removes the regular file at `path` beneath `root`.
 pub fn remove_file(root: &ContainedRoot, path: &str, decide: impl FnOnce() -> Flow) -> Removal {
-    remove_entry(root, path, EntryKind::File, decide)
+    remove_file_checked(root, path, |_| Ok(()), decide)
+}
+
+/// `remove_file`, where `check` also receives the entry's no-follow lookup
+/// once every preliminary step has succeeded, before `decide`, and may refuse
+/// the removal, as in `move_entry_checked`: the caller's operation-time
+/// authorization of the entry, taken on the same prepared parent and name
+/// that the `unlinkat` then uses.
+pub(crate) fn remove_file_checked(
+    root: &ContainedRoot,
+    path: &str,
+    check: impl FnOnce(&Stat) -> Result<(), FsError>,
+    decide: impl FnOnce() -> Flow,
+) -> Removal {
+    let what = format!("remove {} {path}", movement::noun(EntryKind::File));
+    let prepared = prepare(root, path, EntryKind::File, &what).and_then(|(parent, name, found)| {
+        check(&found)?;
+        Ok((parent, name))
+    });
+    settle_entry(prepared, EntryKind::File, &what, decide)
 }
 
 /// Removes the directory at `path` beneath `root` only if it is empty; the
@@ -86,12 +105,21 @@ fn remove_entry(
     decide: impl FnOnce() -> Flow,
 ) -> Removal {
     let what = format!("remove {} {path}", movement::noun(kind));
-    let prepared = prepare(root, path, kind, &what);
+    let prepared = prepare(root, path, kind, &what).map(|(parent, name, _)| (parent, name));
+    settle_entry(prepared, kind, &what, decide)
+}
+
+fn settle_entry(
+    prepared: Result<(Parent<'_>, &str), Unmoved>,
+    kind: EntryKind,
+    what: &str,
+    decide: impl FnOnce() -> Flow,
+) -> Removal {
     if decide() == Flow::Stop {
         return ended(0, Outcome::Stopped);
     }
     match prepared {
-        Ok((parent, name)) => match unlink(&parent, OsStr::new(name), kind, &what) {
+        Ok((parent, name)) => match unlink(&parent, OsStr::new(name), kind, what) {
             Ok(()) => ended(1, Outcome::Complete),
             Err(error) => ended(0, Outcome::Failed(error)),
         },
@@ -115,10 +143,11 @@ pub fn remove_tree(
     mut decide: impl FnMut() -> Flow,
 ) -> Removal {
     let what = format!("remove directory tree {path}");
-    let prepared = prepare(root, path, EntryKind::Directory, &what).and_then(|(parent, name)| {
-        let tree = open_same_mount(&parent, OsStr::new(name), &what)?;
-        Ok((parent, name, tree))
-    });
+    let prepared =
+        prepare(root, path, EntryKind::Directory, &what).and_then(|(parent, name, _)| {
+            let tree = open_same_mount(&parent, OsStr::new(name), &what)?;
+            Ok((parent, name, tree))
+        });
     let (parent, name, tree) = match prepared {
         Ok(prepared) => prepared,
         Err(unmoved) => {
@@ -171,18 +200,18 @@ fn refused(unmoved: Unmoved) -> Outcome {
     }
 }
 
-/// The parent of `path` and the entry's name in it, once a no-follow lookup
-/// there has shown the entry to be a `kind` entry.
+/// The parent of `path`, the entry's name in it and the no-follow lookup
+/// there that showed the entry to be a `kind` entry.
 fn prepare<'a>(
     root: &'a ContainedRoot,
     path: &'a str,
     kind: EntryKind,
     what: &str,
-) -> Result<(Parent<'a>, &'a str), Unmoved> {
+) -> Result<(Parent<'a>, &'a str, Stat), Unmoved> {
     relative_path(path)?;
     let (parent, name) = movement::parent(root, path, what)?;
-    movement::check_source(&parent, name, kind, what)?;
-    Ok((parent, name))
+    let found = movement::check_source(&parent, name, kind, what)?;
+    Ok((parent, name, found))
 }
 
 /// Removes everything in `dir`, which is at `at` relative to the removal's

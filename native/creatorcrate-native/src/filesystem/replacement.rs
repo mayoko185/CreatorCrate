@@ -132,11 +132,8 @@ pub fn replace<'a>(
     // Before any path can return or unwind: the candidate workspace is
     // never removed recursively here, only its verified stage and then the
     // workspace if empty, so nothing else in it is ever destroyed.
-    candidate.retain(UNUSED);
-    let phase = match authority {
-        Authority::FreeOnly => Phase::Publication,
-        _ => Phase::Capture,
-    };
+    retain_candidate(&candidate);
+    let phase = first_phase(&authority);
     if let Err(error) = candidate.check_owns(&stage) {
         let error = (decide() == Flow::Continue).then_some(error);
         return Replacement::Unchanged {
@@ -215,6 +212,47 @@ pub fn replace<'a>(
         }
     };
     publish(candidate, stage, destination, name, Some(incumbent), cleanup, decide)
+}
+
+/// Retains a workspace handed over as a replacement candidate, so neither a
+/// drop nor unwinding removes it recursively. A caller that may refuse the
+/// candidate before `replace` or `refuse` runs retains it first, so the
+/// workspace it hands back is as safe to drop as one `replace` settled.
+pub(crate) fn retain_candidate(candidate: &Workspace<'_>) {
+    candidate.retain(UNUSED);
+}
+
+fn first_phase(authority: &Authority<'_>) -> Phase {
+    match authority {
+        Authority::FreeOnly => Phase::Publication,
+        _ => Phase::Capture,
+    }
+}
+
+/// Settles a replacement that a caller refused definitely before `replace`
+/// could run, such as when the destination's parent cannot be opened, as
+/// `replace` settles its own definite refusals before any mutation: the
+/// candidate stage is removed only if it is the workspace's own, then the
+/// workspace only if that leaves it empty. Nothing else in the workspace,
+/// such as another stage, is removed, including when the retained
+/// workspace is dropped.
+#[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+pub(crate) fn refuse<'a>(
+    candidate: Workspace<'a>,
+    stage: Stage,
+    authority: &Authority<'_>,
+    error: FsError,
+) -> Replacement<'a> {
+    retain_candidate(&candidate);
+    let phase = first_phase(authority);
+    if candidate.check_owns(&stage).is_err() {
+        return Replacement::Unchanged {
+            phase,
+            error: Some(error),
+            cleanup: candidate.remove_empty().err().into_iter().collect(),
+        };
+    }
+    unchanged(phase, Some(error), candidate, stage, Vec::new())
 }
 
 fn publish<'a>(

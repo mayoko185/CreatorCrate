@@ -23,7 +23,17 @@
 //! that grant every job request is `unsupported_message`. A `hello` without
 //! `capabilities` gets the original reply. The session stays strictly
 //! request/reply: job state is reported only in answer to a request, and the
-//! engine, not this module, owns every job transition.
+//! engine, not this module, owns every job transition. `job_release` ends the
+//! hold of a terminal record whose result the client no longer needs.
+//!
+//! The `recovery` capability exists only in the recovery qualification
+//! composition, which adds the native effect store and the recovery roots to
+//! a job session, and is granted only together with `jobs`. It adds the
+//! `recovery` job kind and the records-only `recovery_view`,
+//! `recovery_obligations` and `recovery_result` requests
+//! (`crate::recovery::job`); without the grant they are `unsupported_job` and
+//! `unsupported_message`. A job reply carries the bounded summary of a
+//! terminal recovery job's retained outcome as `result`.
 
 use std::io::{self, ErrorKind, Read, Write};
 
@@ -34,6 +44,10 @@ use crate::archive::{ArchiveEntry, ArchiveJob, Container, MAX_ENTRIES};
 #[cfg(target_os = "linux")]
 use crate::codec::Codec;
 use crate::jobs::{AdmissionError, Engine, JobState, Snapshot, Summary, UnknownJob, Work};
+#[cfg(target_os = "linux")]
+use crate::persistence::Store;
+#[cfg(target_os = "linux")]
+use crate::recovery::job as recovery;
 #[cfg(target_os = "linux")]
 use crate::staging::{StageFile, Staging};
 #[cfg(target_os = "linux")]
@@ -49,7 +63,15 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Request IDs stay within the range JavaScript numbers represent exactly.
 const MAX_REQUEST_ID: u64 = (1 << 53) - 1;
 pub const JOBS_CAPABILITY: &str = "jobs";
+pub const RECOVERY_CAPABILITY: &str = "recovery";
 const MAX_REQUESTED_CAPABILITIES: usize = 16;
+
+/// What the handshake granted.
+#[derive(Clone, Copy, Default)]
+struct Granted {
+    jobs: bool,
+    recovery: bool,
+}
 
 pub struct Identity {
     pub name: &'static str,
@@ -197,12 +219,13 @@ fn integer_field(object: &Map<String, Value>, name: &str) -> Option<u64> {
         .filter(|value| *value <= MAX_REQUEST_ID)
 }
 
-/// Returns the reply and whether the `jobs` capability was granted.
+/// Returns the reply and the capabilities granted. `available` is what the
+/// composition offers.
 fn handshake(
     payload: &[u8],
     identity: &Identity,
-    jobs_available: bool,
-) -> Result<(Value, bool), Failure> {
+    available: Granted,
+) -> Result<(Value, Granted), Failure> {
     let object = parse_object(payload)?;
     if message_type(&object)? != "hello" {
         return Err(Failure::new(
@@ -253,16 +276,22 @@ fn handshake(
             "profile": identity.profile,
         },
     });
-    let mut granted = false;
+    let mut granted = Granted::default();
     if let Some(names) = requested {
         // Unknown names are not granted, so a newer client can ask for
-        // capabilities this worker does not have.
-        granted = jobs_available && names.iter().any(|name| name == JOBS_CAPABILITY);
-        hello["capabilities"] = if granted {
-            json!([JOBS_CAPABILITY])
-        } else {
-            json!([])
-        };
+        // capabilities this worker does not have. Recovery runs as jobs, so
+        // it is granted only together with them.
+        let asked = |capability: &str| names.iter().any(|name| name == capability);
+        granted.jobs = available.jobs && asked(JOBS_CAPABILITY);
+        granted.recovery = granted.jobs && available.recovery && asked(RECOVERY_CAPABILITY);
+        let mut names = Vec::new();
+        if granted.jobs {
+            names.push(JOBS_CAPABILITY);
+        }
+        if granted.recovery {
+            names.push(RECOVERY_CAPABILITY);
+        }
+        hello["capabilities"] = json!(names);
     }
     Ok((hello, granted))
 }
@@ -280,6 +309,10 @@ fn job_reply(id: u64, job: &Snapshot) -> Value {
     });
     if let JobState::Failed(message) = &job.state {
         reply["failure"] = message.as_str().into();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(summary) = job.result.as_ref().and_then(recovery::summary) {
+        reply["result"] = summary;
     }
     reply
 }
@@ -307,6 +340,30 @@ pub struct Jobs<'a> {
     pub staging: &'a Arc<Staging>,
     #[cfg(target_os = "linux")]
     pub codec: Option<&'a Arc<Codec>>,
+    /// The recovery qualification composition, if configured.
+    #[cfg(target_os = "linux")]
+    pub recovery: Option<Recovery<'a>>,
+}
+
+/// The recovery side of a session: the session's own connection, used only
+/// for records-only requests on this thread, and the composition every
+/// recovery job is granted.
+#[cfg(target_os = "linux")]
+pub struct Recovery<'a> {
+    pub store: &'a Store,
+    pub composition: &'a Arc<recovery::Composition>,
+}
+
+impl Jobs<'_> {
+    fn offers(&self) -> Granted {
+        Granted {
+            jobs: true,
+            #[cfg(target_os = "linux")]
+            recovery: self.recovery.is_some(),
+            #[cfg(not(target_os = "linux"))]
+            recovery: false,
+        }
+    }
 }
 
 /// Parses the entries and options of an `archive` job.
@@ -351,11 +408,15 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///   "images": [{ "input", "format": "png" | "jpeg" | "webp",
 ///   "max_dimension"?, "expect"? }] }` (see `watermark`).
 ///
+/// - `recovery`, only with the granted `recovery` capability (see
+///   `recovery::parse`).
+///
 /// Every `input` is a relative path beneath the composition's input root.
 /// Only syntax is checked here; inputs are opened in the execution lane.
 fn submitted_work(
     object: &Map<String, Value>,
     jobs: &Jobs,
+    granted: Granted,
 ) -> Result<(String, Work), (&'static str, String)> {
     let malformed = |message: &str| ("malformed_message", message.to_owned());
     let Some(Value::Object(job)) = object.get("job") else {
@@ -371,13 +432,23 @@ fn submitted_work(
             format!("unsupported job kind \"{kind}\""),
         ))
     };
-    if !["stage_file", "archive", "watermark"].contains(&kind) {
+    let recovery = kind == "recovery" && granted.recovery;
+    if !["stage_file", "archive", "watermark"].contains(&kind) && !recovery {
         return unsupported();
     }
     let project = job
         .get("project")
         .and_then(Value::as_str)
         .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+    #[cfg(target_os = "linux")]
+    if let (true, Some(composition)) = (recovery, &jobs.recovery) {
+        let request = recovery::parse(job, project, jobs.engine)?;
+        let work = Work::Recovery {
+            composition: Arc::clone(composition.composition),
+            request,
+        };
+        return Ok((project.to_owned(), work));
+    }
     #[cfg(target_os = "linux")]
     if kind == "archive" || kind == "watermark" {
         let Some(codec) = jobs.codec else {
@@ -441,6 +512,7 @@ fn job_request(
     object: &Map<String, Value>,
     id: u64,
     jobs: &Jobs,
+    granted: Granted,
 ) -> Result<Value, Failure> {
     let fail = |(code, message): (&'static str, String)| Failure {
         code,
@@ -463,7 +535,7 @@ fn job_request(
                     "\"job_submit\" requires an integer \"submission\" from 0 to 2^53-1".into(),
                 ))
             })?;
-            let (project, work) = submitted_work(object, jobs).map_err(fail)?;
+            let (project, work) = submitted_work(object, jobs, granted).map_err(fail)?;
             match jobs.engine.submit(submission, &project, work) {
                 Ok(job) => Ok(job_reply(id, &job)),
                 Err(AdmissionError::Invalid(message)) => {
@@ -497,6 +569,13 @@ fn job_request(
                 Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
             }
         }
+        "job_release" => {
+            let job_id = job_id()?;
+            match jobs.engine.release(job_id) {
+                Ok(job) => Ok(job_reply(id, &job)),
+                Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
+            }
+        }
         "engine_query" => Ok(engine_reply(id, &jobs.engine.summary())),
         "engine_drain" => Ok(engine_reply(id, &jobs.engine.drain())),
         "engine_shutdown" => Ok(engine_reply(id, &jobs.engine.shutdown())),
@@ -507,17 +586,18 @@ fn job_request(
     }
 }
 
-const JOB_REQUESTS: [&str; 6] = [
+const JOB_REQUESTS: [&str; 7] = [
     "job_submit",
     "job_query",
     "job_cancel",
+    "job_release",
     "engine_query",
     "engine_drain",
     "engine_shutdown",
 ];
 
 /// `jobs` is present only when the session was granted the capability.
-fn respond(payload: &[u8], jobs: Option<&Jobs>) -> Result<Value, Failure> {
+fn respond(payload: &[u8], jobs: Option<&Jobs>, granted: Granted) -> Result<Value, Failure> {
     let object = parse_object(payload)?;
     let id = request_id(&object);
     let fail = |code, message: &str| Failure {
@@ -526,20 +606,47 @@ fn respond(payload: &[u8], jobs: Option<&Jobs>) -> Result<Value, Failure> {
         id,
     };
     let kind = message_type(&object).map_err(|failure| fail(failure.code, &failure.message))?;
-    if JOB_REQUESTS.contains(&kind) {
-        let Some(jobs) = jobs else {
-            return Err(fail(
-                "unsupported_message",
-                &format!("\"{kind}\" requires the negotiated \"{JOBS_CAPABILITY}\" capability"),
-            ));
-        };
-        let id = id.ok_or_else(|| {
+    let required = |capability: &str| {
+        fail(
+            "unsupported_message",
+            &format!("\"{kind}\" requires the negotiated \"{capability}\" capability"),
+        )
+    };
+    let request_id = || {
+        id.ok_or_else(|| {
             fail(
                 "malformed_message",
                 &format!("\"{kind}\" requires an integer \"id\" from 0 to 2^53-1"),
             )
-        })?;
-        return job_request(kind, &object, id, jobs);
+        })
+    };
+    if JOB_REQUESTS.contains(&kind) {
+        let Some(jobs) = jobs else {
+            return Err(required(JOBS_CAPABILITY));
+        };
+        return job_request(kind, &object, request_id()?, jobs, granted);
+    }
+    #[cfg(target_os = "linux")]
+    if recovery::REQUESTS.contains(&kind) {
+        let (Some(jobs), true) = (jobs, granted.recovery) else {
+            return Err(required(RECOVERY_CAPABILITY));
+        };
+        let Some(composition) = &jobs.recovery else {
+            return Err(required(RECOVERY_CAPABILITY));
+        };
+        let id = request_id()?;
+        let session = recovery::Session {
+            store: composition.store,
+            composition: composition.composition,
+            engine: jobs.engine,
+        };
+        return session
+            .respond(kind, &object, id)
+            .map_err(|(code, message)| Failure {
+                code,
+                message,
+                id: Some(id),
+            });
     }
     match kind {
         "ping" => {
@@ -588,8 +695,9 @@ pub fn serve(
         "{}: protocol session started (protocol {PROTOCOL_VERSION})",
         identity.name
     );
-    // `None` until the handshake; then `jobs` if the capability was granted.
-    let mut session: Option<Option<&Jobs>> = None;
+    // `None` until the handshake; then what it granted.
+    let mut session: Option<Granted> = None;
+    let available = jobs.map(Jobs::offers).unwrap_or_default();
     loop {
         let fatal = match read_frame(input) {
             Ok(Frame::End) => {
@@ -597,9 +705,9 @@ pub fn serve(
                 return 0;
             }
             Ok(Frame::Message(payload)) if session.is_none() => {
-                match handshake(&payload, identity, jobs.is_some()) {
+                match handshake(&payload, identity, available) {
                     Ok((hello, granted)) => {
-                        session = Some(jobs.filter(|_| granted));
+                        session = Some(granted);
                         match write_frame(output, &hello) {
                             Ok(()) => continue,
                             Err(e) => return output_failed(diagnostics, identity, &e),
@@ -609,8 +717,9 @@ pub fn serve(
                 }
             }
             Ok(Frame::Message(payload)) => {
-                let granted = session.flatten();
-                let reply = respond(&payload, granted).unwrap_or_else(|failure| {
+                let granted = session.unwrap_or_default();
+                let granted_jobs = jobs.filter(|_| granted.jobs);
+                let reply = respond(&payload, granted_jobs, granted).unwrap_or_else(|failure| {
                     let _ = writeln!(
                         diagnostics,
                         "{}: rejected message: {}: {}",
@@ -737,6 +846,7 @@ mod tests {
             engine: &engine,
             staging: &roots.staging,
             codec,
+            recovery: None,
         };
         let code = serve(
             &mut &input[..],
@@ -1415,6 +1525,7 @@ mod tests {
             state: JobState::Failed("boom".into()),
             stop_requested: false,
             progress: Default::default(),
+            result: None,
         };
         let reply = job_reply(9, &job);
         assert_eq!(reply["state"], "failed");

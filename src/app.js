@@ -454,6 +454,20 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.projectImageSettingsService = opts.projectImageSettingsService
     || createProjectImageSettingsService({ appMetaRepository, sourceAnimationService });
 
+  // One process-local coordinator shared by the scanner and the asset action
+  // service so a scan and a rename/move can never interleave for the same
+  // project. app-context.js supplies this via opts on every rebuild
+  // (including live-restore) so the SAME instance survives reconstruction;
+  // this fallback only matters for callers (tests, ad-hoc scripts) that
+  // construct createApp directly without app-context.
+  const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
+  // The isolated native recovery acceptance composition
+  // (tests/native-qualification/recovery-acceptance.mjs); ordinary startup
+  // never supplies it. Native recovery jobs run inside the project's
+  // coordination, so there the project lifecycle takes it too: a project
+  // cannot be renamed, archived or deleted while a recovery job holds it.
+  const nativeRecoveryComposition = opts.nativeRecoveryComposition || null;
+
   const tagRepository = opts.tagRepository || createTagRepository(db);
   const projectService = createProjectService(db, projectsRoot, {
     assetCategoryService,
@@ -465,6 +479,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     tagRepository,
     projectDirectoryOwnershipRepository,
     onReleaseNotificationStateChanged,
+    ...(nativeRecoveryComposition ? { projectOperationCoordinator } : {}),
   });
   app.locals.projectService = projectService;
 
@@ -477,13 +492,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     });
   app.locals.assetBrowserPreferenceService = assetBrowserPreferenceService;
 
-  // Phase: asset actions chunk 3 — one process-local coordinator shared by
-  // the scanner and the asset action service so a scan and a rename/move
-  // can never interleave for the same project. app-context.js supplies this
-  // via opts on every rebuild (including live-restore) so the SAME instance
-  // survives reconstruction; this fallback only matters for callers (tests,
-  // ad-hoc scripts) that construct createApp directly without app-context.
-  const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
   const processingJobService = opts.processingJobService
     || createProcessingJobService({ projectOperationCoordinator, applicationLogger });
   // Durable per-project processing gate after an unresolved rollback; set by
@@ -526,8 +534,22 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     projectDirectoryOwnershipRepository,
     manualScanAcceptance: manualScanAcceptanceAuthority.grant,
     applicationLogger,
+    ...(nativeRecoveryComposition ? { nativePendingPaths: nativeRecoveryComposition.pendingPaths } : {}),
   });
   app.locals.assetScanner = assetScanner;
+  // The graph's one native recovery client, over this graph's scanner and
+  // coordination; Recovery Details presents it instead of legacy evidence.
+  const nativeRecovery = nativeRecoveryComposition
+    ? nativeRecoveryComposition.createRecovery({
+      db,
+      projectsRoot,
+      projects: projectRepository,
+      projectOperationCoordinator,
+      projectDirectoryOwnershipRepository,
+      scanner: assetScanner,
+    })
+    : null;
+  app.locals.nativeRecoveryDetails = nativeRecovery !== null;
 
   const bookRepository = opts.bookRepository || createBookRepository(db);
   const bookPrimaryImageRepository = opts.bookPrimaryImageRepository
@@ -1205,6 +1227,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     processingRecoveryEvidenceRepository,
     processingRecoveryGate,
     processingRecoveryEvidenceService: app.locals.processingRecoveryEvidenceService,
+    nativeRecovery,
   }));
 
   // Media routes stay before the asset browser/viewer router. The media

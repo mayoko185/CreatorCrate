@@ -11,13 +11,18 @@ ARG NATIVE_BUILDER_IMAGE
 ARG TARGETPLATFORM
 ARG TARGETARCH
 WORKDIR /native
+# The bundled SQLite is C compiled for the musl target, which needs musl-gcc.
+# Build stage only: the runtime image receives just the static executable.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends musl-tools \
+  && rm -rf /var/lib/apt/lists/*
 COPY native ./
 RUN set -eu; \
   if [ "$TARGETARCH" != amd64 ]; then \
     echo "creatorcrate-native-worker: unsupported platform $TARGETPLATFORM" >&2; exit 1; \
   fi; \
   target=x86_64-unknown-linux-musl; \
-  source_sha=$(find . -type f \( -name '*.rs' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) \
+  source_sha=$(find . -type f \( -name '*.rs' -o -name '*.sql' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) \
     | LC_ALL=C sort \
     | while read -r f; do printf '%s  %s\n' "$(tr -d '\r' < "$f" | sha256sum | cut -d' ' -f1)" "$f"; done \
     | sha256sum | cut -d' ' -f1); \

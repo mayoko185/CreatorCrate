@@ -9,10 +9,24 @@
 {# One entry point per surface. The client shows exactly one variant (or
    none) for the GET state: `gated` while processing is blocked, `evidence`
    while recovery evidence remains but processing is not blocked. #}
-{% macro pageEntryPoint(readOnly=false) %}
+{% macro pageEntryPoint(readOnly=false, native=false) %}
   <div class="processing-recovery-entry-point processing-recovery-entry-point--page"
        data-recovery-details-entry data-recovery-state="none" hidden>
-  {% if readOnly %}
+  {% if native %}
+    <div class="{{ 'processing-recovery-reminder' if readOnly else 'notice notice--warning processing-recovery-notice' }}" data-recovery-entry-variant="gated" role="status" hidden>
+      <p><strong>Recovery needs a decision.</strong>
+      {% if readOnly %}This archived project is read-only.{% else %}Processing is restricted for this project until its current files are accepted in Recovery Details.{% endif %}</p>
+      <p>
+        <button class="button button-small button-secondary" type="button"
+                data-dialog-open="processing-recovery-details-dialog">Recovery Details</button>
+      </p>
+    </div>
+    <div class="processing-recovery-reminder" data-recovery-entry-variant="evidence" role="status" hidden>
+      <p>Recovery information is available for review.{% if not readOnly %} Processing is not blocked.{% endif %}</p>
+      <button class="button button-small button-secondary" type="button"
+              data-dialog-open="processing-recovery-details-dialog">Recovery Details</button>
+    </div>
+  {% elif readOnly %}
     <div class="processing-recovery-reminder" data-recovery-entry-variant="gated" role="status" hidden>
       <p>Recovery state is unresolved. This archived project is read-only.</p>
       <button class="button button-small button-secondary" type="button"
@@ -56,21 +70,62 @@
   </div>
 {% endmacro %}
 
-{% macro render(project, csrfToken, readOnly=false) %}
+{# Native recovery (only the isolated recovery acceptance composition):
+   client/processing-recovery-details.js fills it from the records-only GET
+   on every open. Check again is the only control that inspects storage;
+   every other control is one the projection offers. Archived projects keep
+   records-only decisions and acknowledgement. #}
+{% macro nativeDialog(readOnly, cardAttributes) %}
+{% call dialog.render('processing-recovery-details-dialog', 'Recovery Details', false, 'processing-recovery-details-description', '', 'app-dialog--recovery-details', cardAttributes) %}
+  <p id="processing-recovery-details-description" class="app-dialog-description">
+    What CreatorCrate recorded about processing in this project that was interrupted or needs a decision.
+    Opening this list only reads those records; Check again inspects the project's files.
+    {% if readOnly %}This archived project is read-only: its files are only checked, never changed.{% endif %}
+  </p>
+  <div class="app-dialog-body processing-recovery-details-body">
+    <div class="notice notice--info processing-recovery-summary" data-recovery-details-summary>
+      <p>Loading Recovery Details…</p>
+    </div>
+    <div class="app-dialog-error" data-recovery-details-error role="alert" hidden>
+      <p data-recovery-details-error-text></p>
+    </div>
+    <div class="app-dialog-status processing-recovery-status" data-recovery-details-status role="status" aria-live="polite"></div>
+    <div class="processing-recovery-toolbar">
+      <h3 class="processing-recovery-list-heading" id="processing-recovery-list-heading">Needs attention</h3>
+      <button class="button button-small button-secondary" type="button" data-recovery-details-check hidden>Check again</button>
+    </div>
+    <ul class="processing-recovery-list" data-recovery-details-list tabindex="-1"
+        aria-labelledby="processing-recovery-list-heading"></ul>
+    <div class="processing-recovery-toolbar">
+      <h3 class="processing-recovery-list-heading" id="processing-recovery-history-heading">Resolved recovery history</h3>
+    </div>
+    <ul class="processing-recovery-list" data-recovery-details-history tabindex="-1"
+        aria-labelledby="processing-recovery-history-heading"></ul>
+    <div class="processing-recovery-actions">
+      <button class="button button-small button-secondary" type="button" data-recovery-details-more hidden>Show more</button>
+    </div>
+  </div>
+  <footer class="app-dialog-footer">
+    <button class="button button-secondary" type="button" data-dialog-close>Close</button>
+  </footer>
+{% endcall %}
+{% endmacro %}
+
+{% macro render(project, csrfToken, readOnly=false, native=false) %}
+{% set cardAttributes = [
+  ['data-recovery-details', true],
+  ['data-project-id', project.id],
+  ['data-csrf', csrfToken]
+] %}
 {% if readOnly %}
-  {% set cardAttributes = [
-    ['data-recovery-details', true],
-    ['data-project-id', project.id],
-    ['data-csrf', csrfToken],
-    ['data-recovery-details-read-only', true]
-  ] %}
-{% else %}
-  {% set cardAttributes = [
-    ['data-recovery-details', true],
-    ['data-project-id', project.id],
-    ['data-csrf', csrfToken]
-  ] %}
+  {% set cardAttributes = cardAttributes.concat([['data-recovery-details-read-only', true]]) %}
 {% endif %}
+{% if native %}
+  {% set cardAttributes = cardAttributes.concat([['data-recovery-details-native', true]]) %}
+{% endif %}
+{% if native %}
+{{ nativeDialog(readOnly, cardAttributes) }}
+{% else %}
 {% call dialog.render('processing-recovery-details-dialog', 'Recovery Details', false, 'processing-recovery-details-description', '', 'app-dialog--recovery-details', cardAttributes) %}
   <p id="processing-recovery-details-description" class="app-dialog-description">
     Files and records CreatorCrate kept after processing in this project was interrupted or could not fully finish.
@@ -111,4 +166,5 @@
     <button class="button button-secondary" type="button" data-dialog-close>Close</button>
   </footer>
 {% endcall %}
+{% endif %}
 {% endmacro %}

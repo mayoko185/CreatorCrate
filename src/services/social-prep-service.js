@@ -65,8 +65,12 @@ function isBusyOrLiveConflict(error) {
       && /idx_social_prep_sessions_one_live_release|social_prep_sessions\.release_id/i.test(error.message));
 }
 
-/** Owns Social Preparation lifecycle policy; the repository remains persistence mechanics. */
-export function createSocialPrepService({ db, socialPrepRepository, socialPrepSettingsService, releaseService, now = () => new Date(), staleMinutes = ATTEMPT_STALE_MINUTES, maxMinutes = ATTEMPT_MAX_MINUTES } = {}) {
+/**
+ * Owns Social Preparation lifecycle policy; the repository remains persistence mechanics.
+ * `nativePendingPaths`, when composed, keeps an attempt from snapshotting an
+ * asset whose file an unsettled native operation still protects.
+ */
+export function createSocialPrepService({ db, socialPrepRepository, socialPrepSettingsService, releaseService, now = () => new Date(), staleMinutes = ATTEMPT_STALE_MINUTES, maxMinutes = ATTEMPT_MAX_MINUTES, nativePendingPaths = null } = {}) {
   if (!db || !socialPrepRepository || !socialPrepSettingsService || !releaseService?.repository) {
     throw new Error('createSocialPrepService requires db, socialPrepRepository, socialPrepSettingsService, and releaseService.');
   }
@@ -146,6 +150,17 @@ export function createSocialPrepService({ db, socialPrepRepository, socialPrepSe
     const issues = Object.values(content).flatMap((platformContent) => platformContent.issues);
     const blockingIssues = issues.filter((issue) => issue.severity === 'blocking');
     if (blockingIssues.length > 0) throw new SocialPrepServiceError('validation_failed', { issues: blockingIssues });
+    // Checked inside the attempt's IMMEDIATE transaction, so no native
+    // operation can record pending paths between this check and the snapshot.
+    if (nativePendingPaths) {
+      const pending = content[targetedPlatforms[0]].includedAssets.filter((asset) => asset.relativePath
+        && nativePendingPaths.conflicts(asset.projectId, [asset.relativePath]).length > 0);
+      if (pending.length > 0) {
+        throw new SocialPrepServiceError('validation_failed', {
+          issues: pending.map((asset) => ({ code: 'asset_native_pending', severity: 'blocking', assetId: asset.assetId })),
+        });
+      }
+    }
     const session = socialPrepRepository.insertSession({ id: randomUUID(), releaseId, kind, intentHash, expiresAt: expiry, now: at });
     const snapshots = content[targetedPlatforms[0]].includedAssets;
     for (const asset of snapshots) {

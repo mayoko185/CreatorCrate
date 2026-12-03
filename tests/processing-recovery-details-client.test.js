@@ -17,6 +17,11 @@ import {
   recoveryOperationLabel,
   recoveryRetentionReasonText,
   refreshableEvidenceIds,
+  mergeNativeRecoveryPage,
+  nativeCheckMessage,
+  nativeReconciliationMessage,
+  presentNativeRecoveryEntry,
+  presentNativeRecoverySummary,
 } from '../src/static/client/processing-recovery-details.js';
 
 // ─── DOM shim ──────────────────────────────────────────────────────────────
@@ -1249,5 +1254,370 @@ describe('Recovery Details cleanup focus', () => {
     page.root.querySelector('[data-recovery-cleanup]').click();
     await flush();
     expect(active(page).hasAttribute('data-header-close')).toBe(true);
+  });
+});
+
+// ─── Native recovery (isolated recovery acceptance composition) ───────────
+
+const OP_NATIVE = '11'.repeat(16);
+const OP_LEGACY = '22'.repeat(16);
+const OP_HISTORY = '33'.repeat(16);
+const STALE = 'the obligations changed since they were presented; review them again';
+const nativeItem = (ordinal, path, extra = {}) => ({
+  ordinal, effect: 'publish', path, source_path: null, stage: null, state: 'planned', pending: true, staged: false,
+  role: null, critical: false, awaiting_scan: false, restorable: false, disposable: false, conditions: [], ...extra,
+});
+const nativeEntry = (id, extra = {}) => ({
+  operation_id: id, label: 'legacy-watermark', origin: 'legacy', phase: 'attention', outcome: null, since: null,
+  created_at: 1_764_000_000_000, updated_at: 1_764_000_000_000, other_generation: false, standing: 'active',
+  storage: { state: 'not_observed' }, conditions: [], actions: ['check_again'], items: [], continued: false, complete: true,
+  ...extra,
+});
+// Native actions chain several requests; let every pending one finish.
+const settled = async () => { for (let i = 0; i < 5; i += 1) await new Promise((resolve) => { setTimeout(resolve, 0); }); };
+const settledJob = (result, extra = {}) => ({ state: 'succeeded', refused: false, result, failure: null, ...extra });
+
+// Mirrors the native variant of processing-recovery-details.njk.
+function buildNativePage({ readOnly = false } = {}) {
+  const document = makeDocument();
+  const el = (tag, attributes, ...children) => {
+    const node = makeNode(document, tag, attributes);
+    node.append(...children);
+    return node;
+  };
+  const pageEntry = el('div', { 'data-recovery-details-entry': '', hidden: '' },
+    el('div', { 'data-recovery-entry-variant': 'gated', hidden: '' }, el('button', { 'data-dialog-open': RECOVERY_DETAILS_DIALOG_ID })),
+    el('div', { 'data-recovery-entry-variant': 'evidence', hidden: '' }, el('button', { 'data-dialog-open': RECOVERY_DETAILS_DIALOG_ID })));
+  const root = el('div', {
+    'data-recovery-details': '', 'data-project-id': '7', 'data-csrf': 'csrf-token', 'data-recovery-details-native': '',
+    ...(readOnly ? { 'data-recovery-details-read-only': '' } : {}),
+  },
+  el('div', { 'data-recovery-details-summary': '' }),
+  el('div', { 'data-recovery-details-error': '', hidden: '' }, el('p', { 'data-recovery-details-error-text': '' })),
+  el('div', { 'data-recovery-details-status': '' }),
+  el('button', { 'data-recovery-details-check': '', hidden: '' }),
+  el('ul', { 'data-recovery-details-list': '', tabindex: '-1' }),
+  el('ul', { 'data-recovery-details-history': '', tabindex: '-1' }),
+  el('button', { 'data-recovery-details-more': '', hidden: '' }),
+  el('button', { 'data-dialog-close': '' }));
+  document.body.append(pageEntry, el('dialog', { id: RECOVERY_DETAILS_DIALOG_ID }, root));
+  return { document, root, pageEntry };
+}
+
+async function setupNative(entries, { readOnly = false, processingRestricted = false } = {}) {
+  const page = buildNativePage({ readOnly });
+  const current = { entries, processingRestricted };
+  const calls = [];
+  const handlers = { obligations: [], post: {}, list: null };
+  const fetch = vi.fn(async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const body = init.body === undefined ? undefined : JSON.parse(init.body);
+    calls.push({ method, url, body });
+    const [pathname] = url.split('?');
+    const base = '/projects/7/assets/processing/recovery';
+    if (method === 'GET' && pathname === base) {
+      return handlers.list ? handlers.list() : json({ ok: true, ...current, next: null });
+    }
+    if (method === 'GET' && pathname === `${base}/obligations`) return json(handlers.obligations.shift());
+    const action = pathname.slice(base.length + 1);
+    if (method === 'POST' && handlers.post[action]) return handlers.post[action](body);
+    throw new Error(`Unexpected request ${method} ${url}`);
+  });
+  const confirm = vi.fn(async () => true);
+  const controller = enhanceProcessingRecoveryDetails(page.document, { fetch, openDialog: () => true, confirm });
+  await settled();
+  const controls = () => page.root.querySelectorAll('[data-recovery-control]');
+  return {
+    ...page, calls, handlers, confirm, controller, current,
+    control: (key) => controls().find((node) => node.getAttribute('data-recovery-control') === key),
+    controlKeys: () => controls().map((node) => node.getAttribute('data-recovery-control')),
+    status: () => page.root.querySelector('[data-recovery-details-status]').textContent,
+    error: () => page.root.querySelector('[data-recovery-details-error-text]').textContent,
+    list: (name) => page.root.querySelector(`[data-recovery-details-${name}]`),
+  };
+}
+
+describe('native Recovery Details', () => {
+  it('opening reads records only and offers exactly what the projection lists', async () => {
+    const page = await setupNative([
+      nativeEntry(OP_NATIVE, {
+        origin: 'native', label: 'Watermark', actions: ['check_again', 'keep'],
+        items: [nativeItem(0, 'a.png', { state: 'uncertain' })],
+      }),
+      nativeEntry(OP_HISTORY, { standing: 'resolved', phase: 'settled', outcome: 'legacy_resolved', actions: ['acknowledge'] }),
+    ]);
+    page.pageEntry.querySelector(`[data-dialog-open="${RECOVERY_DETAILS_DIALOG_ID}"]`).click();
+    await settled();
+    expect(page.calls.map((call) => call.method)).toEqual(['GET', 'GET']);
+    expect(page.controlKeys()).toEqual([`${OP_NATIVE}:keep`, `${OP_HISTORY}:acknowledge`]);
+    expect(page.control(`${OP_NATIVE}:keep`).textContent).toBe('Leave files and stop tracking');
+    expect(page.list('check').hidden).toBe(false);
+    expect(page.list('list').textContent).toContain('Outcome uncertain');
+    expect(page.list('history').textContent).toContain('Recovery finished. Nothing here needs your attention.');
+    expect(page.pageEntry.getAttribute('data-recovery-state')).toBe('evidence');
+  });
+
+  it('offers Rescan affected files exactly where the projection lists it, never from awaiting paths alone', () => {
+    const awaiting = nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png', { awaiting_scan: true })] });
+    const names = (entry) => presentNativeRecoveryEntry(entry).actions.map((action) => action.name);
+    // Archived, another generation or otherwise ineligible: native recovery lists no rescan.
+    expect(names(awaiting)).toEqual([]);
+    expect(names({ ...awaiting, other_generation: true, actions: ['check_again', 'accept_current_situation'] }))
+      .toEqual(['accept_current_situation']);
+    expect(names({ ...awaiting, actions: ['check_again', 'rescan', 'accept_current_situation'] }))
+      .toEqual(['rescan', 'accept_current_situation']);
+    expect(names({ ...awaiting, actions: ['accept_current_files'] })).toEqual(['accept_current_files']);
+    expect(presentNativeRecoveryEntry({ ...nativeEntry(OP_LEGACY), actions: ['rescan'] }).actions)
+      .toEqual([{ name: 'rescan', label: 'Rescan affected files' }]);
+  });
+
+  it('Accept current situation lists every obligation and confirms exactly the reviewed digest', async () => {
+    const page = await setupNative([nativeEntry(OP_LEGACY, {
+      actions: ['check_again', 'accept_current_situation'], items: [nativeItem(0, 'e.png', { state: 'uncertain' })],
+    })]);
+    const obligations = [['uncertain', 0, 'e.png'], ['unauthorized', 1, 'f.png'], ['unreconciled', 2, 'g.png']];
+    page.handlers.obligations.push({ ok: true, digest: 'a'.repeat(32), obligations });
+    page.handlers.post['accept-current-situation'] = () => json({
+      ok: true,
+      request: settledJob({ status: 'reconciliation' }),
+      scan: { project: 'complete', paths: 3, counts: { missing: 3 } },
+      settlement: settledJob({ status: 'settled', released: 3, requested: 3, outcome: 'accepted_unresolved' }),
+    });
+    page.control(`${OP_LEGACY}:accept_current_situation`).click();
+    await settled();
+    const review = page.root.querySelector(`[data-recovery-review="${OP_LEGACY}"]`);
+    expect(review.querySelectorAll('[data-recovery-review]')).toHaveLength(0);
+    expect(review.textContent).toContain('e.png');
+    expect(review.textContent).toContain('f.png');
+    expect(review.textContent).toContain('g.png');
+    expect(page.calls.filter((call) => call.method === 'POST')).toEqual([]);
+    page.control(`${OP_LEGACY}:confirm`).click();
+    await settled();
+    const asked = page.confirm.mock.calls[0][1];
+    expect(asked.message).toContain('3 listed items');
+    expect(asked.message).toContain('Missing or uncertain data is not restored');
+    expect(asked.message).toContain('no files are deleted');
+    expect(page.calls.filter((call) => call.method === 'POST'))
+      .toEqual([{ method: 'POST', url: '/projects/7/assets/processing/recovery/accept-current-situation', body: { operationId: OP_LEGACY, obligations: 'a'.repeat(32) } }]);
+    expect(page.status()).toContain('Missing or uncertain data was not restored');
+  });
+
+  it('accepts a native record of an older generation through the same review and confirmation', async () => {
+    const page = await setupNative([nativeEntry(OP_NATIVE, {
+      origin: 'native', label: 'Watermark', phase: 'registering', other_generation: true,
+      actions: ['check_again', 'accept_current_situation'],
+      items: [nativeItem(0, 'p.png', { effect: 'capture', state: 'applied' }), nativeItem(1, 'p.png', { effect: 'replace', state: 'not_applied' }),
+        nativeItem(2, 'm.png', { effect: 'move', source_path: 's.png', state: 'applied' })],
+    })]);
+    expect(page.controlKeys()).toEqual([`${OP_NATIVE}:accept_current_situation`]);
+    // A movement's obligations name its destination and its source.
+    page.handlers.obligations.push({ ok: true, digest: 'c'.repeat(32), obligations: [['unreconciled', 0, 'p.png'], ['unreconciled', 1, 'p.png'],
+      ['unreconciled', 2, 'm.png'], ['unreconciled', 2, 's.png']] });
+    page.handlers.post['accept-current-situation'] = () => json({
+      ok: true,
+      request: settledJob({ status: 'reconciliation' }),
+      scan: { project: 'complete', paths: 3, counts: { missing: 3 } },
+      settlement: settledJob({ status: 'settled', released: 3, requested: 3, outcome: 'accepted_unresolved' }),
+    });
+    page.control(`${OP_NATIVE}:accept_current_situation`).click();
+    await settled();
+    expect(page.calls.find((call) => call.url.includes('/obligations')).url).toContain(`operation=${OP_NATIVE}&decision=accept`);
+    const listed = page.root.querySelector(`[data-recovery-review="${OP_NATIVE}"]`).textContent;
+    expect(listed.split('p.png:')).toHaveLength(3);
+    expect(listed).toContain('m.png:');
+    expect(listed).toContain('s.png:');
+    page.control(`${OP_NATIVE}:confirm`).click();
+    await settled();
+    expect(page.confirm.mock.calls[0][1].message).toContain('4 listed items');
+    expect(page.calls.filter((call) => call.method === 'POST'))
+      .toEqual([{ method: 'POST', url: '/projects/7/assets/processing/recovery/accept-current-situation', body: { operationId: OP_NATIVE, obligations: 'c'.repeat(32) } }]);
+  });
+
+  it('a stale confirmation changes nothing, says so, and shows the current list to confirm again', async () => {
+    const page = await setupNative([nativeEntry(OP_LEGACY, { actions: ['check_again', 'accept_current_situation'] })]);
+    page.handlers.obligations.push(
+      { ok: true, digest: 'a'.repeat(32), obligations: [['uncertain', 0, 'e.png'], ['unreconciled', 1, 'g.png']] },
+      { ok: true, digest: 'b'.repeat(32), obligations: [['uncertain', 0, 'e.png']] },
+    );
+    const bodies = [];
+    page.handlers.post['accept-current-situation'] = (body) => {
+      bodies.push(body);
+      return json({
+        ok: true,
+        request: { state: 'failed', refused: true, result: { status: 'refused', reason: STALE }, failure: `refused: ${STALE}` },
+        scan: null,
+        settlement: null,
+      });
+    };
+    page.control(`${OP_LEGACY}:accept_current_situation`).click();
+    await settled();
+    page.control(`${OP_LEGACY}:confirm`).click();
+    await settled();
+    expect(page.status()).toContain('changed since you reviewed them, so nothing was changed');
+    const review = page.root.querySelector(`[data-recovery-review="${OP_LEGACY}"]`);
+    expect(review.textContent).toContain('e.png');
+    expect(review.textContent).not.toContain('g.png');
+    page.control(`${OP_LEGACY}:confirm`).click();
+    await settled();
+    expect(bodies.map((body) => body.obligations)).toEqual(['a'.repeat(32), 'b'.repeat(32)]);
+  });
+
+  it('a rescan that settles only part of the request is not presented as resolved', async () => {
+    const page = await setupNative([nativeEntry(OP_LEGACY, {
+      actions: ['check_again', 'rescan'],
+      items: [nativeItem(0, 'a.png', { awaiting_scan: true }), nativeItem(1, 'b.png', { awaiting_scan: true })],
+    })]);
+    page.handlers.post.reconcile = (body) => {
+      expect(body).toEqual({ operationId: OP_LEGACY });
+      return json({
+        ok: true,
+        request: settledJob({ status: 'reconciliation' }),
+        scan: { project: 'complete', paths: 2, counts: { reconciled: 1, held: 1 } },
+        settlement: settledJob({ status: 'settled', released: 1, requested: 2, outcome: null }),
+      });
+    };
+    page.control(`${OP_LEGACY}:rescan`).click();
+    await settled();
+    expect(page.status()).toBe('The rescan reconciled 1 of 2 affected items. The rest stay protected and this recovery remains open. Of the rescanned paths, 1 held by another operation.');
+    expect(nativeReconciliationMessage('rescan', {
+      request: settledJob({ status: 'reconciliation' }),
+      scan: { counts: { reconciled: 2 } },
+      settlement: { state: 'failed', refused: true, result: { status: 'refused', reason: 'the coverage names a path that was not requested' } },
+    })).toMatch(/^The rescan finished, but recovery refused to settle it, so nothing was settled\./);
+    expect(nativeReconciliationMessage('accept_current_files', {
+      request: settledJob({ status: 'reconciliation' }), scan: { counts: {} },
+      settlement: settledJob({ status: 'settled', released: 0, requested: 0, outcome: null }),
+    })).toContain('the current files were not accepted and processing stays restricted');
+    // Every requested path reconciled while the operation still waits on a decision.
+    expect(nativeReconciliationMessage('rescan', {
+      request: settledJob({ status: 'reconciliation' }), scan: { counts: { reconciled: 2 } },
+      settlement: settledJob({ status: 'settled', released: 2, requested: 2, outcome: null }),
+    })).toBe('The rescan reconciled all 2 affected items, but this recovery remains open: what is still listed needs a decision.');
+  });
+
+  it('acknowledges resolved history on an archived project, and the notice stays gone after reload', async () => {
+    const page = await setupNative([
+      nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png', { awaiting_scan: true })] }),
+      nativeEntry(OP_HISTORY, { standing: 'resolved', phase: 'settled', outcome: 'kept', actions: ['acknowledge'] }),
+    ], { readOnly: true });
+    expect(page.controlKeys()).toEqual([`${OP_HISTORY}:acknowledge`]);
+    page.handlers.post.acknowledge = (body) => {
+      expect(body).toEqual({ operationId: OP_HISTORY });
+      page.current.entries = page.current.entries.slice(0, 1);
+      return json({ ok: true, job: settledJob({ status: 'acknowledged' }) });
+    };
+    page.control(`${OP_HISTORY}:acknowledge`).focus();
+    page.control(`${OP_HISTORY}:acknowledge`).click();
+    await settled();
+    expect(page.status()).toBe('Notice acknowledged. No files were changed.');
+    expect(page.list('history').textContent).toBe('No unacknowledged recovery history.');
+    expect(page.document.activeElement).not.toBe(page.document.body);
+    await page.controller.opened();
+    expect(page.list('history').textContent).toBe('No unacknowledged recovery history.');
+  });
+
+  it('an interrupted action stays unknown even when the records cannot be read afterwards', async () => {
+    const page = await setupNative([nativeEntry(OP_LEGACY)]);
+    page.handlers.post.check = () => json({ ok: false, error: { code: 'RECOVERY_INTERRUPTED' } }, 503);
+    page.handlers.list = () => json({ ok: false, error: { code: 'RECOVERY_UNAVAILABLE' } }, 503);
+    page.list('check').click();
+    await settled();
+    expect(page.status()).toBe('');
+    expect(page.error()).toContain('what it did is unknown');
+    expect(page.error()).not.toMatch(/finished\.|restored\./);
+    page.handlers.list = null;
+    page.handlers.post.check = () => json({ ok: false, error: { code: 'PROJECT_OPERATION_IN_PROGRESS' } }, 409);
+    page.list('check').click();
+    await settled();
+    expect(page.error()).toBe('Another operation is running on this project. Try again when it finishes.');
+  });
+
+  it('Delete recovery copy is confirmed per copy and its result read from the records afterwards', async () => {
+    const copies = [
+      nativeItem(0, 'a.png', { staged: true, stage: 'aa.0.output', disposable: true }),
+      nativeItem(1, 'b.png', { staged: true, stage: 'bb.1.output', disposable: true }),
+    ];
+    const page = await setupNative([nativeEntry(OP_LEGACY, { actions: ['check_again', 'dispose'], items: copies })]);
+    page.handlers.post.dispose = () => json({ ok: true, job: settledJob({ status: 'disposal', conditions: [], conditions_omitted: 0 }) });
+    page.confirm.mockResolvedValueOnce(false);
+    page.control(`${OP_LEGACY}:dispose:1`).click();
+    await settled();
+    expect(page.calls.filter((call) => call.method === 'POST')).toEqual([]);
+    page.control(`${OP_LEGACY}:dispose:1`).click();
+    await settled();
+    expect(page.confirm.mock.calls[1][1]).toMatchObject({ destructive: true, confirmLabel: 'Delete recovery copy' });
+    expect(page.confirm.mock.calls[1][1].message).toContain('bb.1.output kept for b.png');
+    expect(page.calls.filter((call) => call.method === 'POST').map((call) => call.body))
+      .toEqual([{ operationId: OP_LEGACY, ordinal: 1, path: 'b.png', stage: 'bb.1.output' }]);
+    // The records still hold the copy, and the result establishes no cause.
+    expect(page.status()).toBe('Recovery copy remains unresolved.');
+    // No longer recorded: removed or found already absent, which the result does not distinguish.
+    page.current.entries = [nativeEntry(OP_LEGACY, { actions: ['check_again', 'dispose'], items: [{ ...copies[0], staged: false, stage: null, disposable: false }, copies[1]] })];
+    page.control(`${OP_LEGACY}:dispose:0`).click();
+    await settled();
+    expect(page.status()).toBe('Recovery copy is no longer present.');
+    expect(page.status()).not.toMatch(/deleted/i);
+    // Only an established identity refusal is named as one.
+    page.handlers.post.dispose = () => json({ ok: true, job: settledJob({ status: 'disposal', conditions: [['unauthorized', 1]] }) });
+    page.control(`${OP_LEGACY}:dispose:1`).click();
+    await settled();
+    expect(page.status()).toBe('CreatorCrate could not confirm the copy is its own, so it was not removed.');
+  });
+
+  it('a native disposal names the retained kind the projection supplies, and none is offered without it', async () => {
+    const retained = (ordinal, path, kind) => nativeItem(ordinal, path, {
+      effect: 'capture', state: 'applied', staged: true, disposable: true, role: 'original', retained_kind: kind,
+    });
+    const page = await setupNative([nativeEntry(OP_NATIVE, {
+      origin: 'native', label: 'Watermark', actions: ['check_again', 'dispose'],
+      items: [retained(0, 'a.png', 'file'), retained(1, 'set', 'directory'), retained(2, 'c.png', null)],
+    })]);
+    page.handlers.post.dispose = () => json({ ok: true, job: settledJob({ status: 'disposal', conditions: [] }) });
+    expect(page.controlKeys().filter((key) => key.includes(':dispose:'))).toEqual([`${OP_NATIVE}:dispose:0`, `${OP_NATIVE}:dispose:1`]);
+    page.control(`${OP_NATIVE}:dispose:0`).click();
+    await settled();
+    page.control(`${OP_NATIVE}:dispose:1`).click();
+    await settled();
+    expect(page.calls.filter((call) => call.method === 'POST').map((call) => call.body)).toEqual([
+      { operationId: OP_NATIVE, ordinal: 0, mode: 'file' },
+      { operationId: OP_NATIVE, ordinal: 1, mode: 'empty_directory' },
+    ]);
+  });
+
+  it('summarizes Check again, archived observation and paged entries as the worker reported them', () => {
+    expect(nativeCheckMessage(settledJob({ status: 'checked', native_pass: 'withheld_archived', operations: 2, settled: 1, observed: 2 })))
+      .toBe('Check complete: 2 recovery records checked, 1 resolved. This project is archived, so its files were only checked, not changed.');
+    expect(nativeCheckMessage({ state: 'cancelled', refused: false, result: null })).toContain('was stopped before it finished');
+    const first = { entries: [nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png')], complete: false })] };
+    const merged = mergeNativeRecoveryPage(mergeNativeRecoveryPage([], first), {
+      entries: [{ ...nativeEntry(OP_LEGACY, { items: [nativeItem(1, 'b.png')] }), continued: true, actions: [] }],
+    });
+    expect(merged).toHaveLength(1);
+    expect(merged[0].items.map((item) => item.path)).toEqual(['a.png', 'b.png']);
+    expect(merged[0].actions).toEqual(['check_again']);
+    expect(presentNativeRecoverySummary({ processingRestricted: true, entries: merged }).entryPoint).toBe('gated');
+  });
+
+  it('keeps tracking records and worker diagnostics out of the main presentation', () => {
+    // Adopted tracking of a published file is recorded `uncertain` only to keep its path protected.
+    const tracked = presentNativeRecoveryEntry(nativeEntry(OP_LEGACY, {
+      items: [nativeItem(0, 'out.png', { role: 'public_tracking', state: 'uncertain', awaiting_scan: true })],
+    }));
+    expect([tracked.statusLabel, tracked.items[0].state]).toEqual(['Needs attention', 'awaiting a rescan']);
+    expect(presentNativeRecoveryEntry(nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png', { role: 'original', state: 'uncertain' })] }))
+      .statusLabel).toBe('Outcome uncertain');
+    const conflict = presentNativeRecoveryEntry(nativeEntry(OP_LEGACY, {
+      standing: 'conflict',
+      conditions: [['residue', 'aa.0.output: not removed']],
+      items: [nativeItem(0, 'a.png', { conditions: [['restoration_refused', 'move file x: File exists (os error 17)']] })],
+    }));
+    // A refused restoration does not establish an occupied destination.
+    expect([conflict.statusLabel, conflict.summary]).toEqual(['Restoration refused', 'Original file could not be restored.']);
+    expect(conflict.items[0].notes[0]).toBe('Its original could not be restored.');
+    expect([conflict.summary, ...conflict.conditions, ...conflict.items[0].notes].join(' ')).not.toMatch(/os error|not removed|occupied|conflict|unchanged|check again/i);
+    expect(conflict.technical).toEqual(expect.arrayContaining([
+      { label: 'Condition', value: 'residue: aa.0.output: not removed' },
+      { label: 'Item 0', value: 'restoration_refused: move file x: File exists (os error 17)' },
+    ]));
   });
 });

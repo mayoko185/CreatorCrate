@@ -116,9 +116,9 @@ pub fn move_entry(
 /// Why a checked movement was not made. `absent` is set only when the
 /// source's own lookup, in a parent shown to be present, found nothing there:
 /// a missing parent, slot or destination never establishes that.
-pub(super) struct Unmoved {
-    pub(super) error: FsError,
-    pub(super) absent: bool,
+pub(crate) struct Unmoved {
+    pub(crate) error: FsError,
+    pub(crate) absent: bool,
 }
 
 impl From<FsError> for Unmoved {
@@ -135,7 +135,7 @@ impl From<FsError> for Unmoved {
 /// the movement. It is the caller's operation-time authorization of the
 /// entry, such as of an incumbent about to be replaced, taken on the same
 /// prepared parent and name that the rename then uses.
-pub(super) fn move_entry_checked(
+pub(crate) fn move_entry_checked(
     source: &ContainedRoot,
     source_path: &str,
     destination: &ContainedRoot,
@@ -650,6 +650,43 @@ impl<'a> Retained<'a> {
         self.settled
     }
 
+    /// Reconstructs, after a restart, the retained entry that a durable
+    /// record of its capture names: `slot` is the recorded slot, reopened
+    /// through its operation's workspace authority, and `kind` and `source`
+    /// are the recorded kind and captured path. Settlement comes from that
+    /// record alone, never from what the slot now holds: an entry of the
+    /// recorded name and kind there establishes nothing, so a capture
+    /// recorded as uncertain reattaches unsettled and authorizes neither
+    /// restoration nor disposal. The slot stays retained, and `restore` and
+    /// `dispose` apply every safeguard they apply to a live capture.
+    pub(crate) fn reattach(
+        slot: Workspace<'a>,
+        kind: EntryKind,
+        source: &str,
+        settled: bool,
+    ) -> Result<Retained<'a>, FsError> {
+        relative_path(source)?;
+        if !matches!(kind, EntryKind::File | EntryKind::Directory) {
+            return Err(FsError::new(
+                FsErrorKind::WrongType,
+                format!("reattach {source}: only a regular file or a directory is retained"),
+            ));
+        }
+        slot.retain(if settled { CAPTURED } else { UNSETTLED });
+        let root = slot
+            .dir()
+            .try_clone()
+            .map_err(|e| classify(format_args!("open retention slot {}", slot.name()), e))?;
+        Ok(Retained {
+            slot,
+            root: ContainedRoot::from_dir(root),
+            kind,
+            name: source.rsplit('/').next().unwrap_or(source).to_owned(),
+            source: source.to_owned(),
+            settled,
+        })
+    }
+
     fn unsettled(mut self, mut error: FsError) -> (FsError, Self) {
         self.slot.retain(UNSETTLED);
         self.settled = false;
@@ -678,7 +715,9 @@ impl<'a> Retained<'a> {
     /// Only a completed restoration consumes the retained entry; its slot is
     /// then removed if empty, and a slot that is kept or cannot be removed is
     /// reported as `cleanup` without undoing the restoration. Every other
-    /// outcome hands the retained entry back with its slot kept.
+    /// outcome hands the retained entry back with its slot kept, including
+    /// `Absent`, where the slot no longer holds the entry and where it is now
+    /// is not established.
     pub fn restore(
         self,
         destination: &ContainedRoot,
@@ -701,12 +740,13 @@ impl<'a> Retained<'a> {
                 },
             };
         }
-        let moved = move_entry(
+        let moved = move_entry_checked(
             &self.root,
             &self.name,
             destination,
             destination_path,
             self.kind,
+            |_| Ok(()),
             decide,
         );
         match moved {
@@ -718,11 +758,22 @@ impl<'a> Retained<'a> {
                 }
             }
             Ok(None) => Restoration::Stopped(self),
-            Err(error) if error.kind == FsErrorKind::Uncertain => {
+            Err(Unmoved { error, .. }) if error.kind == FsErrorKind::Uncertain => {
                 let (error, retained) = self.unsettled(error);
                 Restoration::Uncertain { error, retained }
             }
-            Err(error) => Restoration::Refused {
+            // The slot answered and no longer holds the entry. It is not
+            // removed: its record is the only reference to where the entry
+            // was, and the entry may yet be found at the destination or
+            // elsewhere.
+            Err(Unmoved {
+                error,
+                absent: true,
+            }) => {
+                let (error, retained) = self.unsettled(error);
+                Restoration::Absent { error, retained }
+            }
+            Err(Unmoved { error, .. }) => Restoration::Refused {
                 error,
                 retained: self,
             },
@@ -905,6 +956,14 @@ pub enum Restoration<'a> {
     /// destination or an unsettled entry: the entry and any occupant stay as
     /// they were.
     Refused {
+        error: FsError,
+        retained: Retained<'a>,
+    },
+    /// The slot's own lookup, in a slot shown to be present, found no entry:
+    /// nothing moved. That establishes neither a restoration nor a loss, such
+    /// as after a restoration whose completion was never recorded. The entry
+    /// is handed back unsettled with its slot kept, and nothing is retried.
+    Absent {
         error: FsError,
         retained: Retained<'a>,
     },
@@ -1991,6 +2050,25 @@ mod tests {
         drop(retained);
         assert_eq!(std::fs::read(location).unwrap(), b"original");
         assert_eq!(f.read("project/asset.bin"), b"late occupant");
+
+        // A slot that answers without its entry, as after a restoration
+        // whose completion went unrecorded, is reported as absent, not as a
+        // refusal by the occupied destination; the entry is handed back
+        // unsettled and its slot is kept.
+        f.write("project/moved.bin", b"moved");
+        let retained = captured(capture(&f.root, "project/moved.bin", FILE, &area, go));
+        let slot = retained.location().parent().unwrap().to_owned();
+        std::fs::rename(retained.location(), f.base.join("project/moved.bin")).unwrap();
+        let Restoration::Absent { error, retained } =
+            retained.restore(&f.root, "project/moved.bin", go)
+        else {
+            panic!("a slot without its entry was not reported as absent")
+        };
+        assert_eq!(error.kind, FsErrorKind::Missing, "{error}");
+        assert!(!retained.settled());
+        drop(retained);
+        assert!(slot.is_dir());
+        assert_eq!(f.read("project/moved.bin"), b"moved");
 
         // A definitely refused capture, here denied by a source directory
         // made read-only during the decision, keeps whatever reached its slot

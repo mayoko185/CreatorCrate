@@ -1005,11 +1005,18 @@ export function createAssetRepository(db) {
    * Other new artifact-owned paths remain excluded, matching the processing
    * planner's platform path key. Existing asset rows reconcile normally.
    *
+   * `isHeld`, when given, names paths whose files an unsettled native
+   * operation still protects. What a scan observes there is not a settled
+   * fact: such a path is neither inserted, updated, restored nor marked
+   * missing, and its row keeps its existing state until the operation
+   * settles and a later scan observes it.
+   *
    * @param {number} projectId
    * @param {Array<{relativePath: string, filename: string, extension: string, mimeType: string, sizeBytes: number, modifiedAt: string|null, categoryId: number|null, nestedPath: string}>} discovered
-   * @returns {{ added: number, updated: number, removed: number, total: number }}
+   * @param {((relativePath: string) => boolean)|null} [isHeld]
+   * @returns {{ added: number, updated: number, removed: number, total: number, held?: number }}
    */
-  const reconcileScannedAssetsTx = db.transaction((projectId, discovered) => {
+  const reconcileScannedAssetsTx = db.transaction((projectId, discovered, isHeld) => {
     const existingByPath = new Map(
       selectExistingForReconcileStmt.all(projectId).map((row) => [row.relative_path, row])
     );
@@ -1020,9 +1027,20 @@ export function createAssetRepository(db) {
     let added = 0;
     let updated = 0;
     const discoveredPaths = [];
+    const heldPaths = new Set();
+    if (isHeld) {
+      for (const relativePath of existingByPath.keys()) {
+        if (isHeld(relativePath)) heldPaths.add(relativePath);
+      }
+    }
+    let heldDiscovered = 0;
 
     for (const file of discovered) {
       const existing = existingByPath.get(file.relativePath);
+      if (isHeld?.(file.relativePath)) {
+        heldDiscovered++;
+        continue;
+      }
       if (!existing && generatedArtifactPathKeys.has(pathKey(file.relativePath))
         && !classifyComicAsset(file).comic) continue;
       discoveredPaths.push(file.relativePath);
@@ -1082,14 +1100,18 @@ export function createAssetRepository(db) {
       }
     }
 
+    const retainedPaths = heldPaths.size === 0
+      ? discoveredPaths
+      : [...new Set([...discoveredPaths, ...heldPaths])];
     const removed =
-      discoveredPaths.length === 0
+      retainedPaths.length === 0
         ? markAllMissingReconcileStmt.run(projectId).changes
-        : markMissingNotInReconcileStmt(discoveredPaths).run(projectId, ...discoveredPaths).changes;
+        : markMissingNotInReconcileStmt(retainedPaths).run(projectId, ...retainedPaths).changes;
 
     const total = countByProjectStmt.get(projectId).c;
 
-    return { added, updated, removed, total };
+    if (!isHeld) return { added, updated, removed, total };
+    return { added, updated, removed, total, held: heldDiscovered };
   });
 
   // ─── Phase 2 chunk 2: project-category mutation support ────────────────
@@ -2170,10 +2192,11 @@ export function createAssetRepository(db) {
      * Atomic scan reconciliation — see {@link reconcileScannedAssetsTx}.
      * @param {number} projectId
      * @param {Array<{relativePath: string, filename: string, extension: string, mimeType: string, sizeBytes: number, modifiedAt: string|null, categoryId: number|null, nestedPath: string}>} discovered
-     * @returns {{ added: number, updated: number, removed: number, total: number }}
+     * @param {((relativePath: string) => boolean)|null} [isHeld]
+     * @returns {{ added: number, updated: number, removed: number, total: number, held?: number }}
      */
-    reconcileScannedAssets(projectId, discovered) {
-      return reconcileScannedAssetsTx(projectId, discovered);
+    reconcileScannedAssets(projectId, discovered, isHeld = null) {
+      return reconcileScannedAssetsTx(projectId, discovered, isHeld);
     },
 
   /**

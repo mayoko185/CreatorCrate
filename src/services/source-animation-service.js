@@ -14,9 +14,13 @@ const RECONCILABLE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', ...ANIMATION_EXTE
  * reconciled normally, and a matching marker never implies the source bytes
  * are unchanged. When ownership cannot be proven (unbound, mismatch, an
  * unavailable share) the row keeps its prior state; nothing is rewritten.
+ * Likewise, while an unsettled native operation protects the source's path
+ * (`nativePendingPaths`), what was read there is not a settled source and
+ * the row keeps its prior state; the check commits atomically with the write.
  */
 export function createSourceAnimationService({
   assetRepository, projectRepository, projectsRoot, projectDirectoryOwnershipRepository,
+  nativePendingPaths = null,
 }) {
   if (!projectDirectoryOwnershipRepository) {
     throw new Error('createSourceAnimationService requires a projectDirectoryOwnershipRepository dependency.');
@@ -68,6 +72,12 @@ export function createSourceAnimationService({
     }
   }
 
+  function persistObserved(asset, write) {
+    if (!nativePendingPaths) return write();
+    const outcome = nativePendingPaths.writeIfClear(asset.project_id, [asset.relative_path], write);
+    return outcome.written ? outcome.value : null;
+  }
+
   function ensureKnown(asset, { ownership } = {}) {
     const extension = String(asset?.extension || '').toLowerCase();
     if (!asset?.is_present || asset.source_animated != null
@@ -77,7 +87,7 @@ export function createSourceAnimationService({
     if (!current || !current.is_present || current.source_animated != null) return current || asset;
     const source = inspectCurrent(current, undefined, ownership);
     if (!source || source.size !== current.size_bytes || source.mtime !== current.modified_at) return current;
-    return assetRepository.setSourceAnimationIfUnknown(current, Number(source.animated))
+    return persistObserved(current, () => assetRepository.setSourceAnimationIfUnknown(current, Number(source.animated)))
       || assetRepository.findById(current.id) || current;
   }
 
@@ -100,7 +110,7 @@ export function createSourceAnimationService({
           || source.animated === (asset.source_animated == null ? null : Boolean(asset.source_animated)))) {
         return null;
       }
-      return assetRepository.reconcileSource(asset, source, { replaced }) || null;
+      return persistObserved(asset, () => assetRepository.reconcileSource(asset, source, { replaced })) || null;
     }, ownership);
   }
 

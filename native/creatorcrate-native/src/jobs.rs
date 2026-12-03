@@ -34,13 +34,23 @@
 //! so a stop never hides a failure. A body that returns successfully settles
 //! as `cancelled` if a stop was accepted while it ran, else `succeeded`.
 //!
+//! A body may retain a result ([`Execution::retain`]), which is reported only
+//! once the job is terminal and is kept exactly as long as its terminal
+//! record. Only the job's kind interprets it. A result its client must still
+//! use after the job settles is retained held ([`Execution::retain_held`]):
+//! the record is then exempt from expiry and eviction until the client
+//! releases it ([`Engine::release`]). A project has at most one held record,
+//! the latest, so holds stay bounded even if a client never releases one.
+//!
 //! Unexpected internal failures are fail-stop: if the table lock is poisoned
 //! or an execution thread fails outside a job body, the authoritative state
 //! can no longer be trusted, so the process aborts instead of admitting or
 //! dispatching more work. Abort, not exit, so it is never mistaken for a clean
 //! settlement and no job is given a fabricated outcome.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,6 +113,13 @@ pub enum Work {
         codec: Arc<crate::codec::Codec>,
         request: crate::watermark::WatermarkJob,
     },
+    /// Native recovery of one project, admitted only by the recovery
+    /// qualification composition, which supplies the database and the roots.
+    #[cfg(target_os = "linux")]
+    Recovery {
+        composition: Arc<crate::recovery::job::Composition>,
+        request: crate::recovery::job::Request,
+    },
     #[cfg(test)]
     Test(Box<dyn FnOnce(&Execution) -> Result<(), String> + Send>),
 }
@@ -117,6 +134,8 @@ impl Work {
             Work::Archive { .. } => "archive",
             #[cfg(target_os = "linux")]
             Work::Watermark { .. } => "watermark",
+            #[cfg(target_os = "linux")]
+            Work::Recovery { .. } => "recovery",
             #[cfg(test)]
             Work::Test(_) => "test",
         }
@@ -141,6 +160,11 @@ impl Work {
                 codec,
                 request,
             } => crate::watermark::watermark(&staging, &codec, &request, execution),
+            #[cfg(target_os = "linux")]
+            Work::Recovery {
+                composition,
+                request,
+            } => crate::recovery::job::run(&composition, request, execution),
             #[cfg(test)]
             Work::Test(body) => body(execution),
         }
@@ -174,6 +198,25 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// The result a body retained, shared with every snapshot that reports it.
+/// It is never changed once retained.
+#[derive(Clone)]
+pub struct Retained(pub Arc<dyn Any + Send + Sync>);
+
+impl fmt::Debug for Retained {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Retained(..)")
+    }
+}
+
+impl PartialEq for Retained {
+    fn eq(&self, other: &Retained) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Retained {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub id: u64,
@@ -184,6 +227,8 @@ pub struct Snapshot {
     /// grants until its body returns.
     pub stop_requested: bool,
     pub progress: Progress,
+    /// What the body retained, reported only once the job is terminal.
+    pub result: Option<Retained>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +298,9 @@ struct Job {
     settled_at: Option<Instant>,
     /// Holds a codec grant; set and cleared only by `CodecGrant`.
     codec: bool,
+    result: Option<Retained>,
+    /// Exempt from pruning; set only by `Execution::retain_held`.
+    held: bool,
 }
 
 impl Job {
@@ -264,6 +312,7 @@ impl Job {
             state: self.state.clone(),
             stop_requested: self.state == JobState::Running && self.stop.load(Ordering::Acquire),
             progress: self.progress,
+            result: self.settled_at.and_then(|_| self.result.clone()),
         }
     }
 
@@ -340,16 +389,19 @@ impl Table {
     }
 
     /// Removes terminal records older than the retention period, then the
-    /// oldest beyond the count limit. Queued and running jobs are never
-    /// removed.
+    /// oldest beyond the count limit. Queued and running jobs and held
+    /// records are never removed.
     fn prune(&mut self, now: Instant, limits: &Limits) {
         self.jobs.retain(|_, job| {
-            job.settled_at
-                .is_none_or(|at| now.saturating_duration_since(at) < limits.terminal_retention)
+            job.held
+                || job
+                    .settled_at
+                    .is_none_or(|at| now.saturating_duration_since(at) < limits.terminal_retention)
         });
         let mut terminal: Vec<(Instant, u64)> = self
             .jobs
             .iter()
+            .filter(|(_, job)| !job.held)
             .filter_map(|(id, job)| job.settled_at.map(|at| (at, *id)))
             .collect();
         if terminal.len() > limits.retained_terminal {
@@ -468,6 +520,40 @@ impl Execution<'_> {
             && completed >= job.progress.completed
         {
             job.progress = Progress { completed, total };
+        }
+    }
+
+    /// Retains `result` for the job's terminal record, replacing anything
+    /// retained before. It is reported only once the job has settled, so a
+    /// result is never mistaken for the outcome of a body still running.
+    pub fn retain(&self, result: Arc<dyn Any + Send + Sync>) {
+        let mut table = self.shared.lock();
+        if let Some(job) = table.jobs.get_mut(&self.id)
+            && job.state == JobState::Running
+        {
+            job.result = Some(Retained(result));
+        }
+    }
+
+    /// Retains `result` as `retain` does, and holds the record once terminal
+    /// until the client releases it, so neither its age nor later records
+    /// remove it while the client still uses it. Any earlier hold of the same
+    /// project is released: only its latest held result is protected.
+    pub fn retain_held(&self, result: Arc<dyn Any + Send + Sync>) {
+        let mut table = self.shared.lock();
+        let Some(project) = table
+            .jobs
+            .get(&self.id)
+            .filter(|job| job.state == JobState::Running)
+            .map(|job| job.project.clone())
+        else {
+            return;
+        };
+        for (id, job) in table.jobs.iter_mut() {
+            job.held = *id == self.id || (job.held && job.project != project);
+        }
+        if let Some(job) = table.jobs.get_mut(&self.id) {
+            job.result = Some(Retained(result));
         }
     }
 
@@ -604,6 +690,8 @@ impl Engine {
             stop: Arc::new(AtomicBool::new(false)),
             settled_at: None,
             codec: false,
+            result: None,
+            held: false,
         };
         let snapshot = job.snapshot(id);
         table.jobs.insert(id, job);
@@ -641,6 +729,18 @@ impl Engine {
         }
         self.shared.codec_free.notify_all();
         drop(discarded);
+        Ok(snapshot)
+    }
+
+    /// Ends the hold of a held record; it is then retained or removed like
+    /// any other terminal record. Releasing an unheld record changes nothing.
+    pub fn release(&self, id: u64) -> Result<Snapshot, UnknownJob> {
+        let (mut table, now) = self.shared.lock_pruned();
+        let snapshot = table.job(id)?.snapshot(id);
+        if let Some(job) = table.jobs.get_mut(&id) {
+            job.held = false;
+        }
+        table.prune(now, &self.shared.limits);
         Ok(snapshot)
     }
 
@@ -1333,6 +1433,95 @@ mod tests {
         clock.advance(Duration::from_secs(300));
         assert_eq!(engine.summary().retained, 0);
         assert_eq!(engine.status(2), Err(UnknownJob { expired: true }));
+    }
+
+    #[test]
+    fn a_retained_result_is_reported_only_once_terminal_and_expires_with_its_record() {
+        let clock = ManualClock::new();
+        let engine = Engine::with_clock(limits(1, 16), clock.clock()).unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        engine
+            .submit(
+                1,
+                "p",
+                work(move |execution| {
+                    execution.retain(Arc::new(7_u32));
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(WAIT).unwrap();
+                    Err("failed after retaining".into())
+                }),
+            )
+            .unwrap();
+        started.recv_timeout(WAIT).unwrap();
+        assert_eq!(engine.status(1).unwrap().result, None);
+        release.send(()).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        let settled = engine.status(1).unwrap();
+        assert!(matches!(settled.state, JobState::Failed(_)));
+        let Some(Retained(result)) = settled.result else {
+            panic!("no retained result");
+        };
+        assert_eq!(result.downcast_ref::<u32>(), Some(&7));
+        // A job that retained nothing reports nothing.
+        engine.submit(2, "p", work(|_| Ok(()))).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(engine.status(2).unwrap().result, None);
+
+        clock.advance(Duration::from_secs(300));
+        assert_eq!(engine.status(1), Err(UnknownJob { expired: true }));
+    }
+
+    #[test]
+    fn a_held_record_outlives_expiry_and_eviction_until_released_or_superseded() {
+        let clock = ManualClock::new();
+        let engine = Engine::with_clock(
+            Limits {
+                retained_terminal: 1,
+                ..limits(1, 16)
+            },
+            clock.clock(),
+        )
+        .unwrap();
+        let held = |n: u32| {
+            work(move |execution| {
+                execution.retain_held(Arc::new(n));
+                Ok(())
+            })
+        };
+        let ordinary = || {
+            work(|execution| {
+                execution.retain(Arc::new(0_u32));
+                Ok(())
+            })
+        };
+        engine.submit(1, "p", held(1)).unwrap();
+        engine.submit(2, "q", held(2)).unwrap();
+        for n in 3..=5 {
+            engine.submit(n, "r", ordinary()).unwrap();
+        }
+        assert!(engine.wait_settled(WAIT).settled());
+        clock.advance(Duration::from_secs(301));
+        // Neither age nor later records removed the held results.
+        for id in [1, 2] {
+            assert!(engine.status(id).unwrap().result.is_some());
+        }
+        assert_eq!(engine.status(5), Err(UnknownJob { expired: true }));
+
+        // A later hold of project p releases p's earlier one, not q's.
+        engine.submit(6, "p", held(6)).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(engine.status(1), Err(UnknownJob { expired: true }));
+        assert!(engine.status(2).unwrap().result.is_some());
+
+        // Released, a record is an ordinary terminal record again.
+        assert_eq!(engine.release(2).unwrap().state, JobState::Succeeded);
+        assert_eq!(engine.status(2), Err(UnknownJob { expired: true }));
+        assert!(engine.release(6).is_ok());
+        assert_eq!(state(&engine, 6), JobState::Succeeded);
+        clock.advance(Duration::from_secs(300));
+        assert_eq!(engine.status(6), Err(UnknownJob { expired: true }));
+        assert_eq!(engine.release(6), Err(UnknownJob { expired: true }));
     }
 
     #[test]

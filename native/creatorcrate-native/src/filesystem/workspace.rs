@@ -69,15 +69,12 @@ pub enum FsErrorKind {
     /// Any other operating-system failure.
     Io,
     /// A destination name is already taken; nothing there was changed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     Occupied,
     /// The storage cannot perform the operation's primitive here, such as a
     /// hard link across filesystems or on a filesystem without them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     Unsupported,
     /// A directory to be removed only while empty still holds entries;
     /// nothing in it was removed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     NotEmpty,
     /// A mutation failed in a way that does not establish whether it took
     /// effect. It is never repeated blindly, and its data is kept.
@@ -401,8 +398,13 @@ pub fn stream(
 /// automatic. A workspace deliberately retained for an uncertain outcome is
 /// not a removal failure: its operation reports where it is, and the area
 /// keeps allocating. The same holds for a retention slot that holds a
-/// captured original (see `movement::capture`).
+/// captured original (see `movement::capture`), and for storage that does not
+/// answer an empty-only removal of a workspace a durable record names.
 pub struct WorkspaceArea {
+    /// Distinguishes this area value from every other in the process, so a
+    /// stage is accepted only by a workspace of the area that staged it: two
+    /// areas can hold workspaces of the same name. Not a filesystem identity.
+    id: u64,
     dir: Dir,
     /// Where the area is, for residue reports only; never used for access.
     location: PathBuf,
@@ -420,13 +422,20 @@ impl WorkspaceArea {
         prefix: &'static str,
         workspace_bytes: u64,
     ) -> WorkspaceArea {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         WorkspaceArea {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             dir,
             location,
             prefix,
             workspace_bytes,
             residue: Mutex::new(None),
         }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// What is known about the first workspace that could not be removed:
@@ -443,6 +452,7 @@ impl WorkspaceArea {
     /// `<prefix>-<pid>-<n>`, where `n` is the current time in nanoseconds,
     /// raised where needed so it strictly increases within this process.
     /// Uniqueness is a convenience; exclusive creation is the guarantee.
+    /// The name has at most [`generated_name_bytes`] bytes.
     fn next_name(&self) -> String {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -477,14 +487,7 @@ impl WorkspaceArea {
         &self,
         names: impl IntoIterator<Item = String>,
     ) -> Result<Workspace<'_>, FsError> {
-        if let Some(residue) = self.residue() {
-            return Err(FsError::new(
-                FsErrorKind::Residue,
-                format!(
-                    "workspace area refuses new workspaces: an earlier workspace could not be removed: {residue}"
-                ),
-            ));
-        }
+        self.refuse_after_residue()?;
         for name in names {
             // Owner-only: a stage is published by hard link, so the public
             // file is the stage itself and no other local identity may open
@@ -494,29 +497,139 @@ impl WorkspaceArea {
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(e) => return Err(classify(format_args!("create workspace {name}"), e.into())),
             }
-            // From here the directory is ours: dropping the workspace removes
-            // it, including when the open below fails.
-            let mut workspace = Workspace {
-                area: self,
-                name,
-                dir: None,
-                used: Cell::new(0),
-                removed: false,
-                retained: Cell::new(None),
-            };
-            let what = format!("open workspace {}", workspace.name);
-            workspace.dir = Some(
-                self.dir
-                    .open_dir(&workspace.name)
-                    .map_err(|e| classify(what, e))?,
-            );
-            return Ok(workspace);
+            return self.open_created(name, None);
         }
         Err(FsError::new(
             FsErrorKind::Io,
             format!("create workspace: {WORKSPACE_NAME_ATTEMPTS} candidate names already existed"),
         ))
     }
+
+    fn refuse_after_residue(&self) -> Result<(), FsError> {
+        match self.residue() {
+            Some(residue) => Err(FsError::new(
+                FsErrorKind::Residue,
+                format!(
+                    "workspace area refuses new workspaces: an earlier workspace could not be removed: {residue}"
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Opens the directory `name` that this process has just created.
+    fn open_created(
+        &self,
+        name: String,
+        retained: Option<&'static str>,
+    ) -> Result<Workspace<'_>, FsError> {
+        // From here the directory is ours: dropping the workspace removes
+        // it, including when the open below fails, unless it is retained.
+        let mut workspace = Workspace {
+            area: self,
+            name,
+            dir: None,
+            used: Cell::new(0),
+            removed: false,
+            retained: Cell::new(retained),
+            recorded: retained.is_some(),
+        };
+        let what = format!("open workspace {}", workspace.name);
+        workspace.dir = Some(
+            self.dir
+                .open_dir(&workspace.name)
+                .map_err(|e| classify(what, e))?,
+        );
+        Ok(workspace)
+    }
+
+    /// Creates the workspace `name`, which a durable operation record named
+    /// before this call. `mkdir` is exclusive: an existing directory of that
+    /// name is refused as `Occupied` and never adopted, whoever made it. On
+    /// network storage that includes a replayed `mkdir` of this very call, so
+    /// the refusal does not establish that the directory is foreign either.
+    ///
+    /// The workspace is retained from creation: it can hold effects of its
+    /// operation that only the durable records account for, so neither
+    /// removal nor a drop removes it recursively.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(crate) fn create_recorded(&self, name: &str) -> Result<Workspace<'_>, FsError> {
+        let name = plain_name(name)?;
+        self.refuse_after_residue()?;
+        let what = format!("create workspace {name}");
+        match rustix::fs::mkdirat(&self.dir, name, Mode::RWXU) {
+            Ok(()) => self.open_created(name.to_owned(), Some(RECORDED)),
+            Err(rustix::io::Errno::EXIST) => Err(failure(
+                FsErrorKind::Occupied,
+                what,
+                "the name already exists, and an existing directory is never adopted",
+                rustix::io::Errno::EXIST.into(),
+            )),
+            Err(e) => Err(classify(what, e.into())),
+        }
+    }
+
+    /// Reopens the existing workspace `name` that a durable record names,
+    /// such as an operation workspace or a retention slot after a restart.
+    /// The record is the authority: the directory is only opened as a
+    /// directory without following a symbolic link, and having the recorded
+    /// name does not show that it is the directory recorded, or that its
+    /// contents are what the record says.
+    ///
+    /// The workspace is retained, so it is never removed recursively.
+    ///
+    /// `Missing` is reported only while the area itself is present: beneath
+    /// an area that is gone or whose storage does not answer, a missing name
+    /// says nothing about the workspace, so that is `Unavailable`.
+    pub(crate) fn reopen_recorded(&self, name: &str) -> Result<Workspace<'_>, FsError> {
+        let name = plain_name(name)?;
+        let fd = rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            let error = classify(format_args!("reopen workspace {name}"), e.into());
+            match error.kind {
+                FsErrorKind::Missing => self.check_present().err().unwrap_or(error),
+                _ => error,
+            }
+        })?;
+        Ok(Workspace {
+            area: self,
+            name: name.to_owned(),
+            dir: Some(Dir::from_std_file(fd.into())),
+            used: Cell::new(0),
+            removed: false,
+            retained: Cell::new(Some(RECORDED)),
+            recorded: true,
+        })
+    }
+}
+
+impl WorkspaceArea {
+    /// Confirms that the area's directory still exists and its storage
+    /// answers, as `ContainedRoot::check_present` does for a root.
+    fn check_present(&self) -> Result<(), FsError> {
+        let dir = self.dir.try_clone().map_err(|e| {
+            classify(
+                format_args!("observe workspace area {}", self.location.display()),
+                e,
+            )
+        })?;
+        ContainedRoot::from_dir(dir).check_present()
+    }
+}
+
+/// Why a workspace that a durable record names is kept.
+const RECORDED: &str = "it belongs to a durably recorded operation";
+
+/// The longest name `WorkspaceArea::create` gives a workspace of an area
+/// with `prefix`: the prefix, then a process ID (`u32`) and a counter
+/// (`u64`) in decimal, each after a `-`.
+pub(crate) const fn generated_name_bytes(prefix: &str) -> usize {
+    prefix.len() + 1 + 10 + 1 + 20
 }
 
 /// A private workspace that Rust created exclusively and owns. It is removed,
@@ -535,6 +648,9 @@ pub struct Workspace<'a> {
     /// publication had an unknown outcome, or a captured original. Removal,
     /// including on drop, then leaves it in place.
     retained: Cell<Option<&'static str>>,
+    /// A durable record names the workspace, which it keeps naming until its
+    /// removal is confirmed (`create_recorded`, `reopen_recorded`).
+    recorded: bool,
 }
 
 impl Workspace<'_> {
@@ -623,8 +739,16 @@ impl Workspace<'_> {
             .map_err(|e| classify(format_args!("open stage {}", stage.name), e))
     }
 
-    pub(super) fn check_owns(&self, stage: &Stage) -> Result<(), FsError> {
-        if stage.workspace != self.name {
+    /// The `id` of the area that holds this workspace.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(crate) fn area_id(&self) -> u64 {
+        self.area.id
+    }
+
+    /// Refuses a stage that this workspace did not stage: one of another
+    /// area, even under the same workspace name, or of another workspace.
+    pub(crate) fn check_owns(&self, stage: &Stage) -> Result<(), FsError> {
+        if stage.area != self.area.id || stage.workspace != self.name {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
                 format!("stage {} belongs to another workspace", stage.name),
@@ -636,7 +760,6 @@ impl Workspace<'_> {
     /// Keeps the workspace and everything in it when it is removed or
     /// dropped, because `why`. The operation that retains it reports where it
     /// is; the area does not treat it as a removal failure.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     pub(super) fn retain(&self, why: &'static str) {
         self.retained.set(Some(why));
     }
@@ -655,13 +778,15 @@ impl Workspace<'_> {
     /// the workspace, whoever put it there, is ever removed. A workspace that
     /// is not empty is kept with its contents and reported as `Changed`; like
     /// any retained workspace it is not residue, and the area keeps
-    /// allocating. Any other failure is residue, as for `remove`.
+    /// allocating. Any other failure is residue, as for `remove`, except
+    /// storage that does not answer for a workspace a durable record names:
+    /// the record keeps naming it, so that is reported as `Unavailable`
+    /// without refusing later workspaces.
     ///
     /// Retention is never cleared for this, and no removal is attempted again
     /// on drop, so a failed or interrupted attempt cannot fall back to
     /// recursive removal.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
-    pub(super) fn remove_empty(mut self) -> Result<(), FsError> {
+    pub(crate) fn remove_empty(mut self) -> Result<(), FsError> {
         self.remove_owned(false)
     }
 
@@ -689,6 +814,17 @@ impl Workspace<'_> {
                 other => other.map_err(Unremoved::Unlocated),
             },
         };
+        self.settle_removal(outcome, recursive, &location)
+    }
+
+    /// Reports a removal's outcome, recording a failure as residue in the
+    /// area where it leaves something unaccounted for.
+    fn settle_removal(
+        &self,
+        outcome: Result<(), Unremoved>,
+        recursive: bool,
+        location: &str,
+    ) -> Result<(), FsError> {
         let (report, error) = match outcome {
             Ok(()) => return Ok(()),
             Err(Unremoved::AtName(e)) if !recursive && is_not_empty(&e) => {
@@ -725,6 +861,13 @@ impl Workspace<'_> {
                 (format!("workspace {}: {detail}", self.name), error)
             }
         };
+        // Storage that does not answer leaves nothing unaccounted for when a
+        // durable record still names this workspace: its reconciliation
+        // repeats the empty-only removal once storage answers. Latching it
+        // would refuse new workspaces in the area for good after an outage.
+        if !recursive && self.recorded && error.kind == FsErrorKind::Unavailable {
+            return Err(error);
+        }
         self.area.residue_lock().get_or_insert(report);
         Err(error)
     }
@@ -892,6 +1035,7 @@ impl StageWriter<'_> {
         }
         drop(self.file);
         Ok(Stage {
+            area: self.workspace.area.id,
             workspace: self.workspace.name.clone(),
             name: self.name,
             len,
@@ -903,6 +1047,8 @@ impl StageWriter<'_> {
 /// publication consumes it, so one stage cannot be given two public names.
 #[derive(Debug)]
 pub struct Stage {
+    /// The `id` of the area whose workspace staged it.
+    area: u64,
     pub(super) workspace: String,
     pub(super) name: String,
     pub(super) len: u64,
@@ -911,6 +1057,12 @@ pub struct Stage {
 impl Stage {
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// The stage's name in its workspace.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -1153,6 +1305,18 @@ pub(crate) mod tests {
             FsErrorKind::InvalidPath
         );
         drop(other);
+        // Nor does a workspace of the same name in another area.
+        let elsewhere = scratch.subdir("elsewhere");
+        std::fs::create_dir(elsewhere.join(workspace.name())).unwrap();
+        let dir = Dir::open_ambient_dir(&elsewhere, ambient_authority()).unwrap();
+        let other_area = WorkspaceArea::new(dir, elsewhere.clone(), "test-ws", 1 << 20);
+        let namesake = other_area.reopen_recorded(workspace.name()).unwrap();
+        assert_eq!(
+            namesake.open_stage(&stage).err().unwrap().kind,
+            FsErrorKind::InvalidPath
+        );
+        drop(namesake);
+        std::fs::remove_dir_all(&elsewhere).unwrap();
 
         workspace.remove().unwrap();
         assert_eq!(scratch.names(""), ["sibling"]);
@@ -1471,6 +1635,7 @@ pub(crate) mod tests {
             used: Cell::new(0),
             removed: false,
             retained: Cell::new(None),
+            recorded: false,
         });
         assert_eq!(
             std::fs::read(scratch.path.join("unopened/foreign.txt")).unwrap(),
@@ -1488,9 +1653,59 @@ pub(crate) mod tests {
             used: Cell::new(0),
             removed: false,
             retained: Cell::new(None),
+            recorded: false,
         });
         assert!(!clean.1.exists());
         assert!(clean.0.residue().is_none());
+    }
+
+    /// A CIFS soft mount reports a server outage as `EHOSTDOWN`, whether
+    /// the `rmdir` itself or the lookups before it fail.
+    #[test]
+    fn an_outage_during_empty_only_removal_of_a_recorded_workspace_is_not_residue() {
+        let hostdown = || io::Error::from_raw_os_error(rustix::io::Errno::HOSTDOWN.raw_os_error());
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX);
+        let recorded = area.create_recorded("recorded").unwrap();
+        for unremoved in [Unremoved::AtName(hostdown()), Unremoved::Unlocated(hostdown())] {
+            let error = recorded
+                .settle_removal(Err(unremoved), false, "recorded")
+                .unwrap_err();
+            assert_eq!(error.kind, FsErrorKind::Unavailable, "{error}");
+        }
+        // Once storage answers, the area still prepares new work and the
+        // recorded workspace's removal can be repeated.
+        assert!(area.residue().is_none());
+        area.create_recorded("next").unwrap().remove_empty().unwrap();
+        area.create().unwrap().remove().unwrap();
+        recorded.remove_empty().unwrap();
+        assert!(scratch.names("").is_empty());
+
+        // Every other failure is still residue: a displaced recorded
+        // workspace, and an outage for a workspace no record names or during
+        // a recursive removal.
+        let cases: [(bool, bool, Unremoved); 3] = [
+            (true, false, Unremoved::Displaced("its name no longer exists")),
+            (false, false, Unremoved::AtName(hostdown())),
+            (true, true, Unremoved::AtName(hostdown())),
+        ];
+        for (recorded, recursive, unremoved) in cases {
+            let scratch = Scratch::new();
+            let area = self::area(&scratch, u64::MAX);
+            // Marked removed, so its drop attempts nothing further.
+            let workspace = Workspace {
+                area: &area,
+                name: "here".to_owned(),
+                dir: None,
+                used: Cell::new(0),
+                removed: true,
+                retained: Cell::new(recorded.then_some(RECORDED)),
+                recorded,
+            };
+            assert!(workspace.settle_removal(Err(unremoved), recursive, "here").is_err());
+            assert!(area.residue().is_some());
+            assert_eq!(area.create_recorded("refused").err().unwrap().kind, FsErrorKind::Residue);
+        }
     }
 
     /// An area in its own subdirectory holding one empty directory `name`.

@@ -12,6 +12,7 @@ import { createTagRepository } from '../src/data/tag-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createPageDefaultsService } from '../src/services/page-defaults-service.js';
+import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
   createProjectService,
   ProjectValidationError,
@@ -628,6 +629,38 @@ describe('project service', () => {
 
   it('throws ProjectNotFoundError when archiving a missing project', () => {
     expect(() => service.archive(999)).toThrow(ProjectNotFoundError);
+  });
+
+  it('refuses rename, archive and deletion while a coordinated operation of the project is active', async () => {
+    const projectOperationCoordinator = createProjectOperationCoordinator();
+    const coordinated = createProjectService(db, projectsRoot, {
+      assetCategoryService: createAssetCategoryService(createAssetCategoryRepository(db)),
+      assetBrowserPreferenceRepository,
+      pageDefaultsService,
+      projectOptionCatalogueService,
+      projectOperationCoordinator,
+    });
+    const project = coordinated.create(validInput({ title: 'Coordinated' }));
+    let finish;
+    const active = projectOperationCoordinator.runAsync(project.id, () => new Promise((resolve) => { finish = resolve; }));
+    for (const attempt of [
+      () => coordinated.update(project.id, validInput({ title: 'Renamed' })),
+      () => coordinated.archive(project.id),
+      () => coordinated.deleteProject(project.id),
+    ]) {
+      expect(attempt).toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
+    }
+    const unchanged = coordinated.findById(project.id);
+    expect([unchanged.title, unchanged.project_dir, unchanged.archived_at])
+      .toEqual(['Coordinated', project.project_dir, null]);
+    expect(fs.existsSync(resolveProjectDir(projectsRoot, project.project_dir))).toBe(true);
+
+    finish();
+    await active;
+    await vi.waitFor(() => expect(projectOperationCoordinator.isActive(project.id)).toBe(false));
+    expect(coordinated.update(project.id, validInput({ title: 'Renamed' })).project_dir).not.toBe(project.project_dir);
+    expect(coordinated.archive(project.id).archived_at).toBeTruthy();
+    expect(coordinated.deleteProject(project.id)).toBeTruthy();
   });
 
   // ─── Filesystem creation flow ────────────────────────────────────────

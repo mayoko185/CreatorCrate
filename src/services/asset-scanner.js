@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createProjectDirectoryOwnershipVerifier } from './project-directory-ownership.js';
 import { ProjectNotFoundError } from './project-service.js';
+import { isProjectArchived } from './project-state.js';
+import { NativeReconciliationRefusedError } from '../native/pending-paths.js';
 import { createAssetRepository } from '../data/asset-repository.js';
 import { PRIMARY_IMAGE_PROVENANCE } from '../data/project-primary-image-repository.js';
 import { classifyComicAsset, mimeFromExtension } from './asset-metadata.js';
@@ -9,6 +11,8 @@ import { classifyPreviewable } from './preview-service.js';
 import { PREVIEW_CATEGORY_DISABLED_VALUE } from './preview-category-settings-service.js';
 import { classifyAssetPath } from './asset-path-classification.js';
 import { inspectSourceAnimation } from './source-animation.js';
+import { normalizeRelativePath, pathKey } from './asset-processing-contracts.js';
+import { resolveContainedAssetPath } from '../storage/asset-file.js';
 
 /**
  * Files to skip during scanning.
@@ -30,6 +34,34 @@ const SKIP_EXTENSIONS = new Set(['zip', '7z']);
  */
 function isTempManifest(name) {
   return /^\.[0-9a-f]+\.project\.json\.tmp$/.test(name);
+}
+
+function extensionOf(name) {
+  return path.extname(name).toLowerCase().replace('.', '');
+}
+
+// The traversal policy, shared by the walk and by the native reconciliation's
+// account of which requested paths the scanner never indexes.
+function isSkippedName(name, isRoot) {
+  return (isRoot && name.startsWith('.')) || SKIP_FILENAMES.has(name) || isTempManifest(name);
+}
+
+function isSkippedDirectory(name) {
+  return name.startsWith('.');
+}
+
+function isSkippedFile(name) {
+  return SKIP_EXTENSIONS.has(extensionOf(name));
+}
+
+/** Whether the traversal policy keeps a project-relative file path out of every scan. */
+function isExcludedByTraversal(relativePath) {
+  const directories = relativePath.split('/');
+  const name = directories.pop();
+  return directories.some((directory, index) => isSkippedName(directory, index === 0)
+    || isSkippedDirectory(directory))
+    || isSkippedName(name, directories.length === 0)
+    || isSkippedFile(name);
 }
 
 /**
@@ -61,12 +93,18 @@ function classifyType(ext) {
  * Returns only relative paths and metadata — no absolute paths stored.
  * Throws on permission/traversal errors to prevent false missing states.
  *
+ * `observed`, when given, records what a native reconciliation's coverage
+ * needs beyond the indexed files: every directory read (`directories`) and
+ * every entry that vanished mid-walk and was skipped (`incomplete`), as
+ * project-relative paths. It never changes what the walk returns or throws.
+ *
  * @param {string} dirPath - Absolute path to the directory to scan
  * @param {string} projectRelPrefix - Relative path prefix (empty string for root)
+ * @param {{ directories: string[], incomplete: string[] }|null} [observed]
  * @throws {Error} if a permission or I/O error occurs during traversal
  * @returns {Array<{relativePath: string, filename: string, extension: string, mimeType: string, sizeBytes: number, modifiedAt: string|null}>}
  */
-function walkDirectory(dirPath, projectRelPrefix = '') {
+function walkDirectory(dirPath, projectRelPrefix = '', observed = null) {
   const entries = [];
   const isRoot = projectRelPrefix === '';
 
@@ -82,26 +120,19 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
         throw new Error(`Cannot read directory "${dirPath}": ${err.code || err.message}`);
       }
       // A child directory disappeared during traversal — treat it as empty.
+      observed?.incomplete.push(projectRelPrefix);
       return entries;
     }
     // Permission or I/O error — abort reconciliation, do not mutate asset presence
     const rel = projectRelPrefix || dirPath;
     throw new Error(`Cannot read directory "${rel}": ${err.code || err.message}`);
   }
+  observed?.directories.push(projectRelPrefix);
 
   for (const entry of dirEntries) {
-    // Skip dotfiles at root level (hidden OS files in project root)
-    if (isRoot && entry.name.startsWith('.')) {
-      continue;
-    }
-
-    // Skip ignored files
-    if (SKIP_FILENAMES.has(entry.name)) {
-      continue;
-    }
-
-    // Skip temp manifest files
-    if (isTempManifest(entry.name)) {
+    // Root dotfiles (hidden OS files), CreatorCrate-managed names and
+    // temporary manifests are never assets.
+    if (isSkippedName(entry.name, isRoot)) {
       continue;
     }
 
@@ -109,10 +140,11 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
 
     if (entry.isDirectory()) {
       // Skip hidden directories (like .git, .svn)
-      if (entry.name.startsWith('.')) {
+      if (isSkippedDirectory(entry.name)) {
         continue;
       }
 
+      const relSubDir = projectRelPrefix ? `${projectRelPrefix}/${entry.name}` : entry.name;
       // Skip symlink directories to prevent traversing outside project root
       let dirStats;
       try {
@@ -121,6 +153,7 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
         const cat = categorizeFsError(err);
         if (cat === 'enoent') {
           // Symlink target disappeared — skip
+          observed?.incomplete.push(relSubDir);
           continue;
         }
         // Permission or I/O error — abort
@@ -131,10 +164,19 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
       }
 
       // Recurse into subdirectories
-      const relSubDir = projectRelPrefix ? `${projectRelPrefix}/${entry.name}` : entry.name;
-      const subEntries = walkDirectory(fullPath, relSubDir);
+      const subEntries = walkDirectory(fullPath, relSubDir, observed);
       entries.push(...subEntries);
     } else if (entry.isFile()) {
+      const ext = extensionOf(entry.name);
+      const filename = entry.name;
+
+      let relativePath;
+      if (projectRelPrefix) {
+        relativePath = `${projectRelPrefix}/${filename}`;
+      } else {
+        relativePath = filename;
+      }
+
       // Skip symlinks — only index real files
       let fileStats;
       try {
@@ -143,6 +185,7 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
         const cat = categorizeFsError(err);
         if (cat === 'enoent') {
           // Symlink target disappeared — skip
+          observed?.incomplete.push(relativePath);
           continue;
         }
         // Permission or I/O error — abort
@@ -152,16 +195,7 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
         continue;
       }
 
-      const ext = path.extname(entry.name).toLowerCase().replace('.', '');
-      if (SKIP_EXTENSIONS.has(ext)) continue;
-      const filename = entry.name;
-
-      let relativePath;
-      if (projectRelPrefix) {
-        relativePath = `${projectRelPrefix}/${filename}`;
-      } else {
-        relativePath = filename;
-      }
+      if (isSkippedFile(entry.name)) continue;
 
       let sizeBytes = 0;
       let modifiedAt = null;
@@ -173,6 +207,7 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
         const cat = categorizeFsError(err);
         if (cat === 'enoent') {
           // File disappeared between readdir and stat — skip this file
+          observed?.incomplete.push(relativePath);
           continue;
         }
         // Permission or I/O error — abort (do not mark file as missing incorrectly)
@@ -219,6 +254,10 @@ function walkDirectory(dirPath, projectRelPrefix = '') {
  * @param {object} deps.projectDirectoryOwnershipRepository - PM-1B: a scan
  *   rewrites asset authority from what it finds, so it only traverses a
  *   root proven to be this project's bound, marked directory.
+ * @param {object|null} [deps.nativePendingPaths] - persisted native
+ *   pending-path protection. Paths an unsettled native operation protects
+ *   are left exactly as the catalogue records them: their temporary state
+ *   is not reconciled, and they are never chosen as an automatic primary.
  */
 export function createAssetScanner(
   db,
@@ -232,6 +271,7 @@ export function createAssetScanner(
     projectDirectoryOwnershipRepository,
     manualScanAcceptance = null,
     applicationLogger = null,
+    nativePendingPaths = null,
   }
 ) {
   if (!projectOperationCoordinator) {
@@ -292,7 +332,7 @@ export function createAssetScanner(
     return classification.supported && classification.kind === 'image';
   }
 
-  function applyAutomaticPreviewSelection(projectId, categories) {
+  function applyAutomaticPreviewSelection(projectId, categories, isHeld) {
     const configuredSlug = previewCategorySettingsService.getPreviewCategory();
     if (!configuredSlug || configuredSlug === PREVIEW_CATEGORY_DISABLED_VALUE) return;
 
@@ -313,7 +353,8 @@ export function createAssetScanner(
 
     const candidate = repository
       .findProjectAssetsByCategoryInBrowserOrder(projectId, projectCategory.id)
-      .find((asset) => isEligibleAutomaticPreview(asset, projectId, projectCategory.id));
+      .find((asset) => isEligibleAutomaticPreview(asset, projectId, projectCategory.id)
+        && !isHeld?.(asset.relative_path));
     if (!candidate || current?.asset_id === candidate.id) return;
 
     projectPrimaryImageRepository.setPrimaryImage(
@@ -333,15 +374,42 @@ export function createAssetScanner(
    * `manualScanAcceptance` grant only for this callback and dead once it returns. Scans
    * without `afterScan` (automatic, scheduled, processing refresh) mint none.
    *
+   * `reconcileNativeOperation` is the native recovery's reconciliation request for
+   * one adopted operation (Rust `legacy::reconciliation_request`), or the acceptance
+   * scan of an adopted or older-generation native one
+   * (`legacy::accept_current_situation`). It is validated
+   * against the current native records before anything is traversed; only the
+   * items it names are exempt from their own protection, and every other native
+   * hold, another item's on the same path included, stays in force. The result's
+   * `nativeReconciliation.coverage` says, per requested path, what this scan
+   * actually established, and the native worker settles only what it covered. A
+   * throw reports nothing covered and leaves every protection in place.
+   *
    * @param {number} projectId
-   * @param {{ kind?: string, afterScan?: (result: object, acceptance?: object) => any }} [options]
+   * @param {{ kind?: string, afterScan?: (result: object, acceptance?: object) => any,
+   *   reconcileNativeOperation?: object }} [options]
    * @returns {{ added: number, updated: number, removed: number, total: number }}
    * @throws {ProjectNotFoundError} if the project is unknown
    * @throws {Error} if the project directory is missing or unsafe
    */
-  function scanProjectAssets(projectId, { kind = 'activity', afterScan } = {}) {
+  function scanProjectAssets(projectId, { kind = 'activity', afterScan, reconcileNativeOperation = null } = {}) {
+    if (reconcileNativeOperation !== null && !nativePendingPaths) {
+      throw new Error('A native reconciliation scan requires the native pending-path protection.');
+    }
     return projectOperationCoordinator.run(projectId, () => {
-      const result = scanProjectAssetsLocked(projectId, kind);
+      // Native admission and recovery hold the same project lock, so the
+      // validated request stays current until reconciliation commits. The
+      // project may have been archived since the request was made; the worker
+      // settles nothing for an archived project, so its scan must not
+      // reconcile the catalogue either.
+      let exemption = null;
+      if (reconcileNativeOperation !== null) {
+        if (isProjectArchived(projectService.findById(projectId))) {
+          throw new NativeReconciliationRefusedError('the project is archived');
+        }
+        exemption = nativePendingPaths.reconciliationExemption(projectId, reconcileNativeOperation);
+      }
+      const result = scanProjectAssetsLocked(projectId, kind, exemption);
       if (afterScan) {
         if (manualScanAcceptance) {
           manualScanAcceptance.withAcceptance(projectId, (acceptance) => afterScan(result, acceptance));
@@ -357,7 +425,7 @@ export function createAssetScanner(
   // covers project validation, filesystem traversal, and the reconciliation
   // transaction as a single protected region, so a rename/move can never
   // begin between traversal and reconciliation.
-  function scanProjectAssetsLocked(projectId, kind) {
+  function scanProjectAssetsLocked(projectId, kind, exemption = null) {
     const project = projectService.findById(projectId);
     if (!project) {
       throw new ProjectNotFoundError(projectId);
@@ -379,8 +447,9 @@ export function createAssetScanner(
     // Walk the directory and collect file metadata
     // Throws on permission/I/O errors to prevent false missing states
     let discovered;
+    const observed = exemption ? { directories: [], incomplete: [] } : null;
     try {
-      discovered = walkDirectory(absPath);
+      discovered = walkDirectory(absPath, '', observed);
       // Root loss can surface as a tolerated child ENOENT when the root was
       // enumerated before it disappeared. Revalidate the root before accepting
       // the discovered snapshot for reconciliation.
@@ -419,11 +488,105 @@ export function createAssetScanner(
     // Reconcile the complete discovered snapshot in one atomic repository
     // transaction: insert new paths, restore/update existing ones (including
     // a path-derived-field repair when size/mtime are unchanged), and mark
-    // undiscovered paths missing.
-    const result = repository.reconcileScannedAssets(projectId, classified);
-    applyAutomaticPreviewSelection(projectId, categories);
+    // undiscovered paths missing. Native pending paths are read under the
+    // project lock, which native admission and recovery for the project must
+    // also hold, so the set cannot change before reconciliation commits.
+    const isHeld = nativePendingPaths
+      ? nativePendingPaths.heldBy(projectId, { exempt: exemption })
+      : null;
+    const result = isHeld
+      ? repository.reconcileScannedAssets(projectId, classified, isHeld)
+      : repository.reconcileScannedAssets(projectId, classified);
+    applyAutomaticPreviewSelection(projectId, categories, isHeld);
     logScanCompleted(projectId, result, kind);
+    if (exemption) {
+      result.nativeReconciliation = {
+        operationId: exemption.operationId,
+        acceptance: exemption.acceptance,
+        project: projectCoverage(projectId, classified, observed, isHeld),
+        coverage: reconciliationCoverage(projectId, absPath, exemption.paths, classified, observed, isHeld),
+      };
+    }
     return result;
+  }
+
+  /**
+   * Whether this scan reconciled the whole project, which "Accept current
+   * files" needs and which a successful scan alone does not establish:
+   * `complete` only when no entry vanished mid-walk and no discovered file or
+   * catalogue row was left unreconciled under another native hold; otherwise
+   * `incomplete`.
+   */
+  function projectCoverage(projectId, classified, observed, isHeld) {
+    const skipped = observed.incomplete.length > 0
+      || classified.some((file) => isHeld(file.relativePath))
+      || repository.findByProjectId(projectId).some((row) => isHeld(row.relative_path));
+    return skipped ? 'incomplete' : 'complete';
+  }
+
+  /**
+   * What this scan actually established for each requested path, read back
+   * from the committed catalogue rather than inferred from the scan having
+   * succeeded:
+   * - `held`: another native hold kept it from being reconciled;
+   * - `reconciled`: observed and present in the catalogue;
+   * - `missing`: no file the walk indexes is there, and the catalogue holds
+   *   no present row for it (missing-file handling reconciled any row). It
+   *   is a catalogue fact only: a symlink the walk never indexes is missing
+   *   too, and nothing about physical absence is established;
+   * - `excluded`: the scanner's own policy keeps it out of the catalogue
+   *   (traversal rules such as generic ZIP/7z archives, or a new
+   *   artifact-owned output the reconciliation declines);
+   * - `indeterminate`: anything else, such as a directory at the path (one
+   *   the traversal policy skips included), a policy-excluded path that
+   *   cannot be inspected, or the path at, beneath or above an entry that
+   *   vanished mid-walk.
+   */
+  function reconciliationCoverage(projectId, root, paths, classified, observed, isHeld) {
+    const discovered = new Map(classified.map((file) => [pathKey(file.relativePath), file.relativePath]));
+    const directories = new Set(observed.directories.map(pathKey));
+    const incomplete = observed.incomplete.map(pathKey);
+    const overlaps = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    const coverageOf = (requested) => {
+      if (isHeld(requested)) return 'held';
+      const normalized = normalizeRelativePath(requested).replace(/^\/+|\/+$/g, '');
+      const key = pathKey(normalized);
+      const found = discovered.get(key);
+      if (found !== undefined) {
+        const row = repository.findByProjectIdAndPath(projectId, found);
+        if (!row) return 'excluded';
+        return row.is_present === 1 ? 'reconciled' : 'indeterminate';
+      }
+      // Before the filename-based exclusion: a directory named like an
+      // excluded archive, or anything the walk did not finish observing, is
+      // not established as excluded.
+      if (directories.has(key) || incomplete.some((skipped) => overlaps(key, skipped))) return 'indeterminate';
+      // Below the root the walk skips a dot-named directory unread, yet indexes
+      // a regular file of that name, so the name alone excludes nothing: only
+      // the inspection keeps such a directory, or a path storage does not
+      // answer for, from passing as missing.
+      const excluded = isExcludedByTraversal(normalized);
+      if (excluded || isSkippedDirectory(path.posix.basename(normalized))) {
+        const inspected = excludedCoverage(root, normalized);
+        if (excluded || inspected === 'indeterminate') return inspected;
+      }
+      const row = repository.findByProjectIdAndPath(projectId, normalized);
+      return !row || row.is_present === 0 ? 'missing' : 'indeterminate';
+    };
+    return paths.map((requested) => ({ path: requested, coverage: coverageOf(requested) }));
+  }
+
+  // The walk never enters a directory its policy skips, so it observed
+  // nothing at such a path. One contained inspection keeps an existing
+  // directory, or a path storage does not answer for, from passing as an
+  // excluded or missing file; an absent path keeps the excluded disposition.
+  function excludedCoverage(root, relativePath) {
+    try {
+      const stats = fs.lstatSync(resolveContainedAssetPath(root, relativePath, { checkFinalSymlink: false }));
+      return stats.isDirectory() ? 'indeterminate' : 'excluded';
+    } catch (err) {
+      return categorizeFsError(err) === 'enoent' ? 'excluded' : 'indeterminate';
+    }
   }
 
   /**

@@ -131,6 +131,23 @@ On the recorded reference environment (Samba 4.17, SMB 3.1.1, no POSIX extension
 
 The worker also contains the shared filesystem operations (reads, publication, Copy, movement, retention, replacement and removal) described in [NATIVE-ARCHITECTURE.md](NATIVE-ARCHITECTURE.md#shared-filesystem-implementation). Nothing in the application calls them and no operator command exposes them; they add no deployment step, storage requirement or mount option, and ordinary SMB project storage is unchanged. They are verified by the crate's Rust tests on disposable local and representative SMB storage during development, with results recorded in [NATIVE-MIGRATION-PROGRESS.md](NATIVE-MIGRATION-PROGRESS.md#stage-3-complete-native-filesystem-operations). The worker flags `--qualify-range-read` and `--qualify-decoder-input` are qualification-only adapters used by `tests/native-read-feasibility-process.test.js`; they are not operator interfaces and are omitted from the usage text.
 
+### Dormant durable state and recovery
+
+The worker also contains the dormant native effect store and recovery described in [NATIVE-ARCHITECTURE.md](NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation). It links SQLite 3.54.1, bundled by `rusqlite` and compiled into the static executable, so the `native-build` stage installs `musl-tools` (build stage only; the runtime image receives no C toolchain). The candidate schema in `native/creatorcrate-native/schema/` is part of the native source digest (`*.sql`, below) and is not an application migration. Nothing in the application opens the database through the worker or runs native recovery, so this adds no deployment step, storage requirement or mount option, and the existing database location, Backup and Restore are unchanged.
+
+Two development procedures in [`tests/native-qualification/`](../../tests/native-qualification) exercise it, with the same resource ownership, labelling, output and teardown rules as the procedures above:
+
+```bash
+bash tests/native-qualification/sqlite-qualify.sh [registration | recovery]
+bash tests/native-qualification/recovery-acceptance.sh start
+bash tests/native-qualification/recovery-acceptance.sh stop <run id>
+```
+
+- `sqlite-qualify.sh` builds the ordinary `runtime` image, checks its worker against the working tree, and in a disposable container runs Node.js and native worker processes against one database: concurrency, bounded busy handling, online Backup, confirmed closure and Restore generation transition; with `registration`, registration rounds and receipts; with `recovery`, cross-process recovery of an adopted legacy record with the real scanner.
+- `recovery-acceptance.sh start` runs the application with the isolated recovery acceptance composition on fresh tmpfs data, published on `127.0.0.1` only (`ACCEPTANCE_PORT`, default 39460), for manual acceptance of native Recovery Details; `stop` saves its log and removes exactly the recorded resources. It never uses production data.
+
+Recorded results are in [NATIVE-MIGRATION-PROGRESS.md](NATIVE-MIGRATION-PROGRESS.md#stage-4-verification-evidence).
+
 ## Build record
 
 Each build writes a record next to the executable:
@@ -149,7 +166,7 @@ cargo-lock-sha256: ...
 executable-sha256: ...
 ```
 
-`native-source-sha256` identifies the native source that was built, without needing a commit SHA. It is the SHA-256 of a sorted list of `<file sha256>  <path>` lines for every `*.rs`, `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` under `native/`, excluding the generated `native/target/` and `native/bin/` directories (which the Docker build context also excludes), with carriage returns removed so Windows and Linux checkouts agree. Builds are not byte-identical, so `executable-sha256` identifies one particular build, not a source version.
+`native-source-sha256` identifies the native source that was built, without needing a commit SHA. It is the SHA-256 of a sorted list of `<file sha256>  <path>` lines for every `*.rs`, `*.sql`, `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` under `native/`, excluding the generated `native/target/` and `native/bin/` directories (which the Docker build context also excludes), with carriage returns removed so Windows and Linux checkouts agree. Builds are not byte-identical, so `executable-sha256` identifies one particular build, not a source version.
 
 ## Direct installation
 
@@ -193,7 +210,7 @@ verify_worker() (
 
   # The record is for this installation's native source. A traversal, read or pipeline failure
   # fails the check, so a partial file list is never hashed and accepted.
-  if ! source_sha=$(set -o pipefail; cd native && find . \( -path ./target -o -path ./bin \) -prune -o -type f \( -name '*.rs' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) -print \
+  if ! source_sha=$(set -o pipefail; cd native && find . \( -path ./target -o -path ./bin \) -prune -o -type f \( -name '*.rs' -o -name '*.sql' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) -print \
     | LC_ALL=C sort \
     | while read -r f; do h=$(tr -d '\r' < "$f" | sha256sum | cut -d' ' -f1) || exit 1; printf '%s  %s\n' "$h" "$f"; done \
     | sha256sum | cut -d' ' -f1); then

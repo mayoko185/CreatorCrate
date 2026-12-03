@@ -1025,6 +1025,8 @@ function freezeDeep(value, seen = new Set()) {
  * @param {string} deps.projectsRoot
  * @param {object} deps.projectOperationCoordinator
  * @param {string|Buffer|Uint8Array} [deps.signingKey]
+ * @param {object|null} [deps.nativePendingPaths] - persisted native pending-path
+ *   protection, checked under the project lock before the first rename.
  * @param {object} [deps._hooks] - Internal failure-injection hooks for tests.
  */
 export function createAutoRenameService({
@@ -1038,6 +1040,7 @@ export function createAutoRenameService({
   projectImageSettingsService,
   sourceAnimationService,
   projectDirectoryOwnershipRepository,
+  nativePendingPaths = null,
   _hooks,
 } = {}) {
   if (!projectRepository || typeof projectRepository.findById !== 'function') {
@@ -2050,6 +2053,17 @@ export function createAutoRenameService({
       validated.execution,
       validated.directories,
     );
+    if (nativePendingPaths) {
+      const conflicts = nativePendingPaths.conflicts(projectId, execution.flatMap((unit) => [
+        unit.item.currentRelativePath, unit.temporaryRelativePath, unit.item.proposedRelativePath,
+      ]));
+      if (conflicts.length > 0) {
+        throw new AutoRenameError(
+          'A native operation has not settled files in this category yet. Try again once it has.',
+          { code: 'NATIVE_PATH_PENDING', details: { conflicts } }
+        );
+      }
+    }
     const phase1Completed = [];
     const phase2Completed = [];
     let failureStage = 'filesystem-phase-1';

@@ -1,5 +1,5 @@
 # Docker resource ownership for the native qualification procedures; sourced
-# by smb-qualify.sh and prod-smoke.sh, never run directly.
+# by smb-qualify.sh, prod-smoke.sh and sqlite-qualify.sh, never run directly.
 #
 # Every invocation names its resources from its own run id, so it never needs
 # to remove anything to start. A name that already exists is refused, never
@@ -345,7 +345,7 @@ qual_on_exit() {
 # Source identity of the native workspace, computed exactly as the Docker
 # native-build stage records it.
 qual_native_source_sha() {
-  (set -o pipefail; cd native && find . \( -path ./target -o -path ./bin \) -prune -o -type f \( -name '*.rs' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) -print \
+  (set -o pipefail; cd native && find . \( -path ./target -o -path ./bin \) -prune -o -type f \( -name '*.rs' -o -name '*.sql' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml \) -print \
     | LC_ALL=C sort | while read -r f; do printf '%s  %s\n' "$(tr -d '\r' < "$f" | sha256sum | cut -d' ' -f1)" "$f"; done | sha256sum | cut -d' ' -f1)
 }
 

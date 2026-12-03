@@ -489,6 +489,48 @@ describe('job capability and job requests', () => {
     expect(() => readHelloReply({ ...rejection, id: null, code: 'incompatible_protocol' })).toThrow(WorkerErrorResponse);
   });
 
+  it('accepts a retained result only on a terminal job reply', () => {
+    const result = { status: 'refused', reason: 'r' };
+    expect(readJobReply(job({ state: 'failed', failure: 'refused: r', result }), query()).result).toEqual(result);
+    expect(readJobReply(job({ state: 'succeeded', result: { status: 'kept' } }), query()).result).toEqual({ status: 'kept' });
+    for (const fields of [{ result }, { state: 'succeeded', result: 'kept' }, { state: 'succeeded', result: {} },
+      { state: 'succeeded', result: null }]) {
+      expectProtocolError(() => readJobReply(job(fields), query()), 'malformed_message');
+    }
+  });
+
+  it('validates the shape and correlation of records-only recovery replies', () => {
+    const digest = 'a'.repeat(32);
+    const page = { processing_restricted: false, entries: [], next: null };
+    expect(readJobReply({ type: 'recovery_view', id: 3, page }, request('recovery_view'))).toEqual({ page });
+    expectProtocolError(() => readJobReply({ type: 'recovery_view', id: 3, page: { entries: [] } }, request('recovery_view')),
+      'malformed_message');
+
+    const obligationsRequest = request('recovery_obligations', { operation_id: 'o', decision: 'accept', offset: 1 });
+    const obligations = (extra = {}) => ({
+      type: 'recovery_obligations', id: 3, operation_id: 'o', decision: 'accept', digest,
+      total: 3, offset: 1, obligations: [['uncertain', 0, 'a.png']], next: 2, ...extra,
+    });
+    expect(readJobReply(obligations(), obligationsRequest)).toMatchObject({ digest, next: 2 });
+    expect(readJobReply(obligations({ obligations: [1, 2], next: null }), obligationsRequest).next).toBe(null);
+    for (const extra of [{ digest: 'A'.repeat(32) }, { next: 3 }, { next: null }, { offset: 0 }, { total: -1 }]) {
+      expectProtocolError(() => readJobReply(obligations(extra), obligationsRequest), 'malformed_message');
+    }
+    expectProtocolError(() => readJobReply(obligations({ decision: 'keep' }), obligationsRequest), 'correlation_mismatch');
+
+    const resultRequest = request('recovery_result', { job_id: 5 });
+    const result = (extra = {}) => ({
+      type: 'recovery_result', id: 3, job_id: 5, request: { items: 2, accepted: 1 }, offset: 0,
+      items: [{ ordinal: 0 }, { ordinal: 1 }], accepted: [], next: 2, ...extra,
+    });
+    expect(readJobReply(result(), resultRequest)).toMatchObject({ job_id: 5, next: 2 });
+    expect(readJobReply(result({ accepted: [['uncertain', 1, 'b']], next: null }), resultRequest).next).toBe(null);
+    expectProtocolError(() => readJobReply(result({ next: null }), resultRequest), 'malformed_message');
+    expectProtocolError(() => readJobReply(result({ job_id: 6 }), resultRequest), 'correlation_mismatch');
+    // A job_id is an identifier of a recovery result, so its spelling is checked.
+    expect(() => new FrameDecoder().push(rawFrame('{"type":"recovery_result","id":1,"job_id":1.0}'))).toThrow(WorkerProtocolError);
+  });
+
   it('checks the spelling of job and engine reply ids on the wire', () => {
     const jobFrame = (jobId) => rawFrame(`{"type":"job","id":1,"job_id":${jobId},"kind":"k","project":"p",`
       + '"state":"queued","stop_requested":false,"progress":{"completed":0,"total":1}}');

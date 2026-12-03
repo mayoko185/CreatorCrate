@@ -21,7 +21,7 @@ const sendRaw = (text) => {
 };
 // Keeps the process alive regardless of stdin.
 const stayAlive = () => setInterval(() => {}, 1 << 30);
-const STAYS_AFTER_EOF = new Set(['silent', 'ignore-eof', 'ignore-term', 'close-stdout', 'close-stdin']);
+const STAYS_AFTER_EOF = new Set(['silent', 'ignore-eof', 'ignore-term', 'close-stdout', 'close-stdin', 'jobs-recovery-silent']);
 
 const onHello = {
   silent: () => {},
@@ -31,6 +31,9 @@ const onHello = {
   jobs: () => sendHello({ capabilities: ['jobs'] }),
   'jobs-wrong-id': () => sendHello({ capabilities: ['jobs'] }),
   'jobs-denied': () => sendHello({ capabilities: [] }),
+  'jobs-recovery': () => sendHello({ capabilities: ['jobs', 'recovery'] }),
+  // Never answers a job request, as a worker whose reply was lost.
+  'jobs-recovery-silent': () => sendHello({ capabilities: ['jobs', 'recovery'] }),
   // A valid hello and an unsolicited pong in a single write, so the
   // supervisor receives both in one stdout chunk.
   'hello-pong': () => process.stdout.write(Buffer.concat([helloFrame(), encodeFrame({ type: 'pong', id: 1 })])),
@@ -95,6 +98,7 @@ if (mode === 'close-stdin') {
       // job engine is covered by the Rust tests and the job process tests. A
       // string `reply` field is sent verbatim, with $ID replaced by the
       // request id, so tests can deliver replies JSON.stringify cannot write.
+      if (mode === 'jobs-recovery-silent') continue;
       if (mode.startsWith('jobs') && message.type !== 'ping') {
         if (typeof message.reply === 'string') {
           sendRaw(message.reply.replaceAll('$ID', String(message.id)));

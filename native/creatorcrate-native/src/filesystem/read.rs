@@ -129,7 +129,6 @@ impl ContainedRoot {
     /// any component. The result is a root for paths beneath it. Like an
     /// enumeration, this needs read permission on the directory itself; a
     /// known file beneath a search-only directory is opened by its full path.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until readers migrate"))]
     pub fn open_directory_nofollow(&self, path: &str) -> Result<ContainedRoot, FsError> {
         let what = format!("open directory {path}");
         let fd = self.open_nofollow(path, Component::Directory, &what)?;
@@ -189,10 +188,6 @@ impl ContainedRoot {
     }
 
     /// Starts an incremental enumeration of this root's directory.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "dormant until the scanner migrates")
-    )]
     pub fn entries(&self) -> Result<Entries<'_>, FsError> {
         // A separate open description, so the enumeration has its own
         // position; a duplicated descriptor would share the root's.
@@ -223,10 +218,6 @@ const ENUMERATION_BUFFER_BYTES: usize = 32 * 1024;
 /// A failure of the directory being worked in rather than of one entry. A
 /// directory that vanished mid-operation leaves nothing to conclude about
 /// its entries.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 fn directory_failure(what: &str, error: io::Error) -> FsError {
     let error = classify(what, error);
     if error.kind == FsErrorKind::Missing {
@@ -238,10 +229,6 @@ fn directory_failure(what: &str, error: io::Error) -> FsError {
 
 /// What an enumeration observed an entry to be, without following links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 pub enum EntryKind {
     File,
     Directory,
@@ -251,19 +238,11 @@ pub enum EntryKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 pub struct Entry {
     name: OsString,
     kind: EntryKind,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 impl Entry {
     pub fn name(&self) -> &OsStr {
         &self.name
@@ -284,10 +263,6 @@ impl Entry {
 /// `Unavailable` for the directory itself. At the end the directory is
 /// observed once more, because a directory removed during enumeration simply
 /// stops yielding entries.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 pub struct Entries<'r> {
     root: &'r ContainedRoot,
     fd: OwnedFd,
@@ -324,10 +299,6 @@ impl Iterator for Entries<'_> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 impl Entries<'_> {
     fn end(&mut self, error: FsError) -> Option<Result<Entry, FsError>> {
         self.done = true;
@@ -377,10 +348,6 @@ impl Entries<'_> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until the scanner migrates")
-)]
 pub(super) fn entry_kind(file_type: FileType) -> EntryKind {
     match file_type {
         FileType::Symlink => EntryKind::Symlink,

@@ -32,7 +32,8 @@ use super::workspace::{
     classify, failure, plain_name,
 };
 
-const COPY_STAGE: &str = "copy";
+/// The name of a copy's stage in its workspace.
+pub(crate) const COPY_STAGE: &str = "copy";
 
 /// A stage published under a public name.
 #[derive(Debug)]
@@ -52,6 +53,26 @@ pub struct Unpublished {
     /// a caller may publish it under another name. `None` when the outcome
     /// is `Uncertain`; the workspace then keeps the stage (see `retain`).
     pub stage: Option<Stage>,
+}
+
+/// A copy that published nothing, or whose publication's outcome is unknown.
+#[derive(Debug)]
+pub struct Uncopied {
+    pub error: FsError,
+    /// Only when the publication is `Uncertain`: where its complete stage
+    /// was, in the copy's workspace, which is retained.
+    pub kept: Option<KeptStage>,
+}
+
+/// Where the stage of an uncertain publication was before the attempt: the
+/// stage `stage`, of `len` bytes, in the retained workspace `workspace` of
+/// the area. A locator only: it does not establish that the stage is still
+/// there, and it authorizes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptStage {
+    pub workspace: String,
+    pub stage: String,
+    pub len: u64,
 }
 
 /// A publication that ran or was stopped before its link attempt.
@@ -267,8 +288,9 @@ pub(super) fn vacant(destination: &ContainedRoot, name: &str, what: &str) -> Res
 /// (`Occupied`).
 ///
 /// The workspace is removed in every outcome except an uncertain publication,
-/// which keeps it (`Uncertain`). A removal failure after a successful
-/// publication is reported as the publication's `residue`.
+/// which keeps it (`Uncertain`) and reports where the stage was (`kept`). A
+/// removal failure after a successful publication is reported as the
+/// publication's `residue`.
 pub fn copy_file(
     source: &ContainedRoot,
     source_path: &str,
@@ -276,7 +298,7 @@ pub fn copy_file(
     destination: &ContainedRoot,
     name: &str,
     mut progress: impl FnMut(u64) -> Flow,
-) -> Result<Option<Published>, FsError> {
+) -> Result<Option<Published>, Uncopied> {
     plain_name(name)?;
     let mut input = source.open_regular_file_nofollow(source_path)?;
     let len = input.len();
@@ -284,18 +306,25 @@ pub fn copy_file(
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let staged = workspace.copy_into_stage(&mut input, len, COPY_STAGE, &mut buffer, &mut progress);
     drop(input);
-    let published = match staged {
+    let (published, kept) = match staged {
         Ok(Some(stage)) => {
             let len = stage.len();
-            workspace.publish_unless_stopped(stage, destination, name, || progress(len))
+            let kept = KeptStage {
+                workspace: workspace.name().to_owned(),
+                stage: stage.name.clone(),
+                len,
+            };
+            let published =
+                workspace.publish_unless_stopped(stage, destination, name, || progress(len));
+            (published, kept)
         }
-        Ok(None) => return workspace.remove().map(|()| None),
-        Err(error) => return Err(with_cleanup(error, workspace.remove())),
+        Ok(None) => return Ok(workspace.remove().map(|()| None)?),
+        Err(error) => return Err(with_cleanup(error, workspace.remove()).into()),
     };
     match published {
         Ok(Publication::Stopped(stage)) => {
             drop(stage);
-            workspace.remove().map(|()| None)
+            Ok(workspace.remove().map(|()| None)?)
         }
         Ok(Publication::Published(mut published)) => {
             published.residue = workspace.remove().err();
@@ -305,12 +334,21 @@ pub fn copy_file(
         // already names it.
         Err(Unpublished { error, stage: None }) => {
             let _kept = workspace.remove();
-            Err(error)
+            Err(Uncopied {
+                error,
+                kept: Some(kept),
+            })
         }
         Err(Unpublished { error, stage }) => {
             drop(stage);
-            Err(with_cleanup(error, workspace.remove()))
+            Err(with_cleanup(error, workspace.remove()).into())
         }
+    }
+}
+
+impl From<FsError> for Uncopied {
+    fn from(error: FsError) -> Uncopied {
+        Uncopied { error, kept: None }
     }
 }
 
@@ -633,7 +671,8 @@ mod tests {
         let refused = copy_file(&input, "src.bin", &roots.area, &roots.out, "copy.bin", |_| {
             Flow::Continue
         })
-        .unwrap_err();
+        .unwrap_err()
+        .error;
         assert_eq!(refused.kind, FsErrorKind::Occupied, "{refused}");
         assert!(read_published(&roots.out, "copy.bin").0 == content);
         // Stopping before publication publishes nothing.
@@ -666,7 +705,7 @@ mod tests {
         let missing = copy_file(&input, "nope", &roots.area, &roots.out, "nope", |_| {
             Flow::Continue
         });
-        assert_eq!(missing.unwrap_err().kind, FsErrorKind::Missing);
+        assert_eq!(missing.unwrap_err().error.kind, FsErrorKind::Missing);
         assert_eq!(roots.scratch.names("out"), ["copy.bin", "empty"]);
         assert!(roots.work().is_empty());
         assert!(roots.area.residue().is_none());
@@ -689,7 +728,8 @@ mod tests {
             }
             Flow::Continue
         })
-        .unwrap_err();
+        .unwrap_err()
+        .error;
         assert_eq!(error.kind, FsErrorKind::Changed, "{error}");
         assert!(roots.scratch.names("out").is_empty());
         assert!(roots.work().is_empty());

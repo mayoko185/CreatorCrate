@@ -34,10 +34,19 @@ const MAX_RUNNER_RETRIES = 3;
  *
  * All filesystem inspection happens in Preview Service helpers under the
  * per-asset lock; every durable decision is one SQLite transaction here.
+ *
+ * With `nativePendingPaths`, an index entry for a publication already on disk
+ * (recovered finalization, imported legacy pair) is written only while no
+ * unsettled native operation protects its source, checked in the same
+ * IMMEDIATE transaction as the write. Recovery retains such an intent, also
+ * when the protected source fails validation instead of abandoning the
+ * candidate; the backfill imports nothing for it and records the asset for
+ * repair.
  */
 export function createGeneratedImagePublicationLifecycleService({
   repository, publications, previewService, rebuildService = null,
   maintenanceState = null, managedUploadTracker, applicationLogger = null,
+  nativePendingPaths = null,
   batchSize = 32,
   schedule = (callback, delay) => setTimeout(callback, delay),
 } = {}) {
@@ -133,32 +142,53 @@ export function createGeneratedImagePublicationLifecycleService({
     };
   }
 
+  function writeUnlessNativePending(snapshot, write) {
+    if (!nativePendingPaths) return { written: true, value: write() };
+    return nativePendingPaths.writeIfClear(snapshot.projectId, [snapshot.sourceRelativePath], write);
+  }
+
   // One intent, under the asset lock: Preview Service inspects, this commits.
   function recoverIntent(intent) {
     return previewService.withPublicationLock(intent.projectId, intent.assetId, async () => {
       const decision = await previewService.inspectPublicationIntent(intent);
-      const abandon = (reason) => {
-        const cleared = repository.transaction(() => {
-          const removed = publications.clearIntent(intent.projectId, intent.assetId, intent.intentId);
-          if (removed) repository.markRepairRequired();
-          return removed;
-        });
-        return cleared ? { outcome: 'abandoned', reason } : { outcome: 'superseded' };
+      const clear = () => repository.transaction(() => {
+        const removed = publications.clearIntent(intent.projectId, intent.assetId, intent.intentId);
+        if (removed) repository.markRepairRequired();
+        return removed;
+      });
+      const abandon = (reason) => (clear() ? { outcome: 'abandoned', reason } : { outcome: 'superseded' });
+      // A source that fails validation while a native operation protects it
+      // may only be mid-effect (moved away, not yet restored), so the intent
+      // is kept for a later run rather than abandoned. The protection check
+      // and the clear are one IMMEDIATE transaction, so protection recorded
+      // after the failed validation still keeps the intent.
+      const abandonUnlessNativePending = (reason) => {
+        const step = writeUnlessNativePending(decision.snapshot, clear);
+        if (!step.written) return { outcome: 'retained', reason: 'native-pending' };
+        return step.value ? { outcome: 'abandoned', reason } : { outcome: 'superseded' };
       };
       switch (decision.action) {
         case 'finalize': {
           let finalized;
+          let withheld = false;
           try {
-            const accept = () => {
+            const finalize = () => {
               if (halted()) throw new Error('Publication recovery is paused.');
               return publications.finalizePublication(intent.intentId, decision.snapshot);
+            };
+            const accept = () => {
+              const step = writeUnlessNativePending(decision.snapshot, finalize);
+              withheld = !step.written;
+              return step.written ? step.value : false;
             };
             finalized = previewService.acceptRecoveredPublication
               ? await previewService.acceptRecoveredPublication(intent, decision.snapshot, accept) : accept();
           } catch (error) {
-            if (error instanceof InvalidGeneratedImagePublicationError || [404, 409, 415].includes(error?.status)) return abandon('candidate-mismatch');
+            if (error instanceof InvalidGeneratedImagePublicationError) return abandon('candidate-mismatch');
+            if ([404, 409, 415].includes(error?.status)) return abandonUnlessNativePending('candidate-mismatch');
             throw error;
           }
+          if (withheld) return { outcome: 'retained', reason: 'native-pending' };
           return { outcome: finalized ? 'finalized' : 'superseded' };
         }
         case 'revert': {
@@ -211,8 +241,12 @@ export function createGeneratedImagePublicationLifecycleService({
         return repository.commitStep(asset.id, 'recoveryPending');
       }
       const inspection = await previewService.inspectLegacyPublication(asset.project_id, asset.id);
-      return repository.commitStep(asset.id, inspection.outcome, inspection.snapshot
-        ? () => publications.installPublication(inspection.snapshot) : null);
+      if (!inspection.snapshot) return repository.commitStep(asset.id, inspection.outcome, null);
+      const step = writeUnlessNativePending(inspection.snapshot, () => repository.commitStep(
+        asset.id, inspection.outcome, () => publications.installPublication(inspection.snapshot)));
+      // Not imported for a source a native operation still protects: the
+      // pair is regenerated through the journaling writer once it is settled.
+      return step.written ? step.value : repository.commitStep(asset.id, 'stale', null);
     });
   }
 

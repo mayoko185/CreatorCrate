@@ -668,6 +668,80 @@ describe('native worker supervisor job requests', () => {
     }
   });
 
+  it('passes the database and its generation last, after any codec', async () => {
+    const database = { path: path.resolve('/fixture/app.db'), generation: '0123456789abcdef0123456789abcdef' };
+    let spawnargs;
+    const worker = await startFixture('jobs', {
+      qualifyJobs: { ...roots, codec: true, database }, hooks: { spawned: (child) => { spawnargs = child.spawnargs; } },
+    });
+    await worker.close();
+    expect(spawnargs.slice(-6)).toEqual(['--codec', process.execPath, CODEC_ADAPTER, '--database', database.path, database.generation]);
+    for (const invalid of [null, 'app.db', { path: 'app.db', generation: database.generation },
+      { path: database.path }, { path: database.path, generation: database.generation.toUpperCase() }]) {
+      await expect(startFixture('jobs', { qualifyJobs: { ...roots, database: invalid } })).rejects.toThrow(TypeError);
+    }
+  });
+
+  it('adds the recovery composition after the database and requires its capability', async () => {
+    const database = { path: path.resolve('/fixture/app.db'), generation: '0123456789abcdef0123456789abcdef' };
+    const recovery = { projectsRoot: path.resolve('/fixture/projects'), nativeRoot: path.resolve('/fixture/native'), rootLabel: 'project' };
+    let spawnargs;
+    const worker = await startFixture('jobs-recovery', {
+      qualifyJobs: { ...roots, database, recovery }, hooks: { spawned: (child) => { spawnargs = child.spawnargs; } },
+    });
+    expect(spawnargs.slice(-7)).toEqual([
+      '--database', database.path, database.generation, '--recovery', recovery.projectsRoot, recovery.nativeRoot, 'project',
+    ]);
+    expect(worker.recovery).toBe(true);
+    expect(worker.identity.capabilities).toEqual(['jobs', 'recovery']);
+    const page = '{"type":"recovery_view","id":$ID,"page":{"processing_restricted":false,"entries":[],"next":null}}';
+    expect(await worker.jobRequest('recovery_view', { scope: {}, reply: page }))
+      .toEqual({ page: { processing_restricted: false, entries: [], next: null } });
+    await worker.close();
+
+    // A job session without the recovery composition never sends recovery requests.
+    const plain = await startFixture('jobs', { qualifyJobs: roots });
+    expect(plain.recovery).toBe(false);
+    expectWorkerError(await rejectionOf(plain.jobRequest('recovery_view', { scope: {} })), 'capability_unavailable');
+    expect(plain.state).toBe('ready');
+    await plain.close();
+
+    const err = await rejectionOf(startFixture('jobs', { qualifyJobs: { ...roots, database, recovery } }));
+    expectWorkerError(err, 'capability_unavailable');
+    expect(pidGone(err.exit.pid)).toBe(true);
+    for (const invalid of [null, {}, { ...recovery, projectsRoot: 'projects' }, { ...recovery, nativeRoot: undefined },
+      { ...recovery, rootLabel: 'Project' }, { ...recovery, rootLabel: '' }]) {
+      await expect(startFixture('jobs-recovery', { qualifyJobs: { ...roots, database, recovery: invalid } })).rejects.toThrow(TypeError);
+    }
+    // Recovery needs the database and is not composed with the codec.
+    await expect(startFixture('jobs-recovery', { qualifyJobs: { ...roots, recovery } })).rejects.toThrow(TypeError);
+    await expect(startFixture('jobs-recovery', { qualifyJobs: { ...roots, codec: true, database, recovery } })).rejects.toThrow(TypeError);
+  });
+
+  it('ends the connection on a recovery reply outside its contract', async () => {
+    const digest = 'a'.repeat(32);
+    const cases = [
+      ['recovery_view', {}, '{"type":"recovery_view","id":$ID,"page":{"entries":[]}}'],
+      ['recovery_view', {}, '{"type":"job","id":$ID}'],
+      ['recovery_obligations', { operation_id: 'x', decision: 'keep' },
+        `{"type":"recovery_obligations","id":$ID,"operation_id":"x","decision":"keep","digest":"${digest}","total":2,"offset":0,"obligations":[1],"next":null}`],
+      ['recovery_obligations', { operation_id: 'x', decision: 'keep' },
+        `{"type":"recovery_obligations","id":$ID,"operation_id":"y","decision":"keep","digest":"${digest}","total":0,"offset":0,"obligations":[],"next":null}`],
+      ['recovery_result', { job_id: 2 },
+        '{"type":"recovery_result","id":$ID,"job_id":3,"request":{"items":0,"accepted":0},"offset":0,"items":[],"accepted":[],"next":null}'],
+      ['job_query', { job_id: 1 }, `{"type":"job","id":$ID,"job_id":1,"state":"running",${jobFields},"result":{"status":"checked"}}`],
+    ];
+    for (const [type, fields, reply] of cases) {
+      const worker = await startFixture('jobs-recovery', {
+        qualifyJobs: { ...roots, database: { path: path.resolve('/fixture/app.db'), generation: digest },
+          recovery: { projectsRoot: path.resolve('/p'), nativeRoot: path.resolve('/n'), rootLabel: 'project' } },
+      });
+      expectWorkerError(await rejectionOf(worker.jobRequest(type, { ...fields, reply })), 'protocol_error');
+      expect(worker.state, reply).toBe('failed');
+      expect(await worker.close()).toMatchObject({ code: 0 });
+    }
+  });
+
   it('ends the connection on an uncorrelated job reply', async () => {
     const worker = await startFixture('jobs-wrong-id', { qualifyJobs: roots });
     expectWorkerError(await rejectionOf(worker.jobRequest('job_query', { job_id: 1 })), 'protocol_error');

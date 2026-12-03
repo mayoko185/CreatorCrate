@@ -81,6 +81,10 @@ function isCategoryEnabled(category) {
  * @param {ReturnType<import('../data/project-directory-ownership-repository.js').createProjectDirectoryOwnershipRepository>} deps.projectDirectoryOwnershipRepository
  *   PM-1B: every filesystem mutation first proves the project root is this
  *   project's bound, marked directory (once per logical operation).
+ * @param {ReturnType<import('../native/pending-paths.js').createNativePendingPaths>|null} [deps.nativePendingPaths]
+ *   Persisted native pending-path protection. Checked inside the project lock
+ *   before the first filesystem mutation, against every source and
+ *   destination the operation touches.
  */
 export function createAssetActionService({
   projectRepository,
@@ -91,6 +95,7 @@ export function createAssetActionService({
   alreadyCoordinatedCapability,
   projectDirectoryOwnershipRepository,
   applicationLogger = null,
+  nativePendingPaths = null,
 } = {}) {
   if (!projectRepository) throw new Error('createAssetActionService requires a projectRepository dependency.');
   if (!assetRepository) throw new Error('createAssetActionService requires an assetRepository dependency.');
@@ -125,6 +130,19 @@ export function createAssetActionService({
           { code: 'PROJECT_BUSY' }
         );
       }
+      throw err;
+    }
+  }
+
+  function assertNativePathsClear(projectId, paths) {
+    if (!nativePendingPaths) return;
+    const conflicts = nativePendingPaths.conflicts(projectId, paths);
+    if (conflicts.length > 0) {
+      const err = new AssetActionError(
+        'A native operation has not settled the affected files yet. Try again once it has.',
+        { code: 'NATIVE_PATH_PENDING' }
+      );
+      err.conflicts = conflicts;
       throw err;
     }
   }
@@ -219,6 +237,7 @@ export function createAssetActionService({
           throw new TypeError('Queued Rename progress reporter must be a function.');
         }
         const byAssetId = createRenameMapping(assetIds, rawOptions);
+        assertQueuedRenameFootprintClear(projectId, byAssetId);
         // One ownership verification for this queued execution, reused by
         // every rename in it. The plan that queued it is not a witness.
         const ownership = ownershipVerifier.beginOperation();
@@ -748,6 +767,7 @@ export function createAssetActionService({
 
       assertDestinationClearInDb(projectId, newRelativePath);
       assertDestinationClearOnDisk(destAbsPath);
+      assertNativePathsClear(projectId, [oldRelativePath, newRelativePath]);
 
       return {
         projectId, assetId,
@@ -765,6 +785,14 @@ export function createAssetActionService({
       return performMoveAndUpdate(prepareRenameAsset(projectId, assetId, filename, null, undefined, reviewed));
   }
 
+  function basenameFilename(asset, basename) {
+    const pathSegments = asset.relative_path.split('/');
+    const currentFilename = pathSegments[pathSegments.length - 1];
+    const extensionStart = currentFilename.lastIndexOf('.');
+    const extension = extensionStart > 0 ? currentFilename.slice(extensionStart + 1) : '';
+    return extension ? `${basename}.${extension}` : basename;
+  }
+
   function prepareRenameAssetBasename(projectId, assetId, basename, ownership) {
     const asset = requirePresentAsset(projectId, assetId);
     try {
@@ -775,13 +803,29 @@ export function createAssetActionService({
       }
       throw err;
     }
+    return prepareRenameAsset(projectId, assetId, basenameFilename(asset, basename), asset, ownership);
+  }
 
-    const pathSegments = asset.relative_path.split('/');
-    const currentFilename = pathSegments[pathSegments.length - 1];
-    const extensionStart = currentFilename.lastIndexOf('.');
-    const extension = extensionStart > 0 ? currentFilename.slice(extensionStart + 1) : '';
-    const filename = extension ? `${basename}.${extension}` : basename;
-    return prepareRenameAsset(projectId, assetId, filename, asset, ownership);
+  // Queued Rename executes file by file, so a pending path found only at a
+  // later file would leave earlier files renamed. The whole selected source
+  // and destination footprint is therefore checked from the catalogue before
+  // the first file. Entries that fail ordinary validation are left to the
+  // per-file preparation, which reports them in execution order.
+  function assertQueuedRenameFootprintClear(projectId, byAssetId) {
+    if (!nativePendingPaths) return;
+    const footprint = [];
+    for (const [assetId, basename] of byAssetId) {
+      const asset = assetRepository.findById(assetId);
+      if (!asset || asset.project_id !== projectId) continue;
+      footprint.push(asset.relative_path);
+      try {
+        const filename = assertValidAssetFilename(basenameFilename(asset, basename));
+        footprint.push([...asset.relative_path.split('/').slice(0, -1), filename].join('/'));
+      } catch (err) {
+        if (!(err instanceof AssetFilenameValidationError)) throw err;
+      }
+    }
+    assertNativePathsClear(projectId, footprint);
   }
 
   function renameAssetBasenameLocked(projectId, assetId, basename, ownership) {
@@ -888,6 +932,8 @@ export function createAssetActionService({
       item.sourceIdentity = { dev: sourceStats.dev, ino: sourceStats.ino };
       item.destAbsPath = destAbsPath;
     }
+
+    assertNativePathsClear(projectId, preflightItems.flatMap((item) => [item.asset.relative_path, item.newRelativePath]));
 
     // Execution phase: move one at a time, stop on the first failure.
     const completedAssetIds = [];
@@ -1042,6 +1088,8 @@ export function createAssetActionService({
       item.destAbsPath = destAbsPath;
     }
 
+    assertNativePathsClear(projectId, preflightItems.flatMap((item) => [item.asset.relative_path, item.newRelativePath]));
+
     const copiedItems = [];
     try {
       for (const item of preflightItems) {
@@ -1146,6 +1194,8 @@ export function createAssetActionService({
       }
     }
 
+    assertNativePathsClear(projectId, preflightItems.map((item) => item.asset.relative_path));
+
     const staging = stageDeleteFiles(projectDir, preflightItems);
     let deletedAssets;
     try {
@@ -1192,7 +1242,11 @@ export function createAssetActionService({
   function removeMissingAssetsLocked(projectId) {
     requireMutableProject(projectId);
 
-    const candidates = assetRepository.findMissingByProjectId(projectId);
+    // A row whose file a native operation still protects (for example an
+    // original it retains for restoration) is not settled as missing.
+    const held = nativePendingPaths ? nativePendingPaths.heldBy(projectId) : () => false;
+    const candidates = assetRepository.findMissingByProjectId(projectId)
+      .filter((asset) => !held(asset.relative_path));
     const candidateIds = candidates.map((asset) => asset.id);
     const protectedAssetIds = new Set(
       assetRepository.findPublishedReleaseAssetIds(projectId, candidateIds)
@@ -1305,6 +1359,7 @@ export function createAssetActionService({
 
       assertDestinationClearInDb(projectId, newRelativePath);
       assertDestinationClearOnDisk(destAbsPath);
+      assertNativePathsClear(projectId, [oldRelativePath, newRelativePath]);
 
       return performMoveAndUpdate({
         projectId, assetId,

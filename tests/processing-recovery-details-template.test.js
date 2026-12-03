@@ -5,7 +5,7 @@
  * Refresh/Manual Scan control, and rendering the page or reading the GET never
  * observes recovery files.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -168,6 +168,36 @@ describe('Recovery Details markup', () => {
     expect(tag(html, 'data-recovery-details')).not.toContain('data-recovery-details-read-only');
     expect(html).toContain('data-recovery-details-refresh');
     expect(html).toContain('data-recovery-details-manual-scan');
+  });
+
+  it('renders native Recovery Details only for the recovery acceptance composition', async () => {
+    const id = await createProject('Native Recovery Markup');
+    expect((await agent.get(`/projects/${id}/assets`).expect(200)).text).not.toContain('data-recovery-details-native');
+
+    closeDatabase(db);
+    db = openDatabase(path.join(tmpDir, 'test.db'));
+    const appDataRoot = path.join(tmpDir, 'app');
+    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const view = vi.fn();
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
+      appDataRoot,
+      authState: { csrfPepper },
+      nativeRecoveryComposition: {
+        pendingPaths: { heldBy: () => () => false, reconciliationExemption: () => null, generation: () => 'g' },
+        createRecovery: () => ({ view }),
+      },
+    });
+    ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
+    const html = (await agent.get(`/projects/${id}/assets`).expect(200)).text;
+    const card = tag(html, 'data-recovery-details');
+    expect(card).toContain('data-recovery-details-native');
+    expect(html).toContain('data-recovery-details-check');
+    expect(html).toContain('data-recovery-details-history');
+    expect(html).toContain('Resolved recovery history');
+    expect(html).not.toContain('data-recovery-details-manual-scan');
+    expect(html).not.toContain('data-recovery-details-refresh');
+    // Rendering the page asks recovery nothing: the client reads the records on open.
+    expect(view).not.toHaveBeenCalled();
   });
 
   it('page load and the DB-only GET never observe recovery files', async () => {

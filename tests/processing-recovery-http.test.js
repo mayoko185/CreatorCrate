@@ -604,4 +604,174 @@ describe('Recovery Details HTTP API', () => {
       }
     });
   });
+
+  describe('native recovery composition', () => {
+    const OP = 'ab'.repeat(16);
+    const DIGEST = 'cd'.repeat(16);
+    const job = (result) => ({ jobId: 9, state: 'succeeded', refused: false, result, failure: null });
+
+    // The composition seam as the isolated acceptance entrypoint supplies it,
+    // with a recording stand-in for the native recovery client.
+    function nativeApp({ client = {}, authConfig } = {}) {
+      const calls = [];
+      const record = (name, value) => (...args) => { calls.push([name, ...args]); return Promise.resolve(value); };
+      const recovery = {
+        view: record('view', { processing_restricted: true, entries: [{ operation_id: OP, standing: 'active' }], next: null }),
+        obligations: record('obligations', { digest: DIGEST, obligations: [['uncertain', 0, 'a.png']] }),
+        checkAgain: record('checkAgain', job({ status: 'checked' })),
+        keep: record('keep', job({ status: 'kept' })),
+        acknowledge: record('acknowledge', job({ status: 'acknowledged' })),
+        dispose: record('dispose', job({ status: 'disposal', conditions: [] })),
+        reconcile: record('reconcile', {
+          request: job({ status: 'reconciliation' }),
+          scan: { project: 'complete', coverage: [{ path: 'a.png', coverage: 'reconciled' }, { path: 'b.png', coverage: 'held' }] },
+          settlement: job({ status: 'settled', released: 1, requested: 2, outcome: null }),
+        }),
+        acceptCurrentSituation: record('acceptCurrentSituation', { request: job({ status: 'refused' }), scan: null, settlement: null }),
+        ...client,
+      };
+      const built = [];
+      const instance = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
+        appDataRoot: tmpDir,
+        projectOperationCoordinator: coordinator,
+        ...(authConfig ? { authConfig } : {}),
+        nativeRecoveryComposition: {
+          pendingPaths: { heldBy: () => () => false, reconciliationExemption: () => null, generation: () => 'g' },
+          createRecovery: (collaborators) => { built.push(collaborators); return recovery; },
+        },
+      });
+      return { instance, calls, built };
+    }
+
+    it('ordinary composition keeps legacy Recovery Details and mounts no native route', async () => {
+      const instance = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: tmpDir });
+      expect(instance.locals.nativeRecoveryDetails).toBe(false);
+      const response = await request(instance).get(url(projectA.id)).expect(200);
+      expect(response.body).toEqual({ ok: true, recoveryRequired: false, entries: [] });
+      for (const action of ['check', 'acknowledge', 'keep', 'dispose', 'reconcile', 'accept-current-situation']) {
+        await request(instance).post(url(projectA.id, action)).send({ operationId: OP }).expect(404);
+      }
+      await request(instance).get(`${url(projectA.id, 'obligations')}?operation=${OP}&decision=keep`).expect(404);
+    });
+
+    it('nothing ordinary startup loads composes native recovery', () => {
+      const read = (file) => fs.readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8');
+      for (const file of ['server.js', 'app-context.js', 'app.js', 'routes/processing-recovery.js']) {
+        expect(read(file)).not.toMatch(/native\/(?:recovery|worker-supervisor|pending-paths)|startNativeWorker|createNativeRecovery/);
+      }
+      expect(read('server.js')).not.toMatch(/nativeRecoveryComposition/);
+      expect(read('app-context.js')).not.toMatch(/nativeRecoveryComposition/);
+    });
+
+    it('composes one client over the graph\'s own collaborators and coordinates the project lifecycle', async () => {
+      const { instance, built } = nativeApp();
+      expect(built).toHaveLength(1);
+      expect(built[0].scanner).toBe(instance.locals.assetScanner);
+      expect(built[0].projectOperationCoordinator).toBe(coordinator);
+      expect(built[0].db).toBe(db);
+      expect(instance.locals.nativeRecoveryDetails).toBe(true);
+      let release;
+      const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
+      expect(() => instance.locals.projectService.archive(projectA.id))
+        .toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
+      release();
+      await holding;
+      // Ordinary composition leaves the lifecycle as it was: uncoordinated.
+      const ordinary = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: tmpDir, projectOperationCoordinator: coordinator });
+      const again = coordinator.runAsync(projectB.id, () => new Promise((resolve) => { release = resolve; }));
+      expect(ordinary.locals.projectService.archive(projectB.id)).toBeTruthy();
+      release();
+      await again;
+    });
+
+    it('names the project only by the route and passes validated decisions through unchanged', async () => {
+      const { instance, calls } = nativeApp();
+      const after = { section: 'history', key: 5, operation_id: OP, item: null };
+      const view = await request(instance).get(`${url(projectA.id)}?reports=12&after=${encodeURIComponent(JSON.stringify(after))}`).expect(200);
+      expect(view.body).toEqual({ ok: true, native: true, processingRestricted: true, entries: [{ operation_id: OP, standing: 'active' }], next: null });
+      await request(instance).get(`${url(projectA.id, 'obligations')}?operation=${OP}&decision=accept`).expect(200);
+      await request(instance).get(url(projectA.id)).expect(200);
+      await request(instance).post(url(projectA.id, 'keep')).send({ operationId: OP, obligations: DIGEST }).expect(200);
+      await request(instance).post(url(projectA.id, 'dispose')).send({ operationId: OP, ordinal: 2, path: 'a.png', stage: 'x.0.output' }).expect(200);
+      await request(instance).post(url(projectA.id, 'acknowledge')).send({ operationId: OP }).expect(200);
+      const rescan = await request(instance).post(url(projectA.id, 'reconcile')).send({ operationId: OP }).expect(200);
+      expect(rescan.body.scan).toEqual({ project: 'complete', paths: 2, counts: { reconciled: 1, held: 1 } });
+      expect(rescan.body.settlement.result).toEqual({ status: 'settled', released: 1, requested: 2, outcome: null });
+      expect(calls).toEqual([
+        ['view', projectA.id, { after, reportsOf: 12 }],
+        ['obligations', projectA.id, OP, 'accept'],
+        ['view', projectA.id, { after: null, reportsOf: null }],
+        ['keep', projectA.id, OP, { obligations: DIGEST }],
+        ['dispose', projectA.id, OP, { ordinal: 2, path: 'a.png', stage: 'x.0.output' }],
+        ['acknowledge', projectA.id, OP],
+        ['reconcile', projectA.id, OP, { acceptCurrentFiles: false }],
+      ]);
+    });
+
+    it('refuses caller-supplied authority and malformed decisions before recovery is asked', async () => {
+      const { instance, calls } = nativeApp();
+      const refused = [
+        ['keep', { operationId: OP, projectId: projectB.id }],
+        ['acknowledge', { operationId: OP, directory: '../other' }],
+        ['dispose', { operationId: OP, ordinal: 0, archived: false, mode: 'file' }],
+        ['dispose', { operationId: OP, ordinal: 0, mode: 'file', path: 'a.png' }],
+        ['dispose', { operationId: OP, ordinal: -1, mode: 'file' }],
+        ['keep', { operationId: 'AB'.repeat(16) }],
+        ['accept-current-situation', { operationId: OP }],
+        ['accept-current-situation', { operationId: OP, obligations: 'stale' }],
+        ['reconcile', { operationId: OP, acceptCurrentFiles: 'yes' }],
+        ['check', { projectId: projectA.id }],
+      ];
+      for (const [action, body] of refused) {
+        const response = await request(instance).post(url(projectA.id, action)).send(body);
+        expect([action, response.status]).toEqual([action, 400]);
+      }
+      await request(instance).get(`${url(projectA.id)}?after=${encodeURIComponent('{"section":"active"}')}`).expect(400);
+      await request(instance).get(`${url(projectA.id, 'obligations')}?operation=${OP}&decision=delete`).expect(400);
+      // Unexpected query keys are refused, never silently ignored.
+      for (const path of [
+        `${url(projectA.id)}?archived=false`,
+        `${url(projectA.id)}?reports=12&projectId=${projectB.id}`,
+        `${url(projectA.id, 'obligations')}?operation=${OP}&decision=keep&directory=..%2Fother`,
+      ]) {
+        const response = await request(instance).get(path).expect(400);
+        expect(response.body.error.code).toBe('INVALID_REQUEST');
+      }
+      await request(instance).post(url(999999, 'acknowledge')).send({ operationId: OP }).expect(404);
+      expect(calls).toEqual([]);
+    });
+
+    it('requires authentication and the normal CSRF header', async () => {
+      const { instance, calls } = nativeApp({ authConfig: AUTH_CONFIG });
+      await request(instance).get(url(projectA.id)).set('Accept', 'application/json').expect(401);
+      await request(instance).post(url(projectA.id, 'acknowledge')).send({ operationId: OP }).expect(401);
+      const { agent, csrfToken } = await authenticate(instance);
+      await agent.post(url(projectA.id, 'acknowledge')).send({ operationId: OP }).expect(403);
+      await agent.post(url(projectA.id, 'acknowledge')).set('X-CSRF-Token', csrfToken).send({ operationId: OP }).expect(200);
+      expect(calls).toEqual([['acknowledge', projectA.id, OP]]);
+    });
+
+    it('reports recovery failures as their causes, never as success', async () => {
+      const failing = (error) => () => Promise.reject(error);
+      const native = (code) => Object.assign(new Error(code), { name: 'NativeRecoveryError', code });
+      const cases = [
+        [native('interrupted'), 503, 'RECOVERY_INTERRUPTED'],
+        [native('project_not_owned'), 409, 'RECOVERY_STORAGE_UNVERIFIED'],
+        [native('reconciliation_in_progress'), 409, 'RECONCILIATION_IN_PROGRESS'],
+        [native('scan_failed'), 502, 'RECOVERY_SCAN_FAILED'],
+        [Object.assign(new Error('x'), { name: 'WorkerErrorResponse', code: 'recovery_refused' }), 409, 'RECOVERY_DECISION_UNAVAILABLE'],
+        [new Error('worker connection closed'), 503, 'RECOVERY_UNAVAILABLE'],
+      ];
+      for (const [error, status, code] of cases) {
+        const { instance } = nativeApp({ client: { checkAgain: failing(error) } });
+        const response = await request(instance).post(url(projectA.id, 'check')).send({});
+        expect([response.status, response.body.ok, response.body.error.code]).toEqual([status, false, code]);
+      }
+      const { instance } = nativeApp({
+        client: { checkAgain: () => coordinator.runAsync(projectA.id, () => coordinator.runAsync(projectA.id, () => null)) },
+      });
+      const busy = await request(instance).post(url(projectA.id, 'check')).send({});
+      expect([busy.status, busy.body.error.code]).toEqual([409, 'PROJECT_OPERATION_IN_PROGRESS']);
+    });
+  });
 });

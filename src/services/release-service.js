@@ -304,14 +304,14 @@ function isReleaseAssetManagementReadOnly(release, project) {
 
 export function createReleaseService({
   db, applicationLogger = null, socialPrepSettingsService = null, projectImageSettingsService = null,
-  onReleaseNotificationStateChanged = null, projectService = null,
+  onReleaseNotificationStateChanged = null, projectService = null, nativePendingPaths = null,
 }) {
   const imageSettings = projectImageSettingsService ?? createProjectImageSettingsService({
     appMetaRepository: createAppMetaRepository(db),
   });
   const imageFingerprint = () => imageSettings.getPresentationPolicy?.()
     ?? projectImagePresentationPolicy(imageSettings.getPolicy());
-  const repository = createReleaseRepository(db);
+  const repository = createReleaseRepository(db, { nativePendingPaths });
   const socialPrepRepository = createSocialPrepRepository(db);
   const projectRepository = createProjectRepository(db);
   const assetRepository = createAssetRepository(db);

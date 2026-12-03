@@ -27,6 +27,9 @@ import { createGeneratedImageRebuildRepository } from '../src/data/generated-ima
 import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
 import { createGeneratedImagePublicationLifecycleRepository } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
+import { createNativePendingPaths } from '../src/native/pending-paths.js';
+import { getCacheDir, readCurrentPointer } from '../src/storage/preview-cache.js';
+import { randomBytes } from 'node:crypto';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
 import { resetGeneratedImagePublicationsForRestore } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { makeZip } from './helpers/zip-fixture.js';
@@ -351,21 +354,117 @@ describe('existing comic derivative processing', () => {
     }
     expect(counts()).toEqual([1, 0, 1, 2]);
   });
-  it('abandons an interrupted candidate after source replacement during actual lifecycle recovery', async () => {
-    const { asset } = h.add();
+  // Native pending-path protection over the candidate schema; only operations
+  // recorded for this project and root label protect its asset paths.
+  const nativeFence = () => {
+    h.db.exec(fs.readFileSync(fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url)), 'utf8'));
+    return createNativePendingPaths(h.db, { rootLabel: 'project' });
+  };
+  const protect = (relativePath) => {
+    const id = randomBytes(16).toString('hex'), now = Date.now();
+    h.db.prepare(`INSERT INTO native_operations (operation_id, generation, label, project_id, root_label, private_dir,
+      phase, outcome, created_at, updated_at) VALUES (?, ?, 'Fixture', ?, 'project', ?, 'executing', NULL, ?, ?)`)
+      .run(id, randomBytes(16).toString('hex'), h.project.id, `op-${id}`, now, now);
+    h.db.prepare(`INSERT INTO native_operation_items (operation_id, ordinal, effect, path, source_path, state, pending)
+      VALUES (?, 0, 'move', ?, ?, 'uncertain', 1)`).run(id, `held/${relativePath}`, relativePath);
+    return () => h.db.prepare("UPDATE native_operations SET phase = 'settled', outcome = 'resolved' WHERE operation_id = ?").run(id);
+  };
+  const interruptedFinalization = async (asset) => {
     const first = await get(asset);
     h.appMeta.setValue('images.preview.max_dimension', '640');
     h.db.exec(`CREATE TRIGGER reject_publication BEFORE UPDATE ON generated_image_publications BEGIN SELECT RAISE(ABORT,'finalization failure'); END;`);
     await expect(get(asset)).rejects.toThrow();
     await h.pool.run(() => {});
     h.db.exec('DROP TRIGGER reject_publication');
+    return first;
+  };
+  it.each(['without', 'with'])('abandons an interrupted candidate after source replacement during actual lifecycle recovery %s a native fence', async fenced => {
+    const { asset } = h.add();
+    const first = await interruptedFinalization(asset);
+    // An unrelated protected path never protects this asset's source.
+    const nativePendingPaths = fenced === 'with' ? nativeFence() : null;
+    if (nativePendingPaths) protect('other.cbz');
     h.db.prepare('UPDATE assets SET source_generation = 1 WHERE id = ?').run(asset.id);
     const repository = createGeneratedImagePublicationLifecycleRepository(h.db);
     const lifecycle = createGeneratedImagePublicationLifecycleService({ repository, publications: h.publications,
-      previewService: h.preview, managedUploadTracker: createManagedUploadTracker() });
+      previewService: h.preview, managedUploadTracker: createManagedUploadTracker(), nativePendingPaths });
     lifecycle.prepare(); lifecycle.signal(); await lifecycle.waitForIdle(); lifecycle.stop();
     expect(h.publications.findIntent(h.project.id, asset.id)).toBeNull();
     expect(h.publications.findPublication(h.project.id, asset.id).revision).toBe(first.revision);
+  });
+  // 'absent' withholds the unchanged file from the source open; 'moved' really
+  // moves it away and back, which changes its identity (ctime) and so the
+  // comic revision the candidate was proven against.
+  it.each([['absent', 'before recovery'], ['absent', 'after source validation fails'], ['moved', 'before recovery']])(
+    'retains a recovered comic candidate whose protected source is %s, protection beginning %s', async (absence, when) => {
+    const { asset, full } = h.add();
+    const first = await interruptedFinalization(asset);
+    const intent = h.publications.findIntent(h.project.id, asset.id);
+    const cacheDir = getCacheDir(h.previewRoot, h.project.id, asset.id);
+    const pointer = () => readCurrentPointer(h.previewRoot, h.project.id, asset.id).pointer.dir;
+    const candidateFiles = () => Object.fromEntries(fs.readdirSync(path.join(cacheDir, intent.candidateDirectoryName))
+      .map(name => [name, fs.readFileSync(path.join(cacheDir, intent.candidateDirectoryName, name)).toString('base64')]));
+    expect(pointer()).toBe(intent.candidateDirectoryName);
+    const committed = h.publications.findPublication(h.project.id, asset.id);
+    const candidate = candidateFiles();
+
+    // The native operation has taken the source away and not yet restored it.
+    const nativePendingPaths = nativeFence();
+    const away = path.join(h.root, 'away.cbz');
+    let withheld = absence === 'absent';
+    if (absence === 'moved') fs.renameSync(full, away);
+    const open = fs.promises.open;
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (withheld && path.resolve(String(args[0])) === full) throw Object.assign(new Error('absent'), { code: 'ENOENT' });
+      return open(...args);
+    });
+    let release = when === 'before recovery' ? protect('book.cbz') : null;
+    const sourceFailures = [];
+    const previewService = { ...h.preview, async acceptRecoveredPublication(...args) {
+      try { return await h.preview.acceptRecoveredPublication(...args); }
+      catch (error) {
+        sourceFailures.push(error.status);
+        // Protection recorded between the failed validation and the decision.
+        release ??= protect('book.cbz');
+        throw error;
+      }
+    } };
+    const lifecycle = createGeneratedImagePublicationLifecycleService({
+      repository: createGeneratedImagePublicationLifecycleRepository(h.db), publications: h.publications,
+      previewService, managedUploadTracker: createManagedUploadTracker(), nativePendingPaths, schedule: () => null });
+    try {
+      lifecycle.prepare(); lifecycle.signal(); await lifecycle.waitForIdle();
+      expect(sourceFailures).toEqual([404]);
+      expect(lifecycle.readiness().recovery.retained).toEqual([{ assetId: asset.id, reason: 'native-pending' }]);
+      expect(lifecycle.isAssetRecoverySettled(asset.id)).toBe(false);
+      expect(h.publications.findIntent(h.project.id, asset.id)).toEqual(intent);
+      expect(h.publications.findPublication(h.project.id, asset.id)).toEqual(committed);
+      expect(committed.revision).toBe(first.revision);
+      expect(pointer()).toBe(intent.candidateDirectoryName);
+      expect(candidateFiles()).toEqual(candidate);
+      expect(lifecycle.readiness().backfill.repairRequired).toBe(false);
+
+      // Restored and settled: the next ordinary lifecycle signal decides it.
+      withheld = false;
+      if (absence === 'moved') fs.renameSync(away, full);
+      release();
+      lifecycle.signal(); await lifecycle.waitForIdle();
+      expect(lifecycle.readiness().recovery).toEqual({ unresolvedAssetIds: [], retained: [] });
+      expect(h.publications.findIntent(h.project.id, asset.id)).toBeNull();
+      if (absence === 'absent') {
+        expect(sourceFailures).toEqual([404]);
+        expect(h.publications.findPublication(h.project.id, asset.id).directoryName).toBe(intent.candidateDirectoryName);
+        expect(h.publications.findPublication(h.project.id, asset.id).revision).not.toBe(first.revision);
+        expect(lifecycle.readiness().backfill.repairRequired).toBe(false);
+      } else {
+        // A changed source is a genuine, now unprotected mismatch: the
+        // existing settlement abandons the candidate and records repair.
+        expect(sourceFailures).toEqual([404, 409]);
+        expect(h.publications.findPublication(h.project.id, asset.id)).toEqual(committed);
+        expect(lifecycle.readiness().backfill.repairRequired).toBe(true);
+      }
+      expect(pointer()).toBe(intent.candidateDirectoryName);
+    } finally { lifecycle.stop(); }
   });
   it('queues cold generation in the existing FIFO without extracting while capacity is occupied', async () => {
     const { asset } = h.add(), gate = deferred(), order = [], proven = deferred();

@@ -355,6 +355,7 @@ export function createAssetProcessingService({
   processingRecoveryEvidenceRepository = null,
   applicationLogger = null,
   platform = process.platform,
+  nativePendingPaths = null,
 } = {}) {
   // Where libuv may report ctime as birth time when no creation time is available
   // (Linux without statx btime, and similar), a birth time equal to the current ctime could
@@ -520,6 +521,21 @@ export function createAssetProcessingService({
           : null;
       if (event) logProcessingDiagnostic(event, observed, error);
       throw error;
+    }
+  }
+
+  // Runs inside the project's coordinated execution, before the first source
+  // read or file mutation of a legacy processing body.
+  function assertNativePathsClear(projectId, paths) {
+    if (!nativePendingPaths) return;
+    const conflicts = nativePendingPaths.conflicts(projectId, paths);
+    if (conflicts.length > 0) {
+      const err = new AssetProcessingError(
+        'A native operation has not settled the affected files yet. Try again once it has.',
+        { code: 'NATIVE_PATH_PENDING' },
+      );
+      err.conflicts = conflicts;
+      throw err;
     }
   }
 
@@ -4907,6 +4923,10 @@ export function createAssetProcessingService({
       }
     }
 
+    assertNativePathsClear(projectId, items.flatMap((item) => [
+      item.sourceRelativePath, item.outputRelativePath, item.originalRelativePath,
+    ].filter(Boolean)));
+
     // One mutation group per selected source, durable before any Conversion file exists.
     startConversionMutationGroups(projectId, runId, items, projectDir);
     let staging;
@@ -7048,6 +7068,8 @@ export function createAssetProcessingService({
         sourceRecoveryIdentity: exactFileIdentity(sourceAbsPath),
       });
     }
+
+    assertNativePathsClear(projectId, candidates.map((candidate) => candidate.sourceRelativePath));
 
     const prepared = await processingConcurrencyService.mapBounded(candidates, async (candidate) => {
       let sourceBuffer;

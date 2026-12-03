@@ -18,6 +18,7 @@ import {
 } from './project-image-policy.js';
 import { createSourceAnimationService } from './source-animation-service.js';
 import { createProjectDirectoryOwnershipVerifier, ProjectOwnershipError } from './project-directory-ownership.js';
+import { ProjectOperationError } from './project-operation-coordinator.js';
 import { createProjectDirectoryOwnershipRepository } from '../data/project-directory-ownership-repository.js';
 import { inspectSourceAnimation } from './source-animation.js';
 import { openAssetFile, closeAssetFile, resolveContainedAssetPath } from '../storage/asset-file.js';
@@ -516,6 +517,12 @@ function metaRevision(meta) {
  *   reconciliation, Krita-merged selection eligibility). Normal generated
  *   Thumbnail/Preview serving never reads the ownership marker. Defaults to
  *   one bound to `db`.
+ * @property {Object} [nativePendingPaths] - persisted native pending-path
+ *   protection (src/native/pending-paths.js). Requires
+ *   `projectOperationCoordinator`: the final pointer-and-index publication
+ *   checks it inside the project's coordinated section.
+ * @property {Object} [projectOperationCoordinator] - the application's
+ *   per-project coordinator, used only with `nativePendingPaths`.
  * @property {Object} [_hooks] - Test-only injection points. Never set in
  *   production. Each hook may throw to simulate a failure at that stage, or
  *   return a Promise to gate generation timing for deterministic concurrency
@@ -535,12 +542,16 @@ function metaRevision(meta) {
 export function createPreviewService({ db, projectsRoot, previewRoot, projectImageSettingsService,
   processingConcurrencyService, generatedImagePublicationRepository,
   publicationIndexReady = () => true, onPublicationUnresolved = null,
-  projectDirectoryOwnershipRepository, comicSourceProvider, comicAdmissionLimits, _hooks } = {}) {
+  projectDirectoryOwnershipRepository, comicSourceProvider, comicAdmissionLimits,
+  nativePendingPaths = null, projectOperationCoordinator = null, _hooks } = {}) {
   // Actual derivative generation is admitted through the shared processing
   // pool; direct callers without one still receive a service-owned pool.
   const processingPool = processingConcurrencyService || createProcessingConcurrencyService();
   if (typeof processingPool.run !== 'function') {
     throw new TypeError('createPreviewService requires a processing pool with run().');
+  }
+  if (nativePendingPaths && typeof projectOperationCoordinator?.run !== 'function') {
+    throw new TypeError('createPreviewService requires the project operation coordinator with native pending-path protection.');
   }
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
@@ -556,7 +567,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository, projectsRoot });
   const sourceAnimation = createSourceAnimationService({
     assetRepository: assetRepo, projectRepository: projectRepo, projectsRoot,
-    projectDirectoryOwnershipRepository: ownershipRepository,
+    projectDirectoryOwnershipRepository: ownershipRepository, nativePendingPaths,
   });
   const imageSettings = projectImageSettingsService || createProjectImageSettingsService({
     appMetaRepository: createAppMetaRepository(db),
@@ -1372,6 +1383,38 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     } catch { /* retained for recovery */ }
   }
 
+  function nativeWithheldError(code, cause) {
+    const err = new PreviewGenerationError(code === 'NATIVE_PATH_PENDING'
+      ? 'A native operation has not settled this source yet.'
+      : 'Another operation is in progress for this project.');
+    err.code = code;
+    if (cause !== undefined) err.cause = cause;
+    return err;
+  }
+
+  // The final pointer-and-index publication under native protection. Native
+  // admission runs under the project coordinator and records its pending
+  // paths before its first mutation, so no hold can begin between this check
+  // and the publication it guards. `run` fails fast rather than queueing: a
+  // waiting publisher would hold its processing permit and asset lock behind
+  // project work that may itself need processing permits.
+  function publishUnlessNativePending(projectId, relativePaths, publish) {
+    if (!nativePendingPaths) return publish();
+    try {
+      return projectOperationCoordinator.run(projectId, () => {
+        if (nativePendingPaths.conflicts(projectId, relativePaths).length > 0) {
+          throw nativeWithheldError('NATIVE_PATH_PENDING');
+        }
+        return publish();
+      });
+    } catch (err) {
+      if (err instanceof ProjectOperationError && err.code === 'PROJECT_OPERATION_IN_PROGRESS') {
+        throw nativeWithheldError(err.code, err);
+      }
+      throw err;
+    }
+  }
+
   function generateAndPublish(projectId, assetId, targetPolicy, isTargetAuthoritative, options = {}) {
     // Pin the source's descriptor identity before queueing (still inside the
     // asset lock, permit-free) so a post-admission fresh return can also
@@ -1662,7 +1705,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // in this process, so an existing intent is an unresolved earlier
         // publication; it is never overwritten or cleared here.
         const previousPointer = readCurrentPointer(previewRoot, projectId, assetId);
-        intent = publications.acquireIntent({
+        const acquire = () => publications.acquireIntent({
           projectId,
           assetId,
           candidateDirectoryName: finalDirName,
@@ -1670,6 +1713,16 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
           expectedRevision: revNow,
           previousDirectoryName: previousPointer.ok ? previousPointer.pointer.dir : null,
         });
+        // Derivatives of a source an unsettled native operation protects
+        // describe no settled revision. A native operation that begins later
+        // is refused again at the final publication boundary (commit).
+        if (nativePendingPaths) {
+          const journaled = nativePendingPaths.writeIfClear(projectId, [loadedAsset.relative_path], acquire);
+          if (!journaled.written) throw nativeWithheldError('NATIVE_PATH_PENDING');
+          intent = journaled.value;
+        } else {
+          intent = acquire();
+        }
         if (!intent) {
           throw new PreviewPublicationJournalError(
             'Another generated-image publication is unresolved for this asset.', { state: 'pending' });
@@ -1697,7 +1750,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
           }
           continue;
         }
-        const commit = () => {
+        const publish = () => {
           assertTargetCurrent();
           try {
             writeCurrentPointer(parentDir, {
@@ -1741,6 +1794,10 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
             revision: revNow,
           };
         };
+        // Refused before current.json is written, so the candidate is known
+        // unpublished and the previous publication is untouched.
+        const commit = () => publishUnlessNativePending(projectId,
+          [loadedAsset.relative_path, assetRepo.findById(assetId)?.relative_path].filter(Boolean), publish);
         if (deferPublication) return {
           meta, revision: revNow, commit,
           discard: () => {
