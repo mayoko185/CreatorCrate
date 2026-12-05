@@ -8,7 +8,7 @@ export const PROCESSING_JOB_STATES = Object.freeze({
   CANCELLED: 'cancelled',
 });
 
-const PROCESSING_FAILURE = Object.freeze({
+export const PROCESSING_FAILURE = Object.freeze({
   code: 'PROCESSING_FAILED',
   message: 'Processing failed.',
 });
@@ -20,7 +20,7 @@ export const PROCESSING_RECOVERY_REQUIRED_FAILURE = Object.freeze({
   message: 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.',
 });
 
-function clientFailureFor(error) {
+export function clientFailureFor(error) {
   return error?.code === 'RECOVERY_REQUIRED' ? PROCESSING_RECOVERY_REQUIRED_FAILURE : PROCESSING_FAILURE;
 }
 
@@ -30,7 +30,7 @@ function assertPositiveProjectId(projectId) {
   }
 }
 
-function assertProgress(progress) {
+export function assertProgress(progress) {
   if (!progress || typeof progress !== 'object') {
     throw new TypeError('Processing job progress must provide completed and total counts.');
   }
@@ -90,6 +90,34 @@ function errorForLog(error) {
 }
 
 /**
+ * Logs one processing job lifecycle event for `job` ({ id, projectId,
+ * operation, assetCount }). Diagnostic only: a logging failure never affects
+ * the job.
+ */
+export function logProcessingJobLifecycle(applicationLogger, level, event, job, { error, result } = {}) {
+  if (!applicationLogger || typeof applicationLogger[level] !== 'function') return;
+  try {
+    const resultSummary = result === undefined ? null : safeResultSummary(result);
+    applicationLogger[level]({
+      kind: 'activity',
+      subsystem: 'processing',
+      event,
+      message: `Processing job ${event.slice('processing.job.'.length).replaceAll('_', ' ')}.`,
+      projectId: job.projectId,
+      correlationId: job.id,
+      context: {
+        ...(job.operation ? { operation: job.operation } : {}),
+        ...(job.assetCount !== null ? { assetCount: job.assetCount } : {}),
+        ...(resultSummary ? { resultSummary } : {}),
+      },
+      ...(error ? { error: errorForLog(error) } : {}),
+    });
+  } catch {
+    // Lifecycle logging is diagnostic only; processing state remains authoritative.
+  }
+}
+
+/**
  * Process-local lifecycle registry for later background processing execution.
  * Scheduling is delegated to the B1 coordinator, which remains the sole owner
  * of same-project serialization.
@@ -134,26 +162,8 @@ export function createProcessingJobService({
     idleWaiters.clear();
   }
 
-  function logLifecycle(level, event, job, { error, resultSummary } = {}) {
-    if (!applicationLogger || typeof applicationLogger[level] !== 'function') return;
-    try {
-      applicationLogger[level]({
-        kind: 'activity',
-        subsystem: 'processing',
-        event,
-        message: `Processing job ${event.slice('processing.job.'.length).replaceAll('_', ' ')}.`,
-        projectId: job.projectId,
-        correlationId: job.id,
-        context: {
-          ...(job.operation ? { operation: job.operation } : {}),
-          ...(job.assetCount !== null ? { assetCount: job.assetCount } : {}),
-          ...(resultSummary ? { resultSummary } : {}),
-        },
-        ...(error ? { error: errorForLog(error) } : {}),
-      });
-    } catch {
-      // Lifecycle logging is diagnostic only; processing state remains authoritative.
-    }
+  function logLifecycle(level, event, job, details) {
+    logProcessingJobLifecycle(applicationLogger, level, event, job, details);
   }
 
   function cleanupTerminalJobs() {
@@ -253,7 +263,7 @@ export function createProcessingJobService({
           updateProgress: (progress) => updateProgress(job.id, progress),
         });
         completeJob(job, PROCESSING_JOB_STATES.SUCCEEDED);
-        logLifecycle('info', 'processing.job.succeeded', job, { resultSummary: safeResultSummary(job.result) });
+        logLifecycle('info', 'processing.job.succeeded', job, { result: job.result });
       } catch (error) {
         job.failure = clientFailureFor(error);
         completeJob(job, PROCESSING_JOB_STATES.FAILED);

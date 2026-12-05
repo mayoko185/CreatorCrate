@@ -911,10 +911,19 @@ function resetFields(root) {
     if (el.tagName === 'SELECT') {
       const defaultOption = Array.from(el.options).find((option) => option.defaultSelected);
       el.value = defaultOption ? defaultOption.value : (el.options[0]?.value ?? '');
+      // The cc-dropdown is a sibling of its native select and never observes a change
+      // dispatched on it, so a programmatic value is mirrored into it explicitly.
+      syncCreatorCrateDropdownFromNative(el);
       dispatchNativeChange(el);
       return;
     }
-    if (el.hasAttribute('value') && el.type === 'hidden') return; // fixed fields (e.g. mode)
+    if (el.type === 'hidden' && el.hasAttribute('data-processing-default-value')) {
+      // Assigning a hidden input's value rewrites its value attribute (and
+      // defaultValue), so a preset's value would otherwise survive the reset.
+      el.value = el.dataset.processingDefaultValue;
+      return;
+    }
+    if (el.hasAttribute('value') && el.type === 'hidden') return; // fixed fields
     el.value = '';
   });
 }
@@ -936,6 +945,7 @@ function applyOptionsToForm(root, config) {
       el.value = isWatermarkOutputSlot && (value === null || value === undefined)
         ? 'none'
         : (value === null || value === undefined ? '' : String(value));
+      syncCreatorCrateDropdownFromNative(el);
       dispatchNativeChange(el);
     } else {
       el.value = value === null || value === undefined ? '' : String(value);
@@ -1310,15 +1320,65 @@ function renderWorkflowResult(body, result) {
   });
 }
 
+// How a generated output (an image or an archive) that was not written and
+// registered ended; a status absent here, or no status, is a written output.
+const GENERATED_OUTPUT_STATUS_TEXT = Object.freeze({
+  'registration-pending': ' Written; its registration is pending.',
+  uncertain: ' Outcome uncertain; check Recovery Details.',
+  failed: ' Not written; it could not be published.',
+  'not-written': ' Not written.',
+  'not-attempted': ' Not attempted.',
+});
+
+function watermarkSourceOutputs(source) {
+  return (Array.isArray(source?.variants) ? source.variants : [])
+    .flatMap((variant) => (Array.isArray(variant?.outputs) ? variant.outputs : []));
+}
+
 function renderWatermarkResult(body, result) {
   const document = body.ownerDocument || globalThis.document;
+  const sources = Array.isArray(result.sourceResults) ? result.sourceResults : [];
+  // generatedCount counts output images, several per source asset. A source is watermarked
+  // when at least one of its outputs was written and every other was written or skipped as
+  // existing; a source with an unfinished output is listed below instead.
+  const watermarked = sources.filter((source) => {
+    const statuses = watermarkSourceOutputs(source).map((output) => output?.status);
+    return statuses.includes('written')
+      && statuses.every((status) => status === 'written' || status === 'skipped-existing');
+  }).length;
+  const requested = Number(result.requestedCount) || 0;
   const p = document.createElement('p');
-  p.textContent = `Watermarked ${result.generatedCount} of ${result.requestedCount} asset${result.requestedCount === 1 ? '' : 's'}.`;
+  p.textContent = `Watermarked ${watermarked} of ${requested} asset${requested === 1 ? '' : 's'}.`;
   body.append(p);
+  const generated = Number(result.generatedCount) || 0;
+  if (generated > 0) {
+    const created = document.createElement('p');
+    created.textContent = `${generated} output image${generated === 1 ? '' : 's'} created.`;
+    body.append(created);
+  }
   if (result.deletedSourceAssetIds?.length) {
     const del = document.createElement('p');
     del.textContent = `Deleted ${result.deletedSourceAssetIds.length} source file${result.deletedSourceAssetIds.length === 1 ? '' : 's'}.`;
     body.append(del);
+  }
+  const outputs = sources.flatMap(watermarkSourceOutputs);
+  const skipped = outputs.filter((output) => output?.status === 'skipped-existing').length;
+  if (skipped > 0) {
+    const line = document.createElement('p');
+    line.textContent = `Skipped ${skipped} existing output${skipped === 1 ? '' : 's'}.`;
+    body.append(line);
+  }
+  // An incomplete result also lists each planned output that was not written and registered.
+  const unfinished = outputs.filter((output) => GENERATED_OUTPUT_STATUS_TEXT[output?.status]);
+  if (unfinished.length > 0) {
+    const list = document.createElement('ul');
+    unfinished.forEach((output) => {
+      const li = document.createElement('li');
+      li.textContent = `${output.relativePath}:${GENERATED_OUTPUT_STATUS_TEXT[output.status]}`;
+      li.dataset.outputStatus = output.status;
+      list.append(li);
+    });
+    body.append(list);
   }
 }
 
@@ -1416,12 +1476,18 @@ function archivePlanCanApply(plan) {
   return archives.length > 0 && blockers.length === 0 && archives.every((archive) => archive.status === 'ready');
 }
 
+
 function renderArchiveResult(body, result) {
   const document = body.ownerDocument || globalThis.document;
   const sourceCount = Number(result.sourceCount ?? result.requestedCount) || 0;
   const artifacts = Array.isArray(result.artifacts) ? result.artifacts : [];
+  // Only archives written and registered are generated (generatedCount); an
+  // incomplete result also lists those that were not.
+  const generated = Number.isSafeInteger(result.generatedCount) ? result.generatedCount : artifacts.length;
+  const planned = generated === artifacts.length ? '' : ` of ${artifacts.length} planned`;
+  const noun = `archive artifact${(planned ? artifacts.length : generated) === 1 ? '' : 's'}`;
   const summary = document.createElement('p');
-  summary.textContent = `Generated ${artifacts.length} archive artifact${artifacts.length === 1 ? '' : 's'} from ${sourceCount} source asset${sourceCount === 1 ? '' : 's'}.`;
+  summary.textContent = `Generated ${generated}${planned} ${noun} from ${sourceCount} source asset${sourceCount === 1 ? '' : 's'}.`;
   body.append(summary);
 
   if (artifacts.length > 0) {
@@ -1431,7 +1497,9 @@ function renderArchiveResult(body, result) {
       const li = document.createElement('li');
       const container = String(artifact.containerFormat || artifact.format || '').toUpperCase();
       const entryLabel = artifact.entryCount === 1 ? 'entry' : 'entries';
-      li.textContent = `Archive ${index + 1}: ${artifact.relativePath} — ${String(artifact.format || container).toUpperCase()} (${container || 'archive'} container), ${archiveImageLabel({ ...configurations[index], ...artifact })}, ${artifact.entryCount ?? 0} ${entryLabel}.`;
+      const status = GENERATED_OUTPUT_STATUS_TEXT[artifact.status] || '';
+      li.textContent = `Archive ${index + 1}: ${artifact.relativePath} — ${String(artifact.format || container).toUpperCase()} (${container || 'archive'} container), ${archiveImageLabel({ ...configurations[index], ...artifact })}, ${artifact.entryCount ?? 0} ${entryLabel}.${status}`;
+      if (status) li.dataset.archiveStatus = artifact.status;
       list.append(li);
     });
     body.append(list);
@@ -2719,6 +2787,10 @@ async function runPreview(root) {
     if (error.code === PROCESSING_RECOVERY_REQUIRED_CODE) {
       enterProcessingRecoveryRequired(root, error.message);
     } else {
+      // An earlier successful Preview no longer describes this request, so its
+      // plan, Watermark image and Apply must not stay usable. Archive already
+      // invalidated before its request.
+      if (!archive) invalidatePreview(root);
       showError(root, error.message);
       setStatus(root, '');
     }
@@ -2795,6 +2867,13 @@ async function completeApply(root, { result, refreshUrl } = {}) {
   requestRecoveryDetailsSync(root);
 }
 
+// A job that failed or was cancelled after it began may have established
+// outputs, which its result describes in the same completion envelope as a
+// success. The terminal message stays the job's own.
+function renderSettledPartialResult(root, envelope) {
+  if (envelope?.result) renderResult(root, root.dataset.processingOperation, envelope.result);
+}
+
 function scheduleProcessingJobPoll(root, job, generation) {
   if (root.__ccProcessingJob !== job || root.__ccProcessingJobPollGeneration !== generation) return;
   if (root.__ccProcessingJobPollTimer) clearTimeout(root.__ccProcessingJobPollTimer);
@@ -2844,6 +2923,7 @@ async function pollProcessingJob(root) {
       if (job.state === 'succeeded') {
         await completeApply(root, nextJob.result);
       } else if (job.state === 'failed') {
+        renderSettledPartialResult(root, nextJob.result);
         if (nextJob.error?.code === PROCESSING_RECOVERY_REQUIRED_CODE) {
           enterProcessingRecoveryRequired(root, nextJob.error.message);
         } else {
@@ -2852,6 +2932,7 @@ async function pollProcessingJob(root) {
           requestRecoveryDetailsSync(root);
         }
       } else {
+        renderSettledPartialResult(root, nextJob.result);
         setStatus(root, 'Processing cancelled.');
       }
     } catch (error) {

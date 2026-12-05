@@ -239,7 +239,6 @@ describe.skipIf(!RUN_WORKER_TESTS)('native Watermark execution through the compi
     write(roots, 'wm.png', await watermarkImage());
     write(roots, 'a.png', await photo(200, 100, 'png'));
     write(roots, 'text.png', 'not an image');
-    write(roots, 'huge.png', await sharp({ create: { width: 8000, height: 8000, channels: 3, background: '#808080' } }).png({ compressionLevel: 9 }).toBuffer());
     write(roots, 'broken.png', Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('garbage after the signature')]));
     const outside = path.join(roots.base, 'outside.png');
     writeFileSync(outside, await photo(50, 50, 'png'));
@@ -270,7 +269,6 @@ describe.skipIf(!RUN_WORKER_TESTS)('native Watermark execution through the compi
       [watermarkJob('p', image('missing.png')), /open input missing\.png: not found/],
       [watermarkJob('p', image('text.png')), /input text\.png is not a PNG, JPEG or WebP image/],
       [watermarkJob('p', image('escape.png')), /open input escape\.png: .*(escape|outside|containment)/i],
-      [watermarkJob('p', image('huge.png')), /codec watermark_render: exited with status 1; stderr: .*pixel limit/i],
       [watermarkJob('p', image('broken.png')), /codec watermark_render: exited with status 1/],
       [watermarkJob('p', image('a.png'), {}, 'broken.png'), /codec watermark_prepare: exited with status 1/],
     ]) {
@@ -310,23 +308,21 @@ describe.skipIf(!RUN_WORKER_TESTS)('native Watermark execution through the compi
     await worker.close();
   }, LONG);
 
-  it('fails a rendition whose watermark overlay would exceed the decoded bounds before producing it', async () => {
+  it('fails a rendition whose watermark overlay would exceed the decoder pixel limit before producing it', async () => {
     const roots = makeRoots();
-    // A 16000x10 source and a 10x200 watermark ask for a 1600x32000 overlay.
-    write(roots, 'tall-wm.png', await sharp({ create: { width: 10, height: 200, channels: 4, background: { r: 30, g: 60, b: 200, alpha: 1 } } }).png().toBuffer());
-    write(roots, 'strip.png', await sharp({ create: { width: 16_000, height: 10, channels: 3, background: '#b0b0b0' } }).png().toBuffer());
+    // A 231710x10 source and a 2x1 watermark ask for a 23171x11585 overlay
+    // (the built-in map's 10% of the width), above Sharp's default limit.
+    write(roots, 'wide-wm.png', await sharp({ create: { width: 2, height: 1, channels: 4, background: { r: 30, g: 60, b: 200, alpha: 1 } } }).png().toBuffer());
+    write(roots, 'strip.png', await sharp({ create: { width: 231_710, height: 10, channels: 3, background: '#b0b0b0' } }).png().toBuffer());
     write(roots, 'a.png', await photo(200, 100, 'png'));
     const worker = await start(roots);
-    for (const [options, maxDimension] of [[{ scale: 4, scaleBasis: 'width' }, null], [{ scaleBasis: 'width', watermarkBeforeResize: true }, 1000]]) {
+    for (const [options, maxDimension] of [[{ scaleBasis: 'width' }, null], [{ scaleBasis: 'width', watermarkBeforeResize: true }, 1000]]) {
       const images = [{ input: 'a.png', format: 'png' }, { input: 'strip.png', format: 'png', max_dimension: maxDimension }];
-      // A maximum that does not shrink a.png: the renderer composites after
-      // any resize in the same pipeline, so its 20x100 overlay needs the
-      // full 200x100 canvas.
-      if (options.watermarkBeforeResize) images[0].max_dimension = 200;
-      const { job_id: jobId } = await submit(worker, watermarkJob('p', images, options, 'tall-wm.png'));
+      if (options.watermarkBeforeResize) images[0].max_dimension = 100;
+      const { job_id: jobId } = await submit(worker, watermarkJob('p', images, options, 'wide-wm.png'));
       const failed = await settle(worker, jobId);
       expect(failed.state).toBe('failed');
-      expect(failed.failure).toMatch(/^codec watermark_render: exited with status 1; stderr: codec-adapter watermark_render: .*a resize to 1600x32000 is outside 1 to 16384 pixels per side/);
+      expect(failed.failure).toMatch(/^codec watermark_render: exited with status 1; stderr: codec-adapter watermark_render: .*a resize to 23171x11585 exceeds 268402689 pixels/);
       // The first image was rendered and validated; the second failed.
       expect(failed.progress.completed).toBeLessThan(failed.progress.total);
       expect(readdirSync(roots.workspaceRoot)).toEqual([]);

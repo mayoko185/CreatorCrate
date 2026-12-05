@@ -20,7 +20,8 @@
 //! Ordinary completed operations are never shown.
 //!
 //! **Actions are preliminary.** Each listed action follows from the same
-//! decision its execution makes ([`super::keep`], [`legacy::keepable`],
+//! decision its execution makes ([`super::keep`],
+//! [`super::retry_registration`], [`legacy::keepable`],
 //! [`legacy::acceptable`], [`legacy::targets`], `legacy::reconciliation_due`,
 //! `super::disposable`, `super::restorable`), as of the records read;
 //! execution re-validates the
@@ -143,8 +144,11 @@ pub enum ItemCondition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// A recovery pass, which also restores the restorable originals where
-    /// it still may.
+    /// it still may and delivers the registration rounds it finds due.
     CheckAgain,
+    /// The retry of a definitively refused registration round, unchanged
+    /// under its permit ([`super::retry_registration`]).
+    RetryRegistration,
     Keep,
     /// "Accept current situation" ([`legacy::accept_current_situation`]).
     AcceptCurrentSituation,
@@ -540,6 +544,13 @@ impl Builder<'_> {
             Origin::Native => {
                 if mutable {
                     let committed = store.committed_rounds(&record.id)?;
+                    // Outside `registering`, an unconfirmed round is one that
+                    // was definitively refused, and only it is retried.
+                    let round = record.registration_round;
+                    if record.phase == Phase::Attention && round > 0 && !committed.contains(&round)
+                    {
+                        eligibility.actions.push(Action::RetryRegistration);
+                    }
                     for (index, item) in items.iter().enumerate() {
                         if restorable(items, index) {
                             eligibility.restore.push(item.ordinal);
@@ -760,6 +771,7 @@ impl Entry {
             }).collect::<Vec<_>>(),
             "actions": self.actions.iter().map(|action| match action {
                 Action::CheckAgain => "check_again",
+                Action::RetryRegistration => "retry_registration",
                 Action::Keep => "keep",
                 Action::AcceptCurrentSituation => "accept_current_situation",
                 Action::AcceptCurrentFiles => "accept_current_files",
@@ -901,6 +913,7 @@ mod tests {
             conditions,
             actions: vec![
                 Action::CheckAgain,
+                Action::RetryRegistration,
                 Action::Keep,
                 Action::AcceptCurrentSituation,
                 Action::AcceptCurrentFiles,

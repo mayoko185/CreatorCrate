@@ -145,7 +145,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker protocol with the compiled wor
     worker.end();
     const result = await worker.finish();
     expect(result).toMatchObject({ code: 0, signal: null, messages: [] });
-    expect(result.stderr).toContain('protocol session started (protocol 1)');
+    expect(result.stderr).toContain('protocol session started (protocol 2)');
     expect(result.stderr).toContain('input ended');
   });
 
@@ -264,7 +264,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker protocol with the compiled wor
 
   it('ignores unknown fields on hello in both directions, including a non-integer id', async () => {
     const worker = startWorker();
-    await worker.send(rawFrame('{"type":"hello","protocol":1,"id":0.5,"extra":{"id":1e0}}'));
+    await worker.send(rawFrame('{"type":"hello","protocol":2,"id":0.5,"extra":{"id":1e0}}'));
     const reply = await worker.next();
     expect(readHelloReply(reply).protocol).toBe(WORKER_PROTOCOL.version);
     // Node must likewise accept the worker's own hello carrying such a field.
@@ -282,7 +282,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker protocol with the compiled wor
     const reply = await worker.next();
     expect(() => readHelloReply(reply)).toThrow(WorkerErrorResponse);
     expectWorkerError(reply, 'incompatible_protocol');
-    expect(reply.message).toContain('this worker supports protocol 1');
+    expect(reply.message).toContain('this worker supports protocol 2');
     const result = await worker.finish();
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('incompatible_protocol');

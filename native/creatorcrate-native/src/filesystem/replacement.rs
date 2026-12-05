@@ -236,7 +236,6 @@ fn first_phase(authority: &Authority<'_>) -> Phase {
 /// workspace only if that leaves it empty. Nothing else in the workspace,
 /// such as another stage, is removed, including when the retained
 /// workspace is dropped.
-#[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
 pub(crate) fn refuse<'a>(
     candidate: Workspace<'a>,
     stage: Stage,

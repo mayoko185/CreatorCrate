@@ -1,6 +1,7 @@
 // The fixed codec adapter (src/native/codec-adapter.js) run as the native
-// worker runs it: one operation argument, a private prepared file as standard
-// input, encoded bytes or a listing on standard output. Also covers the shared
+// worker runs it: the operation and the value the worker expects, a private
+// prepared file as standard input, encoded bytes or a listing on standard
+// output. Also covers the shared
 // streamed ZIP encoder it uses (streamZipArchive) against the existing
 // buffered Archive writer (writeArchiveFile).
 import { spawn, spawnSync } from 'node:child_process';
@@ -53,6 +54,14 @@ function prepare(dir, entries, { manifest } = {}) {
   writeFileSync(file, Buffer.concat([...entries.map(({ data }) => data), json, length]));
   return file;
 }
+
+// The manifest length the worker passes with the prepared input of `entries`.
+const manifestLength = (entries) => String(Buffer.byteLength(
+  JSON.stringify({ entries: entries.map(({ name, data }) => ({ name, size: data.length })) }),
+));
+
+// The ZIP of `entries` as the worker has the adapter encode it.
+const encodeZip = (dir, entries) => run('zip_encode', prepare(dir, entries), [manifestLength(entries)]);
 
 function run(operation, inputFile, extraArgs = []) {
   const fd = openSync(inputFile, 'r');
@@ -111,11 +120,13 @@ const ENTRIES = [
   { name: 'nested/ünï cödé page.webp', data: Buffer.from('compressible '.repeat(50_000)) },
   { name: 'page_02.jpg', data: Buffer.from('small') },
 ];
+// The count the worker passes when it lists an archive of ENTRIES.
+const COUNT = [String(ENTRIES.length)];
 
 describe('codec adapter zip_encode', () => {
   it('streams the prepared entries as a ZIP with the existing Archive entry encoding', async () => {
     const dir = scratch();
-    const result = run('zip_encode', prepare(dir, ENTRIES));
+    const result = encodeZip(dir, ENTRIES);
     expect(result.stderr).toBe('');
     expect(result.status).toBe(0);
     const streamed = await readZip(result.stdout);
@@ -150,8 +161,11 @@ describe('codec adapter zip_encode', () => {
   ])('fails with status 1 and no archive for %s', (_, make) => {
     const dir = scratch();
     const file = path.join(dir, 'input');
-    writeFileSync(file, make(dir));
-    const result = run('zip_encode', file);
+    const bytes = make(dir);
+    writeFileSync(file, bytes);
+    // The worker's length agrees with the trailer, so a later check refuses.
+    const expected = bytes.length >= 4 ? bytes.readUInt32BE(bytes.length - 4) : 0;
+    const result = run('zip_encode', file, [String(expected)]);
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/^codec-adapter zip_encode: /);
     // Nothing that could pass for a complete archive.
@@ -163,14 +177,14 @@ describe('codec adapter listings', () => {
   it('lists and verifies a streamed archive and a buffered production archive', async () => {
     const dir = scratch();
     const encoded = path.join(dir, 'encoded.zip');
-    writeFileSync(encoded, run('zip_encode', prepare(dir, ENTRIES)).stdout);
+    writeFileSync(encoded, encodeZip(dir, ENTRIES).stdout);
     const buffered = path.join(dir, 'buffered.zip');
     await writeArchiveFile(buffered, 'zip', ENTRIES.map(({ name, data }) => ({ name, buffer: data })));
     const bufferedCbz = path.join(dir, 'buffered.cbz');
     await writeArchiveFile(bufferedCbz, 'cbz', ENTRIES.map(({ name, data }) => ({ name, buffer: data })));
     for (const file of [encoded, buffered, bufferedCbz]) {
       for (const operation of ['zip_inspect', 'zip_verify']) {
-        const result = run(operation, file);
+        const result = run(operation, file, COUNT);
         expect(result.stderr).toBe('');
         expect(result.status).toBe(0);
         const { entries } = JSON.parse(result.stdout.toString('utf8'));
@@ -182,15 +196,15 @@ describe('codec adapter listings', () => {
 
   it('detects corrupt and incomplete archives', () => {
     const dir = scratch();
-    const archive = run('zip_encode', prepare(dir, ENTRIES)).stdout;
+    const archive = encodeZip(dir, ENTRIES).stdout;
     // A flipped byte inside the first entry's compressed data: the directory
     // is intact, so only decompression with the CRC check notices.
     const corrupt = Buffer.from(archive);
     corrupt[1000] ^= 0xff;
     const corruptFile = path.join(dir, 'corrupt.zip');
     writeFileSync(corruptFile, corrupt);
-    expect(run('zip_inspect', corruptFile).status).toBe(0);
-    const verified = run('zip_verify', corruptFile);
+    expect(run('zip_inspect', corruptFile, COUNT).status).toBe(0);
+    const verified = run('zip_verify', corruptFile, COUNT);
     expect(verified.status).toBe(1);
     expect(verified.stderr).toMatch(/^codec-adapter zip_verify: /);
 
@@ -198,19 +212,20 @@ describe('codec adapter listings', () => {
       const truncated = path.join(dir, `truncated-${cut}.zip`);
       writeFileSync(truncated, archive.subarray(0, cut));
       for (const operation of ['zip_inspect', 'zip_verify']) {
-        const result = run(operation, truncated);
+        const result = run(operation, truncated, COUNT);
         expect(result.status, `${operation} at ${cut}`).toBe(1);
         expect(result.stdout.length).toBe(0);
       }
     }
   }, 60_000);
 
-  // Both listing operations refuse `archive` with a message from the given check.
-  function expectRefused(dir, archive, message, label) {
+  // Both listing operations, expecting `count` entries, refuse `archive` with
+  // a message from the given check.
+  function expectRefused(dir, archive, message, label, count = ENTRIES.length) {
     const file = path.join(dir, `refused-${Math.random().toString(16).slice(2)}.zip`);
     writeFileSync(file, archive);
     for (const operation of ['zip_inspect', 'zip_verify']) {
-      const result = run(operation, file);
+      const result = run(operation, file, [String(count)]);
       expect(result.status, `${label}: ${operation} ${result.stderr}`).toBe(1);
       expect(result.stdout.length, label).toBe(0);
       expect(result.stderr, label).toMatch(new RegExp(`^codec-adapter ${operation}: ${message}`));
@@ -221,7 +236,7 @@ describe('codec adapter listings', () => {
   // else the machine runs, so the default 5 s timeout is not a meaningful bound.
   it('refuses streamed archives whose data descriptors are malformed', async () => {
     const dir = scratch();
-    const archive = run('zip_encode', prepare(dir, ENTRIES)).stdout;
+    const archive = encodeZip(dir, ENTRIES).stdout;
     // yazl writes no archive comment, so the end record is the last 22 bytes; the
     // last entry's 16-byte descriptor ends where the central directory begins.
     const directory = archive.readUInt32LE(archive.length - 22 + 16);
@@ -267,7 +282,7 @@ describe('codec adapter listings', () => {
     const file = path.join(dir, 'zip64.zip');
     writeFileSync(file, archive);
     for (const operation of ['zip_inspect', 'zip_verify']) {
-      const result = run(operation, file);
+      const result = run(operation, file, ['1']);
       expect(result.stderr).toBe('');
       expect(JSON.parse(result.stdout.toString('utf8')).entries).toMatchObject([{ name: 'z64.jpg', size: data.length }]);
     }
@@ -276,7 +291,7 @@ describe('codec adapter listings', () => {
     for (const [label, offset] of [['CRC', 4], ['compressed size', 8], ['uncompressed size', 16], ['size high bytes', 23]]) {
       const corrupt = Buffer.from(archive);
       corrupt[last + offset] ^= 0x01;
-      expectRefused(dir, corrupt, 'entry "z64\\.jpg" has a data descriptor that disagrees', label);
+      expectRefused(dir, corrupt, 'entry "z64\\.jpg" has a data descriptor that disagrees', label, 1);
     }
   }, 60_000);
 
@@ -315,7 +330,7 @@ describe('codec adapter listings', () => {
 
     // A streamed archive with the descriptor flag cleared in both the local
     // header and the directory record leaves the local placeholders zero.
-    const streamed = run('zip_encode', prepare(dir, ENTRIES)).stdout;
+    const streamed = encodeZip(dir, ENTRIES).stdout;
     const directory = streamed.readUInt32LE(streamed.length - 22 + 16);
     expect(streamed.readUInt32LE(directory)).toBe(0x02014b50);
     const unflagged = Buffer.from(streamed);
@@ -348,7 +363,7 @@ describe('codec adapter listings', () => {
       const file = path.join(dir, `${label.replaceAll(' ', '-')}.zip`);
       writeFileSync(file, archive);
       for (const operation of ['zip_inspect', 'zip_verify']) {
-        const result = run(operation, file);
+        const result = run(operation, file, [String(entries.length)]);
         expect(result.stderr, `${label}: ${operation}`).toBe('');
         expect(result.status, `${label}: ${operation}`).toBe(0);
         expect(JSON.parse(result.stdout.toString('utf8')).entries.map(({ name, size }) => [name, size]))
@@ -359,11 +374,11 @@ describe('codec adapter listings', () => {
     // The same local ZIP64 field with a value that disagrees, or too short
     // to hold both sizes.
     const zip64Disagrees = 'entry "z64\\.jpg" has a local CRC or size that disagrees with the directory';
-    expectRefused(dir, withLocalZip64(single, { size: data.length + 1, compressedSize }), zip64Disagrees, 'local ZIP64 size');
-    expectRefused(dir, withLocalZip64(single, { size: data.length, compressedSize: compressedSize - 1 }), zip64Disagrees, 'local ZIP64 compressed size');
+    expectRefused(dir, withLocalZip64(single, { size: data.length + 1, compressedSize }), zip64Disagrees, 'local ZIP64 size', 1);
+    expectRefused(dir, withLocalZip64(single, { size: data.length, compressedSize: compressedSize - 1 }), zip64Disagrees, 'local ZIP64 compressed size', 1);
     const short = Buffer.from(localZip64);
     short.writeUInt16LE(8, 30 + 'z64.jpg'.length + 2);
-    expectRefused(dir, short, 'entry "z64\\.jpg" has a local ZIP64 field without both sizes', 'short local ZIP64 field');
+    expectRefused(dir, short, 'entry "z64\\.jpg" has a local ZIP64 field without both sizes', 'short local ZIP64 field', 1);
   }, 60_000);
 
   // Names yazl writes but CreatorCrate's Archive reader rules refuse.
@@ -381,7 +396,7 @@ describe('codec adapter listings', () => {
     const zip = new yazl.ZipFile();
     for (const name of names) zip.addBuffer(Buffer.from(name), name, { compress: true });
     zip.end();
-    expectRefused(dir, Buffer.concat(await zip.outputStream.toArray()), message, names.join(' + '));
+    expectRefused(dir, Buffer.concat(await zip.outputStream.toArray()), message, names.join(' + '), names.length);
   });
 
   it('refuses a drive-qualified member name', async () => {
@@ -397,7 +412,7 @@ describe('codec adapter listings', () => {
     const file = path.join(dir, 'drive.zip');
     writeFileSync(file, archive);
     for (const operation of ['zip_inspect', 'zip_verify']) {
-      const result = run(operation, file);
+      const result = run(operation, file, ['1']);
       expect(result.status).toBe(1);
       expect(result.stdout.length).toBe(0);
     }
@@ -412,8 +427,10 @@ describe('codec adapter operation selection', () => {
       const result = run(operation, prepare(dir, ENTRIES), extra);
       expect(result.status).toBe(2);
       expect(result.stdout.length).toBe(0);
-      expect(result.stderr).toMatch(new RegExp('^usage: codec-adapter\\.js zip_encode \\| zip_inspect \\| zip_verify'
-        + ' \\| watermark_prepare \\| watermark_render \\| image_inspect\\n$'));
+      expect(result.stderr).toBe('usage: codec-adapter.js zip_encode <manifest-bytes> | zip_inspect <entries>'
+        + ' | zip_verify [<entries>] | watermark_prepare <header-bytes> | watermark_render <header-bytes>'
+        + ' | image_inspect | archive_render'
+        + ' | sevenzip_encode <manifest-bytes>\n');
     },
   );
 });
@@ -604,9 +621,10 @@ describe('streamZipArchive', () => {
 describe.runIf(process.platform === 'linux')('codec adapter backpressure', () => {
   it('stays bounded in memory while its output is not consumed', async () => {
     const dir = scratch();
-    const file = prepare(dir, [{ name: 'large.bin', data: randomFillSync(Buffer.allocUnsafe(192 * MIB)) }]);
+    const large = [{ name: 'large.bin', data: randomFillSync(Buffer.allocUnsafe(192 * MIB)) }];
+    const file = prepare(dir, large);
     const fd = openSync(file, 'r');
-    const child = spawn(process.execPath, [ADAPTER, 'zip_encode'], { stdio: [fd, 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [ADAPTER, 'zip_encode', manifestLength(large)], { stdio: [fd, 'pipe', 'pipe'] });
     closeSync(fd);
     const rss = () => Number(/VmRSS:\s+(\d+) kB/.exec(readFileSync(`/proc/${child.pid}/status`, 'utf8'))[1]);
     let received = 0;

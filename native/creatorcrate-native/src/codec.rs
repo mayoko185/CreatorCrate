@@ -3,16 +3,18 @@
 //!
 //! The composition names the trusted program and its fixed leading arguments
 //! (the Node.js executable and the codec adapter script); a caller chooses only
-//! an `Operation`, the private file the child reads as its standard input, and
-//! the sink that receives its standard output. Nothing a job request supplies
+//! an `Operation`, for an encoder or listing the one number it expects, the
+//! private file the child reads as its standard input, and the sink that
+//! receives its standard output. Nothing a job request supplies
 //! can select a program, a script, an argument or a filesystem root, and no
 //! shell is involved. The child gets an empty environment and `/` as its
 //! working directory.
 //!
 //! Two threads share one invocation. A supervision thread spawns the child and
 //! is its only lifetime owner: it watches for exit, collects a bounded tail of
-//! the child's standard error, enforces the deadline, kills the child on a stop
-//! request or an output failure, and reaps it. The calling thread reads the
+//! the child's standard error, enforces the deadline of a composition that
+//! sets one, kills the child on a stop request or an output failure, and reaps
+//! it. The calling thread reads the
 //! child's standard output in bounded chunks into the sink; while the sink
 //! blocks (a slow or stalled destination), the pipe fills and the child blocks
 //! writing, which is the backpressure, and the supervision thread can still
@@ -64,7 +66,8 @@ pub const DIAGNOSTIC_BYTES: usize = 4096;
 /// bounds again.
 const QUOTED_DIAGNOSTIC_BYTES: usize = 240;
 
-/// The fixed codec operations. The name is the adapter's only argument.
+/// The fixed codec operations. The name is the adapter's first argument;
+/// [`Codec::run_expecting`] adds the one value an encoder or listing expects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     /// Encodes the entries of a prepared input file as a ZIP container.
@@ -80,6 +83,13 @@ pub enum Operation {
     /// Decodes one closed image and reports its format, geometry, metadata
     /// and a digest of its decoded pixels.
     ImageInspect,
+    /// Renders one Archive member from a prepared source image with the
+    /// existing Archive renderer, as JPEG, WebP or PNG.
+    ArchiveRender,
+    /// Encodes the entries of a prepared input file as a 7z container with
+    /// the existing 7z encoder. It holds the whole container in memory and
+    /// writes nothing until the container is complete.
+    SevenZipEncode,
 }
 
 impl Operation {
@@ -91,6 +101,8 @@ impl Operation {
             Operation::WatermarkPrepare => "watermark_prepare",
             Operation::WatermarkRender => "watermark_render",
             Operation::ImageInspect => "image_inspect",
+            Operation::ArchiveRender => "archive_render",
+            Operation::SevenZipEncode => "sevenzip_encode",
         }
     }
 }
@@ -99,7 +111,11 @@ impl Operation {
 pub struct Codec {
     program: PathBuf,
     args: Vec<OsString>,
-    deadline: Duration,
+    /// The elapsed-time budget of one run, set only by qualification
+    /// compositions. Production sets none: a slow run over large or remote
+    /// media is not a failure, so a run ends only by exit, stop or output
+    /// failure, and a hung codec needs an authorized stop or a restart.
+    deadline: Option<Duration>,
     /// Kill requests that fail before the real one is made.
     #[cfg(test)]
     failing_kills: std::sync::atomic::AtomicUsize,
@@ -161,7 +177,7 @@ impl Codec {
 
     /// The Node.js executable `node` running the adapter script `adapter`.
     /// Both must be absolute paths of existing regular files.
-    pub fn node(node: &Path, adapter: &Path, deadline: Duration) -> io::Result<Codec> {
+    pub fn node(node: &Path, adapter: &Path, deadline: Option<Duration>) -> io::Result<Codec> {
         for path in [node, adapter] {
             if !path.is_absolute() || !std::fs::metadata(path)?.is_file() {
                 return Err(io::Error::new(
@@ -189,7 +205,7 @@ impl Codec {
         Codec {
             program: program.into(),
             args: args.iter().map(OsString::from).collect(),
-            deadline,
+            deadline: Some(deadline),
             failing_kills: Default::default(),
         }
     }
@@ -221,6 +237,35 @@ impl Codec {
         sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Ran, String> {
+        self.run_with(operation, None, input, output_limit, sink, stop)
+    }
+
+    /// As [`Codec::run`], with `expected` passed after the operation name:
+    /// the manifest length of an encoder's prepared input, or the entry count
+    /// of a listed archive, both known from the input Rust produced. The
+    /// adapter refuses an input that disagrees with it before allocating for
+    /// that input's manifest or entries.
+    pub fn run_expecting(
+        &self,
+        operation: Operation,
+        expected: u64,
+        input: File,
+        output_limit: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Ran, String> {
+        self.run_with(operation, Some(expected), input, output_limit, sink, stop)
+    }
+
+    fn run_with(
+        &self,
+        operation: Operation,
+        expected: Option<u64>,
+        input: File,
+        output_limit: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Ran, String> {
         let what = format!("codec {}", operation.name());
         let abandon = AtomicBool::new(false);
         let (started_tx, started) = mpsc::channel();
@@ -229,7 +274,7 @@ impl Codec {
             let supervisor = thread::Builder::new()
                 .name("creatorcrate-codec".into())
                 .spawn_scoped(scope, move || {
-                    self.supervise(operation, input, started_tx, abandon, stop)
+                    self.supervise(operation, expected, input, started_tx, abandon, stop)
                 })
                 .map_err(|e| {
                     format!(
@@ -273,6 +318,7 @@ impl Codec {
     fn supervise(
         &self,
         operation: Operation,
+        expected: Option<u64>,
         input: File,
         started: Sender<ChildStdout>,
         abandon: &AtomicBool,
@@ -283,6 +329,7 @@ impl Codec {
         command
             .args(&self.args)
             .arg(operation.name())
+            .args(expected.map(|value| value.to_string()))
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::from(input))
@@ -319,7 +366,7 @@ impl Codec {
             .and_then(|flags| rustix::fs::fcntl_setfl(&stderr, flags | OFlags::NONBLOCK))
             .is_ok();
         let _ = started.send(stdout);
-        let deadline = Instant::now() + self.deadline;
+        let deadline = self.deadline.map(|budget| Instant::now() + budget);
         let mut tail = Vec::new();
         let mut killed = None;
         let mut signalled = false;
@@ -337,7 +384,7 @@ impl Codec {
                 None
             } else if !diagnosable || abandon.load(Ordering::Acquire) {
                 Some(Kill::Output)
-            } else if Instant::now() >= deadline {
+            } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 Some(Kill::Deadline)
             } else if killed.is_none() && stop() {
                 Some(Kill::Stop)
@@ -436,7 +483,7 @@ fn settle(
     what: &str,
     read: Option<Result<u64, FsError>>,
     supervised: &Supervised,
-    deadline: Duration,
+    deadline: Option<Duration>,
 ) -> Result<Ran, String> {
     let status = supervised.status;
     let diagnostics = quoted(&supervised.diagnostics);
@@ -460,7 +507,7 @@ fn settle(
     match supervised.killed {
         Some(Kill::Deadline) => Err(format!(
             "{what}: exceeded its {} s deadline; {}{diagnostics}",
-            deadline.as_secs_f64(),
+            deadline.unwrap_or_default().as_secs_f64(),
             ended(supervised, "it was killed")
         )),
         Some(Kill::Output) => Err(format!(
@@ -616,6 +663,54 @@ pub(crate) mod tests {
         assert!(reaped(report.pid));
     }
 
+    /// Each Archive operation is the adapter's only argument; its failure
+    /// names it, and a stop ends a codec that has written nothing yet, as the
+    /// 7z encoder writes nothing until its container is complete.
+    #[test]
+    fn archive_operations_run_under_the_same_supervision() {
+        for (operation, name) in [
+            (Operation::ArchiveRender, "archive_render"),
+            (Operation::SevenZipEncode, "sevenzip_encode"),
+        ] {
+            let mut out = Vec::new();
+            let result = script(r#"cat; printf '|%s|%s' "$#" "$1""#, LONG).run(
+                operation,
+                input(b"prepared input"),
+                1024,
+                &mut |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                },
+                &never,
+            );
+            assert!(matches!(result, Ok(Ran::Completed(_))), "{result:?}");
+            assert_eq!(out, format!("prepared input|1|{name}").as_bytes());
+
+            let error = script("echo 'encoder exploded' >&2; exit 1", LONG)
+                .run(operation, input(b""), 1024, &mut |_| Ok(()), &never)
+                .unwrap_err();
+            assert_eq!(
+                error,
+                format!("codec {name}: exited with status 1; stderr: encoder exploded")
+            );
+
+            let started = Instant::now();
+            let result = script("exec sleep 30", LONG).run(
+                operation,
+                input(b""),
+                1024,
+                &mut |_| Ok(()),
+                &|| true,
+            );
+            let Ok(Ran::Stopped(report)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(report.status.signal(), Some(9));
+            assert!(reaped(report.pid));
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
     #[test]
     fn the_child_inherits_no_environment_and_runs_in_the_root() {
         // A variable of this process that the shell does not define itself;
@@ -658,7 +753,8 @@ pub(crate) mod tests {
         let scratch = crate::filesystem::workspace::tests::Scratch::new();
         let file = scratch.path.join("adapter.js");
         std::fs::write(&file, b"").unwrap();
-        assert!(Codec::node(&file, &file, LONG).is_ok());
+        assert!(Codec::node(&file, &file, Some(LONG)).is_ok());
+        assert!(Codec::node(&file, &file, None).is_ok());
         for (node, adapter) in [
             (Path::new("node"), file.as_path()),
             (file.as_path(), Path::new("adapter.js")),
@@ -666,7 +762,7 @@ pub(crate) mod tests {
             (file.as_path(), &scratch.path.join("missing")),
         ] {
             assert!(
-                Codec::node(node, adapter, LONG).is_err(),
+                Codec::node(node, adapter, Some(LONG)).is_err(),
                 "{node:?} {adapter:?}"
             );
         }
@@ -941,6 +1037,39 @@ pub(crate) mod tests {
             elapsed: started.elapsed(),
             rescued,
         }
+    }
+
+    /// The production composition sets no deadline: a run outlasting what a
+    /// qualification deadline allows still completes, and a stop still kills
+    /// and reaps the child before `run` returns.
+    #[test]
+    fn without_a_deadline_only_exit_stop_or_output_failure_ends_a_run() {
+        let scratch = crate::filesystem::workspace::tests::Scratch::new();
+        let adapter = scratch.path.join("adapter.sh");
+        let production = |body: &str| {
+            std::fs::write(&adapter, body).unwrap();
+            Codec::node(Path::new("/bin/sh"), &adapter, None).unwrap()
+        };
+        let slow = "printf '%s\\n' $$; sleep 0.4; printf done";
+        let bounded = watched(&script(slow, Duration::from_millis(100)), None);
+        assert!(bounded.result.unwrap_err().contains("exceeded its 0.1 s deadline"));
+
+        let run = watched(&production(slow), None);
+        assert!(!run.rescued);
+        assert!(run.elapsed >= Duration::from_millis(400), "{:?}", run.elapsed);
+        let Ok(Ran::Completed(report)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert!(report.status.success());
+        assert!(reaped(run.pid));
+
+        let run = watched(&production("printf '%s\\n' $$; exec sleep 30"), Some(false));
+        assert!(!run.rescued);
+        let Ok(Ran::Stopped(report)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert_eq!(report.status.signal(), Some(9));
+        assert!(reaped(run.pid));
     }
 
     /// A child that floods its standard error for as long as it runs.

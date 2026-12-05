@@ -48,7 +48,7 @@ export function collectArchiveOptions(root) {
 export function setArchiveEditorFrozen(root, frozen) {
   if (root.__ccArchiveEditorFrozen === frozen) return;
   root.__ccArchiveEditorFrozen = frozen;
-  const sections = root.querySelectorAll('[data-archive-create], [data-archive-advanced]');
+  const sections = root.querySelectorAll('[data-archive-create], [data-archive-output], [data-archive-advanced]');
   if (frozen) {
     root.__ccArchiveDisabledControls = new Map();
     sections.forEach((section) => {
@@ -63,6 +63,11 @@ export function setArchiveEditorFrozen(root, frozen) {
     sections.forEach((section) => { section.inert = false; });
     root.__ccArchiveDisabledControls?.forEach((disabled, control) => { control.disabled = disabled; });
     root.__ccArchiveDisabledControls = null;
+    // A category refresh while frozen replaces dropdown option rows, which then
+    // take the frozen select's disabled state; resync them from the restored select.
+    sections.forEach((section) => {
+      section.querySelectorAll('select[data-cc-dropdown-native-select]').forEach(syncCreatorCrateDropdownFromNative);
+    });
     entries(root).forEach(syncImageSettings);
     renumberEntries(root);
   }
@@ -140,6 +145,11 @@ export function resetArchiveEditor(root) {
   root.querySelector('[data-archive-naming-list]').replaceChildren();
   root.querySelector('[data-archive-advanced]').open = false;
   root.querySelector('[data-archive-replace]').checked = false;
+  const outputDirectory = root.querySelector('[data-processing-field="outputDirectory"]');
+  if (outputDirectory) {
+    outputDirectory.value = '';
+    syncCreatorCrateDropdownFromNative(outputDirectory);
+  }
   root.querySelector('[data-archive-announcement]').textContent = '';
   addEntry(root);
 }

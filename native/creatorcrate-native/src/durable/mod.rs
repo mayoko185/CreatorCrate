@@ -4,8 +4,13 @@
 //! **Order.** An operation is recorded in `preparing` before its private
 //! directory exists (`prepare`), so an interrupted preparation names the only
 //! place it could have created; the record alone never establishes that the
-//! directory exists or is the operation's. Private staging needs no further
-//! records. Before the first consequential public mutation the operation
+//! directory exists or is the operation's. Once its exclusive `mkdir`
+//! succeeded, and before anything else is written there, `prepare` binds the
+//! directory to the operation with a marker naming the record's generation
+//! and identifier ([`OPERATION_MARKER`]): only that binding lets recovery
+//! remove an interrupted preparation's private staging
+//! ([`clear_preparation`]). Private staging needs no further records.
+//! Before the first consequential public mutation the operation
 //! records its complete intent, every item `planned` and pending, and enters
 //! `executing` in the same transaction (`Prepared::begin`): only an
 //! [`Executing`] operation can issue mutations, so a failed intent leaves the
@@ -62,12 +67,13 @@
 use std::fmt;
 
 use crate::filesystem::movement::{self, Capture, Ending, Hop, OrderedMoves, Retained};
-use crate::filesystem::publish::{self, Published, Uncopied, Unpublished};
+use crate::filesystem::publish::{self, Publication, Published, Uncopied, Unpublished};
 use crate::filesystem::read::EntryKind;
 use crate::filesystem::replacement::{self, Authority, Replacement};
+use crate::filesystem::removal::{self, Outcome};
 use crate::filesystem::workspace::{
     ContainedRoot, Flow, FsError, FsErrorKind, Stage, Workspace, WorkspaceArea, classify,
-    generated_name_bytes,
+    flush_directory, generated_name_bytes,
 };
 use crate::persistence::records::{
     Effect, ItemOutcome, ItemRecord, ItemState, NewItem, NewOperation, OperationId,
@@ -90,7 +96,24 @@ const _: () = assert!(
 /// Recorded when an operation directory was never attempted, so nothing of
 /// the operation exists.
 const NOT_PREPARED: &str = "not_prepared";
+/// Recorded when a preparation ended before it began, with nothing of it
+/// left.
+pub(crate) const ABANDONED: &str = "abandoned";
 const NOT_ATTEMPTED: &str = "not attempted";
+
+/// The operation marker: a direct child of an operation directory that
+/// `prepare` creates exclusively, right after the directory itself and before
+/// any private data, holding [`MARKER_PREFIX`], the record's database
+/// generation, a space, its operation identifier and one LF. It binds the
+/// directory to the one operation that created it, which its name alone
+/// cannot: a `mkdir` refused or replayed on network storage leaves a record
+/// in `preparing` beside a directory of the same name that may be another's.
+/// It is evidence for that one decision only ([`clear_preparation`]); the
+/// workspace-level ownership marker of the reserved native workspace says
+/// nothing about any operation. Its leading dot keeps it apart from every
+/// name `WorkspaceArea` gives a workspace.
+pub(crate) const OPERATION_MARKER: &str = ".creatorcrate-operation";
+const MARKER_PREFIX: &str = "creatorcrate-native-operation/1 ";
 
 #[derive(Debug)]
 pub enum DurableError {
@@ -268,14 +291,24 @@ impl<'a> OperationDir<'a> {
         &self.area
     }
 
-    /// Removes the operation directory only if it is empty; the operating
-    /// system's `rmdir` decides, so nothing in it, recorded or not, is ever
-    /// removed. A directory that still holds entries is kept as `Changed`.
+    /// Removes the operation directory only if nothing but its marker is
+    /// left in it: the marker is removed only then, and the operating
+    /// system's `rmdir` decides, so nothing else in it, recorded or not, is
+    /// ever removed. A directory that still holds entries is kept as
+    /// `Changed`.
     pub(crate) fn remove_if_empty(self) -> Result<(), FsError> {
         let OperationDir {
             workspace, area, ..
         } = self;
         drop(area);
+        if only_marker(&workspace) {
+            let what = format!("remove {OPERATION_MARKER} of {}", workspace.name());
+            match workspace.dir().remove_file(OPERATION_MARKER) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(classify(what, e)),
+            }
+        }
         workspace.remove_empty()
     }
 
@@ -311,7 +344,11 @@ impl<'a> OperationDir<'a> {
 /// If the record cannot be committed, nothing is created. If the directory
 /// cannot be created, the record stays in `preparing`, because a failed
 /// `mkdir` on network storage does not establish that nothing was created;
-/// only a refusal before any attempt settles it as `not_prepared`.
+/// only a refusal before any attempt settles it as `not_prepared`. Once the
+/// directory exists its marker is created and flushed, with the directory's
+/// entry for it, before the directory is handed out; if that fails, the
+/// record stays in `preparing` too, and the unbound directory is never
+/// cleared while it holds anything.
 pub fn prepare<'s, 'a>(
     store: &'s mut Store,
     scope: &'a Scope,
@@ -319,6 +356,7 @@ pub fn prepare<'s, 'a>(
     workspace_bytes: u64,
 ) -> Result<(Prepared<'s, 'a>, OperationDir<'a>), DurableError> {
     let name = private_dir(&spec.id);
+    let marker = marker_text(store.generation(), &spec.id);
     store.write(|w| {
         w.insert_operation(&NewOperation {
             id: spec.id.clone(),
@@ -330,6 +368,7 @@ pub fn prepare<'s, 'a>(
         })
     })?;
     let created = scope.native.create_recorded(&name).and_then(|workspace| {
+        write_marker(&workspace, &marker)?;
         OperationDir::bind(spec.id.clone(), scope, workspace, workspace_bytes)
     });
     match created {
@@ -353,6 +392,23 @@ pub fn prepare<'s, 'a>(
 }
 
 impl<'s, 'a> Prepared<'s, 'a> {
+    /// Ends a preparation that will not begin, once its private work in
+    /// `dir` is removed: the directory is removed if nothing but its marker
+    /// is left, and the record is then settled `abandoned`. Otherwise the
+    /// record stays in `preparing` for recovery ([`clear_preparation`]).
+    pub fn abandon(self, dir: OperationDir<'_>) -> Result<(), DurableError> {
+        if dir.id != self.id || !std::ptr::eq(dir.scope, self.scope) {
+            return Err(DurableError::Refused(format!(
+                "{}: the private directory is not this preparation's",
+                self.id.as_str()
+            )));
+        }
+        dir.remove_if_empty().map_err(DurableError::Filesystem)?;
+        self.store
+            .write(|w| w.settle(&self.id, Phase::Preparing, ABANDONED))?;
+        Ok(())
+    }
+
     /// Records the complete intent, every item `planned` and pending, and
     /// moves the operation to `executing`, in one transaction. A replacement
     /// is a `Replace` item immediately preceded by the `Capture` of the same
@@ -550,6 +606,28 @@ impl Executing<'_, '_> {
         workspace: &Workspace<'_>,
         stage: Stage,
     ) -> Result<Executed<Result<Published, Unpublished>>, DurableError> {
+        let executed = self.publish_unless_stopped(dir, workspace, stage, || Flow::Continue)?;
+        Ok(Executed {
+            outcome: executed.outcome.map(|publication| match publication {
+                Publication::Published(published) => published,
+                Publication::Stopped(_) => unreachable!("publish never stops"),
+            }),
+            recorded: executed.recorded,
+        })
+    }
+
+    /// `publish`, with the shared publication's final stop decision
+    /// (`Workspace::publish_unless_stopped`): `decide` is consulted after the
+    /// destination lookup, which may block on a network filesystem, and
+    /// immediately before the link attempt. A stop hands the stage back and
+    /// records the item as not applied.
+    pub fn publish_unless_stopped(
+        &mut self,
+        dir: &OperationDir<'_>,
+        workspace: &Workspace<'_>,
+        stage: Stage,
+        decide: impl FnOnce() -> Flow,
+    ) -> Result<Executed<Result<Publication, Unpublished>>, DurableError> {
         self.check_dir(dir)?;
         let path = self.take(&[Effect::Publish])?[0].path.clone();
         let kept = dir
@@ -558,8 +636,8 @@ impl Executing<'_, '_> {
         let root = &self.scope.root;
         let (directory, name) = split(&path);
         let published = match open_directory(root, directory) {
-            Ok(Some(opened)) => workspace.publish(stage, &opened, name),
-            Ok(None) => workspace.publish(stage, root, name),
+            Ok(Some(opened)) => workspace.publish_unless_stopped(stage, &opened, name, decide),
+            Ok(None) => workspace.publish_unless_stopped(stage, root, name, decide),
             Err(error) => Err(Unpublished {
                 error,
                 stage: Some(stage),
@@ -885,9 +963,12 @@ fn residue(residue: &Option<FsError>) -> Option<String> {
         .map(|e| format!("completed; private residue: {e}"))
 }
 
-fn publication(published: &Result<Published, Unpublished>, kept: Kept) -> ItemOutcome {
+fn publication(published: &Result<Publication, Unpublished>, kept: Kept) -> ItemOutcome {
     match published {
-        Ok(published) => fact(ItemState::Applied, None, None, residue(&published.residue)),
+        Ok(Publication::Published(published)) => {
+            fact(ItemState::Applied, None, None, residue(&published.residue))
+        }
+        Ok(Publication::Stopped(_)) => not_applied("stopped before publication".to_owned()),
         // The workspace keeps the stage; the error names it.
         Err(Unpublished { error, stage: None }) => fact(
             ItemState::Uncertain,
@@ -1214,6 +1295,203 @@ pub fn reopen_operation<'a>(
             OperationDir::bind(record.id.clone(), scope, workspace, workspace_bytes)
         })
         .map_err(DurableError::Filesystem)
+}
+
+fn marker_text(generation: &str, id: &OperationId) -> String {
+    format!("{MARKER_PREFIX}{generation} {}\n", id.as_str())
+}
+
+/// Creates the operation marker exclusively in the new operation directory
+/// and flushes it and the directory's entry for it, so that staged data a
+/// crash keeps is never found without it where the storage flushes.
+fn write_marker(workspace: &Workspace<'_>, text: &str) -> Result<(), FsError> {
+    use std::io::Write as _;
+
+    let what = format!("create {OPERATION_MARKER} in {}", workspace.name());
+    let mut file = workspace
+        .dir()
+        .open_with(
+            OPERATION_MARKER,
+            cap_std::fs::OpenOptions::new().write(true).create_new(true),
+        )
+        .map_err(|e| classify(&what, e))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| flush_directory(workspace.dir()))
+        .map_err(|e| classify(&what, e))
+}
+
+/// Whether the operation marker is the only entry of `workspace`. Anything
+/// unreadable counts as another entry.
+fn only_marker(workspace: &Workspace<'_>) -> bool {
+    let Ok(dir) = workspace.dir().try_clone() else {
+        return false;
+    };
+    let root = ContainedRoot::from_dir(dir);
+    let Ok(entries) = root.entries() else {
+        return false;
+    };
+    let mut marker = false;
+    for entry in entries {
+        match entry {
+            Ok(entry) if entry.name() == OPERATION_MARKER => marker = true,
+            _ => return false,
+        }
+    }
+    marker
+}
+
+/// Whether the marker in `workspace` binds it to the operation of `text`.
+enum Binding {
+    Bound,
+    Unbound,
+    Unavailable(FsError),
+}
+
+/// Reads the operation marker without following a link or blocking on a
+/// special file; content longer than a marker's is never read whole.
+fn binding(workspace: &Workspace<'_>, text: &str) -> Binding {
+    use std::io::Read as _;
+    use rustix::fs::{Mode, OFlags};
+
+    let what = format!("read {OPERATION_MARKER} of {}", workspace.name());
+    let opened = rustix::fs::openat(
+        workspace.dir(),
+        OPERATION_MARKER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| classify(&what, e.into()));
+    let file = match opened {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) if error.kind == FsErrorKind::Unavailable => return Binding::Unavailable(error),
+        // Missing, a link or anything else that cannot be opened as the
+        // marker establishes no binding.
+        Err(_) => return Binding::Unbound,
+    };
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    let read = file
+        .metadata()
+        .and_then(|metadata| {
+            if metadata.is_file() {
+                (&file).take(text.len() as u64 + 1).read_to_end(&mut bytes)
+            } else {
+                Ok(0)
+            }
+        })
+        .map_err(|e| classify(&what, e));
+    match read {
+        Ok(_) if bytes == text.as_bytes() => Binding::Bound,
+        Ok(_) => Binding::Unbound,
+        Err(error) if error.kind == FsErrorKind::Unavailable => Binding::Unavailable(error),
+        Err(_) => Binding::Unbound,
+    }
+}
+
+/// What [`clear_preparation`] did with an interrupted preparation's existing
+/// private directory.
+pub(crate) enum Cleared {
+    /// The directory, and whatever this operation had staged in it, is
+    /// removed.
+    Removed,
+    /// It holds data, and nothing binds it to this operation: it was left
+    /// exactly as it is.
+    Unbound,
+    /// A stop was decided before the next removal; what is left stays bound.
+    Stopped,
+    /// Storage did not answer or a removal failed; what is left stays, and
+    /// stays bound while its marker does.
+    Failed(FsError),
+}
+
+/// Clears `workspace`, the reopened private directory of `record`, an
+/// operation of this generation still in `preparing` that records no item.
+/// Such an operation can have changed nothing public: `Prepared::begin`
+/// records its items and leaves `preparing` in one transaction, and only an
+/// `Executing` operation issues a public mutation or a capture.
+///
+/// An empty directory is removed: nothing can be lost. One that holds data
+/// is removed only if its marker binds it to this record
+/// ([`OPERATION_MARKER`]): every entry but the marker goes first, each
+/// directory through the guarded tree removal and each file through the
+/// shared file removal, beneath the native workspace area, then the marker,
+/// then the directory, so an interrupted clearing leaves what is left still
+/// bound and a later pass clears it again. A directory without that binding,
+/// such as another's under the recorded name, is never touched.
+pub(crate) fn clear_preparation(
+    scope: &Scope,
+    record: &OperationRecord,
+    workspace: Workspace<'_>,
+    decide: &mut dyn FnMut() -> Flow,
+) -> Cleared {
+    let text = marker_text(&record.generation, &record.id);
+    match binding(&workspace, &text) {
+        Binding::Bound => {}
+        Binding::Unavailable(error) => return Cleared::Failed(error),
+        Binding::Unbound => {
+            return match workspace.remove_empty() {
+                Ok(()) => Cleared::Removed,
+                Err(error) if error.kind == FsErrorKind::Changed => Cleared::Unbound,
+                Err(error) => Cleared::Failed(error),
+            };
+        }
+    }
+    let area = match scope.native.root() {
+        Ok(area) => area,
+        Err(error) => return Cleared::Failed(error),
+    };
+    let contents = workspace
+        .dir()
+        .try_clone()
+        .map_err(|e| classify(format_args!("open {}", workspace.name()), e))
+        .and_then(|dir| {
+            ContainedRoot::from_dir(dir)
+                .entries()?
+                .map(|entry| entry.map(|entry| (entry.name().to_owned(), entry.kind())))
+                .collect::<Result<Vec<_>, _>>()
+        });
+    let contents = match contents {
+        Ok(contents) => contents,
+        Err(error) => return Cleared::Failed(error),
+    };
+    for (name, kind) in contents {
+        if name == OPERATION_MARKER {
+            continue;
+        }
+        let Some(name) = name.to_str() else {
+            return Cleared::Failed(FsError::new(
+                FsErrorKind::InvalidPath,
+                format!("{}: an entry's name is not UTF-8", workspace.name()),
+            ));
+        };
+        let path = format!("{}/{name}", workspace.name());
+        let removed = match kind {
+            EntryKind::Directory => removal::remove_tree(&area, &path, &mut *decide),
+            _ => removal::remove_file(&area, &path, &mut *decide),
+        };
+        match removed.outcome {
+            Outcome::Complete | Outcome::Absent(_) => {}
+            Outcome::Stopped => return Cleared::Stopped,
+            Outcome::Failed(error) => return Cleared::Failed(error),
+        }
+    }
+    if decide() == Flow::Stop {
+        return Cleared::Stopped;
+    }
+    match workspace.dir().remove_file(OPERATION_MARKER) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Cleared::Failed(classify(
+                format_args!("remove {OPERATION_MARKER} of {}", workspace.name()),
+                e,
+            ));
+        }
+    }
+    match workspace.remove_empty() {
+        Ok(()) => Cleared::Removed,
+        Err(error) => Cleared::Failed(error),
+    }
 }
 
 /// Reattaches the retained entry that the capture `item` recorded, from its

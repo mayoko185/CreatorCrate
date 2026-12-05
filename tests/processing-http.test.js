@@ -22,6 +22,7 @@ import {
 } from '../src/services/watermark-scale-map-service.js';
 import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '../src/storage/project-ownership-marker.js';
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
+import { NativeProcessingError } from '../src/native/processing-client.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -693,7 +694,7 @@ describe('processing HTTP routes', () => {
     runMigrations(db, MIGRATIONS_DIR);
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const defaultWatermarkResourceService = {
-      resolveForProcessing: vi.fn((watermarkId) => ({ watermark: { id: watermarkId } })),
+      readCurrent: vi.fn((watermarkId) => ({ watermark: { id: watermarkId } })),
     };
     const watermarkDefaultService = createWatermarkDefaultService({
       appMetaRepository: createAppMetaRepository(db),
@@ -1606,5 +1607,153 @@ describe('processing HTTP routes', () => {
     expect(plannerFailure.status).toBeGreaterThanOrEqual(400);
     expect(enqueue).not.toHaveBeenCalled();
     expect(services.processingJobService.hasActiveJobs()).toBe(false);
+  });
+});
+
+// The processing routes with a native processing client as the one job
+// authority, as the isolated acceptance composition supplies it: a recording
+// stand-in with the client's asynchronous methods. The client itself is
+// covered by tests/native-processing-client.test.js.
+describe('processing HTTP routes under native processing', () => {
+  function nativeClient() {
+    const snapshots = new Map();
+    const client = {
+      snapshots,
+      tickets: [],
+      reserveSubmission: vi.fn((projectId) => {
+        const ticket = { projectId, release: vi.fn(() => true) };
+        client.tickets.push(ticket);
+        return ticket;
+      }),
+      submit: vi.fn(async () => 'native-job'),
+      submitLegacyBody: vi.fn(async () => 'legacy-body-job'),
+      getJob: vi.fn(async (id) => snapshots.get(id) ?? null),
+      cancel: vi.fn(async () => false),
+    };
+    return client;
+  }
+
+  function nativeHarness() {
+    const client = nativeClient();
+    const nativeJob = {
+      kind: 'archive_create',
+      plan: vi.fn(async () => ({ specification: '{}', paths: 1 })),
+      present: vi.fn((retained) => (retained ? { artifacts: retained.archives } : null)),
+    };
+    const archiveCreateJob = vi.fn(() => nativeJob);
+    const harness = createHarness({
+      nativeProcessingClient: client,
+      assetProcessingService: Object.fromEntries([
+        'convertAssets', 'editWorkflowPrompts', 'watermarkAssets', 'createArchives',
+      ].map((name) => [name, vi.fn()]).concat([['archiveCreateJob', archiveCreateJob]])),
+    });
+    const enqueue = vi.spyOn(harness.services.processingJobService, 'enqueue');
+    return { ...harness, client, nativeJob, archiveCreateJob, enqueue };
+  }
+
+  const archiveBody = { scope: { type: 'selected', assetIds: [9] }, options: { archives: [{ archiveFormat: 'zip', imageFormat: 'jpeg' }] } };
+
+  it('submits Archive Apply as the native archive job, rebuilt at execution and completed in the existing envelope', async () => {
+    const { app, services, client, nativeJob, archiveCreateJob, enqueue } = nativeHarness();
+    const response = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(202);
+    expect(response.body).toEqual({ ok: true, operation: 'archive', jobId: 'native-job' });
+    expect(archiveCreateJob).toHaveBeenCalledWith(1, [9], archiveBody.options);
+    expect(client.submit).toHaveBeenCalledOnce();
+    const [submitted] = client.submit.mock.calls[0];
+    expect(submitted).toMatchObject({
+      projectId: 1, operation: 'archive', assetCount: 1, kind: 'archive_create', reservation: client.tickets[0],
+    });
+    // Taken over by the submission: the route does not release it.
+    expect(client.tickets[0].release).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(services.alreadyCoordinatedProcessingExecutor.createArchives).not.toHaveBeenCalled();
+
+    const context = { projectId: 1, project: { id: 1 } };
+    await expect(submitted.plan(context)).resolves.toEqual({ specification: '{}', paths: 1 });
+    expect(nativeJob.plan).toHaveBeenCalledWith(context);
+    expect(submitted.present({ archives: ['a'] })).toEqual({
+      result: { artifacts: ['a'] }, refreshUrl: '/projects/1/assets',
+    });
+    expect(submitted.present(null)).toBeNull();
+
+    // A job selected after another left the project gated is refused unplanned.
+    services.processingRecoveryGate.holdForProcessing(1).retain();
+    await expect(submitted.plan(context)).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
+    expect(nativeJob.plan).toHaveBeenCalledOnce();
+  });
+
+  it('submits Watermark Apply as the native Watermark job and keeps its Preview offered', async () => {
+    const client = nativeClient();
+    const watermarkJob = { kind: 'watermark_create', plan: vi.fn(), present: vi.fn(() => null) };
+    const watermarkCreateJob = vi.fn(() => watermarkJob);
+    const { app, services } = createHarness({
+      nativeProcessingClient: client,
+      assetProcessingService: Object.fromEntries([
+        'convertAssets', 'editWorkflowPrompts', 'watermarkAssets', 'createArchives',
+      ].map((name) => [name, vi.fn()]).concat([['watermarkCreateJob', watermarkCreateJob]])),
+    });
+    const body = { scope: { type: 'selected', assetIds: [9] }, options: { mode: 'custom', watermarkId: 4 } };
+    await request(app).post('/projects/1/assets/processing/watermark/plan').send(body).expect(200);
+    await request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).expect(200);
+    await request(app).post('/projects/1/assets/processing/watermark/apply').send(body).expect(202);
+    expect(watermarkCreateJob).toHaveBeenCalledWith(1, [9], expect.objectContaining({ mode: 'custom', watermarkId: 4 }));
+    expect(client.submit.mock.calls[0][0]).toMatchObject({ operation: 'watermark', kind: 'watermark_create' });
+    expect(services.alreadyCoordinatedProcessingExecutor.watermarkAssets).not.toHaveBeenCalled();
+  });
+
+  it('polls and cancels through the native client\'s asynchronous methods', async () => {
+    const { app, client } = nativeHarness();
+    const envelope = { result: { artifacts: [] }, refreshUrl: '/projects/1/assets' };
+    client.snapshots.set('done', {
+      id: 'done', projectId: 1, state: 'failed', progress: { completed: 1, total: 2 }, result: envelope,
+      error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' },
+    });
+    const polled = await request(app).get('/processing/jobs/done').expect(200);
+    expect(polled.body).toEqual({ ok: true, job: {
+      id: 'done', state: 'failed', progress: { completed: 1, total: 2 }, result: envelope,
+      error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' },
+    } });
+    await request(app).get('/processing/jobs/unknown').expect(404);
+
+    client.snapshots.set('queued', { id: 'queued', state: 'queued', progress: null, result: null, error: null });
+    const refused = await request(app).post('/processing/jobs/queued/cancel').expect(409);
+    expect(refused.body.error.code).toBe('PROCESSING_JOB_NOT_CANCELLABLE');
+    client.cancel.mockImplementation(async (id) => {
+      client.snapshots.set(id, { id, state: 'cancelled', progress: null, result: null, error: null });
+      return true;
+    });
+    const cancelled = await request(app).post('/processing/jobs/queued/cancel').expect(200);
+    expect(cancelled.body.job).toMatchObject({ id: 'queued', state: 'cancelled' });
+    expect(client.cancel).toHaveBeenCalledWith('queued');
+
+    client.getJob.mockRejectedValue(new NativeProcessingError('native_unavailable', 'gone'));
+    const unavailable = await request(app).get('/processing/jobs/done').expect(503);
+    expect(unavailable.body.error.code).toBe('PROCESSING_UNAVAILABLE');
+  });
+
+  it('runs Conversion as a legacy-body job, offers no operation it cannot execute, and reports a refused submission', async () => {
+    const { app, services, client, enqueue } = nativeHarness();
+    const body = { scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } };
+    await request(app).post('/projects/1/assets/processing/convert/apply').send(body).expect(202);
+    const [legacy] = client.submitLegacyBody.mock.calls[0];
+    expect(legacy).toMatchObject({ projectId: 1, operation: 'convert', assetCount: 1, reservation: client.tickets[0] });
+    const progress = vi.fn();
+    await expect(legacy.execute({ jobId: 'legacy-body-job', updateProgress: progress })).resolves.toEqual({
+      result: { changedCount: 1 }, refreshUrl: '/projects/1/assets',
+    });
+    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledOnce();
+    expect(enqueue).not.toHaveBeenCalled();
+
+    for (const operation of ['watermark', 'rename']) {
+      for (const mode of ['plan', 'apply']) {
+        await request(app).post(`/projects/1/assets/processing/${operation}/${mode}`).send({}).expect(404);
+      }
+    }
+    await request(app).post('/projects/1/assets/processing/watermark/preview-image').send({}).expect(404);
+
+    client.submit.mockRejectedValue(new NativeProcessingError('native_unavailable', 'gone'));
+    const failed = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(503);
+    expect(failed.body.error.code).toBe('PROCESSING_UNAVAILABLE');
+    expect(client.tickets.at(-1).release).toHaveBeenCalledOnce();
   });
 });

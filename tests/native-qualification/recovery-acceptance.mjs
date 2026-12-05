@@ -1,19 +1,24 @@
-// Isolated manual acceptance of native Recovery Details, run by
-// `bash tests/native-qualification/recovery-acceptance.sh start` inside a
-// disposable container of the production `runtime` image as its runtime user:
+// Isolated manual acceptance of native Recovery Details and native Archive,
+// run by `bash tests/native-qualification/recovery-acceptance.sh start` inside
+// a disposable container of the production `runtime` image as its runtime
+// user:
 //
 //   node /probe/recovery-acceptance.mjs /schema/effects.sql
 //
-// On a fresh data directory (the container's tmpfs) it creates a disposable
+// On a fresh data directory (the run's ext4 image) it creates a disposable
 // database with the candidate native schema and a few representative
 // projects, each holding the legacy processing recovery records an earlier
 // version would have left (see FIXTURE below), adopts them with the real
-// native transfer and seeds one independent native hold. It then serves the
-// ordinary application, built by the ordinary application context, with one
-// addition: the recovery acceptance composition, whose single native recovery
-// client shares the application's project coordination, ownership
-// verification, pending-path reader and scanner, so Recovery Details presents
-// native recovery. Ordinary startup (src/server.js) never composes it.
+// native transfer and seeds one independent native hold, plus one project of
+// images to archive. It then serves the ordinary application, built by the
+// ordinary application context, with one addition: the acceptance
+// composition over one worker session of the production composition (every
+// job gated). Its native recovery client and native processing client share
+// the application's project coordination, ownership verification, pending-path
+// reader, registration receipts and scanner, so Recovery Details presents
+// native recovery and the processing routes submit to the worker: Archive
+// natively, Conversion and Workflow Prompt as legacy-body jobs; Watermark and
+// Rename are not offered. Ordinary startup (src/server.js) never composes it.
 //
 // Setup also runs the automatic part of an upgrade where the brief calls for
 // it: the recovery pass of the "Upgraded history" project, so its adopted
@@ -34,7 +39,7 @@ import { ensureAuthEnablement } from '/app/src/auth/auth-state.js';
 import { createApplicationContext } from '/app/src/app-context.js';
 import { createApplicationRequestHandler, loadProductionAssetManifest } from '/app/src/server.js';
 import { resolveAssetMode } from '/app/src/app.js';
-import { createBackupService } from '/app/src/services/backup-service.js';
+import { BackupError, createBackupService } from '/app/src/services/backup-service.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
@@ -42,18 +47,19 @@ import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/proje
 import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '/app/src/storage/project-ownership-marker.js';
 import { formatProjectDirName } from '/app/src/storage/project-storage.js';
 import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
+import { createNativeProcessingClient } from '/app/src/native/processing-client.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
+import { attemptRegistration, createRegistrationReceipts } from '/app/src/native/registration-receipts.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
 
 const [candidateSql] = process.argv.slice(2);
 const config = createConfig();
 const DATA = path.dirname(config.appDataRoot);
-const NATIVE = path.join(DATA, 'native');
-const JOBS = { inputRoot: path.join(DATA, 'jobs', 'in'), workspaceRoot: path.join(DATA, 'jobs', 'work') };
 // Where the "Storage unavailable" project's folder is moved: outside the
 // projects root, so its recorded location no longer answers.
 const OFFLINE = path.join(DATA, 'offline');
 const WORKER = bundledWorkerPath();
+// The production composition's root label.
 const ROOT_LABEL = 'projects';
 const BEFORE = '2026-11-20T10:00:00.000Z';
 const FROZEN_AT = '2026-11-30T00:00:00.000Z';
@@ -294,40 +300,84 @@ async function effects(dbPath, generation, commands) {
 // ─── Composition ─────────────────────────────────────────────────────────
 
 /**
- * The recovery acceptance composition `createApp` takes as
- * `nativeRecoveryComposition`: the pending-path reader its scanner uses and
- * the one native recovery client of the graph. The worker session belongs to
+ * The acceptance composition `createApp` takes as
+ * `nativeRecoveryComposition`: the pending-path reader its scanner and asset
+ * processing use, the one native recovery client and the one native
+ * processing client of the graph, both attempting registration rounds through
+ * the graph's receipts and domain registration. The worker session belongs to
  * this database and generation, so a graph rebuilt for another database
  * (Restore) or a second graph (an authentication change) is refused rather
- * than given a client of its own.
+ * than given clients of its own.
  */
-function recoveryComposition(db, worker, generation) {
+function acceptanceComposition(db, worker, generation) {
+  let registration = null;
+  const verifierFor = ({ projectDirectoryOwnershipRepository, projectsRoot }) => createProjectDirectoryOwnershipVerifier({
+    ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
+  });
+  const ownGraph = (graphDb, built) => {
+    if (graphDb !== db || built) {
+      throw new Error('The acceptance composition serves one application graph of its own database.');
+    }
+  };
+  const registrationFor = ({ register }) => {
+    if (!registration) {
+      const receipts = createRegistrationReceipts(db);
+      registration = (gate) => attemptRegistration(receipts, gate, register);
+    }
+    return registration;
+  };
   const composition = {
     recovery: null,
+    processing: null,
     pendingPaths: createNativePendingPaths(db, { rootLabel: ROOT_LABEL }),
-    createRecovery({ db: graphDb, projectsRoot, projects, projectOperationCoordinator, projectDirectoryOwnershipRepository, scanner }) {
-      if (graphDb !== db || composition.recovery) {
-        throw new Error('The recovery acceptance composition serves one application graph of its own database.');
-      }
+    createRecovery(collaborators) {
+      ownGraph(collaborators.db, composition.recovery);
       composition.recovery = createNativeRecovery({
         worker,
         generation,
-        projects,
-        projectOperationCoordinator,
-        ownershipVerifier: createProjectDirectoryOwnershipVerifier({
-          ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
-        }),
-        scanner,
+        projects: collaborators.projects,
+        projectOperationCoordinator: collaborators.projectOperationCoordinator,
+        ownershipVerifier: verifierFor(collaborators),
+        scanner: collaborators.scanner,
         pendingPaths: composition.pendingPaths,
+        registration: registrationFor(collaborators),
       });
       return composition.recovery;
+    },
+    createProcessing(collaborators) {
+      ownGraph(collaborators.db, composition.processing);
+      composition.processing = createNativeProcessingClient({
+        worker,
+        projects: collaborators.projects,
+        projectOperationCoordinator: collaborators.projectOperationCoordinator,
+        ownershipVerifier: verifierFor(collaborators),
+        registration: registrationFor(collaborators),
+        applicationLogger: collaborators.applicationLogger,
+      });
+      return composition.processing;
     },
   };
   return composition;
 }
 
+// A project of images to archive, created as the application creates one
+// (its default categories included), with a few images in its Final category folder.
+async function archiveProject(projectService) {
+  const created = projectService.create({
+    title: 'G · Archive', description: '', notes: '', status: 'tbd', priority: 'normal',
+    plannedDate: null, publishedDate: null, patreonUrl: null,
+  });
+  const dir = path.join(config.projectsRoot, created.project_dir);
+  const colors = ['#c94f4f', '#d99a3e', '#5f9e4f', '#3f7fbf', '#7f5fbf', '#bf5f9f'];
+  for (const [index, color] of colors.entries()) {
+    const bytes = await sharp({ create: { width: 640, height: 480, channels: 3, background: color } }).png().toBuffer();
+    file(dir, `final/page-${String(index + 1).padStart(2, '0')}.png`, bytes);
+  }
+  return { id: created.id, title: created.title, dir, dirName: created.project_dir };
+}
+
 async function main() {
-  for (const dir of [config.appDataRoot, config.projectsRoot, NATIVE, JOBS.inputRoot, JOBS.workspaceRoot, OFFLINE]) {
+  for (const dir of [config.appDataRoot, config.projectsRoot, OFFLINE]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   ensurePreviewRoot(config.previewRoot);
@@ -336,8 +386,17 @@ async function main() {
   const migrationsDir = '/app/migrations';
   runMigrations(db, migrationsDir);
   let projects = null;
+  const production = (generation) => ({
+    database: { path: config.databasePath, generation }, projectsRoot: config.projectsRoot,
+  });
   if (fresh) {
     db.exec(fs.readFileSync(candidateSql, 'utf8'));
+    // The production composition binds its reserved workspace only for a
+    // database without native operations, so one session binds it before the
+    // legacy transfer and the seeded hold create any; later sessions reopen it
+    // by its token.
+    const binding = await startNativeWorker({ executable: WORKER, production: production(readCreationGeneration(db)) });
+    await binding.close();
     projects = await seed(db);
     const original = readCreationGeneration(db);
     const [transfer] = await effects(config.databasePath, original, [`transfer ${ROOT_LABEL} ${FROZEN_AT}`]);
@@ -348,17 +407,22 @@ async function main() {
     ]);
   }
   const generation = readCreationGeneration(db);
-  const worker = await startNativeWorker({
-    executable: WORKER,
-    requestTimeoutMs: 120_000,
-    qualifyJobs: {
-      ...JOBS,
-      database: { path: config.databasePath, generation },
-      recovery: { projectsRoot: config.projectsRoot, nativeRoot: NATIVE, rootLabel: ROOT_LABEL },
-    },
-  });
+  // The production composition, with its reserved workspace beneath the projects root.
+  const worker = await startNativeWorker({ executable: WORKER, requestTimeoutMs: 120_000, production: production(generation) });
   void worker.exited.then((exit) => console.log(`native worker exited: ${json(exit)}`));
-  const composition = recoveryComposition(db, worker, generation);
+  const composition = acceptanceComposition(db, worker, generation);
+
+  // Restore checks only the legacy processing queue, which stays empty here
+  // while the native worker holds this database: it is refused before it
+  // touches the database, and the route keeps its failure handling.
+  const backupService = {
+    ...createBackupService({
+      appDataRoot: config.appDataRoot, databasePath: config.databasePath, migrationsDir, retentionCount: config.backupRetentionCount,
+    }),
+    restoreBackup: async () => {
+      throw new BackupError('Restore is unavailable in the native acceptance environment.');
+    },
+  };
 
   const { enabled, csrfPepper } = ensureAuthEnablement(config.appDataRoot);
   if (enabled) throw new Error('The recovery acceptance environment runs with authentication disabled.');
@@ -371,9 +435,7 @@ async function main() {
       managedAssetRoot: config.managedAssetRoot,
       databasePath: config.databasePath,
       migrationsDir,
-      backupService: createBackupService({
-        appDataRoot: config.appDataRoot, databasePath: config.databasePath, migrationsDir, retentionCount: config.backupRetentionCount,
-      }),
+      backupService,
       backupRetentionCount: config.backupRetentionCount,
       maintenanceState: { active: false },
       authConfig: null,
@@ -395,14 +457,18 @@ async function main() {
     }
     fs.renameSync(projects.offline.dir, path.join(OFFLINE, projects.offline.dirName));
     projectService.archive(projects.archived.id);
+    projects.archive = await archiveProject(projectService);
+    assetScanner.scanProjectAssets(projects.archive.id);
     for (const project of Object.values(projects)) console.log(`project ${project.id}: ${project.title}`);
   }
 
   const server = http.createServer(createApplicationRequestHandler(appContext));
   server.listen(config.port, () => console.log(`RECOVERY ACCEPTANCE READY port ${config.port}`));
+  // Connected shutdown: queued jobs are cancelled and running ones stopped,
+  // each settling before the worker's exit is confirmed.
   const shutdown = async () => {
     server.close();
-    await worker.close().catch(() => {});
+    await composition.processing.shutdown().catch(() => worker.close()).catch(() => {});
     closeDatabase(appContext.db);
     process.exit(0);
   };
@@ -412,6 +478,8 @@ async function main() {
 
 main().catch((error) => {
   console.error(`recovery acceptance failed: ${error?.stack ?? error}`);
+  if (error?.diagnostics !== undefined) console.error(`worker diagnostics: ${json(error.diagnostics)}`);
+  if (error?.exit !== undefined) console.error(`worker exit: ${json(error.exit)}`);
   // A worker left open would keep the process, and its container, alive.
   process.exit(1);
 });

@@ -10,7 +10,9 @@ import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createRegistrationReceipts, MAX_REGISTRATION_REPLY_BYTES } from '../src/native/registration-receipts.js';
+import {
+  attemptRegistration, createRegistrationReceipts, MAX_REGISTRATION_REPLY_BYTES,
+} from '../src/native/registration-receipts.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
@@ -168,6 +170,30 @@ describe('native registration receipts', () => {
     expect(retried.replayed).toBe(false);
     expect(artifactPaths()).toEqual(['Final/one.cbz', 'Final/two.cbz']);
     expect(receiptCount()).toBe(1);
+  });
+
+  it('reports a gate\'s registration attempt as committed, refused or failed, committing at most once', () => {
+    const gate = (overrides = {}) => ({
+      state: 'registration', token: 'ab'.repeat(16), operation_id: OP, generation: readCreationGeneration(db),
+      round: 1, permit_token: PERMIT, ...overrides,
+    });
+    // Nothing committed, and the round may be requested again: failed.
+    const busy = () => { throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); };
+    expect(attemptRegistration(receipts, gate(), busy)).toBe('failed');
+    expect(attemptRegistration(receipts, gate(), undefined)).toBe('failed');
+    expect(receiptCount()).toBe(0);
+    // A definite refusal of the round, by the domain or the records.
+    db.prepare(`INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, sha256, size_bytes)
+      VALUES (?, 'Final/two.cbz', 'archive-cbz', 'archives', ?, 1)`).run(projectId, 'f'.repeat(64));
+    expect(attemptRegistration(receipts, gate(), registerArchives)).toBe('refused');
+    expect(attemptRegistration(receipts, gate({ permit_token: 'bb'.repeat(16) }), registerArchives)).toBe('refused');
+    db.prepare("DELETE FROM generated_artifacts WHERE relative_path = 'Final/two.cbz'").run();
+    expect(receiptCount()).toBe(0);
+    // Committed once; an attempt repeated after a lost report replays it.
+    expect(attemptRegistration(receipts, gate(), registerArchives)).toBe('committed');
+    expect(attemptRegistration(receipts, gate(), registerArchives)).toBe('committed');
+    expect(receiptCount()).toBe(1);
+    expect(artifactPaths()).toEqual(['Final/one.cbz', 'Final/two.cbz']);
   });
 
   it('is not used by the production application', () => {

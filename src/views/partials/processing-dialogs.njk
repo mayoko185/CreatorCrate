@@ -400,7 +400,7 @@
           <button type="button" class="button button-small button-secondary" data-dialog-open="processing-manage-watermarks-dialog">Manage watermarks</button>
           <button type="button" class="button button-small button-secondary" data-dialog-open="processing-manage-scale-map-dialog">Manage Scale Map</button>
         </div>
-        <input type="hidden" data-processing-field="mode" data-processing-type="string" value="custom">
+        <input type="hidden" data-processing-field="mode" data-processing-type="string" value="custom" data-processing-default-value="custom">
       </div>
     </section>
 
@@ -648,12 +648,39 @@
       </div>
     </section>
 
+    <section class="settings-section processing-dialog-section" data-archive-output aria-labelledby="archive-output-heading">
+      <h3 id="archive-output-heading">Output</h3>
+      <div class="processing-dialog-section-body">
+        <div class="field app-dialog-field">
+          {# Project root keeps the empty outputDirectory; a category submits its
+             directory slug, which is its project-relative folder. #}
+          {{ dropdown.singleSelect({
+            id: 'archive-output-directory-dropdown',
+            label: 'Output directory',
+            fieldClasses: 'processing-select-field',
+            dispatchNativeChange: true,
+            selected: '',
+            placeholder: 'Project root',
+            options: processingOutputCategoryOptions,
+            optionIdPrefix: 'archive-output-directory',
+            panelLabel: 'Output directory options',
+            summaryAttributes: [['aria-describedby', 'archive-output-directory-help']],
+            nativeSelect: {
+              id: 'archive-output-directory',
+              attributes: [['data-processing-field', 'outputDirectory'], ['data-processing-type', 'string']]
+            }
+          }) }}
+          <p id="archive-output-directory-help" class="help-text">Save archives in the project root or in a project category folder. Applies to all archives in this run; Preview shows each archive's full path.</p>
+        </div>
+        <label class="processing-checkbox-label" for="archive-replace-existing">
+          <input id="archive-replace-existing" type="checkbox" data-archive-replace aria-describedby="archive-replace-existing-help"> Replace existing archives
+        </label>
+        <p id="archive-replace-existing-help" class="help-text">Applies to all archives in this run. Only existing CreatorCrate archives at the planned paths are replaced; other files are never overwritten.</p>
+      </div>
+    </section>
+
     <details class="processing-section" data-archive-advanced>
       <summary>Advanced options</summary>
-      <label class="processing-checkbox-label" for="archive-replace-existing">
-        <input id="archive-replace-existing" type="checkbox" data-archive-replace> Replace existing archives
-      </label>
-      <p class="help-text">Replacement applies to all archives in this run.</p>
       <p id="archive-naming-help" class="help-text">Set name overrides Set prefix and Base name when provided. Leave prefix and base name empty to use format defaults. Image format and quality suffixes keep the default JPEG and WebP filenames distinct.</p>
       <div class="processing-archive-naming-list" data-archive-naming-list></div>
     </details>

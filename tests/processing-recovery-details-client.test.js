@@ -1588,6 +1588,11 @@ describe('native Recovery Details', () => {
     expect(nativeCheckMessage(settledJob({ status: 'checked', native_pass: 'withheld_archived', operations: 2, settled: 1, observed: 2 })))
       .toBe('Check complete: 2 recovery records checked, 1 resolved. This project is archived, so its files were only checked, not changed.');
     expect(nativeCheckMessage({ state: 'cancelled', refused: false, result: null })).toContain('was stopped before it finished');
+    // A check that ended early still reports the results it recorded, not completion.
+    expect(nativeCheckMessage({
+      state: 'failed', refused: false, failure: 'advance refused',
+      result: { status: 'checked', native_pass: 'ran', operations: 1, settled: 0, registrations: { delivered: 1, committed: 1 } },
+    })).toBe('Check again did not finish. The list shows what it recorded. Results were recorded in the catalogue once before it ended, and that stays recorded.');
     const first = { entries: [nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png')], complete: false })] };
     const merged = mergeNativeRecoveryPage(mergeNativeRecoveryPage([], first), {
       entries: [{ ...nativeEntry(OP_LEGACY, { items: [nativeItem(1, 'b.png')] }), continued: true, actions: [] }],

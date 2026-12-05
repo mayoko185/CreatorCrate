@@ -24,6 +24,9 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 # is compiled into the static executable, so its version is fixed by
 # Cargo.lock rather than by the host.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+# Archive staging digests each output while writing it. Pure Rust; the
+# defaults (alloc, oid) are not needed.
+sha2 = { version = "0.11.3", default-features = false }
 
 # Legacy upgrade fixtures apply the production migrations, one of which calls
 # a SQL function the application registers. Tests only.

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
@@ -9,6 +9,7 @@ import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
 import { createWatermarkScaleMapRepository } from '../src/data/watermark-scale-map-repository.js';
+import { createWatermarkRepository } from '../src/data/watermark-repository.js';
 import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -21,6 +22,7 @@ import { createAssetProcessingPlanner as createAssetProcessingPlannerRaw } from 
 import { createAssetActionService } from '../src/services/asset-action-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createWatermarkScaleMapService } from '../src/services/watermark-scale-map-service.js';
+import { createWatermarkService } from '../src/services/watermark-service.js';
 import { createProcessingPresetService } from '../src/services/processing-preset-service.js';
 import { createPngChunk, PNG_SIGNATURE } from '../src/services/workflow-prompt-editor.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
@@ -157,6 +159,7 @@ describe('asset processing planner', () => {
   let projectService;
   let scopeService;
   let planner;
+  let plannerDependencies;
   let project;
   let projectDir;
   let finalCategory;
@@ -209,7 +212,7 @@ describe('asset processing planner', () => {
       projectOperationCoordinator: createProjectOperationCoordinator(),
       alreadyCoordinatedCapability: renameCapability,
     });
-    planner = createAssetProcessingPlanner({
+    plannerDependencies = {
       projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
       scopeService,
       projectRepository,
@@ -224,7 +227,8 @@ describe('asset processing planner', () => {
         sharpInputs.push(input);
         return sharp(input, ...rest);
       },
-    });
+    };
+    planner = createAssetProcessingPlanner(plannerDependencies);
   });
 
   afterEach(() => {
@@ -615,13 +619,6 @@ describe('asset processing planner', () => {
     const presetService = createProcessingPresetService({
       repository: createProcessingPresetRepository(db),
       scaleMapService,
-      watermarkService: {
-        getWatermark(id) {
-          if (id !== 1) throw Object.assign(new Error('Watermark not found.'), { code: 'WATERMARK_NOT_FOUND' });
-          return { id };
-        },
-        resolveForProcessing(id) { return { watermark: this.getWatermark(id) }; },
-      },
     });
     presetService.seedReferencePresets();
 
@@ -639,6 +636,44 @@ describe('asset processing planner', () => {
     await expect(planner.planWorkflowPromptEdit(project.id, { type: 'selected', assetIds: [source.id] }, {
       positive: [], negative: { rules: [] },
     })).rejects.toMatchObject({ code: 'INVALID_PROMPT_RULES' });
+  });
+
+  // A preset carries only the runtime Watermark selection. The planner reads that Watermark as
+  // it is now for native processing, so a valid PNG replaced since the last Scan needs no rescan.
+  it('plans a seeded Watermark preset with a valid PNG replaced since the last Scan', async () => {
+    const source = writeAsset('Final/preset-watermark.png', await imageBuffer('png', 100, 60));
+    const watermarkService = createWatermarkService({ repository: createWatermarkRepository(db), projectsRoot });
+    watermarkService.ensureRoot();
+    const watermarkFile = path.join(projectsRoot, 'watermarks', 'badge.png');
+    fs.writeFileSync(watermarkFile, fs.readFileSync(watermarkPath));
+    await watermarkService.scanWatermarks();
+    const [{ id: watermarkId }] = watermarkService.listWatermarks();
+    const presetService = createProcessingPresetService({ repository: createProcessingPresetRepository(db) });
+    presetService.seedReferencePresets();
+    const patreon = presetService.listPresets({ operationType: 'watermark' })
+      .find(({ systemKey }) => systemKey === 'watermark-patreon');
+    const presetOptions = () => presetService.resolvePresetForExecution(patreon.id, { watermarkId }).options;
+    const scope = { type: 'selected', assetIds: [source.id] };
+    const nativePlanner = createAssetProcessingPlanner({ ...plannerDependencies, nativeWatermark: true, watermarkService });
+    const legacyPlanner = createAssetProcessingPlanner({ ...plannerDependencies, watermarkService });
+
+    fs.writeFileSync(watermarkFile, await imageBuffer('png', 10, 6));
+    expect(presetOptions()).toMatchObject({ mode: 'patreon', watermarkId });
+    expect((await nativePlanner.planWatermark(project.id, scope, presetOptions())).items[0])
+      .toMatchObject({ assetId: source.id, status: 'ready' });
+    expect(await nativePlanner.renderWatermarkPreview(project.id, scope, presetOptions()))
+      .toMatchObject({ eligibleCount: 1 });
+    // Legacy processing keeps requiring the digest its last Scan recorded.
+    await expect(legacyPlanner.planWatermark(project.id, scope, presetOptions()))
+      .rejects.toMatchObject({ code: 'WATERMARK_RESOURCE_TAMPERED' });
+
+    // The planner refuses a selected Watermark that is not a PNG or is missing.
+    fs.writeFileSync(watermarkFile, 'GIF89a not a PNG');
+    await expect(nativePlanner.renderWatermarkPreview(project.id, scope, presetOptions()))
+      .rejects.toMatchObject({ code: 'WATERMARK_FILE_INVALID' });
+    fs.rmSync(watermarkFile);
+    await expect(nativePlanner.planWatermark(project.id, scope, presetOptions()))
+      .rejects.toMatchObject({ code: 'WATERMARK_FILE_INVALID' });
   });
 
   it('plans Watermark outputs, ownership, deletion protection, and geometry without writing', async () => {
@@ -864,6 +899,61 @@ describe('asset processing planner', () => {
       expect(snapshotDatabase(db)).toEqual(beforeDatabase);
     });
 
+    // Native Watermark execution reads the managed Watermark as it is now and verifies a
+    // replaced output's recorded digest once, when it runs; Preview plans for exactly that and
+    // reports the workflows native processing does not perform yet.
+    it('plans native Watermark replacement without hashing or durable provenance', async () => {
+      const watermarkReads = [];
+      const watermarkService = {
+        resolveForProcessing() { throw new Error('native Preview reads the current Watermark'); },
+        readForNativePreview(id) {
+          watermarkReads.push(id);
+          return { watermark: { id }, bytes: fs.readFileSync(watermarkPath) };
+        },
+      };
+      const nativePlanner = createAssetProcessingPlanner({
+        ...plannerDependencies, nativeWatermark: true, watermarkService,
+      });
+      const owned = await writeOwnedWatermarkOutput('native');
+      db.prepare(`INSERT INTO watermarks (id, display_name, storage_key, sha256, width, height)
+        VALUES (1, 'native', 'wm-native.png', ?, 12, 8)`).run('a'.repeat(64));
+      db.prepare("UPDATE assets SET generated_watermark_id = 1 WHERE relative_path = 'wm/native_wm.png'").run();
+      const options = {
+        mode: 'patreon', primaryFormat: 'png', secondaryFormat: null, resizedFormat: null,
+        deleteSource: false, watermarkId: 1,
+      };
+      const plannerReads = [];
+      const plan = async (overrides = {}) => {
+        const readFileSync = vi.spyOn(fs, 'readFileSync');
+        try {
+          return await nativePlanner.planWatermark(project.id, { type: 'selected', assetIds: [owned.source.id] }, {
+            ...options, ...overrides,
+          });
+        } finally {
+          plannerReads.push(...readFileSync.mock.calls.map(([file]) => file));
+          readFileSync.mockRestore();
+        }
+      };
+
+      // NULL provenance and an unread incumbent: replaceable, its digest verified when it runs.
+      const ready = await plan();
+      expect(ready.items[0]).toMatchObject({ status: 'ready', destinationOwnership: 'creatorcrate-owned-overwrite' });
+      expect(ready.operationBlockers).toEqual([]);
+      expect(watermarkReads).toEqual([1]);
+      expect(plannerReads).not.toContain(owned.absolutePath);
+
+      // A recorded size that differs is refused without reading the file.
+      fs.appendFileSync(owned.absolutePath, 'x');
+      expect((await plan()).items[0]).toMatchObject({ status: 'conflict', reasonCode: 'FOREIGN_DESTINATION' });
+      expect(plannerReads).not.toContain(owned.absolutePath);
+
+      // Source removal and Watermark archives are reported, never silently ignored.
+      const blocked = await plan({ deleteSource: true, makeArchives: true });
+      expect(blocked.operationBlockers.map((blocker) => blocker.code))
+        .toEqual(['NATIVE_SOURCE_REMOVAL_UNAVAILABLE', 'NATIVE_WATERMARK_ARCHIVES_UNAVAILABLE']);
+      expect(blocked.archives).toEqual([]);
+    });
+
     async function planArchiveReplacement(generatedBy, planFor) {
       const initial = await planFor();
       const target = initial.archives[0];
@@ -956,6 +1046,48 @@ describe('asset processing planner', () => {
       },
     ];
 
+    // Native execution verifies the recorded digest once, when it runs: its planning reads
+    // no incumbent content and needs no recorded filesystem identity.
+    it('plans native Archive replacement without hashing or durable provenance', async () => {
+      const nativePlanner = createAssetProcessingPlanner({ ...plannerDependencies, nativeArchiveReplacement: true });
+      const source = writeAsset('Final/native-source.png');
+      const mode = { planner: nativePlanner, replaceExistingArchives: true };
+      // Files the planner itself reads (planTarget's own tree snapshots excluded).
+      const plannerReads = [];
+      const { absolutePath, relativePath, planTarget } = await planArchiveReplacement('archives', () => {
+        const readFileSync = vi.spyOn(fs, 'readFileSync');
+        try {
+          return mode.planner.planArchives(project.id, { type: 'selected', assetIds: [source.id] }, {
+            makeArchives: true, replaceExistingArchives: mode.replaceExistingArchives, setName: 'Native Archives',
+          });
+        } finally {
+          plannerReads.push(...readFileSync.mock.calls.map(([file]) => file));
+          readFileSync.mockRestore();
+        }
+      });
+      const conflict = (ownership) => ({ status: 'conflict', reasonCode: 'ARCHIVE_DESTINATION_CONFLICT', ownership });
+
+      // NULL provenance, recorded size.
+      const ready = await planTarget();
+      expect(ready.archive).toMatchObject({ status: 'ready', reasonCode: null, ownership: 'creatorcrate-owned-replace' });
+      expect(ready.plan.operationBlockers).toEqual([]);
+
+      mode.replaceExistingArchives = false;
+      expect((await planTarget()).archive).toMatchObject(conflict('replace-disabled'));
+      mode.replaceExistingArchives = true;
+
+      fs.appendFileSync(absolutePath, 'x');
+      const resized = await planTarget();
+      expect(resized.archive).toMatchObject(conflict('externally-replaced'));
+      expect(resized.plan.operationBlockers).toEqual([expect.objectContaining({ relativePath })]);
+      expect(plannerReads).not.toContain(absolutePath);
+
+      // The default planner keeps the legacy hash and durable provenance requirements.
+      mode.planner = planner;
+      expect((await planTarget()).archive).toMatchObject(conflict('externally-replaced'));
+      expect(plannerReads).toContain(absolutePath);
+    });
+
     for (const { label, generatedBy, blockerReason, planFor } of archiveCases) {
       it(`blocks ${label} replacement when the archive has NULL or zero-birthtime provenance`, async () => {
         await expectArchiveReplacementBlockedWithoutDurableProvenance(generatedBy, planFor(), blockerReason);
@@ -1027,6 +1159,31 @@ describe('asset processing planner', () => {
     expect(preview.buffer.equals(baseImage)).toBe(false);
     expect(snapshotTree(projectDir)).toEqual(beforeTree);
     expect(snapshotDatabase(db)).toEqual(beforeDatabase);
+  });
+
+  it('prepares the Watermark for plan and Preview with the normalized trimWatermark option', async () => {
+    const source = writeAsset('Final/trim-margins.png', await imageBuffer('png', 100, 60));
+    // A 10x10 visible square inside a 40x10 canvas: trimming changes the aspect ratio.
+    fs.writeFileSync(watermarkPath, await sharp({
+      create: { width: 10, height: 10, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 1 } },
+    }).extend({ left: 15, right: 15, background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer());
+    const scope = { type: 'selected', assetIds: [source.id] };
+    const options = { mode: 'custom', outputFormat: 'png', deleteSource: false, fixedWatermarkWidthPx: 20 };
+    const plannedWatermark = async (extra) => {
+      const plan = await planner.planWatermark(project.id, scope, { ...options, ...extra });
+      const { width, height } = plan.items[0].geometry.watermark;
+      return { width, height };
+    };
+
+    expect(await plannedWatermark({})).toEqual({ width: 20, height: 20 });
+    expect(await plannedWatermark({ trimWatermark: true })).toEqual({ width: 20, height: 20 });
+    expect(await plannedWatermark({ trimWatermark: false })).toEqual({ width: 20, height: 5 });
+
+    const trimmedPreview = await planner.renderWatermarkPreview(project.id, scope, { ...options, trimWatermark: true });
+    const untrimmedPreview = await planner.renderWatermarkPreview(project.id, scope, { ...options, trimWatermark: false });
+    expect(trimmedPreview).toMatchObject({ width: 100, height: 60 });
+    expect(untrimmedPreview).toMatchObject({ width: 100, height: 60 });
+    expect(untrimmedPreview.buffer.equals(trimmedPreview.buffer)).toBe(false);
   });
 
   it('uses the canonical scale map for plan geometry and ignores a historical request ID', async () => {

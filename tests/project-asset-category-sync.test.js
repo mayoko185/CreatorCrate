@@ -44,6 +44,10 @@ function fixture() {
     return { control, category, project };
   });
   const output = select('watermark-output', [option('', 'Choose an output category'), option('alpha', 'Alpha')], 'alpha');
+  const archiveOutput = select('archive-output', [option('', 'Project root'), option('alpha', 'Alpha')], 'alpha');
+  archiveOutput.root = { __ccProcessingJob: null, __ccProcessingBusy: false };
+  archiveOutput.dispatched = 0;
+  archiveOutput.dispatchEvent = () => { archiveOutput.dispatched += 1; };
   const defaultSelect = select('manager-default', [option('all', 'All Categories'), option('1', 'Alpha')], '1');
   const fallbackNotice = fallback();
   const assetBrowserDefault = { confirmedValue: '1', pending: false };
@@ -52,11 +56,13 @@ function fixture() {
     __creatorCrateAppDialogState: { assetBrowserDefault },
   };
   const document = {
-    querySelectorAll: () => scopes.map(({ control }) => control),
-    querySelector: () => output,
+    querySelectorAll: (query) => (query.includes('[data-processing-category-select]')
+      ? scopes.map(({ control }) => control)
+      : [output, archiveOutput]),
     getElementById: () => manager,
+    defaultView: { Event: class { constructor(type) { this.type = type; } } },
   };
-  return { scopes, output, defaultSelect, fallbackNotice, assetBrowserDefault, document };
+  return { scopes, output, archiveOutput, defaultSelect, fallbackNotice, assetBrowserDefault, document };
 }
 
 describe('Project Assets category consumers', () => {
@@ -102,6 +108,20 @@ describe('Project Assets category consumers', () => {
       option('', 'Choose an output category'), option('new-slug', 'New'), option('alpha', 'Renamed'),
     ]));
     expect(state.output.options.map(({ value }) => value)).toEqual(['', 'new-slug', 'alpha']);
+  });
+
+  it('refreshes Archive output categories, keeping Project root and falling back to it when the selection disappears', () => {
+    const state = fixture();
+    const render = (options) => page([], select(state.archiveOutput.id, options, ''), null);
+    syncProjectAssetCategoryConsumers(state.document, render([
+      option('', 'Project root'), option('alpha', 'Renamed'), option('empty', 'Empty'),
+    ]));
+    expect(state.archiveOutput.value).toBe('alpha');
+    expect(state.archiveOutput.options.map(({ value }) => value)).toEqual(['', 'alpha', 'empty']);
+    expect(state.archiveOutput.dispatched).toBe(0);
+    syncProjectAssetCategoryConsumers(state.document, render([option('', 'Project root'), option('empty', 'Empty')]));
+    expect(state.archiveOutput.value).toBe('');
+    expect(state.archiveOutput.dispatched).toBe(1);
   });
 
   it('uses the rendered manager default after enable, disable, and reorder', () => {

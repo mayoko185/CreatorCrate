@@ -19,15 +19,18 @@ export function createWatermarkDefaultService({ appMetaRepository, watermarkServ
   if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function' || typeof appMetaRepository.setValue !== 'function') {
     throw new TypeError('createWatermarkDefaultService requires an app metadata repository.');
   }
-  if (!watermarkService || typeof watermarkService.resolveForProcessing !== 'function') {
+  if (!watermarkService || typeof watermarkService.readCurrent !== 'function') {
     throw new TypeError('createWatermarkDefaultService requires a watermark service.');
   }
 
+  // The default is eligible while its file is currently a contained PNG, as
+  // processing reads it; a valid replacement since the last Scan stays the
+  // default. The stored ID is kept while unavailable, so it returns with the file.
   function getDefaultWatermarkId() {
     const id = parseStoredId(appMetaRepository.getValue(DEFAULT_WATERMARK_META_KEY));
     if (id === null) return null;
     try {
-      watermarkService.resolveForProcessing(id);
+      watermarkService.readCurrent(id);
       return id;
     } catch {
       return null;
@@ -36,7 +39,7 @@ export function createWatermarkDefaultService({ appMetaRepository, watermarkServ
 
   function setDefaultWatermarkIdWithOutcome(value) {
     const id = parseWatermarkId(value);
-    watermarkService.resolveForProcessing(id);
+    watermarkService.readCurrent(id);
     const previousWatermarkId = getDefaultWatermarkId();
     if (previousWatermarkId === id) return { watermarkId: id, changed: false };
     appMetaRepository.setValue(DEFAULT_WATERMARK_META_KEY, String(id));

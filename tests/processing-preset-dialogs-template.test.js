@@ -227,7 +227,28 @@ describe('Processing dialog preset-management markup', () => {
     expect(body).toContain('Set name');
     expect(body).toContain('Set prefix');
     expect(body).toContain('Base name');
-    expect(body).toContain('data-archive-replace');
+    const createIndex = body.indexOf('data-archive-create');
+    const outputIndex = body.indexOf('data-archive-output');
+    const advancedIndex = body.indexOf('data-archive-advanced');
+    expect(createIndex).toBeGreaterThan(-1);
+    expect(outputIndex).toBeGreaterThan(createIndex);
+    expect(advancedIndex).toBeGreaterThan(outputIndex);
+    const output = body.slice(outputIndex, advancedIndex);
+    expect(output).toContain('>Output</h3>');
+    expect(output).toContain('<legend>Output directory</legend>');
+    expect(output).not.toMatch(/<input\b[^>]*data-processing-field="outputDirectory"/);
+    const outputSelect = output.match(/<select id="archive-output-directory"[^>]*>([\s\S]*?)<\/select>/);
+    expect(outputSelect?.[0]).toContain('data-processing-field="outputDirectory"');
+    expect(outputSelect[1]).toMatch(/^\s*<option value="" selected>Project root<\/option>/);
+    // Categories come from the same source as the Watermark output category dropdown.
+    const optionValues = (source) => Array.from(source.matchAll(/<option value="([^"]*)"/g), (match) => match[1]);
+    const watermarkOutputSelect = watermarkBody.match(/<select id="watermark-output-category"[^>]*>([\s\S]*?)<\/select>/);
+    expect(optionValues(outputSelect[1])).toEqual(optionValues(watermarkOutputSelect[1]));
+    expect(output).toContain('project category folder');
+    expect(output).not.toContain('Missing folders are created');
+    expect(output).toContain('data-archive-replace');
+    expect(body.match(/data-archive-replace/g)).toHaveLength(1);
+    expect(body.match(/data-processing-field="outputDirectory"/g)).toHaveLength(1);
     expect(body).toContain('data-archive-entry-template');
     expect(body).not.toContain('data-archive-integration-notice');
     expect(body).not.toContain('Archive pair');
@@ -560,6 +581,7 @@ describe('Processing dialog preset-management markup', () => {
     for (const field of processingFields) {
       expect((body.match(new RegExp(`data-processing-field="${field}"`, 'g')) || [])).toHaveLength(1);
     }
+    expect(body).toMatch(/<input type="hidden" data-processing-field="mode"[^>]*value="custom" data-processing-default-value="custom">/);
     [
       'Selected', 'All categories', 'Position', 'Containment', 'Allow off-canvas',
       'Scale basis', 'Scale', 'Fixed watermark width (px)', 'Window aspect', 'Opacity',

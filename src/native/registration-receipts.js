@@ -27,6 +27,37 @@ const HEX_128 = /^[0-9a-f]{32}$/;
 // about the request itself, so the same round may be requested again.
 const TRANSIENT_SQLITE = /^SQLITE_(BUSY|LOCKED|IOERR|FULL|INTERRUPT)/;
 
+/**
+ * Attempts the registration round a native job waits for at its gate (a job
+ * reply's `gate` in state `registration`) and returns how the attempt ended,
+ * as `job_registration` reports it: `committed` when the transaction
+ * returned, committed now or replayed; `refused` for a definite refusal of
+ * the round; `failed` for anything that leaves the round as it was and may
+ * be requested again, a missing domain registration included. The worker
+ * settles the round from the receipt alone, so this report never establishes
+ * what the attempt did.
+ *
+ * Synchronous, and it takes no coordination of its own: it runs inside the
+ * project coordination the caller already holds for the job, and no IPC can
+ * interleave with its transaction.
+ *
+ * @param {{ registerOnce: Function }} receipts - `createRegistrationReceipts(db)`
+ * @param {{ operation_id: string, generation: string, round: number, permit_token: string }} gate
+ * @param {Function} register - the domain registration, as for `registerOnce`
+ * @returns {'committed' | 'refused' | 'failed'}
+ */
+export function attemptRegistration(receipts, gate, register) {
+  const request = {
+    operationId: gate?.operation_id, generation: gate?.generation, round: gate?.round, permitToken: gate?.permit_token,
+  };
+  try {
+    receipts.registerOnce(request, register);
+    return 'committed';
+  } catch (err) {
+    return err instanceof RegistrationError && !err.retryable ? 'refused' : 'failed';
+  }
+}
+
 export class RegistrationError extends Error {
   /**
    * @param {string} code - STALE_GENERATION, UNKNOWN_OPERATION, UNKNOWN_ROUND,

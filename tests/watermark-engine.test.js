@@ -338,6 +338,55 @@ describe('watermark engine', () => {
     );
   });
 
+  it('composites at full size before the final resize when the watermark comes first', async () => {
+    const width = 200;
+    const height = 100;
+    const pixels = Buffer.alloc(width * height * 3);
+    for (let at = 0; at < pixels.length; at += 3) {
+      const x = (at / 3) % width;
+      pixels[at] = x;
+      pixels[at + 1] = (at / 3 / width) * 2;
+      pixels[at + 2] = 90;
+    }
+    const source = await sharp(pixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
+    // A tall watermark whose clipped overlay spans the full 100-pixel height:
+    // composited after the resize, as before, it no longer fits the canvas.
+    const watermarkInput = await trimTransparentBorder(await sharp({
+      create: { width: 10, height: 200, channels: 4, background: { r: 240, g: 30, b: 30, alpha: 1 } },
+    }).png().toBuffer());
+    const render = (options) => renderWatermarkedImage({
+      baseInput: source,
+      watermarkInput,
+      options: normalizeWatermarkOptions({ scaleBasis: 'width', position: 'br', opacity: 1, ...options }),
+      outputFormat: 'png',
+    });
+
+    const first = await render({ watermarkBeforeResize: true, maxDimension: 100 });
+    expect([first.width, first.height]).toEqual([100, 50]);
+    expect(first.watermark.geometry.compositeDimensions).toEqual({ width, height });
+    expect(first.watermark.geometry.visibleOverlay).toMatchObject({ width: 20, height: 100 });
+    // Exactly the full-size rendition, resized.
+    const fullSize = await render({ watermarkBeforeResize: false, maxDimension: 0 });
+    expect([fullSize.width, fullSize.height]).toEqual([width, height]);
+    const resized = await sharp(fullSize.buffer)
+      .resize({ width: 100, height: 100, fit: 'inside', withoutEnlargement: true }).raw().toBuffer();
+    expect((await sharp(first.buffer).raw().toBuffer()).equals(resized)).toBe(true);
+
+    // A zero maximum dimension means unresized output: exactly the full-size rendition.
+    expect(normalizeWatermarkOptions({ watermarkBeforeResize: true, maxDimension: 0 }).maxDimension).toBeNull();
+    const unresizedFirst = await render({ watermarkBeforeResize: true, maxDimension: 0 });
+    expect([unresizedFirst.width, unresizedFirst.height]).toEqual([width, height]);
+    expect(unresizedFirst.watermark.geometry.compositeDimensions).toEqual({ width, height });
+    expect((await sharp(unresizedFirst.buffer).raw().toBuffer())
+      .equals(await sharp(fullSize.buffer).raw().toBuffer())).toBe(true);
+
+    // Resizing first is unchanged: the overlay is placed on the resized canvas.
+    const after = await render({ watermarkBeforeResize: false, maxDimension: 100 });
+    expect([after.width, after.height]).toEqual([100, 50]);
+    expect(after.watermark.geometry.compositeDimensions).toEqual({ width: 100, height: 50 });
+    expect(after.watermark.geometry.visibleOverlay).toMatchObject({ width: 10, height: 50 });
+  });
+
   it('clips the reviewer tall narrow Social case without shrinking', async () => {
     const source = await sharp({
       create: {

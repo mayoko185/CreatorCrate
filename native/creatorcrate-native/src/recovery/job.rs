@@ -3,7 +3,12 @@
 //! private protocol, and the recovery job that carries it out.
 //!
 //! **Authority.** The composition grants one projects root, one native
-//! workspace area beside it and one root label ([`Composition`]). A request
+//! workspace area and one root label ([`Composition`]). The area is either a
+//! separate directory or, in the production composition only, the reserved
+//! workspace [`RESERVED_WORKSPACE`], the one direct child of the projects root
+//! the composition may claim, and only while its ownership marker holds the
+//! token the database holds; no project directory, and so no project scope,
+//! restoration destination or scan, can name it. A request
 //! names its project ([`Project`]) by identity, its directory beneath that
 //! root (one plain path component) and whether it is archived, as the
 //! application read them from its own project record; nothing a browser
@@ -49,9 +54,27 @@
 //! the scan's coverage, one code per requested path in request order, and
 //! `legacy::settle_reconciled` validates it against the records once more.
 //! Node releases the hold (`job_release`) once the request is settled or
-//! abandoned; an unreleased hold ends with the session or the project's next
-//! request. A request with more paths than one settlement frame carries is
-//! refused before anything is scanned.
+//! abandoned; an unreleased hold ends with the session. A request with more
+//! paths than one settlement frame carries is refused before anything is
+//! scanned.
+//!
+//! **Registration.** A registration round is delivered by the job that holds
+//! its operation's project grant ([`register`]): the job presents the round's
+//! authority at its gate and waits, holding its grants, for Node to attempt
+//! the existing registration transaction, which writes the business rows and
+//! the receipt atomically, and report how the attempt ended. The job then
+//! settles the round from the persisted receipt alone, so a lost reply, a
+//! failure reported after a commit or the end of the session during the wait
+//! settles exactly what was committed, and only a definite refusal without a
+//! receipt moves the operation to `attention`. A stop does not end the wait:
+//! the attempt may be outstanding, so the job keeps its grants until it is
+//! reported. "Check again" delivers every round its pass finds due, each at
+//! most once per job, and passes again; the retry of a refused round makes it
+//! due unchanged under its permit and then passes that operation alone, so
+//! nothing physical is replayed to register again and no other operation of
+//! the project is acted on. After a commit, the pass
+//! disposes of retained originals only as the composition's disposal
+//! authority covers them ([`Composition::with_dispositions`]).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -64,10 +87,15 @@ use serde_json::{Map, Value, json};
 
 use crate::durable::{DurableError, Scope};
 use crate::filesystem::movement::DisposalMode;
-use crate::filesystem::workspace::{ContainedRoot, Flow, WorkspaceArea, relative_path};
-use crate::jobs::{Engine, Execution, Retained, UnknownJob};
-use crate::persistence::records::{OperationId, OperationRecord, Origin, Phase};
-use crate::persistence::{PersistenceError, Store};
+use crate::filesystem::workspace::{
+    ContainedRoot, Flow, InputFile, WorkspaceArea, classify, flush_directory, relative_path,
+};
+use crate::jobs::{
+    Attempt, Engine, Execution, Registration, RegistrationWait, Retained, UnknownJob,
+};
+use crate::persistence::records::{ItemRecord, OperationId, OperationRecord, Origin, Phase};
+use crate::persistence::registration::{RegistrationRequest, RoundSettlement};
+use crate::persistence::{PersistenceError, Store, is_workspace_token};
 
 use super::legacy::{
     self, Access, Coverage, DisposalTarget, ProjectCoverage, ReconciliationRequest, Relinquished,
@@ -97,10 +125,38 @@ const ARCHIVED_MUTATION: &str = "mutations are withheld while the project is arc
 const ARCHIVED_SCAN: &str = "scans are withheld while the project is archived";
 const STALE: &str = "the obligations changed since they were presented; review them again";
 
-/// What the recovery qualification composition grants: the database and
-/// the generation the session was started for, the projects root, the native
-/// workspace area on the same storage and the root label of project
-/// directories.
+/// The reserved native workspace: exactly one direct child of the projects
+/// root. Project directories are named `<zero-padded id>-<slug>`
+/// (`formatProjectDirName`, src/storage/project-storage.js), so no project
+/// takes this name, and `Project::parse` refuses it in any letter case for
+/// storage that ignores case.
+pub const RESERVED_WORKSPACE: &str = ".creatorcrate-native";
+/// The root label of project directories in the production composition.
+pub const PRODUCTION_ROOT_LABEL: &str = "projects";
+/// The managed Watermark root, the direct child of the projects root that
+/// holds the global Watermark library (src/services/watermark-service.js).
+pub const WATERMARK_ROOT: &str = "watermarks";
+/// The ownership marker of the reserved workspace, a direct child of it that
+/// holds the token the database holds under
+/// [`crate::persistence::WORKSPACE_TOKEN_KEY`]. As the
+/// project ownership marker (src/storage/project-ownership-marker.js) does for
+/// a project, it witnesses which database owns the workspace as a whole; it
+/// says nothing about any entry in it. Its leading dot keeps it apart from
+/// every name `WorkspaceArea` gives a workspace or retention slot.
+pub const WORKSPACE_MARKER: &str = ".creatorcrate-owner";
+/// The marker is exactly this prefix, the token and one LF: 97 ASCII bytes.
+/// The prefix differs from a project marker's, so neither is taken for the
+/// other.
+const MARKER_PREFIX: &str = "creatorcrate-native-workspace/1 ";
+const MARKER_BYTES: usize = MARKER_PREFIX.len() + 64 + 1;
+
+/// The disposal authority a composition holds, shared by its jobs.
+type Disposals = Box<dyn Fn(&OperationRecord, &ItemRecord) -> Option<DisposalMode> + Send + Sync>;
+
+/// What a recovery composition grants: the database and the generation the
+/// session was started for, the projects root, the native workspace area on
+/// the same storage, the root label of project directories and the disposal
+/// authority of its business dispositions.
 pub struct Composition {
     database: PathBuf,
     generation: String,
@@ -108,12 +164,21 @@ pub struct Composition {
     native: Dir,
     native_location: PathBuf,
     root_label: String,
+    dispositions: Disposals,
+}
+
+/// No business disposition: every retained original stays for an explicit
+/// decision.
+fn no_dispositions() -> Disposals {
+    Box::new(|_, _| None)
 }
 
 impl Composition {
-    /// Binds the two roots, which must be existing, distinct directories,
-    /// neither inside the other, so the native area is never part of a
-    /// project and no project is part of the native area.
+    /// Binds the projects root and a separate native workspace area: an
+    /// existing directory that neither contains nor lies inside the projects
+    /// root, so the area is never part of a project and no project is part of
+    /// it. The reserved workspace is never granted here, under any path, link
+    /// or letter case, only by [`Composition::open_production`].
     pub fn open(
         database: &Path,
         generation: &str,
@@ -126,8 +191,25 @@ impl Composition {
         if !valid_root_label(root_label) {
             return Err(invalid("the root label is not a recorded root label"));
         }
+        let reserved = |path: &Path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(RESERVED_WORKSPACE))
+        };
+        let reserved_refusal = || {
+            invalid("the reserved native workspace is granted only by the production composition")
+        };
+        if reserved(native_root) {
+            return Err(reserved_refusal());
+        }
         let projects = std::fs::canonicalize(projects_root)?;
         let native = std::fs::canonicalize(native_root)?;
+        // A link of another name can resolve to the reserved workspace of a
+        // projects root other than this one, which the containment check below
+        // does not see, so the resolved target is refused by name as well.
+        if reserved(&native) {
+            return Err(reserved_refusal());
+        }
         if projects.starts_with(&native) || native.starts_with(&projects) {
             return Err(invalid(
                 "the projects root and the native workspace area must not contain each other",
@@ -140,7 +222,56 @@ impl Composition {
             native: Dir::open_ambient_dir(&native, ambient_authority())?,
             native_location: native,
             root_label: root_label.to_owned(),
+            dispositions: no_dispositions(),
         })
+    }
+
+    /// The production composition over the database of `store`, at
+    /// `database`, for the store's generation: the reserved workspace of
+    /// `projects_root` under the production root label, granted only as the
+    /// workspace that database is bound to ([`bound_workspace`]).
+    pub fn open_production(
+        store: &mut Store,
+        database: &Path,
+        projects_root: &Path,
+    ) -> io::Result<Composition> {
+        let (projects, projects_dir) = std::fs::canonicalize(projects_root)
+            .and_then(|projects| {
+                let dir = Dir::open_ambient_dir(&projects, ambient_authority())?;
+                Ok((projects, dir))
+            })
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("the projects root cannot be opened: {e}"))
+            })?;
+        let native = bound_workspace(store, &projects_dir)?;
+        Ok(Composition {
+            database: database.to_owned(),
+            generation: store.generation().to_owned(),
+            projects: ContainedRoot::from_dir(projects_dir),
+            native,
+            native_location: projects.join(RESERVED_WORKSPACE),
+            root_label: PRODUCTION_ROOT_LABEL.to_owned(),
+            dispositions: no_dispositions(),
+        })
+    }
+
+    /// Gives the composition the disposal authority of its business
+    /// dispositions ([`super::Dispositions`]): for an applied capture whose
+    /// registration round has committed, the removal of the retained
+    /// original that the operation's business disposition authorizes, if
+    /// any. The recovery pass consults it only where its own rules already
+    /// allow a disposal, so it can withhold a disposal but never widen one;
+    /// a committed receipt alone authorizes nothing. Without it, every
+    /// retained original stays for an explicit disposal.
+    pub fn with_dispositions(
+        mut self,
+        dispositions: impl Fn(&OperationRecord, &ItemRecord) -> Option<DisposalMode>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Composition {
+        self.dispositions = Box::new(dispositions);
+        self
     }
 
     /// The scope grant of `project`: its directory, opened beneath the
@@ -148,6 +279,16 @@ impl Composition {
     /// area. Opening it is the only storage access a job makes before the
     /// recovery functions act.
     fn scope(&self, project: &Project) -> Result<Scope, String> {
+        self.project_scope(project, RECOVERY_WORKSPACE_BYTES)
+    }
+
+    /// The same scope grant, for a processing job of `project` whose private
+    /// workspaces may each stage `workspace_bytes`.
+    pub(crate) fn project_scope(
+        &self,
+        project: &Project,
+        workspace_bytes: u64,
+    ) -> Result<Scope, String> {
         let root = self
             .projects
             .open_directory_nofollow(&project.directory)
@@ -164,16 +305,271 @@ impl Composition {
                 native,
                 self.native_location.clone(),
                 NATIVE_AREA_PREFIX,
-                RECOVERY_WORKSPACE_BYTES,
+                workspace_bytes,
             ),
         ))
     }
 
+    /// Opens the managed Watermark at `path`, relative to the managed
+    /// Watermark root [`WATERMARK_ROOT`] beneath the projects root, for
+    /// reading: a regular file reached without following a link at any
+    /// component, as Scan discovers them. Nothing else of the projects root
+    /// is named or opened, and nothing is created or changed.
+    pub(crate) fn open_watermark(&self, path: &str) -> Result<InputFile, String> {
+        relative_path(path).map_err(|e| format!("the Watermark path is refused: {e}"))?;
+        self.projects
+            .open_regular_file_nofollow(&format!("{WATERMARK_ROOT}/{path}"))
+            .map_err(|e| format!("the managed Watermark cannot be opened: {e}"))
+    }
+
     /// A connection of the job's own, for the session's generation.
-    fn store(&self) -> Result<Store, String> {
+    pub(crate) fn store(&self) -> Result<Store, String> {
         Store::open_expecting(&self.database, &self.generation)
             .map_err(|e| format!("the native database cannot be opened: {e}"))
     }
+}
+
+/// Opens the reserved workspace of `projects` as the workspace the database
+/// of `store` is bound to: its ownership marker must hold the token the
+/// database holds. That is checked once, here; afterwards the composition's
+/// handle, not the name, is the workspace, and an entry in it is reopened
+/// only as a durable record names it (`WorkspaceArea::reopen_recorded`), so
+/// the binding gives no entry of it any authority.
+///
+/// Only a database that holds no token binds, and only to a workspace that
+/// is confirmed absent and that this call then creates ([`bind`]). Everything
+/// else is refused without adopting, creating, replacing or changing anything:
+/// an existing workspace the database is not bound to, even an empty one; a
+/// marker that is missing, malformed or holds another token; a bound workspace
+/// that is gone. Storage that cannot be inspected is reported as such, never
+/// taken for absence. Re-binding is never done here: it belongs to an
+/// explicitly authorized lifecycle such as a managed Restore.
+fn bound_workspace(store: &mut Store, projects: &Dir) -> io::Result<Dir> {
+    let token = match database_token(store)? {
+        Some(token) => token,
+        None => {
+            bind(store, projects)?;
+            database_token(store)?
+                .ok_or_else(|| refused("the database holds no token after binding"))?
+        }
+    };
+    let workspace = open_reserved(projects)?;
+    match read_marker(&workspace)? {
+        Marker::Token(found) if found == token => Ok(workspace),
+        Marker::Token(_) => Err(refused(
+            "its ownership marker holds the token of another database",
+        )),
+        Marker::Missing => Err(refused("it has no ownership marker")),
+        Marker::Invalid(why) => Err(refused(format_args!("its ownership marker {why}"))),
+    }
+}
+
+/// Binds the database to a new reserved workspace, in this order: confirm
+/// the workspace is absent, persist a new token (refused if the database
+/// holds one or has native operations that used a workspace), create the
+/// workspace exclusively and flush the projects root's entry for it, then
+/// create its marker exclusively and durably and flush the workspace's entry
+/// for it. A storage failure at any step is reported and grants nothing.
+/// SQLite and the filesystem share no transaction, so an interruption leaves
+/// a persisted token with no workspace, an unmarked one, or one with an
+/// incomplete marker. Every later start refuses that: nothing repairs,
+/// re-binds or removes it, and nothing in it gains authority.
+fn bind(store: &mut Store, projects: &Dir) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode};
+    use rustix::io::Errno;
+
+    match rustix::fs::statat(projects, RESERVED_WORKSPACE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => {
+            return Err(refused(
+                "it exists, but the database holds no token; an existing workspace is never adopted, even an empty one",
+            ));
+        }
+        Err(Errno::NOENT) => present(projects, "the projects root")?,
+        Err(e) => {
+            return Err(storage(format_args!("inspect {RESERVED_WORKSPACE}"), e.into()));
+        }
+    }
+    let token = store.bind_workspace(PRODUCTION_ROOT_LABEL).map_err(|e| match e {
+        PersistenceError::Conflict(detail) => {
+            refused(format_args!("the database cannot be bound: {detail}"))
+        }
+        e => io::Error::other(format!(
+            "the native workspace ownership token cannot be persisted: {e}"
+        )),
+    })?;
+    let incomplete = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "the first binding of the reserved native workspace is incomplete, and later starts refuse it until it is resolved explicitly: {e}"
+            ),
+        )
+    };
+    match rustix::fs::mkdirat(projects, RESERVED_WORKSPACE, Mode::RWXU) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => {
+            return Err(incomplete(refused(
+                "it appeared while the binding was made, and is not adopted",
+            )));
+        }
+        Err(e) => {
+            return Err(incomplete(storage(
+                format_args!("create {RESERVED_WORKSPACE}"),
+                e.into(),
+            )));
+        }
+    }
+    // A failed flush may leave entries that are complete in memory but not
+    // on storage. Later starts grant the workspace only if the token and an
+    // intact marker are both found, as for any other start.
+    let unconfirmed = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "the first binding of the reserved native workspace was not confirmed durable, so no authority is granted; nothing repairs or re-binds it, and a later start grants it only if the persisted token and an intact marker are both found: {e}"
+            ),
+        )
+    };
+    sync_directory(projects, "the projects root").map_err(unconfirmed)?;
+    let workspace = open_reserved(projects).map_err(incomplete)?;
+    write_marker(&workspace, &token)
+        .map_err(|e| incomplete(storage(format_args!("create {WORKSPACE_MARKER}"), e)))?;
+    sync_directory(&workspace, RESERVED_WORKSPACE).map_err(unconfirmed)?;
+    Ok(())
+}
+
+fn database_token(store: &Store) -> io::Result<Option<String>> {
+    store.workspace_token().map_err(|e| {
+        io::Error::other(format!(
+            "the native workspace ownership token cannot be read: {e}"
+        ))
+    })
+}
+
+/// Opens the reserved workspace as a directory without following a link.
+fn open_reserved(projects: &Dir) -> io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    match rustix::fs::openat(
+        projects,
+        RESERVED_WORKSPACE,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Dir::from_std_file(fd.into())),
+        Err(Errno::NOENT) => {
+            present(projects, "the projects root")?;
+            Err(refused(
+                "it is missing although the database is bound to it, and a bound workspace is never recreated",
+            ))
+        }
+        Err(e @ (Errno::LOOP | Errno::NOTDIR)) => Err(refused(format_args!(
+            "it is not a directory that can be opened without following a link: {}",
+            io::Error::from(e)
+        ))),
+        Err(e) => Err(storage(format_args!("open {RESERVED_WORKSPACE}"), e.into())),
+    }
+}
+
+enum Marker {
+    Token(String),
+    Missing,
+    Invalid(&'static str),
+}
+
+/// Reads the ownership marker without following a link or blocking on a
+/// special file. Larger content than a marker's is never read whole.
+fn read_marker(workspace: &Dir) -> io::Result<Marker> {
+    use io::Read as _;
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let fd = match rustix::fs::openat(
+        workspace,
+        WORKSPACE_MARKER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            present(workspace, "the reserved native workspace")?;
+            return Ok(Marker::Missing);
+        }
+        Err(Errno::LOOP) => return Ok(Marker::Invalid("is a symbolic link")),
+        Err(e) => return Err(storage(format_args!("open {WORKSPACE_MARKER}"), e.into())),
+    };
+    let file = std::fs::File::from(fd);
+    let what = format_args!("read {WORKSPACE_MARKER}");
+    if !file.metadata().map_err(|e| storage(what, e))?.is_file() {
+        return Ok(Marker::Invalid("is not a regular file"));
+    }
+    let mut bytes = Vec::with_capacity(MARKER_BYTES + 1);
+    file.take(MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| storage(what, e))?;
+    Ok(parse_marker(&bytes).map_or(Marker::Invalid("is malformed"), |token| {
+        Marker::Token(token.to_owned())
+    }))
+}
+
+fn parse_marker(bytes: &[u8]) -> Option<&str> {
+    let token = bytes
+        .strip_prefix(MARKER_PREFIX.as_bytes())?
+        .strip_suffix(b"\n")?;
+    let token = std::str::from_utf8(token).ok()?;
+    is_workspace_token(token).then_some(token)
+}
+
+/// Creates the marker exclusively, so no existing entry of its name, a link
+/// included, is followed or replaced, and flushes it before it is trusted.
+fn write_marker(workspace: &Dir, token: &str) -> io::Result<()> {
+    use io::Write as _;
+
+    let mut file = workspace.open_with(
+        WORKSPACE_MARKER,
+        cap_std::fs::OpenOptions::new().write(true).create_new(true),
+    )?;
+    file.write_all(format!("{MARKER_PREFIX}{token}\n").as_bytes())?;
+    file.sync_all()
+}
+
+/// Flushes the entries of `dir` ([`flush_directory`]). Storage without
+/// directory flushing refusing the request is accepted, since a directory
+/// entry a crash then loses leaves a binding that later starts refuse, never
+/// authority. Every other failure, an I/O error included, is reported.
+fn sync_directory(dir: &Dir, what: &str) -> io::Result<()> {
+    flush_directory(dir).map_err(|e| storage(format_args!("flush {what}"), e))
+}
+
+/// Confirms that `dir` still exists and its storage answers, so that a name
+/// missing beneath it is confirmed absence rather than unavailable storage.
+fn present(dir: &Dir, what: &str) -> io::Result<()> {
+    let dir = dir
+        .try_clone()
+        .map_err(|e| storage(format_args!("observe {what}"), e))?;
+    ContainedRoot::from_dir(dir)
+        .check_present()
+        .map_err(|e| io::Error::other(format!("{what} cannot be relied on: {e}")))
+}
+
+/// Storage that cannot be inspected or changed: reported as it is.
+fn storage(what: impl std::fmt::Display, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    io::Error::new(
+        kind,
+        format!(
+            "the native workspace ownership cannot be established: {}",
+            classify(what, error)
+        ),
+    )
+}
+
+/// The workspace is not one this database owns.
+fn refused(detail: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "the reserved native workspace {RESERVED_WORKSPACE} is refused: {detail}"
+    ))
 }
 
 /// As `native_operations.root_label` admits it.
@@ -195,7 +591,8 @@ pub struct Project {
 }
 
 impl Project {
-    fn parse(value: Option<&Value>) -> Result<Project, String> {
+    /// Parses the `scope` object a request or a specification names.
+    pub(crate) fn parse(value: Option<&Value>) -> Result<Project, String> {
         let malformed = || {
             "\"scope\" must be { \"project_id\": a positive integer, \"directory\": one plain path component, \"archived\": a boolean }"
                 .to_owned()
@@ -217,6 +614,11 @@ impl Project {
         if !plain_component(directory) {
             return Err(format!(
                 "the project directory {directory:?} is not one plain path component"
+            ));
+        }
+        if directory.eq_ignore_ascii_case(RESERVED_WORKSPACE) {
+            return Err(format!(
+                "{directory:?} is the reserved native workspace, not a project directory"
             ));
         }
         Ok(Project {
@@ -257,9 +659,15 @@ pub struct Request {
 }
 
 enum Action {
-    /// "Check again": the native pass (not while archived) and the legacy
-    /// pass (observation only while archived).
+    /// "Check again": the native pass (not while archived), with the
+    /// delivery of the registration rounds it finds due, and the legacy pass
+    /// (observation only while archived).
     Check,
+    /// The retry of a definitively refused registration round, followed by
+    /// the native pass of that operation alone, which delivers it.
+    RetryRegistration {
+        id: OperationId,
+    },
     /// A legacy Keep names the digest of the obligations it relinquishes.
     Keep {
         id: OperationId,
@@ -300,6 +708,11 @@ pub enum Outcome {
         reports: Vec<Report>,
         /// Whether the native pass ran; it is withheld while archived.
         native: bool,
+        registrations: Registrations,
+        /// The error that ended the check after a round committed, which
+        /// fails the job: the committed rounds stay reported, and the
+        /// reports are those of the last pass that completed.
+        unfinished: Option<String>,
     },
     Kept,
     Acknowledged,
@@ -318,10 +731,19 @@ pub enum Outcome {
     Refused(String),
 }
 
+/// The registration rounds a check delivered, and how many of them the
+/// receipts show committed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registrations {
+    pub delivered: usize,
+    pub committed: usize,
+}
+
 /// Parses the recovery fields of a `job_submit` `job` object:
 /// `{ "kind": "recovery", "project": "<project id>", "scope": { "project_id",
 /// "directory", "archived" }, "action", ... }`, where `action` is `check`,
-/// `keep` (`operation_id`, `obligations`? digest), `acknowledge`
+/// `retry_registration` (`operation_id`), `keep` (`operation_id`,
+/// `obligations`? digest), `acknowledge`
 /// (`operation_id`), `dispose` (`operation_id`, `ordinal`, `mode`? of
 /// `file` | `empty_directory` | `tree`, or `path` and `stage`),
 /// `reconcile` or `accept_current_files` (`operation_id`),
@@ -357,6 +779,7 @@ pub fn parse(
     };
     let action = match text("action") {
         Some("check") => Action::Check,
+        Some("retry_registration") => Action::RetryRegistration { id: id()? },
         Some("keep") => Action::Keep {
             id: id()?,
             obligations: digest(false)?,
@@ -503,7 +926,7 @@ pub fn run(
         }
     };
     let mut store = composition.store()?;
-    let result = execute(composition, &mut store, request, &mut decide);
+    let result = execute(composition, &mut store, request, execution, &mut decide);
     let closed = store
         .close()
         .map_err(|e| format!("the native database connection did not close: {e}"));
@@ -511,6 +934,10 @@ pub fn run(
         Ok(outcome) => {
             let refused = match &outcome {
                 Outcome::Refused(why) => Some(format!("refused: {why}")),
+                Outcome::Checked {
+                    unfinished: Some(error),
+                    ..
+                } => Some(error.clone()),
                 _ => None,
             };
             // Node scans and settles a request after its job has settled, for
@@ -569,6 +996,7 @@ fn execute(
     composition: &Composition,
     store: &mut Store,
     request: Request,
+    execution: &Execution,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<Outcome, String> {
     let Request { project, action } = request;
@@ -577,31 +1005,38 @@ fn execute(
     let refused = |why: &str| Ok(Outcome::Refused(why.to_owned()));
     let target = |store: &Store, id: &OperationId| read(owned(store, label, &project, id));
     match action {
-        Action::Check => {
-            let scope = composition.scope(&project)?;
-            // The native pass has no archived mode: it restores, disposes of
-            // and removes what its records authorize, so it does not run on an
-            // archived project. The legacy pass observes one read-only.
-            let mut reports = if project.archived {
-                Vec::new()
-            } else {
-                // No business disposition authorizes disposal here: retained
-                // originals stay for an explicit disposal.
-                let none: super::Dispositions<'_> = &|_, _| None;
-                read(super::recover(
-                    store,
-                    &scope,
-                    RECOVERY_WORKSPACE_BYTES,
-                    none,
-                    decide,
-                ))?
-            };
-            reports.extend(read(legacy::recover_legacy(store, &scope, access, decide))?);
-            Ok(Outcome::Checked {
-                project: project.id,
-                reports,
-                native: !project.archived,
-            })
+        Action::Check => check(composition, store, &project, execution, decide),
+        Action::RetryRegistration { id } => {
+            // A retry registers business rows and, once committed, lets the
+            // native pass act, so it is withheld as every mutation is.
+            if project.archived {
+                return refused(ARCHIVED_MUTATION);
+            }
+            if target(store, &id)?.is_none() {
+                return refused(NOT_OWNED);
+            }
+            match super::retry_registration(store, &id) {
+                // Only the retried operation is passed again: the retry is a
+                // decision about it alone, so no other operation's round is
+                // delivered and no legacy recovery runs.
+                Ok(_) => {
+                    let scope = composition.scope(&project)?;
+                    let (reports, registrations, unfinished) =
+                        native_pass(composition, store, &scope, Some(&id), execution, decide)?;
+                    Ok(Outcome::Checked {
+                        project: project.id,
+                        reports,
+                        native: true,
+                        registrations,
+                        unfinished,
+                    })
+                }
+                // The records hold no refused round of this operation to retry.
+                Err(DurableError::Persistence(PersistenceError::Conflict(why))) => {
+                    Ok(Outcome::Refused(why))
+                }
+                Err(error) => undecided(error),
+            }
         }
         Action::Keep { id, obligations } => {
             let Some(record) = target(store, &id)? else {
@@ -734,6 +1169,166 @@ fn execute(
             )
         }
     }
+}
+
+/// "Check again" of `project`. The native pass has no archived mode: it
+/// restores, disposes of and removes what its records authorize, and it
+/// registers, so it does not run on an archived project. The legacy pass
+/// observes one read-only.
+fn check(
+    composition: &Composition,
+    store: &mut Store,
+    project: &Project,
+    execution: &Execution,
+    decide: &mut dyn FnMut() -> Flow,
+) -> Result<Outcome, String> {
+    let scope = composition.scope(project)?;
+    let (mut reports, registrations, mut unfinished) = if project.archived {
+        (Vec::new(), Registrations::default(), None)
+    } else {
+        native_pass(composition, store, &scope, None, execution, decide)?
+    };
+    // The legacy pass also writes, so it does not run once the native pass
+    // could not finish.
+    if unfinished.is_none() {
+        match legacy::recover_legacy(store, &scope, project.access(), decide) {
+            Ok(legacy) => reports.extend(legacy),
+            Err(error) => {
+                (reports, unfinished) = unfinished_after(reports, registrations, error)?;
+            }
+        }
+    }
+    Ok(Outcome::Checked {
+        project: project.id,
+        reports,
+        native: !project.archived,
+        registrations,
+        unfinished,
+    })
+}
+
+/// The native pass with the composition's disposal authority, delivering
+/// each registration round it reports due once ([`register`]) and passing
+/// again after a delivery, so the reports, and anything the receipts now
+/// authorize, follow what was committed. Each pass and delivery is bounded,
+/// and every round is delivered at most once, so the job ends; a round that
+/// did not commit stays due for a later check. With `only`, the passes cover
+/// that operation alone ([`super::recover_operation`]).
+///
+/// A committed round whose operation could not then be moved on ends the
+/// pass with that error as unfinished: passing again would only meet the
+/// same blocked advance. The operation stays `registering`, protected, and a
+/// later check settles it from the same receipt without registering again.
+fn native_pass(
+    composition: &Composition,
+    store: &mut Store,
+    scope: &Scope,
+    only: Option<&OperationId>,
+    execution: &Execution,
+    decide: &mut dyn FnMut() -> Flow,
+) -> Result<(Vec<Report>, Registrations, Option<String>), String> {
+    let dispositions: super::Dispositions<'_> = &*composition.dispositions;
+    let mut delivered: Vec<(OperationId, u32)> = Vec::new();
+    let mut registrations = Registrations::default();
+    let mut last = Vec::new();
+    loop {
+        let bytes = RECOVERY_WORKSPACE_BYTES;
+        let pass = match only {
+            Some(id) => super::recover_operation(store, scope, bytes, dispositions, decide, id),
+            None => super::recover(store, scope, bytes, dispositions, decide),
+        };
+        let reports = match pass {
+            Ok(reports) => reports,
+            Err(error) => {
+                let (reports, unfinished) = unfinished_after(last, registrations, error)?;
+                return Ok((reports, registrations, unfinished));
+            }
+        };
+        let due: Vec<RegistrationRequest> = reports
+            .iter()
+            .flat_map(|report| &report.conditions)
+            .filter_map(|condition| match condition {
+                Condition::RegistrationDue(request)
+                    if !delivered.contains(&(request.operation_id.clone(), request.round)) =>
+                {
+                    Some(request.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if due.is_empty() || execution.stop_requested() {
+            return Ok((reports, registrations, None));
+        }
+        for request in due {
+            delivered.push((request.operation_id.clone(), request.round));
+            let registered = register(store, execution, &request, Phase::Attention);
+            registrations.delivered += 1;
+            match registered {
+                Ok((RoundSettlement::Committed { unsettled, .. }, _)) => {
+                    registrations.committed += 1;
+                    if unsettled.is_some() {
+                        return Ok((reports, registrations, unsettled));
+                    }
+                }
+                Ok((RoundSettlement::Uncommitted, _)) => {}
+                Err(error) => {
+                    let (reports, unfinished) = unfinished_after(reports, registrations, error)?;
+                    return Ok((reports, registrations, unfinished));
+                }
+            }
+            if execution.stop_requested() {
+                return Ok((reports, registrations, None));
+            }
+        }
+        last = reports;
+    }
+}
+
+/// What a failure leaves of a check: once a round has committed, the reports
+/// of the last completed pass with the failure as unfinished, so the job
+/// still retains what the receipts established. Before that, the check
+/// established nothing to keep and fails as it is.
+fn unfinished_after(
+    reports: Vec<Report>,
+    registrations: Registrations,
+    error: PersistenceError,
+) -> Result<(Vec<Report>, Option<String>), String> {
+    if registrations.committed == 0 {
+        return Err(error.to_string());
+    }
+    Ok((reports, Some(error.to_string())))
+}
+
+/// Delivers the registration round `request` of an operation this job holds
+/// the project grant of, and settles it from its receipt: the shared seam of
+/// every job that registers. The job presents the round at its gate and
+/// waits, holding its grants and no transaction, for Node's report of its
+/// registration attempt; a stop does not end the wait, only the session's
+/// retirement does. Whatever the report, or with none, the
+/// round is then settled from the receipt alone: committed, the operation
+/// moves on to `next` (`executing`, `cleanup` or `attention`); not committed,
+/// it stays `registering` for the same round under the same permit, unless
+/// Node reported a definite refusal, which moves it to `attention` with the
+/// round unconfirmed. Nothing about the round's physical effects, their
+/// protection or retained data changes here. Also returns whether a stop
+/// accepted before the presentation withheld the round, which the receipt
+/// alone cannot tell from a failed attempt.
+pub fn register(
+    store: &mut Store,
+    execution: &Execution,
+    request: &RegistrationRequest,
+    next: Phase,
+) -> Result<(RoundSettlement, bool), PersistenceError> {
+    let wait = execution.await_registration(Registration {
+        operation_id: request.operation_id.as_str().to_owned(),
+        generation: request.generation.clone(),
+        round: request.round,
+        permit_token: request.permit_token.clone(),
+    });
+    let refused = wait == RegistrationWait::Reported(Attempt::Refused);
+    let settled =
+        store.settle_registration(&request.operation_id, request.round, next, refused)?;
+    Ok((settled, wait == RegistrationWait::Withheld))
 }
 
 /// Retains a reconciliation request for Node to scan, unless its coverage
@@ -899,13 +1494,20 @@ pub fn summary(retained: &Retained) -> Option<Value> {
     let outcome = retained.0.downcast_ref::<Outcome>()?;
     Some(match outcome {
         Outcome::Checked {
-            reports, native, ..
+            reports,
+            native,
+            registrations,
+            ..
         } => json!({
             "status": "checked",
             "native_pass": if *native { "ran" } else { "withheld_archived" },
             "operations": reports.len(),
             "settled": reports.iter().filter(|report| report.phase == Phase::Settled).count(),
             "observed": reports.iter().filter(|report| report.observed).count(),
+            "registrations": {
+                "delivered": registrations.delivered,
+                "committed": registrations.committed,
+            },
         }),
         Outcome::Kept => json!({ "status": "kept" }),
         Outcome::Acknowledged => json!({ "status": "acknowledged" }),
@@ -1186,8 +1788,9 @@ mod tests {
 
     use super::*;
     use crate::filesystem::workspace::tests::Scratch;
-    use crate::jobs::{JobState, Limits, Snapshot, Work};
-    use crate::persistence::records::{Effect, NewItem, NewOperation};
+    use crate::jobs::{GateView, JobState, Limits, Snapshot, Work};
+    use crate::persistence::records::{Effect, ItemOutcome, ItemState, NewItem, NewOperation, RetainedKind};
+    use crate::persistence::WORKSPACE_TOKEN_KEY;
     use crate::persistence::tests::{GENERATION, database};
     use crate::protocol::{self, Identity, Jobs, MAX_MESSAGE_BYTES as FRAME_LIMIT};
 
@@ -1211,15 +1814,24 @@ mod tests {
         /// Projects 7 and 8 with their directories, and an engine with
         /// `threads` execution threads.
         fn new(threads: usize) -> Fixture {
+            Fixture::composed(threads, false)
+        }
+
+        /// With `production`, the composition's area is the reserved
+        /// workspace of the projects root.
+        fn composed(threads: usize, production: bool) -> Fixture {
             let scratch = Scratch::new();
             let db = database(&scratch, "app.db", Some(SCHEMA));
             let projects = scratch.subdir("projects");
             for directory in ["7-p", "8-q"] {
                 std::fs::create_dir(projects.join(directory)).unwrap();
             }
-            let native = scratch.subdir("native");
-            let composition =
-                Composition::open(&db, GENERATION, &projects, &native, "projects").unwrap();
+            let composition = if production {
+                production_composition(&db, GENERATION, &projects).unwrap()
+            } else {
+                let native = scratch.subdir("native");
+                Composition::open(&db, GENERATION, &projects, &native, "projects").unwrap()
+            };
             let engine = Engine::new(Limits {
                 execution_threads: threads,
                 ..Limits::QUALIFICATION
@@ -1273,6 +1885,88 @@ mod tests {
             id
         }
 
+        /// Records the items `ordinals` of `id` applied, as their calls returned.
+        fn apply(&self, id: &OperationId, ordinals: std::ops::Range<u32>) {
+            let mut store = self.store();
+            store
+                .write(|w| {
+                    for ordinal in ordinals {
+                        w.record_item(id, ordinal, &applied(None))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.close().unwrap();
+        }
+
+        /// Admits a recovery job without waiting for it.
+        fn start(&mut self, fields: Value) -> u64 {
+            let Value::Object(job) = fields else {
+                panic!("not an object");
+            };
+            let grant = job["project"].as_str().unwrap().to_owned();
+            let request = parse(&job, &grant, &self.engine).unwrap();
+            self.submission += 1;
+            let work = Work::Recovery {
+                composition: Arc::clone(&self.composition),
+                request,
+            };
+            self.engine.submit(self.submission, &grant, work).unwrap().id
+        }
+
+        /// The registration job `job` waits for, with its gate token.
+        fn presented(&self, job: u64) -> (String, Registration) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(GateView::Registration {
+                    token,
+                    registration,
+                }) = self.engine.status(job).unwrap().gate
+                {
+                    return (token, registration);
+                }
+                assert!(std::time::Instant::now() < deadline, "job {job} presented nothing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn settled(&self, job: u64) -> Snapshot {
+            assert!(self.engine.wait_settled(Duration::from_secs(30)).settled());
+            self.engine.status(job).unwrap()
+        }
+
+        /// Writes the round's receipt as the Node.js registration
+        /// transaction does.
+        fn commit(&self, registration: &Registration) {
+            rusqlite::Connection::open(&self.db)
+                .unwrap()
+                .execute(
+                    "INSERT INTO native_registration_receipts
+                        (operation_id, registration_round, permit_token, reply, committed_at)
+                     VALUES (?1, ?2, ?3, '{}', 1)",
+                    rusqlite::params![
+                        registration.operation_id,
+                        registration.round,
+                        registration.permit_token
+                    ],
+                )
+                .unwrap();
+        }
+
+        /// Reports Node's attempt for the registration `job` waits for.
+        fn report(&self, job: u64, attempt: Attempt) {
+            let (token, registration) = self.presented(job);
+            self.engine
+                .registered(
+                    job,
+                    &token,
+                    &registration.operation_id,
+                    registration.round,
+                    attempt,
+                )
+                .unwrap();
+        }
+
         fn phase(&self, id: &OperationId) -> (Phase, Option<String>) {
             let record = self.store().operation(id).unwrap().unwrap();
             (record.phase, record.outcome)
@@ -1308,6 +2002,18 @@ mod tests {
             let reply = session.respond("recovery_view", &object, 1);
             store.close().unwrap();
             reply
+        }
+    }
+
+    fn applied(retained: Option<(&str, RetainedKind)>) -> ItemOutcome {
+        ItemOutcome {
+            state: ItemState::Applied,
+            stage_name: None,
+            stage_length: None,
+            retained_slot: retained.map(|(slot, _)| slot.to_owned()),
+            retained_kind: retained.map(|(_, kind)| kind),
+            pending: true,
+            detail: None,
         }
     }
 
@@ -1354,15 +2060,32 @@ mod tests {
     /// composition.
     fn session(fx: &Fixture, with_recovery: bool, frames: &[Value]) -> Vec<Value> {
         let roots = crate::staging::tests::Roots::new();
+        serve_frames(fx, Some(&roots.staging), None, with_recovery, false, frames)
+    }
+
+    /// One session of the production shape: no staging, every job gated.
+    fn production_session(fx: &Fixture, frames: &[Value]) -> Vec<Value> {
+        serve_frames(fx, None, None, true, true, frames)
+    }
+
+    fn serve_frames(
+        fx: &Fixture,
+        staging: Option<&Arc<crate::staging::Staging>>,
+        codec: Option<&Arc<crate::codec::Codec>>,
+        with_recovery: bool,
+        gated: bool,
+        frames: &[Value],
+    ) -> Vec<Value> {
         let store = fx.store();
         let jobs = Jobs {
             engine: &fx.engine,
-            staging: &roots.staging,
-            codec: None,
+            staging,
+            codec,
             recovery: with_recovery.then(|| protocol::Recovery {
                 store: &store,
                 composition: &fx.composition,
             }),
+            gated,
         };
         let input: Vec<u8> = frames.iter().flat_map(frame).collect();
         let mut out = Vec::new();
@@ -1379,11 +2102,38 @@ mod tests {
         decode(&out)
     }
 
+    /// Archive and Watermark plans arrive at the gate, so `archive_staging`,
+    /// `archive_create` and `watermark_create` exist only where every job is
+    /// gated and the composition grants the roots and the codec.
+    #[test]
+    fn archive_jobs_are_admitted_only_by_the_gated_composition_with_its_codec() {
+        let codec = Arc::new(crate::codec::tests::script("exit 64", Duration::from_secs(30)));
+        let hello = json!({ "type": "hello", "protocol": 2, "capabilities": ["jobs"] });
+        for kind in ["archive_staging", "archive_create", "watermark_create"] {
+            let fx = Fixture::new(0);
+            let submit = json!({
+                "type": "job_submit", "id": 2, "submission": 1,
+                "job": { "kind": kind, "project": "7" },
+            });
+            for (codec, with_recovery, gated) in [
+                (Some(&codec), true, false),
+                (None, true, true),
+                (Some(&codec), false, true),
+            ] {
+                let replies = serve_frames(&fx, None, codec, with_recovery, gated, &[hello.clone(), submit.clone()]);
+                assert_eq!(replies[1]["code"], "unsupported_job");
+            }
+            let replies = serve_frames(&fx, None, Some(&codec), true, true, &[hello.clone(), submit]);
+            assert_eq!(replies[1]["state"], "queued");
+            assert_eq!(fx.engine.status(1).unwrap().kind, kind);
+        }
+    }
+
     #[test]
     fn recovery_is_offered_only_by_its_composition_and_only_with_jobs() {
         let fx = Fixture::new(0);
         fx.seed(1, 7, 2, "out/a");
-        let hello = |capabilities: Value| json!({ "type": "hello", "protocol": 1, "capabilities": capabilities });
+        let hello = |capabilities: Value| json!({ "type": "hello", "protocol": 2, "capabilities": capabilities });
         // A records-only view never opens the project directory.
         let view = |id: u64, directory: &str| json!({ "type": "recovery_view", "id": id, "scope": scope(7, directory, false) });
         let submit = json!({
@@ -1451,6 +2201,7 @@ mod tests {
             json!({
                 "status": "checked", "native_pass": "ran",
                 "operations": 1, "settled": 0, "observed": 1,
+                "registrations": { "delivered": 0, "committed": 0 },
             })
         );
         assert_eq!(fx.phase(&id), (Phase::Attention, None));
@@ -1619,5 +2370,617 @@ mod tests {
         expected.sort();
         seen.sort();
         assert_eq!(seen, expected);
+    }
+
+    /// Every entry beneath `dir`, relative to it, with file contents.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_owned();
+            if path.is_dir() {
+                entries.push((name.clone(), None));
+                entries.extend(
+                    tree(&path)
+                        .into_iter()
+                        .map(|(inner, bytes)| (name.join(inner), bytes)),
+                );
+            } else {
+                entries.push((name, Some(std::fs::read(&path).unwrap())));
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    /// The production composition over a connection of its own.
+    fn production_composition(
+        db: &Path,
+        generation: &str,
+        projects: &Path,
+    ) -> io::Result<Composition> {
+        let mut store = Store::open_expecting(db, generation).unwrap();
+        let composition = Composition::open_production(&mut store, db, projects);
+        store.close().unwrap();
+        composition
+    }
+
+    fn database_token(db: &Path) -> Option<String> {
+        let store = Store::open(db).unwrap();
+        let token = store.workspace_token().unwrap();
+        store.close().unwrap();
+        token
+    }
+
+    fn marker_of(token: &str) -> String {
+        format!("{MARKER_PREFIX}{token}\n")
+    }
+
+    #[test]
+    fn the_reserved_workspace_is_bound_once_and_reopened_only_by_its_token() {
+        let scratch = Scratch::new();
+        let db = database(&scratch, "app.db", Some(SCHEMA));
+        let projects = scratch.subdir("projects");
+        let reserved = projects.join(RESERVED_WORKSPACE);
+        let open = |native: &Path| Composition::open(&db, GENERATION, &projects, native, "projects");
+
+        // The first start binds: a token in the database, then the workspace,
+        // created owner-only, with the same token in its marker.
+        assert_eq!(database_token(&db), None);
+        production_composition(&db, GENERATION, &projects).unwrap();
+        let token = database_token(&db).expect("the binding persisted its token");
+        assert!(is_workspace_token(&token));
+        let metadata = std::fs::symlink_metadata(&reserved).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777,
+            0o700
+        );
+        let marker = std::fs::read(reserved.join(WORKSPACE_MARKER)).unwrap();
+        assert_eq!(marker, marker_of(&token).as_bytes());
+        assert_eq!(marker.len(), MARKER_BYTES);
+
+        // Later starts reopen it as it is, also after the generation rotated:
+        // the binding is the database's, not its generation's.
+        production_composition(&db, GENERATION, &projects).unwrap();
+        let rotated = "fedcba9876543210fedcba9876543210";
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE app_meta SET value = ?1 WHERE key = 'creation_operation_generation'",
+                [rotated],
+            )
+            .unwrap();
+        production_composition(&db, rotated, &projects).unwrap();
+        assert_eq!(database_token(&db).as_deref(), Some(token.as_str()));
+        assert_eq!(std::fs::read(reserved.join(WORKSPACE_MARKER)).unwrap(), marker);
+
+        // Only the production composition grants it, under no other name or
+        // letter case; no other nesting is accepted either.
+        std::fs::create_dir(projects.join("other")).unwrap();
+        std::fs::create_dir(reserved.join("nested")).unwrap();
+        for native in [
+            reserved.clone(),
+            projects.join("other/../.creatorcrate-native"),
+            projects.join(".CreatorCrate-Native"),
+            projects.join("other"),
+            reserved.join("nested"),
+            projects.clone(),
+        ] {
+            let error = open(&native).err().expect("unauthorized nesting is refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{native:?}");
+        }
+        std::fs::remove_dir(reserved.join("nested")).unwrap();
+        // Nor through a link of another name, from a projects root the
+        // reserved workspace does not belong to.
+        let qualification = scratch.subdir("qualification");
+        let alias = scratch.path.join("alias");
+        std::os::unix::fs::symlink(&reserved, &alias).unwrap();
+        let error = Composition::open(&db, GENERATION, &qualification, &alias, "projects")
+            .err()
+            .expect("a link to the reserved workspace is refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("only by the production composition"), "{error}");
+        std::fs::remove_file(&alias).unwrap();
+
+        // Unrecorded contents of the bound workspace, whatever their names,
+        // stay untouched through a whole recovery pass.
+        let unrecorded = reserved.join(format!("op-{:032x}", 0xabc));
+        std::fs::create_dir(&unrecorded).unwrap();
+        std::fs::write(unrecorded.join("kept"), b"original").unwrap();
+        std::fs::create_dir(reserved.join("native-1-2")).unwrap();
+        std::fs::write(reserved.join("unknown"), b"foreign").unwrap();
+        let before = tree(&reserved);
+        let composition = Arc::new(production_composition(&db, rotated, &projects).unwrap());
+        let engine = Engine::new(Limits {
+            execution_threads: 1,
+            ..Limits::QUALIFICATION
+        })
+        .unwrap();
+        std::fs::create_dir(projects.join("7-p")).unwrap();
+        let check = recovery(7, false, json!({ "action": "check" }));
+        let request = parse(check.as_object().unwrap(), "7", &engine).unwrap();
+        engine
+            .submit(1, "7", Work::Recovery { composition, request })
+            .unwrap();
+        assert!(engine.wait_settled(Duration::from_secs(30)).settled());
+        assert_eq!(engine.status(1).unwrap().state, JobState::Succeeded);
+        assert_eq!(tree(&reserved), before);
+
+        // No project names the reserved workspace, in any letter case.
+        for directory in [RESERVED_WORKSPACE, ".CreatorCrate-Native"] {
+            let error = Project::parse(Some(&scope(7, directory, false))).unwrap_err();
+            assert!(error.contains("reserved native workspace"), "{error}");
+        }
+    }
+
+    /// The original defect: an existing `.creatorcrate-native` whose entries
+    /// carry the names a record's private directory and retention slot would
+    /// have. Without a binding to this database no composition is granted
+    /// over it, so no recovery job can reattach, restore or remove anything
+    /// in it, and nothing is adopted, created or changed while refusing.
+    #[test]
+    fn a_workspace_the_database_is_not_bound_to_is_refused_and_left_as_it_is() {
+        let fx = Fixture::new(0);
+        let projects = fx._scratch.path.join("projects");
+        let reserved = projects.join(RESERVED_WORKSPACE);
+        let id = fx.seed(1, 7, 1, "out/a");
+        let refused_with = |generation: &str, expected: &str| {
+            let error = production_composition(&fx.db, generation, &projects)
+                .err()
+                .expect("the workspace is refused");
+            assert!(error.to_string().contains(expected), "{error}");
+        };
+
+        // No token, workspace absent, but a native operation of the production
+        // root label exists: it could only have used an earlier workspace, so
+        // nothing is bound and nothing is created.
+        refused_with(GENERATION, "already exist");
+        assert_eq!(database_token(&fx.db), None);
+        assert!(std::fs::symlink_metadata(&reserved).is_err());
+
+        // No token, workspace present, even empty: never adopted.
+        std::fs::create_dir(&reserved).unwrap();
+        refused_with(GENERATION, "never adopted, even an empty one");
+        assert_eq!(std::fs::read_dir(&reserved).unwrap().count(), 0);
+        // Namesake contents: the record's private directory and a slot name.
+        let private = reserved.join(crate::durable::private_dir(&id));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("out-a0"), b"unrelated").unwrap();
+        std::fs::create_dir(reserved.join("native-1-2")).unwrap();
+        std::fs::write(reserved.join("native-1-2/original"), b"unrelated").unwrap();
+        let before = tree(&reserved);
+        refused_with(GENERATION, "never adopted");
+        assert_eq!(database_token(&fx.db), None);
+
+        // A database bound to some workspace, and this one's marker missing,
+        // malformed, a link, a project's marker, or another database's token.
+        let token = "ab".repeat(32);
+        rusqlite::Connection::open(&fx.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO app_meta (key, value) VALUES (?1, ?2)",
+                [WORKSPACE_TOKEN_KEY, &token],
+            )
+            .unwrap();
+        let marker = reserved.join(WORKSPACE_MARKER);
+        let cases: [(&dyn Fn(), &str); 5] = [
+            (&|| {}, "no ownership marker"),
+            (&|| std::fs::write(&marker, format!("creatorcrate-owner/1 {token}\n")).unwrap(), "is malformed"),
+            (&|| std::fs::write(&marker, &marker_of(&token)[..40]).unwrap(), "is malformed"),
+            (&|| std::os::unix::fs::symlink(private.join("out-a0"), &marker).unwrap(), "symbolic link"),
+            (&|| std::fs::write(&marker, marker_of(&"cd".repeat(32))).unwrap(), "another database"),
+        ];
+        for (setup, expected) in cases {
+            setup();
+            let before = tree(&reserved);
+            refused_with(GENERATION, expected);
+            assert_eq!(tree(&reserved), before, "{expected}");
+            std::fs::remove_file(&marker).ok();
+        }
+        assert_eq!(tree(&reserved), before);
+        assert_eq!(fx.phase(&id), (Phase::Executing, None));
+        assert_eq!(database_token(&fx.db).as_deref(), Some(token.as_str()));
+
+        // The matching marker grants it; the namesakes stay as they are.
+        std::fs::write(&marker, marker_of(&token)).unwrap();
+        production_composition(&fx.db, GENERATION, &projects).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(tree(&reserved), before);
+
+        // A bound workspace that is gone, or replaced by a link or a file, is
+        // neither recreated nor followed.
+        std::fs::rename(&reserved, fx._scratch.path.join("set-aside")).unwrap();
+        refused_with(GENERATION, "never recreated");
+        assert!(std::fs::symlink_metadata(&reserved).is_err());
+        let elsewhere = fx._scratch.subdir("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, &reserved).unwrap();
+        refused_with(GENERATION, "without following a link");
+        std::fs::remove_file(&reserved).unwrap();
+        std::fs::write(&reserved, b"file").unwrap();
+        refused_with(GENERATION, "without following a link");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(fx.phase(&id), (Phase::Executing, None));
+    }
+
+    /// The first binding writes the database, then the workspace, then its
+    /// marker. Whatever an interruption left, later starts refuse it and keep
+    /// it: a token whose workspace was never created, a workspace without its
+    /// marker, or a marker cut short.
+    #[test]
+    fn an_interrupted_first_binding_is_refused_and_kept() {
+        let scratch = Scratch::new();
+        let db = database(&scratch, "app.db", Some(SCHEMA));
+        let projects = scratch.subdir("projects");
+        let reserved = projects.join(RESERVED_WORKSPACE);
+        let mut store = Store::open_expecting(&db, GENERATION).unwrap();
+        let token = store.bind_workspace(PRODUCTION_ROOT_LABEL).unwrap();
+        // A second binding of the same database is refused.
+        assert!(matches!(
+            store.bind_workspace(PRODUCTION_ROOT_LABEL),
+            Err(PersistenceError::Conflict(_))
+        ));
+        store.close().unwrap();
+
+        let refused_with = |expected: &str| {
+            let error = production_composition(&db, GENERATION, &projects)
+                .err()
+                .expect("the incomplete binding is refused");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(database_token(&db).as_deref(), Some(token.as_str()));
+        };
+        refused_with("never recreated");
+        assert!(std::fs::symlink_metadata(&reserved).is_err());
+        std::fs::create_dir(&reserved).unwrap();
+        refused_with("no ownership marker");
+        std::fs::write(reserved.join(WORKSPACE_MARKER), &marker_of(&token)[..60]).unwrap();
+        std::fs::write(reserved.join("partial"), b"kept").unwrap();
+        let before = tree(&reserved);
+        refused_with("is malformed");
+        assert_eq!(tree(&reserved), before);
+    }
+
+    #[test]
+    fn a_gated_recovery_job_acts_only_once_it_is_proceeded() {
+        let fx = Fixture::composed(1, true);
+        let id = fx.seed(1, 7, 1, "out/a");
+        let hello = json!({ "type": "hello", "protocol": 2, "capabilities": ["jobs", "recovery"] });
+        let submit = |request: u64, submission: u64, extra: Value| {
+            let mut frame = json!({
+                "type": "job_submit", "id": request, "submission": submission,
+                "job": recovery(7, false, json!({ "action": "check" })),
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                frame[key] = value.clone();
+            }
+            frame
+        };
+        let token = |job: u64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(crate::jobs::GateView::Waiting { token, .. }) =
+                    fx.engine.status(job).unwrap().gate
+                {
+                    break token;
+                }
+                assert!(std::time::Instant::now() < deadline, "job {job} never waited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let replies = production_session(
+            &fx,
+            &[
+                hello.clone(),
+                submit(2, 1, json!({ "specification": { "bytes": 1 } })),
+                submit(3, 1, json!({})),
+            ],
+        );
+        assert_eq!(replies[1]["code"], "malformed_message");
+        assert_eq!(replies[2]["state"], "queued");
+        // Selected and holding its project grant, the job has done nothing.
+        let first = token(1);
+        assert_eq!(fx.phase(&id), (Phase::Executing, None));
+        let replies = production_session(
+            &fx,
+            &[
+                hello.clone(),
+                json!({ "type": "job_cancel", "id": 2, "job_id": 1 }),
+                json!({ "type": "job_proceed", "id": 3, "job_id": 1, "token": first, "offset": 0, "proceed": true }),
+            ],
+        );
+        assert_eq!(replies[1]["stop_requested"], true);
+        assert_eq!(replies[2]["code"], "gate_unavailable");
+        assert!(fx.engine.wait_settled(Duration::from_secs(30)).settled());
+        let cancelled = fx.engine.status(1).unwrap();
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.result, None);
+        assert_eq!(fx.phase(&id), (Phase::Executing, None));
+
+        // The project grant was released; the next job waits, then acts.
+        production_session(&fx, &[hello.clone(), submit(2, 2, json!({}))]);
+        let second = token(2);
+        assert_eq!(fx.phase(&id), (Phase::Executing, None));
+        let replies = production_session(
+            &fx,
+            &[
+                hello,
+                json!({ "type": "job_proceed", "id": 2, "job_id": 2, "token": first, "offset": 0, "proceed": true }),
+                json!({
+                    "type": "job_proceed", "id": 3, "job_id": 2, "token": second,
+                    "specification": { "bytes": 1 }, "offset": 0, "data": "x", "proceed": true,
+                }),
+                json!({ "type": "job_proceed", "id": 4, "job_id": 2, "token": second, "offset": 0, "proceed": true }),
+            ],
+        );
+        assert_eq!(replies[1]["code"], "gate_mismatch");
+        // A recovery job carries no specification.
+        assert_eq!(replies[2]["code"], "malformed_message");
+        assert_eq!(replies[3]["gate"], json!({ "state": "authorized" }));
+        assert!(fx.engine.wait_settled(Duration::from_secs(30)).settled());
+        assert_eq!(fx.engine.status(2).unwrap().state, JobState::Succeeded);
+        assert_eq!(fx.phase(&id), (Phase::Attention, None));
+    }
+
+    fn registrations(job: &Snapshot) -> (u64, u64) {
+        let registrations = &summary_of(job)["registrations"];
+        (
+            registrations["delivered"].as_u64().unwrap(),
+            registrations["committed"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_check_delivers_due_rounds_and_settles_them_from_the_receipt_alone() {
+        // Two threads, so a queued job of the project waits for its grant
+        // alone.
+        let mut fx = Fixture::new(2);
+        let check = || recovery(7, false, json!({ "action": "check" }));
+
+        // Committed while a stop is requested: the stop does not end the
+        // wait, since the attempt may be outstanding, so the project's next
+        // job is not selected until the attempt is reported. The report says
+        // nothing of the commit, as when its reply was lost; the receipt
+        // settles the round all the same.
+        let lost = fx.seed(1, 7, 2, "out/a");
+        fx.apply(&lost, 0..2);
+        let job = fx.start(check());
+        let (_, registration) = fx.presented(job);
+        assert_eq!(
+            registration,
+            Registration {
+                operation_id: lost.as_str().to_owned(),
+                generation: GENERATION.to_owned(),
+                round: 1,
+                permit_token: fx.store().operation(&lost).unwrap().unwrap().permit_token.unwrap(),
+            }
+        );
+        // The job waits holding its project grant, and no transaction: the
+        // registration transaction is free to commit.
+        assert_eq!(fx.phase(&lost), (Phase::Registering, None));
+        let next = fx.start(check());
+        assert!(fx.engine.cancel(job).unwrap().stop_requested);
+        fx.commit(&registration);
+        assert!(!fx.engine.wait_settled(Duration::from_millis(50)).settled());
+        assert_eq!(fx.engine.status(job).unwrap().state, JobState::Running);
+        assert_eq!(fx.engine.status(next).unwrap().state, JobState::Queued);
+        fx.report(job, Attempt::Failed);
+        let stopped = fx.settled(job);
+        assert_eq!(stopped.state, JobState::Cancelled);
+        assert_eq!(registrations(&stopped), (1, 1));
+        // The next check completes the operation without registering again.
+        let checked = fx.engine.status(next).unwrap();
+        assert_eq!(checked.state, JobState::Succeeded);
+        assert_eq!(registrations(&checked), (0, 0));
+        assert_eq!(fx.phase(&lost), (Phase::Settled, Some("resolved".to_owned())));
+
+        // Committed, but the operation cannot then be moved on, persistently:
+        // the check ends with that error and still retains the committed
+        // round. The operation stays registering and protected, and once the
+        // records can advance it, the next check settles it from the same
+        // receipt without registering again.
+        let blocked = fx.seed(3, 7, 1, "out/c");
+        fx.apply(&blocked, 0..1);
+        let job = fx.start(check());
+        let (_, registration) = fx.presented(job);
+        let database = rusqlite::Connection::open(&fx.db).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+                 BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
+            )
+            .unwrap();
+        fx.commit(&registration);
+        fx.report(job, Attempt::Committed);
+        let unfinished = fx.settled(job);
+        assert!(
+            matches!(&unfinished.state, JobState::Failed(message) if message.contains("advance refused")),
+            "{unfinished:?}"
+        );
+        assert_eq!(summary_of(&unfinished)["status"], "checked");
+        assert_eq!(registrations(&unfinished), (1, 1));
+        // A store refuses to open on the foreign trigger.
+        database.execute_batch("DROP TRIGGER refuse_advance").unwrap();
+        assert_eq!(fx.phase(&blocked), (Phase::Registering, None));
+        assert!(fx.store().items(&blocked).unwrap().iter().all(|item| item.pending));
+        let checked = fx.job(check()).unwrap();
+        assert_eq!(checked.state, JobState::Succeeded);
+        assert_eq!(registrations(&checked), (0, 0));
+        assert_eq!(fx.phase(&blocked), (Phase::Settled, Some("resolved".to_owned())));
+
+        // A failed attempt commits nothing: the round stays due, unchanged,
+        // and the next check delivers it again.
+        let failed = fx.seed(2, 7, 1, "out/b");
+        fx.apply(&failed, 0..1);
+        let job = fx.start(check());
+        let (_, first) = fx.presented(job);
+        fx.report(job, Attempt::Failed);
+        let done = fx.settled(job);
+        assert_eq!(done.state, JobState::Succeeded);
+        assert_eq!(registrations(&done), (1, 0));
+        assert_eq!(fx.phase(&failed), (Phase::Registering, None));
+
+        // A report of a commit that has no receipt settles nothing either.
+        let job = fx.start(check());
+        assert_eq!(fx.presented(job).1, first);
+        fx.report(job, Attempt::Committed);
+        assert_eq!(registrations(&fx.settled(job)), (1, 0));
+        assert_eq!(fx.phase(&failed), (Phase::Registering, None));
+
+        // A definite refusal without a receipt moves it to attention, where
+        // only a retry requests the round again.
+        let job = fx.start(check());
+        fx.report(job, Attempt::Refused);
+        assert_eq!(registrations(&fx.settled(job)), (1, 0));
+        assert_eq!(fx.phase(&failed), (Phase::Attention, None));
+        let view = fx.view(json!({ "scope": scope(7, "7-p", false) })).unwrap();
+        assert_eq!(
+            view["page"]["entries"][0]["actions"],
+            json!(["check_again", "retry_registration"])
+        );
+        let checked = fx.job(check()).unwrap();
+        assert_eq!(registrations(&checked), (0, 0));
+        assert_eq!(fx.phase(&failed), (Phase::Attention, None));
+
+        // The retry is withheld while archived and for another project.
+        let retry = |project: i64, archived: bool| {
+            recovery(project, archived, json!({ "action": "retry_registration", "operation_id": failed.as_str() }))
+        };
+        for (job, why) in [
+            (fx.job(retry(7, true)).unwrap(), ARCHIVED_MUTATION),
+            (fx.job(retry(8, false)).unwrap(), NOT_OWNED),
+        ] {
+            assert_eq!(summary_of(&job), json!({ "status": "refused", "reason": why }));
+        }
+        assert_eq!(fx.phase(&failed), (Phase::Attention, None));
+
+        // Another operation of the project, whose round is due.
+        let other = fx.seed(4, 7, 1, "out/d");
+        fx.apply(&other, 0..1);
+        let job = fx.start(check());
+        fx.report(job, Attempt::Failed);
+        fx.settled(job);
+        assert_eq!(fx.phase(&other), (Phase::Registering, None));
+        let records = |fx: &Fixture| {
+            let store = fx.store();
+            (store.operation(&other).unwrap(), store.items(&other).unwrap())
+        };
+        let untouched = records(&fx);
+
+        // The retry requests the same round under the same permit; committed,
+        // the receipt settles it whatever the report says, and the pass
+        // completes the operation. It passes that operation alone: the other
+        // one's due round is not delivered, nor is anything of it changed.
+        let job = fx.start(retry(7, false));
+        let (_, again) = fx.presented(job);
+        assert_eq!(again, first);
+        fx.commit(&again);
+        fx.report(job, Attempt::Failed);
+        let retried = fx.settled(job);
+        assert_eq!(retried.state, JobState::Succeeded);
+        assert_eq!(registrations(&retried), (1, 1));
+        assert_eq!(summary_of(&retried)["operations"], 1);
+        assert_eq!(fx.phase(&failed), (Phase::Settled, Some("resolved".to_owned())));
+        assert_eq!(records(&fx), untouched);
+
+        // Nothing is left to retry.
+        let refused = fx.job(retry(7, false)).unwrap();
+        assert!(
+            summary_of(&refused)["reason"]
+                .as_str()
+                .unwrap()
+                .contains("has no refused registration round"),
+            "{}",
+            summary_of(&refused)
+        );
+
+        // The end of the session ends a wait that no report ended, and the
+        // round settles from its receipt; with admission closed, nothing
+        // else is selected once the job releases its grants.
+        let job = fx.start(check());
+        let (_, registration) = fx.presented(job);
+        assert_eq!(registration.operation_id, other.as_str());
+        fx.commit(&registration);
+        fx.engine.join();
+        let retired = fx.engine.status(job).unwrap();
+        assert_eq!(retired.state, JobState::Cancelled);
+        assert_eq!(registrations(&retired), (1, 1));
+        assert_eq!(fx.phase(&other), (Phase::Attention, None));
+    }
+
+    #[test]
+    fn the_disposal_authority_is_consulted_only_for_a_committed_retained_original() {
+        let mut fx = Fixture::new(1);
+        let consulted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&consulted);
+        let (projects, native) = (fx._scratch.path.join("projects"), fx._scratch.path.join("native"));
+        let composition = Composition::open(&fx.db, GENERATION, &projects, &native, "projects")
+            .unwrap()
+            .with_dispositions(move |record, item| {
+                seen.lock().unwrap().push((record.id.as_str().to_owned(), item.ordinal));
+                None
+            });
+        fx.composition = Arc::new(composition);
+
+        // A replacement whose capture and publication both applied.
+        let id = OperationId::parse(&format!("{:032x}", 3)).unwrap();
+        let mut store = fx.store();
+        store
+            .write(|w| {
+                w.insert_operation(&NewOperation {
+                    id: id.clone(),
+                    label: "Watermark".to_owned(),
+                    project_id: Some(7),
+                    root_label: "projects".to_owned(),
+                    private_dir: crate::durable::private_dir(&id),
+                    registration_context: None,
+                })?;
+                w.advance(&id, Phase::Preparing, Phase::Executing)?;
+                for (ordinal, effect) in [(0, Effect::Capture), (1, Effect::Replace)] {
+                    w.insert_item(
+                        &id,
+                        &NewItem {
+                            ordinal,
+                            effect,
+                            path: "out/a.png".to_owned(),
+                            source_path: None,
+                            registration_context: None,
+                        },
+                    )?;
+                }
+                w.record_item(&id, 0, &applied(Some(("slot-0", RetainedKind::File))))?;
+                w.record_item(&id, 1, &applied(None))
+            })
+            .unwrap();
+        store.close().unwrap();
+        std::fs::create_dir(native.join(crate::durable::private_dir(&id))).unwrap();
+
+        // Refused: the original is never offered for disposal.
+        let check = || recovery(7, false, json!({ "action": "check" }));
+        let job = fx.start(check());
+        fx.report(job, Attempt::Refused);
+        fx.settled(job);
+        fx.job(check()).unwrap();
+        assert_eq!(fx.phase(&id), (Phase::Attention, None));
+        assert!(consulted.lock().unwrap().is_empty());
+
+        // Committed: the pass asks the authority about the retained original
+        // only; declined, the original stays retained for a decision.
+        let job = fx.start(recovery(
+            7,
+            false,
+            json!({ "action": "retry_registration", "operation_id": id.as_str() }),
+        ));
+        let (_, registration) = fx.presented(job);
+        fx.commit(&registration);
+        fx.report(job, Attempt::Committed);
+        let done = fx.settled(job);
+        assert_eq!(registrations(&done), (1, 1));
+        assert_eq!(*consulted.lock().unwrap(), vec![(id.as_str().to_owned(), 0)]);
+        assert_eq!(fx.phase(&id), (Phase::Attention, None));
+        let view = fx.view(json!({ "scope": scope(7, "7-p", false) })).unwrap();
+        let entry = &view["page"]["entries"][0];
+        assert_eq!(entry["actions"], json!(["check_again", "keep", "dispose"]));
+        assert_eq!(entry["items"][0]["disposable"], true);
     }
 }

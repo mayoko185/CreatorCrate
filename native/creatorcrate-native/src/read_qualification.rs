@@ -111,7 +111,7 @@ pub fn decoder_input(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let codec = match Codec::node(node, adapter, Codec::QUALIFICATION_DEADLINE) {
+    let codec = match Codec::node(node, adapter, Some(Codec::QUALIFICATION_DEADLINE)) {
         Ok(codec) => codec,
         Err(e) => {
             writeln!(err, "decoder: cannot use the codec: {e}")?;

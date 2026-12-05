@@ -25,8 +25,9 @@
 //! protected, and the rest of the plan `not_applied`. Nothing is replayed,
 //! reversed or compensated, and unrecorded private data is never adopted.
 //!
-//! **What settles automatically.** A preparation that left nothing, or only
-//! an empty directory; the registration of recorded completed effects and a
+//! **What settles automatically.** A preparation that left nothing, only an
+//! empty directory, or private staging in a directory its marker binds to it
+//! (`durable::clear_preparation`); the registration of recorded completed effects and a
 //! round whose receipt exists; the restoration of an original captured for a
 //! replacement that definitely did not publish, and then the removal of that
 //! replacement's unneeded candidate stage; the disposal of a retained
@@ -37,7 +38,8 @@
 //! remains, which it reports instead of failing.
 //!
 //! **What stays for a decision.** Uncertain items, with their data and
-//! protection; a preparation whose directory holds data; a restoration that
+//! protection; a preparation whose directory holds data that nothing binds to
+//! it; a restoration that
 //! is refused, such as by an occupied destination; a retained original no
 //! disposal authority covers; a refused registration round; recorded private
 //! data that is missing; anything on storage that does not answer; and every
@@ -89,7 +91,8 @@
 use rustix::fs::Stat;
 
 use crate::durable::{
-    DurableError, OperationDir, Scope, Status, reattach, reopen_operation, statuses,
+    ABANDONED, Cleared, DurableError, OperationDir, Scope, Status, clear_preparation, reattach,
+    reopen_operation, statuses,
 };
 use crate::filesystem::movement::{Disposal, DisposalMode, Moved, Restoration, Unmoved};
 use crate::filesystem::removal::{self, Outcome};
@@ -105,7 +108,6 @@ pub mod legacy;
 pub mod projection;
 
 /// Settled outcomes recorded here.
-const ABANDONED: &str = "abandoned";
 const RESOLVED: &str = "resolved";
 const RESOLVED_WITH_RESIDUE: &str = "resolved_with_residue";
 const KEPT: &str = "kept";
@@ -132,8 +134,9 @@ pub enum Condition {
     /// directory could not be observed: nothing was concluded from it, and a
     /// later pass reconciles again.
     Unavailable(String),
-    /// A preparation's directory exists and holds data. It was never adopted
-    /// or removed: only [`keep`] settles it, leaving the data in place.
+    /// A preparation's directory exists and holds data that nothing binds to
+    /// the operation. It was never adopted or removed: only [`keep`] settles
+    /// it, leaving the data in place.
     UnadoptedDirectory,
     /// The registration round must be requested, again if it was before,
     /// unchanged under its permit.
@@ -167,7 +170,8 @@ pub enum Condition {
     /// A record of another database generation: observed only.
     OtherGeneration(Presence),
     /// Nonessential private residue that could not be removed. It never
-    /// keeps an operation from settling.
+    /// keeps an operation from settling, except an interrupted preparation's
+    /// own staging, which stays unsettled for a later pass to remove.
     Residue(String),
     /// The records refused the action.
     Refused(String),
@@ -216,14 +220,39 @@ pub fn recover(
     dispositions: Dispositions<'_>,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<Vec<Report>, PersistenceError> {
+    pass_over(store, scope, workspace_bytes, dispositions, decide, None)
+}
+
+/// The pass of [`recover`] over the one native operation `id`, if it is
+/// unsettled under `scope`, and over nothing else: an explicit decision about
+/// one operation, such as [`retry_registration`], must not act on the other
+/// operations of the project.
+pub fn recover_operation(
+    store: &mut Store,
+    scope: &Scope,
+    workspace_bytes: u64,
+    dispositions: Dispositions<'_>,
+    decide: &mut dyn FnMut() -> Flow,
+    id: &OperationId,
+) -> Result<Vec<Report>, PersistenceError> {
+    pass_over(store, scope, workspace_bytes, dispositions, decide, Some(id))
+}
+
+fn pass_over(
+    store: &mut Store,
+    scope: &Scope,
+    workspace_bytes: u64,
+    dispositions: Dispositions<'_>,
+    decide: &mut dyn FnMut() -> Flow,
+    only: Option<&OperationId>,
+) -> Result<Vec<Report>, PersistenceError> {
     // Adopted legacy records name legacy staging directories, not native
     // ones: only `legacy::recover_legacy` reconciles them.
     let records = store.unsettled(scope.project_id(), scope.root_label())?;
     let mut reports = Vec::with_capacity(records.len());
-    for record in records
-        .into_iter()
-        .filter(|record| record.origin == Origin::Native)
-    {
+    for record in records.into_iter().filter(|record| {
+        record.origin == Origin::Native && only.is_none_or(|id| record.id == *id)
+    }) {
         if decide() == Flow::Stop {
             break;
         }
@@ -309,7 +338,8 @@ fn keep_refusal(
 }
 
 /// Requests a definitively refused registration round again, unchanged under
-/// its permit (`Write::retry_registration`).
+/// its permit (`Write::retry_registration`). Only that operation is then
+/// passed again ([`recover_operation`]).
 pub fn retry_registration(
     store: &mut Store,
     id: &OperationId,
@@ -512,11 +542,19 @@ impl<'p, 'a> Pass<'p, 'a> {
     }
 
     /// A record left in `preparing` names only where its directory would
-    /// be. It never acquires that directory: an empty one is removed (no
-    /// data can be lost), one holding data is left for a decision, and the
-    /// preparation settles once nothing of it remains. No item was ever
-    /// recorded, so nothing public can have changed.
+    /// be, and changed nothing public. Its directory is removed when it is
+    /// empty, or when its marker binds it to the operation, whose private
+    /// staging it then holds (`durable::clear_preparation`); one holding data
+    /// that nothing binds to it is left for a decision. The preparation
+    /// settles once nothing of it remains. A recorded item would contradict
+    /// the preparation, so then nothing is removed.
     fn preparation(&mut self, record: &OperationRecord) -> Result<Next, PersistenceError> {
+        if !self.store.items(&record.id)?.is_empty() {
+            self.condition(Condition::Refused(
+                "a preparing operation records items, so its directory is left as it is".to_owned(),
+            ));
+            return Ok(Next::Done);
+        }
         let reopened = self.scope.native().reopen_recorded(&record.private_dir);
         if reopened.as_ref().map_or_else(
             |error| matches!(error.kind, FsErrorKind::Missing | FsErrorKind::WrongType),
@@ -532,17 +570,27 @@ impl<'p, 'a> Pass<'p, 'a> {
                 self.not_answering(&error);
                 false
             }
-            Ok(workspace) => match workspace.remove_empty() {
-                Ok(()) => true,
-                Err(error) if error.kind == FsErrorKind::Changed => {
-                    self.condition(Condition::UnadoptedDirectory);
-                    false
+            Ok(workspace) => {
+                match clear_preparation(self.scope, record, workspace, &mut *self.decide) {
+                    Cleared::Removed => true,
+                    Cleared::Unbound => {
+                        self.condition(Condition::UnadoptedDirectory);
+                        false
+                    }
+                    Cleared::Stopped => {
+                        self.stopped = true;
+                        false
+                    }
+                    Cleared::Failed(error) if error.kind == FsErrorKind::Unavailable => {
+                        self.not_answering(&error);
+                        false
+                    }
+                    Cleared::Failed(error) => {
+                        self.condition(Condition::Residue(error.to_string()));
+                        false
+                    }
                 }
-                Err(error) => {
-                    self.not_answering(&error);
-                    false
-                }
-            },
+            }
         };
         if left {
             self.store

@@ -35,8 +35,7 @@ export function syncProjectAssetCategoryConsumers(document, renderedPage) {
     }
   }
 
-  const output = document.querySelector('[data-processing-field="outputCategorySlug"]');
-  if (output) {
+  for (const output of document.querySelectorAll('[data-processing-field="outputCategorySlug"], [data-processing-field="outputDirectory"]')) {
     const rendered = renderedPage.getElementById(output.id);
     const previous = output.value;
     syncRenderedSelect(output, rendered);

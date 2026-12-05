@@ -623,6 +623,7 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
             intent(Effect::Replace, "orig/y.png", None),
             intent(Effect::Move, "m/t.txt", Some("m/a.txt")),
             intent(Effect::Move, "m/final.txt", Some("m/t.txt")),
+            intent(Effect::Publish, "out/stopped.png", None),
             intent(Effect::Publish, "out/never.png", None),
         ])
         .unwrap();
@@ -708,21 +709,34 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
         (1, true)
     );
 
+    // A stop at the publication's final boundary hands the stage back
+    // unpublished.
+    let unpublished = operation
+        .publish_unless_stopped(
+            &dir,
+            dir.workspace(),
+            staged(dir.workspace(), "stopped.png", "stopped"),
+            || Flow::Stop,
+        )
+        .unwrap();
+    assert!(matches!(unpublished.outcome, Ok(Publication::Stopped(_))));
+    assert!(unpublished.recorded.is_ok());
+
     let finished = operation.finish().unwrap();
     assert_eq!(finished.phase, Phase::Registering);
     assert_eq!(finished.after_registration, Phase::Attention);
     let request = finished.registration.unwrap();
     assert_eq!(request.round, 1);
-    drop((published, copied, replaced, stopped, moved));
+    drop((published, copied, replaced, stopped, moved, unpublished));
 
     use ItemState::{Applied as A, NotApplied as N};
     let items = store.items(&id(1)).unwrap();
-    assert_eq!(states(&store, 1), [A, A, A, A, A, N, A, N, N]);
+    assert_eq!(states(&store, 1), [A, A, A, A, A, N, A, N, N, N]);
     // The incumbent of the unpublished replacement is withheld from the
     // round until its replacement is applied; everything else applied is in.
     let rounds: Vec<Option<u32>> = items.iter().map(|i| i.registered_round).collect();
     let r = Some(1u32);
-    assert_eq!(rounds, [r, r, r, r, None, None, r, None, None]);
+    assert_eq!(rounds, [r, r, r, r, None, None, r, None, None, None]);
     assert!(items[2].retained_slot.is_some() && items[4].retained_slot.is_some());
     assert_eq!(items[4].retained_kind, Some(RetainedKind::File));
     assert_eq!(
@@ -732,8 +746,9 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
     assert_eq!(items[5].stage_length, Some(5));
     assert!(items[5].pending, "the kept candidate stays protected");
     assert_eq!(items[7].detail.as_deref(), Some("stopped before this hop"));
-    assert_eq!(items[8].detail.as_deref(), Some(NOT_ATTEMPTED));
-    assert!(!items[8].pending && !items[7].pending);
+    assert_eq!(items[8].detail.as_deref(), Some("stopped before publication"));
+    assert_eq!(items[9].detail.as_deref(), Some(NOT_ATTEMPTED));
+    assert!(!items[9].pending && !items[8].pending && !items[7].pending);
     assert!(items[..5].iter().all(|i| i.pending) && items[6].pending);
     assert_eq!(
         items[1].registration_context.as_deref(),
@@ -746,7 +761,7 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
     assert!(fx.read("orig/y.png").is_none(), "the captured incumbent");
     assert_eq!(fx.read("m/t.txt").as_deref(), Some("moved"));
     assert!(fx.read("m/a.txt").is_none() && fx.read("m/final.txt").is_none());
-    assert!(fx.read("out/never.png").is_none());
+    assert!(fx.read("out/never.png").is_none() && fx.read("out/stopped.png").is_none());
     let captured_y = fx
         .operation_dir(1)
         .join(items[4].retained_slot.as_ref().unwrap())

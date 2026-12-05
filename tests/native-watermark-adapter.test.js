@@ -1,11 +1,14 @@
 // The fixed codec adapter's Watermark operations run as the native worker
-// runs them: one operation argument, a private prepared file as standard
-// input, one encoded image or one inspection on standard output. Renditions
-// are compared with the existing renderer run in this process with the
-// application's own Sharp settings, by decoded pixels.
+// runs them: the operation and, for the renderer's operations, the length of
+// the header the worker wrote, a private prepared file as standard input, one
+// encoded image or one inspection on standard output. Renditions are compared
+// with the existing renderer run in this process with the application's own
+// Sharp settings, by decoded pixels.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -45,10 +48,16 @@ function raw(dir, bytes) {
   return file;
 }
 
-function run(operation, inputFile) {
+// The header length the worker tells a Watermark operation: what it wrote.
+function headerBytes(file) {
+  const bytes = readFileSync(file);
+  return bytes.length < 4 ? 0 : bytes.readUInt32BE(bytes.length - 4);
+}
+
+function run(operation, inputFile, expected = operation.startsWith('watermark_') ? [String(headerBytes(inputFile))] : []) {
   const fd = openSync(inputFile, 'r');
   try {
-    const result = spawnSync(process.execPath, [ADAPTER, operation], { stdio: [fd, 'pipe', 'pipe'], maxBuffer: 256 * MIB });
+    const result = spawnSync(process.execPath, [ADAPTER, operation, ...expected], { stdio: [fd, 'pipe', 'pipe'], maxBuffer: 256 * MIB });
     return { status: result.status, stdout: result.stdout, stderr: result.stderr.toString('utf8') };
   } finally {
     closeSync(fd);
@@ -97,8 +106,10 @@ async function watermarkImage() {
 
 // The existing renderer as production calls it: the watermark prepared once,
 // each output rendered with its own maximum dimension.
-async function reference(source, watermark, rawOptions, format, maxDimension) {
-  const options = normalizeWatermarkOptions(rawOptions, { requireOutputCategory: false });
+async function reference(source, watermark, rawOptions, format, maxDimension, scaleMap) {
+  const options = normalizeWatermarkOptions(rawOptions, {
+    requireOutputCategory: false, ...(scaleMap === undefined ? {} : { scaleMap }),
+  });
   const prepared = await prepareWatermark(watermark, sharp, options.trimWatermark);
   return renderWatermarkedImage({
     baseInput: source, watermarkInput: prepared, options: { ...options, maxDimension }, outputFormat: format,
@@ -112,8 +123,9 @@ function prepareThroughAdapter(dir, watermark, options) {
   return prepared.stdout;
 }
 
-function renderThroughAdapter(dir, source, prepared, options, format, maxDimension) {
-  return run('watermark_render', framed(dir, [source, prepared], { options, format, maxDimension }));
+function renderThroughAdapter(dir, source, prepared, options, format, maxDimension, scaleMap) {
+  const header = { options, format, maxDimension, ...(scaleMap === undefined ? {} : { scaleMap }) };
+  return run('watermark_render', framed(dir, [source, prepared], header));
 }
 
 describe('codec adapter watermark_prepare', () => {
@@ -198,55 +210,79 @@ describe('codec adapter watermark_render', () => {
       [run('watermark_prepare', framed(dir, [notImage], { options: {} })), /^codec-adapter watermark_prepare: /],
       [run('watermark_prepare', framed(dir, [Buffer.from('GIF89a')], { options: {} })), /^codec-adapter watermark_prepare: /],
       [renderThroughAdapter(dir, source, prepared, { position: 'nowhere' }, 'png', null), /watermark position is unsupported/],
-      [renderThroughAdapter(dir, source, prepared, {}, 'gif', null), /names no output format/],
+      [renderThroughAdapter(dir, source, prepared, {}, 'gif', null), /concrete watermark output format is required/],
       [renderThroughAdapter(dir, source, prepared, {}, 'png', 0), /invalid maxDimension/],
       [run('watermark_render', framed(dir, [source], { options: {}, format: 'png' })), /must list 2 part sizes/],
       [run('watermark_render', raw(dir, Buffer.from('xx'))), /no header/],
+      // The header length the worker wrote, not the input's own trailer.
+      [run('watermark_render', framed(dir, [source, prepared], { options: {}, format: 'png' }), ['5']), /header length \d+ is not the expected 5/],
     ]) {
       expect(result.status).toBe(1);
       expect(result.stdout.length).toBe(0);
       expect(result.stderr).toMatch(message);
     }
+    const unexpected = run('watermark_prepare', framed(dir, [watermark], { options: {} }), []);
+    expect([unexpected.status, unexpected.stdout.length]).toEqual([2, 0]);
+    expect(unexpected.stderr).toMatch(/^usage: .*watermark_prepare <header-bytes>/);
   }, 60_000);
 
-  it('refuses images above the pixel and side bounds before decoding them', async () => {
+  // Production renders TIFF sources and images of any size Sharp's default
+  // pixel limit admits; the Watermark qualification bounds are not applied.
+  it('renders TIFF sources and sources beyond the qualification bounds as the existing renderer does', async () => {
     const dir = scratch();
-    // Small compressed files that would decode to large rasters.
-    const solid = (width, height) => sharp({ create: { width, height, channels: 3, background: '#808080' } }).png({ compressionLevel: 9 }).toBuffer();
-    const huge = await solid(8000, 8000);
-    expect(huge.length).toBeLessThan(2 * MIB);
-    const wide = await solid(20_000, 8);
-    const prepared = prepareThroughAdapter(dir, await watermarkImage(), {});
-    const tooMany = renderThroughAdapter(dir, huge, prepared, {}, 'png', null);
-    expect(tooMany.status).toBe(1);
-    expect(tooMany.stderr).toMatch(/pixel limit/i);
-    const tooWide = renderThroughAdapter(dir, wide, prepared, {}, 'png', null);
-    expect(tooWide.status).toBe(1);
-    expect(tooWide.stderr).toMatch(/20000x8, outside 1 to 16384 pixels per side/);
-    const bigMark = run('watermark_prepare', framed(dir, [await solid(5000, 5000)], { options: {} }));
-    expect(bigMark.status).toBe(1);
-    expect(bigMark.stderr).toMatch(/pixel limit/i);
-    // The decoder enforces the bound, not only the header check: a prepared
-    // watermark is decoded under the watermark bound too.
-    const viaRender = renderThroughAdapter(dir, await photo(300, 200, 'png'), await solid(5000, 5000), {}, 'png', null);
-    expect(viaRender.status).toBe(1);
-    expect(viaRender.stderr).toMatch(/pixel limit/i);
+    const watermark = await watermarkImage();
+    const tiff = await sharp(await photo(600, 400, 'png')).tiff().toBuffer();
+    const wide = await sharp({ create: { width: 20_000, height: 8, channels: 3, background: '#808080' } }).png().toBuffer();
+    for (const [source, options, format, maxDimension, size] of [
+      [tiff, { position: 'tr' }, 'jpeg', 300, [300, 200]],
+      [wide, { position: 'bl', scaleBasis: 'height' }, 'png', null, [20_000, 8]],
+    ]) {
+      const prepared = prepareThroughAdapter(dir, watermark, options);
+      const rendered = renderThroughAdapter(dir, source, prepared, options, format, maxDimension);
+      expect(rendered.stderr).toBe('');
+      expect(rendered.status).toBe(0);
+      const actual = await decoded(rendered.stdout);
+      expect(actual).toEqual(await decoded((await reference(source, watermark, options, format, maxDimension)).buffer));
+      expect([actual.format, actual.width, actual.height]).toEqual([format, ...size]);
+    }
+  }, 60_000);
+
+  it('scales the watermark with the managed scale map the header carries', async () => {
+    const dir = scratch();
+    const source = await photo(600, 400, 'png');
+    const watermark = await watermarkImage();
+    const options = { position: 'c', opacity: 1 };
+    const prepared = prepareThroughAdapter(dir, watermark, options);
+    const scaleMap = { '600x400': 0.6, default: 0.05 };
+    const mapped = renderThroughAdapter(dir, source, prepared, options, 'png', null, scaleMap);
+    expect(mapped.stderr).toBe('');
+    const expected = await reference(source, watermark, options, 'png', null, scaleMap);
+    expect(expected.watermark.scale).toBe(0.6);
+    expect(await decoded(mapped.stdout)).toEqual(await decoded(expected.buffer));
+    // Null is no map (the manual scale); absent is the built-in map.
+    const manual = renderThroughAdapter(dir, source, prepared, options, 'png', null, null);
+    expect(await decoded(manual.stdout)).toEqual(await decoded((await reference(source, watermark, options, 'png', null, null)).buffer));
+    const builtIn = renderThroughAdapter(dir, source, prepared, options, 'png', null);
+    expect(await decoded(builtIn.stdout)).toEqual(await decoded((await reference(source, watermark, options, 'png', null)).buffer));
+    expect(new Set([mapped, manual, builtIn].map(({ stdout }) => digest(stdout))).size).toBe(3);
   }, 60_000);
 });
 
 // The scaled watermark overlay follows the composite size and the
 // watermark's aspect ratio, so a small source and watermark can ask for an
-// overlay beyond the decoded bounds. The trace preload reports each resize
-// Sharp accepts and each resizing pipeline it executes.
+// overlay beyond the decoder's pixel limit. The trace preload reports each
+// resize Sharp accepts and each resizing pipeline it executes.
 describe('codec adapter intermediate bounds', () => {
   const TRACE = pathToFileURL(fileURLToPath(new URL('./helpers/sharp-resize-trace.js', import.meta.url))).href;
   const opaque = (width, height) => sharp({ create: { width, height, channels: 4, background: { r: 30, g: 60, b: 200, alpha: 1 } } }).png().toBuffer();
   const sourceImage = (width, height) => sharp({ create: { width, height, channels: 3, background: '#b0b0b0' } }).png().toBuffer();
 
   function renderTraced(dir, source, prepared, options, format, maxDimension) {
-    const fd = openSync(framed(dir, [source, prepared], { options, format, maxDimension }), 'r');
+    const file = framed(dir, [source, prepared], { options, format, maxDimension });
+    const fd = openSync(file, 'r');
     try {
-      const result = spawnSync(process.execPath, ['--import', TRACE, ADAPTER, 'watermark_render'], { stdio: [fd, 'pipe', 'pipe'], maxBuffer: 256 * MIB });
+      const args = ['--import', TRACE, ADAPTER, 'watermark_render', String(headerBytes(file))];
+      const result = spawnSync(process.execPath, args, { stdio: [fd, 'pipe', 'pipe'], maxBuffer: 256 * MIB });
       const stderr = result.stderr.toString('utf8');
       const traced = (event) => [...stderr.matchAll(new RegExp(`^trace: resize (\\d+)x(\\d+) ${event}$`, 'gm'))].map(([, w, h]) => `${w}x${h}`);
       return {
@@ -276,30 +312,12 @@ describe('codec adapter intermediate bounds', () => {
 
   it.each([
     ['after', null],
-    ['before', 500],
-  ])('refuses the extreme-aspect overlay before producing it (watermark %s resize)', async (_, maxDimension) => {
-    // 16000x10 source, 10x200 watermark: a 10% width-basis overlay is
-    // 1600x32000, 51.2 megapixels and 32000 pixels tall.
-    const options = { scale: 4, scaleBasis: 'width', watermarkBeforeResize: maxDimension !== null };
-    await refused('1600x32000', 'a resize to 1600x32000 is outside 1 to 16384 pixels per side', {
-      source: await sourceImage(16_000, 10), watermark: await opaque(10, 200), options, maxDimension,
-    });
-  }, 60_000);
-
-  it('refuses an overlay above the side bound within the pixel bound', async () => {
-    // 1600x17600 is 28.2 megapixels.
-    await refused('1600x17600', 'a resize to 1600x17600 is outside 1 to 16384 pixels per side', {
-      source: await sourceImage(16_000, 10), watermark: await opaque(10, 110), options: { scaleBasis: 'width' },
-    });
-    await refused('16385x163', 'a resize to 16385x163 is outside 1 to 16384 pixels per side', {
-      source: await sourceImage(200, 100), watermark: await opaque(1000, 10), options: { fixedWatermarkWidthPx: 16_385 },
-    });
-  }, 60_000);
-
-  it('refuses an overlay above the pixel bound within the side bound', async () => {
-    // 10002x5001 is 50,020,002 pixels, each side within 16384.
-    await refused('10002x5001', 'a resize to 10002x5001 exceeds 50000000 pixels', {
-      source: await sourceImage(200, 100), watermark: await opaque(2, 1), options: { fixedWatermarkWidthPx: 10_002 },
+    ['before', 100],
+  ])('refuses an overlay above the decoder pixel limit before producing it (watermark %s resize)', async (_, maxDimension) => {
+    // 23171x11585 is 268,436,035 pixels, just above Sharp's default limit.
+    const options = { fixedWatermarkWidthPx: 23_171, watermarkBeforeResize: maxDimension !== null };
+    await refused('23171x11585', 'a resize to 23171x11585 exceeds 268402689 pixels', {
+      source: await sourceImage(200, 100), watermark: await opaque(2, 1), options, maxDimension,
     });
   }, 60_000);
 

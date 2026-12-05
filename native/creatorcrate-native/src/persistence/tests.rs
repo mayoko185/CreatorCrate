@@ -434,7 +434,7 @@ fn registration_rounds_are_fixed_and_settle_only_from_receipts() {
 
     // Without a receipt the round is not committed and stays retryable.
     let settle = |store: &mut Store, round, next, refused| {
-        store.write(|w| w.settle_registration(&op, round, next, refused))
+        store.settle_registration(&op, round, next, refused)
     };
     assert_eq!(
         settle(&mut store, 1, Phase::Executing, false).unwrap(),
@@ -457,7 +457,30 @@ fn registration_rounds_are_fixed_and_settle_only_from_receipts() {
     assert_eq!(store.registering().unwrap(), vec![first.clone()]);
     let committed = RoundSettlement::Committed {
         reply: r#"{"registered":2}"#.to_owned(),
+        unsettled: None,
     };
+
+    // The receipt is the committed registration even when moving the
+    // operation on then fails: the operation stays registering for the
+    // same receipt to settle it later.
+    let advance = Connection::open(&path).unwrap();
+    advance
+        .execute_batch(
+            "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+             BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
+        )
+        .unwrap();
+    match settle(&mut store, 1, Phase::Executing, false).unwrap() {
+        RoundSettlement::Committed { reply, unsettled } => {
+            assert_eq!(reply, r#"{"registered":2}"#);
+            assert!(unsettled.unwrap().contains("advance refused"));
+        }
+        RoundSettlement::Uncommitted => panic!("an established receipt was lost"),
+    }
+    assert_eq!(store.registering().unwrap(), vec![first.clone()]);
+    advance.execute_batch("DROP TRIGGER refuse_advance").unwrap();
+    drop(advance);
+
     assert_eq!(
         settle(&mut store, 1, Phase::Executing, false).unwrap(),
         committed

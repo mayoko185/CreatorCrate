@@ -139,7 +139,7 @@ impl Workspace<'_> {
     /// lookup, which may block on a network filesystem, and immediately
     /// before the link attempt. A stop hands the stage back unpublished; once
     /// the attempt is made, its outcome is settled as it is.
-    pub(super) fn publish_unless_stopped(
+    pub(crate) fn publish_unless_stopped(
         &self,
         stage: Stage,
         destination: &ContainedRoot,

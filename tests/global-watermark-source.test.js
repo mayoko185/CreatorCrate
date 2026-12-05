@@ -344,6 +344,43 @@ describe('global filesystem-backed Watermark source', () => {
     expect(service.resolveForProcessing(id).watermark).toMatchObject({ id, width: 99, height: 4 });
   });
 
+  it('resolves a source edited since the last scan for native processing, but never an unavailable one', async () => {
+    service.ensureRoot();
+    fs.mkdirSync(path.join(watermarkRoot, 'brand'));
+    const sourcePath = path.join(watermarkRoot, 'brand', 'logo.png');
+    fs.writeFileSync(sourcePath, await png());
+    await service.scanWatermarks();
+    const id = service.listWatermarks()[0].id;
+    const digest = repository.findById(id).sha256;
+
+    // The worker reads the file as it is now; the digest stays Scan's.
+    fs.writeFileSync(sourcePath, await png({ width: 99, height: 4 }));
+    expect(service.resolveForNativeProcessing(id)).toEqual({
+      watermark: expect.objectContaining({ id, relativePath: 'brand/logo.png' }),
+      relativePath: 'brand/logo.png',
+    });
+    expect(repository.findById(id).sha256).toBe(digest);
+    // A native Preview renders the same current bytes; a file that is not a PNG is refused.
+    expect(service.readForNativePreview(id).bytes).toEqual(fs.readFileSync(sourcePath));
+    fs.writeFileSync(sourcePath, 'GIF89a not a PNG');
+    expect(() => service.readForNativePreview(id)).toThrowError(expect.objectContaining({
+      code: 'WATERMARK_FILE_INVALID',
+    }));
+    fs.writeFileSync(sourcePath, await png({ width: 99, height: 4 }));
+
+    fs.rmSync(sourcePath);
+    expect(() => service.readForNativePreview(id)).toThrowError(expect.objectContaining({
+      code: 'WATERMARK_FILE_INVALID',
+    }));
+    await service.scanWatermarks();
+    expect(() => service.resolveForNativeProcessing(id)).toThrowError(expect.objectContaining({
+      code: 'WATERMARK_NOT_FOUND',
+    }));
+    expect(() => service.resolveForNativeProcessing(id + 1000)).toThrowError(expect.objectContaining({
+      code: 'WATERMARK_NOT_FOUND',
+    }));
+  });
+
   it('serves trusted global candidates and images while exposing no source mutations', async () => {
     service.ensureRoot();
     const bytes = await png({ width: 9, height: 6 });
@@ -395,5 +432,48 @@ describe('global filesystem-backed Watermark source', () => {
     await request(app).post(`/processing/watermarks/${candidate.id}/rename`).send({}).expect(404);
     await request(app).post(`/processing/watermarks/${candidate.id}/replace`).send({}).expect(404);
     await request(app).post(`/processing/watermarks/${candidate.id}/delete`).send({}).expect(404);
+  });
+
+  it('keeps a default Watermark and serves its thumbnail after a valid PNG replacement without Scan', async () => {
+    service.ensureRoot();
+    const sourcePath = path.join(watermarkRoot, 'cc-wm-badge.png');
+    fs.writeFileSync(sourcePath, await png({ width: 12, height: 4 }));
+    const router = createProcessingRouter({
+      watermarkService: service,
+      watermarkDefaultService: createWatermarkDefaultService({ appMetaRepository: createAppMetaRepository(db), watermarkService: service }),
+      watermarkScaleMapService: { getScaleMap: () => ({ definition: {} }), replaceScaleMap: (definition) => ({ definition }) },
+      processingPresetService: { listPresets: () => [] },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use(router);
+    await request(app).post('/processing/watermarks/scan').expect(200);
+    const { id } = service.listWatermarks()[0];
+    await request(app).post('/processing/watermarks/default').send({ watermarkId: id }).expect(200);
+    const original = await request(app).get(`/processing/watermarks/${id}/image`).expect(200);
+    const digest = repository.findById(id).sha256;
+
+    const replacement = await png({ width: 10, height: 5, red: 40 });
+    fs.writeFileSync(sourcePath, replacement);
+    expect((await request(app).get('/processing/watermarks/default').expect(200)).body).toEqual({ ok: true, watermarkId: id });
+    await request(app).post('/processing/watermarks/default').send({ watermarkId: id }).expect(200);
+    const current = await request(app).get(`/processing/watermarks/${id}/image`).expect(200);
+    expect(Buffer.from(current.body)).toEqual(replacement);
+    expect(current.headers['cache-control']).toBe('private, no-cache');
+    expect(current.headers.etag).not.toBe(original.headers.etag);
+    await request(app).get(`/processing/watermarks/${id}/image`).set('If-None-Match', original.headers.etag).expect(200);
+    await request(app).get(`/processing/watermarks/${id}/image`).set('If-None-Match', current.headers.etag).expect(304);
+    expect(repository.findById(id)).toMatchObject({ sha256: digest, width: 12, height: 4, source_present: 1 });
+
+    for (const unusable of ['GIF89a not a PNG', null]) {
+      if (unusable === null) fs.rmSync(sourcePath);
+      else fs.writeFileSync(sourcePath, unusable);
+      expect((await request(app).get('/processing/watermarks/default').expect(200)).body).toEqual({ ok: true, watermarkId: null });
+      expect((await request(app).get(`/processing/watermarks/${id}/image`).expect(400)).body.error.code).toBe('WATERMARK_FILE_INVALID');
+      await request(app).post('/processing/watermarks/default').send({ watermarkId: id }).expect(400);
+    }
+    expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(DEFAULT_WATERMARK_META_KEY)).toEqual({ value: String(id) });
+    fs.writeFileSync(sourcePath, replacement);
+    expect((await request(app).get('/processing/watermarks/default').expect(200)).body).toEqual({ ok: true, watermarkId: id });
   });
 });

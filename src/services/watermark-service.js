@@ -240,6 +240,21 @@ export function createWatermarkService({
     };
   }
 
+  function resolveNative(id) {
+    const record = requireRecord(id);
+    if (record.source_relative_path) {
+      if (record.source_present !== 1) {
+        throw new WatermarkServiceError('Watermark source is not currently available.', {
+          code: 'WATERMARK_NOT_FOUND',
+        });
+      }
+      const relativePath = normalizeSourceRelativePath(record.source_relative_path);
+      return { watermark: publicSourceRecord(record), relativePath, locate: () => resolveSourcePath(relativePath) };
+    }
+    const filePath = resolveStoragePath(record.storage_key);
+    return { watermark: publicRecord(record), relativePath: record.storage_key, locate: () => filePath };
+  }
+
   function readVerified(record) {
     if (!record || !SHA256_PATTERN.test(record.sha256 || '')) {
       throw new WatermarkServiceError('Watermark registry metadata is invalid.', { code: 'WATERMARK_RESOURCE_TAMPERED' });
@@ -610,5 +625,52 @@ export function createWatermarkService({
       const { filePath, bytes } = readVerified(record);
       return { watermark: publicRecord(record), filePath, bytes };
     },
+
+    /**
+     * The selected Watermark for native processing: its record and its path
+     * relative to the managed Watermark root, from which the worker reads the
+     * file as it currently is. A valid PNG edited or replaced since the last
+     * Scan stays usable, so its recorded digest, which Scan keeps for
+     * reconciliation, is not compared. Reads no file: the worker refuses a
+     * missing, non-regular or linked file and the renderer an invalid image.
+     */
+    resolveForNativeProcessing(id) {
+      const { watermark, relativePath } = resolveNative(id);
+      return { watermark, relativePath };
+    },
+
+    /**
+     * A discovered Watermark read as its file is now: a contained, regular PNG
+     * file reached without a final link. Its recorded digest, which Scan keeps
+     * for reconciliation, is not compared, so a valid PNG replaced between
+     * operations keeps its identity for the configured default and thumbnail
+     * as it does for native processing.
+     */
+    readCurrent,
+
+    /**
+     * The Watermark `resolveForNativeProcessing` names, read as it is now for a
+     * native Preview, so Preview renders what the worker will.
+     */
+    readForNativePreview(id) {
+      return readCurrent(id);
+    },
   };
+
+  function readCurrent(id) {
+    const { watermark, locate } = resolveNative(id);
+    const filePath = locate();
+    try {
+      const stats = fs.lstatSync(filePath);
+      if (stats.isSymbolicLink() || !stats.isFile()) throw new Error('Not a regular file.');
+      const bytes = fs.readFileSync(filePath);
+      if (!bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) throw new Error('Not a PNG.');
+      return { watermark, bytes };
+    } catch (cause) {
+      throw new WatermarkServiceError('Watermark file is missing or is not a PNG image.', {
+        code: 'WATERMARK_FILE_INVALID',
+        cause,
+      });
+    }
+  }
 }

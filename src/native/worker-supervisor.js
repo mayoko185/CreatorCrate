@@ -1,11 +1,12 @@
 // Connection and process-lifetime supervision for the bundled Rust worker
 // (native/). It only starts the worker in its private protocol mode, validates
 // the handshake, carries the qualification ping and, in the job-qualification
-// composition, job requests, detects failure, keeps a bounded stderr tail and
-// shuts the process down with verified exit. Native job admission, scheduling,
-// lifecycle, cancellation and outcomes belong to the worker: this module relays
-// one request at a time and keeps no job state. Nothing in production starts
-// it; see src/native/qualify-worker.js and src/native/recovery.js.
+// and production compositions, job requests, detects failure, keeps a bounded
+// stderr tail and shuts the process down with verified exit. Native job
+// admission, scheduling, lifecycle, gates, cancellation and outcomes belong to
+// the worker: this module relays one request at a time and keeps no job
+// state. Nothing in production starts it; see src/native/qualify-worker.js,
+// src/native/processing-client.js and src/native/recovery.js.
 //
 // There are deliberately no retries, restarts, heartbeats or request queues:
 // any connection failure ends the connection and terminates the process.
@@ -33,6 +34,10 @@ const DATABASE_FLAG = '--database';
 // Follows the database, with the projects root, the native workspace area and
 // the root label of project directories the recovery capability is granted.
 const RECOVERY_FLAG = '--recovery';
+// Selects the worker's production composition, followed by the database path,
+// its generation, the projects root, the Node.js executable and the codec
+// adapter script.
+const PRODUCTION_FLAG = '--production';
 const GENERATION_PATTERN = /^[0-9a-f]{32}$/;
 // As `native_operations.root_label` admits it.
 const ROOT_LABEL_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -169,6 +174,9 @@ class NativeWorkerConnection {
   get jobs() { return this.#jobs; }
   // True once the worker granted the recovery capability.
   get recovery() { return this.#recovery; }
+  // True for the production composition, which holds every job at its
+  // execution gate until `job_proceed`.
+  get gated() { return Boolean(this.#options.production); }
   get failure() { return this.#failure; }
   // Set only from the child's 'exit' event (or a spawn that created no process).
   get exit() { return this.#exit; }
@@ -184,12 +192,18 @@ class NativeWorkerConnection {
 
   async start() {
     const ready = new Promise((resolve, reject) => { this.#startup = { resolve, reject }; });
-    const { leadingArgs, qualifyJobs } = this.#options;
+    const { leadingArgs, qualifyJobs, production } = this.#options;
     const jobArgs = qualifyJobs ? [JOBS_FLAG, qualifyJobs.inputRoot, qualifyJobs.workspaceRoot] : [];
     const { codec, database, recovery } = qualifyJobs || {};
     if (codec) jobArgs.push(CODEC_FLAG, codec.node, codec.adapter);
     if (database) jobArgs.push(DATABASE_FLAG, database.path, database.generation);
     if (recovery) jobArgs.push(RECOVERY_FLAG, recovery.projectsRoot, recovery.nativeRoot, recovery.rootLabel);
+    if (production) {
+      jobArgs.push(
+        PRODUCTION_FLAG, production.database.path, production.database.generation, production.projectsRoot,
+        production.codec.node, production.codec.adapter,
+      );
+    }
     const args = [...leadingArgs, PROTOCOL_FLAG, ...jobArgs];
     try {
       this.#child = spawn(this.#executable, args, {
@@ -232,7 +246,8 @@ class NativeWorkerConnection {
   }
 
   #requestedCapabilities() {
-    const { qualifyJobs } = this.#options;
+    const { qualifyJobs, production } = this.#options;
+    if (production) return [JOB_CAPABILITY, RECOVERY_CAPABILITY];
     if (!qualifyJobs) return undefined;
     return qualifyJobs.recovery ? [JOB_CAPABILITY, RECOVERY_CAPABILITY] : [JOB_CAPABILITY];
   }
@@ -251,7 +266,8 @@ class NativeWorkerConnection {
   }
 
   // Relays one job request (`job_submit`, `job_query`, `job_cancel`,
-  // `job_release`, `engine_query`, `engine_drain` or `engine_shutdown`) and resolves with the
+  // `job_release`, `job_proceed`, `job_registration`, `job_report`, `engine_query`,
+  // `engine_drain` or `engine_shutdown`) and resolves with the
   // worker's reply fields. A worker rejection of the request, such as
   // `capacity_reached` or `unknown_job`, rejects with WorkerErrorResponse and
   // leaves the connection usable; a malformed or uncorrelated reply ends it.
@@ -492,13 +508,14 @@ class NativeWorkerConnection {
         this.#fail(handshakeError(err));
         return;
       }
-      if (this.#options.qualifyJobs) {
+      const { qualifyJobs, production } = this.#options;
+      if (qualifyJobs || production) {
         if (!this.#identity.capabilities.includes(JOB_CAPABILITY)) {
           this.#fail(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability'));
           return;
         }
         this.#jobs = true;
-        if (this.#options.qualifyJobs.recovery) {
+        if (production || qualifyJobs.recovery) {
           if (!this.#identity.capabilities.includes(RECOVERY_CAPABILITY)) {
             this.#fail(new NativeWorkerError('capability_unavailable', 'the worker did not grant the recovery capability'));
             return;
@@ -649,9 +666,44 @@ class NativeWorkerConnection {
 // recovery capability, is granted. `leadingArgs` (arguments before the protocol flag) exists so tests
 // can run a script fixture through the Node executable; the bundled worker
 // takes none. `hooks.spawned(child)` is a test-only observer.
+//
+// `production: { database: { path, generation }, projectsRoot, codec? }`,
+// instead of `qualifyJobs`, starts the worker's dormant production composition:
+// the approved production limits, every job held at its execution gate until
+// `job_proceed`, native recovery of the projects beneath the absolute
+// `projectsRoot` under the root label `projects` with its private data in the
+// reserved workspace `<projectsRoot>/.creatorcrate-native`, and the codec
+// (`codec` as for `qualifyJobs`, by default this process's Node.js with
+// src/native/codec-adapter.js). Startup fails with
+// `capability_unavailable` unless both the job and the recovery capability are
+// granted. The database contract is that of `qualifyJobs.database`. The worker
+// binds a database holding no workspace ownership token to a workspace it
+// creates, and otherwise uses the workspace only while its ownership marker
+// holds the database's token; an unbound, mismatched or missing workspace
+// fails startup without anything being adopted, created or changed.
 export async function startNativeWorker(options = {}) {
-  const settings = { ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, qualifyJobs: false, ...options };
-  const { qualifyJobs } = settings;
+  const settings = {
+    ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, qualifyJobs: false, production: false, ...options,
+  };
+  const { qualifyJobs, production } = settings;
+  if (production !== false) {
+    const codec = production?.codec === undefined || production?.codec === true
+      ? { node: process.execPath, adapter: CODEC_ADAPTER } : production.codec;
+    if (qualifyJobs !== false || production === null || typeof production !== 'object'
+      || production.database === null || typeof production.database !== 'object'
+      || typeof production.database.path !== 'string' || !path.isAbsolute(production.database.path)
+      || !GENERATION_PATTERN.test(production.database.generation)
+      || typeof production.projectsRoot !== 'string' || !path.isAbsolute(production.projectsRoot)
+      || codec === null || typeof codec !== 'object'
+      || ![codec.node, codec.adapter].every((file) => typeof file === 'string' && path.isAbsolute(file))) {
+      throw new TypeError('production must be { database: { path, generation }, projectsRoot, codec? } with absolute paths, without qualifyJobs');
+    }
+    settings.production = {
+      database: { path: production.database.path, generation: production.database.generation },
+      projectsRoot: production.projectsRoot,
+      codec: { node: codec.node, adapter: codec.adapter },
+    };
+  }
   if (qualifyJobs !== false && !(qualifyJobs !== null && typeof qualifyJobs === 'object'
     && [qualifyJobs.inputRoot, qualifyJobs.workspaceRoot].every((root) => typeof root === 'string' && root !== ''))) {
     throw new TypeError('qualifyJobs must be false or { inputRoot, workspaceRoot } with non-empty paths');

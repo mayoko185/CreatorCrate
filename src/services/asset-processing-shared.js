@@ -67,6 +67,39 @@ export function currentFileMatchesGeneratedOutputProvenance(absPath, provenance)
   }
 }
 
+/**
+ * A preliminary, content-free check of a recorded generated output against the regular file
+ * now at its destination: true only when the catalogue records a size and the file has
+ * another. Equal sizes prove nothing; the operation that replaces the output verifies its
+ * recorded digest when it executes.
+ */
+export function generatedOutputSizeMismatch(artifact, stats) {
+  return Number.isSafeInteger(artifact?.size_bytes) && artifact.size_bytes >= 0
+    && Number(stats.size) !== artifact.size_bytes;
+}
+
+/**
+ * The Watermark workflows native processing does not perform yet, as plan blockers: removing
+ * the selected sources and Watermark archive output. Preview reports them and Apply refuses
+ * them, so a requested option is never silently ignored.
+ */
+export function nativeWatermarkScopeBlockers(options) {
+  const blockers = [];
+  if (options.deleteSource) {
+    blockers.push({
+      code: 'NATIVE_SOURCE_REMOVAL_UNAVAILABLE',
+      reason: 'Deleting source files is not available yet. Turn off Delete source to watermark these assets.',
+    });
+  }
+  if (options.makeArchives || options.makeCbz) {
+    blockers.push({
+      code: 'NATIVE_WATERMARK_ARCHIVES_UNAVAILABLE',
+      reason: 'Archive output from Watermark is not available yet. Use a preset without archive output, and Create archives separately.',
+    });
+  }
+  return blockers;
+}
+
 export function resolveTrustedWatermarkFile(watermarkPath, watermarkRoot) {
   if (!watermarkPath) {
     const error = new Error('No trusted watermark file is configured.');

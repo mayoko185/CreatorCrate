@@ -1002,6 +1002,12 @@ export async function renderWatermarkedImage({
       }]);
     }
     if (options.watermarkBeforeResize && options.maxDimension !== null) {
+      // Sharp runs a resize before a composite of the same pipeline, which
+      // would place the full-size overlay on the resized canvas, so the
+      // composite is materialized first, losslessly.
+      if (geometry.visibleOverlay) {
+        outputPipeline = sharpImplementation(await outputPipeline.png({ compressionLevel: 0 }).toBuffer());
+      }
       outputPipeline = outputPipeline.resize({ width: options.maxDimension, height: options.maxDimension, fit: 'inside', withoutEnlargement: true });
     }
     if (outputFormat === 'jpeg' || outputFormat === 'jpg') {
@@ -1018,7 +1024,7 @@ export async function renderWatermarkedImage({
     const outputMetadata = await sharpImplementation(buffer).metadata();
     const expectedFormat = outputFormat === 'jpg' ? 'jpeg' : outputFormat;
     if (outputMetadata.format !== expectedFormat
-      || (options.watermarkBeforeResize ? outputMetadata.width > options.maxDimension || outputMetadata.height > options.maxDimension : outputMetadata.width !== baseMetadata.width || outputMetadata.height !== baseMetadata.height)) {
+      || (options.watermarkBeforeResize && options.maxDimension !== null ? outputMetadata.width > options.maxDimension || outputMetadata.height > options.maxDimension : outputMetadata.width !== baseMetadata.width || outputMetadata.height !== baseMetadata.height)) {
       throw new Error('Sharp produced unexpected watermark output metadata.');
     }
     return {

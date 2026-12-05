@@ -322,6 +322,12 @@ impl InputFile {
     }
 }
 
+impl std::os::fd::AsFd for InputFile {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 impl Read for InputFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.file.read(buf)
@@ -433,7 +439,6 @@ impl WorkspaceArea {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -552,7 +557,6 @@ impl WorkspaceArea {
     /// The workspace is retained from creation: it can hold effects of its
     /// operation that only the durable records account for, so neither
     /// removal nor a drop removes it recursively.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     pub(crate) fn create_recorded(&self, name: &str) -> Result<Workspace<'_>, FsError> {
         let name = plain_name(name)?;
         self.refuse_after_residue()?;
@@ -609,6 +613,17 @@ impl WorkspaceArea {
 }
 
 impl WorkspaceArea {
+    /// The area's directory as a root, so that an entry a durable record
+    /// names is removed through the shared removal operations.
+    pub(crate) fn root(&self) -> Result<ContainedRoot, FsError> {
+        self.dir.try_clone().map(ContainedRoot::from_dir).map_err(|e| {
+            classify(
+                format_args!("open workspace area {}", self.location.display()),
+                e,
+            )
+        })
+    }
+
     /// Confirms that the area's directory still exists and its storage
     /// answers, as `ContainedRoot::check_present` does for a root.
     fn check_present(&self) -> Result<(), FsError> {
@@ -624,6 +639,29 @@ impl WorkspaceArea {
 
 /// Why a workspace that a durable record names is kept.
 const RECORDED: &str = "it belongs to a durably recorded operation";
+
+/// Flushes the entries of `dir`. Storage without directory flushing, such as
+/// some SMB clients, refuses the request with `EINVAL`, `ENOSYS` or
+/// `EOPNOTSUPP`; that refusal is accepted, so a caller must not depend on the
+/// flush for anything but narrowing a crash window. Every other failure, an
+/// I/O error included, is reported.
+///
+/// The directory is reopened for reading first: a capability handle may be
+/// open for path operations only (`O_PATH`), which cannot be flushed.
+pub(crate) fn flush_directory(dir: &Dir) -> io::Result<()> {
+    use rustix::io::Errno;
+
+    let readable = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    match rustix::fs::fsync(&readable) {
+        Ok(()) | Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// The longest name `WorkspaceArea::create` gives a workspace of an area
 /// with `prefix`: the prefix, then a process ID (`u32`) and a counter
@@ -739,8 +777,17 @@ impl Workspace<'_> {
             .map_err(|e| classify(format_args!("open stage {}", stage.name), e))
     }
 
+    /// Removes a completed stage of this workspace that its operation no
+    /// longer needs, through the workspace's own handle. On failure the
+    /// stage stays for the workspace's own removal.
+    pub fn discard(&self, stage: Stage) -> Result<(), FsError> {
+        self.check_owns(&stage)?;
+        self.dir()
+            .remove_file(&stage.name)
+            .map_err(|e| classify(format_args!("remove stage {}", stage.name), e))
+    }
+
     /// The `id` of the area that holds this workspace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     pub(crate) fn area_id(&self) -> u64 {
         self.area.id
     }
@@ -1060,7 +1107,6 @@ impl Stage {
     }
 
     /// The stage's name in its workspace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

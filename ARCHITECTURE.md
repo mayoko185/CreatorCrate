@@ -37,7 +37,7 @@ planned target, not the running system. Three things are kept distinct:
   reads, publication and Copy, Move/Rename and ordered movement, controlled
   retention, replacement and authorized removal), described in
   [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#shared-filesystem-implementation);
-  nothing in the application calls them. The dormant Stage 4 durable-effect
+  nothing in ordinary production calls them. The dormant Stage 4 durable-effect
   store, native recovery, legacy import and recovery communication are
   described in
   [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation).
@@ -53,12 +53,90 @@ planned target, not the running system. Three things are kept distinct:
   disposable project directories. Ordinary production operation never starts
   it; the production database, production projects and every production path
   remain outside the dormant native integration, and no production
-  activation has occurred.
+  activation has occurred. The uncommitted Stage 05 candidate adds a native
+  processing client and job delivery (`src/native/processing-client.js`,
+  `src/native/job-delivery.js`) and native Archive and Watermark execution;
+  they are composed only by the isolated acceptance composition, and ordinary
+  production startup still does not start the worker.
 - **Approved direction.** Native ownership of execution, filesystem operations
-  and recovery follows the staged roadmap; no production filesystem caller has
-  been migrated, and nothing beyond the dormant foundation has shipped.
+  and recovery follows the replacement roadmap (RC-01 to RC-13); no production
+  filesystem caller has been migrated, and nothing beyond the dormant
+  foundation has shipped.
 
 This document is updated as each migrated responsibility actually ships.
+
+### Governing contracts
+
+These contracts are normative for every change to CreatorCrate, in Node.js
+and in Rust. They state the approved target. Where the running system still
+behaves differently, the affected section below labels that behavior as
+**current transitional behavior**; it is not a target invariant and is not a
+precedent for new work.
+
+**Concurrent, non-blocking operation (application-wide, permanent).** The
+user's requirement is: "nothing should prevent ANYTHING else from running
+ALSO nothing should HOLD UP anything else from running".
+
+- Independent work makes useful progress within and across projects: jobs,
+  Scan, asset actions, metadata changes, Release activity, category and
+  project operations, browsing and recovery. An operation is not refused, and
+  is not made to wait for another operation to finish, merely because that
+  operation is active.
+- Replacing a refusal with whole-job waiting, a broad asset lock or a broad
+  batch lock does not satisfy the requirement. Neither do project-wide or
+  job-long exclusion held to simplify coordination.
+- Genuinely incompatible physical effects on the same item, and unavoidable
+  finite resources (CPU, memory, storage throughput, brief SQLite write
+  serialization, atomic filesystem primitives, database replacement), are
+  distinct from unnecessary application restrictions. The requirement does not
+  demand unlimited resources or physically incompatible simultaneous
+  outcomes. Genuine conflicts receive precise affected-item outcomes rather
+  than holding up independent work.
+- Every proposed material user-visible refusal, wait, serialization,
+  admission bound or maintenance exception needs concrete justification and
+  explicit user approval before it is implemented. The justification names
+  the affected operations, the triggering operations or conditions, the
+  concrete risk, the scope and duration, the user-visible consequences, the
+  less restrictive alternatives considered, and the user's approval.
+  Infrastructure reuse and a reviewer PASS are not justification. This
+  contract authorizes no new refusal, waiting or serialization.
+- The existing public cancellation contract is preserved: only queued jobs
+  are cancellable.
+- Current state: the project-wide refusal and waiting described in §4, §10
+  and §11, and the synchronous Node.js Scan, asset action, Auto Rename and
+  project operations that occupy the application thread, remain in ordinary
+  production until their correction or native replacement milestones. The
+  replacement roadmap's first milestone (RC-01) establishes this contract; it
+  does not implement application-wide concurrency.
+
+**Core ownership boundary.** Node.js retains web responsibilities: HTTP,
+sessions, authentication, access authorization, presentation and delivery.
+Rust owns the application core: execution, scheduling, shared complete
+filesystem operations, scanning, applicable heavy processing, durable
+physical effects and recovery. Approved bounded business transactions and
+codec dependencies remain narrowly scoped transitional dependencies. Node.js
+ownership is not expanded, and the legacy Node.js backend is not being
+repaired or modernized: its remaining core responsibilities are replaced by
+the Rust core milestone by milestone. Each temporary legacy limitation is
+disclosed with its native retirement milestone.
+
+**Filesystem operating contract.** Ordinary local and SMB storage are
+supported, including external browsing and reading and external changes
+between operations. Protection against independent external writers changing
+affected files or directories during an active CreatorCrate operation is not
+a requirement; concurrent internal CreatorCrate operations remain fully in
+scope. Containment, no-overwrite behavior and protected-root authority are
+preserved. Authorization to access a project or root is distinct from
+exclusive execution ownership of it. Successful authoritative filesystem
+operations are trusted; established physical effects and committed
+registrations are preserved despite later nonessential failures; genuinely
+uncertain effects are protected by appropriate durable evidence. Existing
+authoritative functions are reused; no duplicate scheduler, queue, recovery
+system, general lock registry or speculative framework is introduced.
+
+The native counterparts of these contracts, including retained-result
+ownership, are in
+[NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#governing-concurrency-contract).
 
 Two conventions are used throughout:
 
@@ -226,7 +304,9 @@ key in the options object can never shadow it:
   lifetime (§11);
 - the **project operation coordinator** and the **processing-job service**,
   so scanners and mutation services retain the same per-project exclusion and
-  any later permitted rebuild keeps the same process-local job registry;
+  any later permitted rebuild keeps the same process-local job registry (the
+  per-project exclusion is current transitional behavior, §11
+  Serialization);
 - the **application logger and its active `application-log-repository`**. The
   logger retains one process-local identity; an auth-only rebuild reuses the
   repository already bound to the unchanged database, while a database
@@ -4080,6 +4160,13 @@ logger exists remain console-only.
 filesystem. Its job is to make unsafe filesystem operations impossible to
 express, and it deliberately **does not trust upstream validation**.
 
+Node.js ownership of filesystem operations is current transitional behavior.
+Under the core ownership boundary (§1), shared complete filesystem operations
+belong to the Rust core and replace the Node.js callers as each domain
+migrates; until then the Node.js storage boundary described here remains
+authoritative for those callers. New core filesystem behavior is not added as
+permanent Node.js ownership.
+
 Two roots, with different ownership:
 
 - **`PROJECTS_ROOT`** — operator media. CreatorCrate creates and manages
@@ -4869,6 +4956,11 @@ coordinator lock (§11), covering project validation, directory traversal,
 and the reconciliation transaction as one protected region — so a rename or
 a processing run can never begin between traversal and reconciliation.
 
+This whole-scan coordination is current transitional behavior, not a target
+invariant: under the concurrency contract (§1) a Scan neither refuses nor
+holds up other operations, and other operations do not refuse a Scan.
+Scanning moves to the Rust core under the replacement roadmap (RC-09).
+
 Inside the lock:
 
 1. Load the current project and verify its root through the canonical
@@ -4986,7 +5078,21 @@ next queued callback from running. Different projects still proceed
 independently. A project remains active until its asynchronous queue drains,
 and synchronous callers release it in `finally`.
 
+**Status: current transitional behavior.** The project-wide synchronous
+refusal and asynchronous FIFO waiting above describe the running legacy
+implementation; they are not target requirements. They conflict with the
+concurrency contract (§1): while a processing job holds its project, same-
+project Scan, asset actions and Auto Rename are refused and other same-
+project jobs wait. These restrictions remain until their correction or native
+replacement milestones retire them. A new caller of the coordinator
+introduces a refusal or a wait and therefore needs the justification and
+explicit user approval required by §1.
+
 ### Background processing jobs
+
+The job-long `runAsync()` ownership in this subsection is the same current
+transitional behavior as the Serialization status above. The queued-only
+cancellation contract is preserved as a target contract.
 
 Processing Apply validates the request and resolves its concrete asset scope,
 then submits an in-memory job rather than waiting for the mutation to finish.
@@ -5006,7 +5112,9 @@ so its private locked primitive remains unavailable to ordinary callers.
 The browser polls `GET /processing/jobs/:id` for status and may request
 `POST /processing/jobs/:id/cancel` while the job is queued. This is HTTP
 polling, not SSE or WebSockets. Queued and running jobs also block backup
-maintenance and application-context database or auth replacement. The job
+maintenance and application-context database or auth replacement (current
+behavior; the observable Restore and maintenance policy under the
+concurrency contract is a deferred decision). The job
 registry is intentionally in-memory and restart-volatile. Terminal jobs are
 retained for up to five minutes, with at most 100 terminal completions kept;
 queued and running jobs are never retention-eviction candidates, and the
@@ -5244,7 +5352,14 @@ Native forms retain the server-rendered Preview and redirect flow.
 
 ### Stage, publish, roll back
 
-Every mutating operation follows the same shape:
+**Status: current legacy Node.js processing.** This subsection describes how
+the running Node.js mutation paths are built. Its lock, verify and
+roll-back-on-every-failure shape is not a design requirement for new work;
+it is superseded by the authoritative-operation, established-effect and
+recovery principles at the end of
+[Recovery over compensation](#recovery-over-compensation).
+
+The current legacy mutating operations follow the same shape:
 
 1. **Stage** — outputs are written to a staging directory inside the project
    (never to the final destination), and originals that must be moved or
@@ -5280,9 +5395,18 @@ pathname whose occupant was not verified) and
 `removeEmptyDirIfIdentityMatches` (an unreadable directory is never treated
 as empty).
 
-When you add a mutating operation, reuse this shape: plan read-only, apply
-under the lock with fresh preflight, stage-verify-publish, identity-checked
-rollback, and prefer a clear recovery signal to a risky automatic undo.
+New and migrated mutating behavior belongs in the Rust core's shared
+operations ([NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md)) and
+follows these principles instead of the legacy lock-verify-roll-back shape:
+plan read-only; evaluate current authorization and eligibility at the actual
+consequential boundary rather than holding a project or job-long lock; use
+the authoritative shared operation (no-replace publication, controlled
+retention, contained access) and trust its successful outcome without
+repeated hashing, metadata identity proof or readback; preserve established
+physical effects and committed registrations when a later nonessential step
+fails; protect genuinely uncertain consequential effects with appropriate
+durable evidence and leave them to recovery; and prefer a clear recovery
+signal to a risky automatic undo.
 
 ---
 
@@ -8090,7 +8214,7 @@ namespaces, and does not modify the installer.
 | A new query or table access | a repository in [`src/data/`](src/data/) | never import it from a route (enforced); reach it through a service rather than by taking `db` into a router — see §6 for what routers are handed today |
 | A multi-step save that must be atomic | a service that owns the `db.transaction(...)` | the route-level transactions in `page-defaults.js` and `settings.js` are the existing exceptions (§8), not the pattern to copy |
 | A schema change | a new `NNN_*.sql` in [`migrations/`](migrations/) | write forward-only; add a migration test |
-| Anything that resolves a path or writes a file | [`src/storage/`](src/storage/) | validate independently — do not trust the caller |
+| Anything that resolves a path or writes a file in an existing Node.js caller | [`src/storage/`](src/storage/) (transitional, §9) | validate independently — do not trust the caller; new core filesystem behavior belongs in the Rust shared operations (§1) |
 | A new global setting | a small service over `app_meta` | no migration needed |
 | Shared markup | a macro in [`src/views/partials/`](src/views/partials/) | reuse it; parity tests may assert you did |
 | Browser behavior | a module in [`src/static/client/`](src/static/client/) | export an idempotent `enhanceX(root)`, register it in `creatorcrate.js`, and keep the page working without it |
@@ -8099,17 +8223,26 @@ namespaces, and does not modify the installer.
 
 ### Checks to run against a design
 
-- **Does it hold a lock while touching a project's files?** Any operation
-  that mutates a project directory must run inside
-  `projectOperationCoordinator` for that project — and a plan/preview must
-  not.
-- **Can it leave a half-applied state?** If so, restructure it as
-  stage → verify → publish, with an identity-checked rollback. If a safe undo
-  genuinely does not exist, return a clear recovery signal instead of
-  guessing.
-- **Does it delete or overwrite anything it did not create?** Capture
-  `{dev, ino}` (or a content hash for generated artifacts) and verify before
-  removing.
+- **Does it refuse, delay, serialize or exclude any other operation?** The
+  concurrency contract (§1) applies. Do not add a project-wide, job-long,
+  broad asset or broad batch restriction. Any material user-visible refusal,
+  wait, serialization, admission bound or maintenance exception must state
+  the concrete product failure it prevents, the affected and triggering
+  operations, its exact scope and duration, whether ordinary concurrent use
+  remains available, the less restrictive alternatives considered, any
+  conflict with an approved requirement, and the user's explicit approval.
+  A new caller of `projectOperationCoordinator` is such a restriction; its
+  existing use is transitional (§11).
+- **Can it leave a half-applied state?** Preserve established physical
+  effects and committed registrations; settle each affected item accurately;
+  protect genuinely uncertain consequential effects for recovery. If a safe
+  undo genuinely does not exist, return a clear recovery signal instead of
+  guessing (§11, Recovery over compensation).
+- **Does it delete or overwrite anything it is not authorized to?** Use the
+  shared no-overwrite and controlled-retention operations, and evaluate
+  current authorization at the destructive boundary. Metadata is evidence,
+  not authority: do not add `{dev, ino}`, timestamp or repeated-hash identity
+  proof as a new success requirement.
 - **Does it assume the database connection is stable?** It must not. Resolve
   services through `app.locals` or a getter if you run outside the request
   path.

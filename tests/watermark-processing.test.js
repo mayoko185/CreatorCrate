@@ -31,6 +31,7 @@ import { createAssetProcessingScopeService } from '../src/services/asset-process
 import { createAssetScanner } from '../src/services/asset-scanner.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { read7zArchiveEntries } from '../src/services/watermark-7z.js';
+import { WATERMARK_WINDOW_SCALE_MAP as WATERMARK_SCALE_MAP } from '../src/services/watermark-engine.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { inspectSourceAnimation } from '../src/services/source-animation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
@@ -6559,6 +6560,227 @@ describe('watermark asset processing', () => {
       code: 'WATERMARK_FILE_INVALID',
     });
     expect(fs.existsSync(path.join(projectDir, 'Final', 'missing-watermark.png'))).toBe(true);
+  });
+
+  it('plans the native Watermark job with the existing rules, leaving out skipped outputs', async () => {
+    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot });
+    const logo = path.join(projectsRoot, 'watermarks', 'brand', 'logo.png');
+    fs.mkdirSync(path.dirname(logo), { recursive: true });
+    fs.writeFileSync(logo, await makeWatermark());
+    await globalService.scanWatermarks();
+    const watermarkId = globalService.listWatermarks()[0].id;
+    const service = createConfiguredService(undefined, undefined, coordinator, { watermarkService: globalService });
+    const a = await writeIndexedImage('Final/a.png');
+    const b = await writeIndexedImage('Final/b.tif', { format: 'tiff' });
+    const options = (overwrite) => ({
+      mode: 'custom', primaryFormat: 'png', resizedFormat: 'webp', maxDimension: 50, deleteSource: false,
+      outputCategorySlug: 'wm', watermarkId, overwrite, position: 'tr', marginPx: 3, allowOffCanvas: true,
+    });
+    const specify = async (overwrite, assetIds = [a.id, b.id]) => {
+      const job = service.watermarkCreateJob(project.id, assetIds, options(overwrite));
+      expect(job.kind).toBe('watermark_create');
+      const { specification, paths } = await job.plan({ project: projectRepository.findById(project.id) });
+      const parsed = JSON.parse(specification);
+      expect(paths).toBe(parsed.outputs.length);
+      return parsed;
+    };
+    const outputOf = (source, destination, format, max, extra = {}) => expect.objectContaining({
+      source: `Final/${source}`, path: `wm/${destination}`, format, max_dimension: max,
+      registration: expect.objectContaining({ sourceRelativePath: `Final/${source}`, ...extra }),
+    });
+    // An unindexed file where a's resized output goes: skipped while overwrite is disabled.
+    const foreign = path.join(projectDir, 'wm', 'a_lq_wm.webp');
+    fs.mkdirSync(path.dirname(foreign), { recursive: true });
+    fs.writeFileSync(foreign, 'not CreatorCrate output');
+
+    const skipped = await specify(false);
+    expect(skipped).toMatchObject({
+      scope: { project_id: project.id, directory: project.project_dir, archived: false },
+      registration: { operation: 'watermark', version: 1, watermarkId, mode: 'custom' },
+      watermark: 'brand/logo.png',
+      options: options(false),
+      scale_map: WATERMARK_SCALE_MAP,
+    });
+    expect(skipped.outputs).toEqual([
+      outputOf('a.png', 'a_wm.png', 'png', null, {
+        relativePath: 'wm/a_wm.png', sourceAssetId: a.id, variant: 'unresized', destination: null,
+      }),
+      outputOf('b.tif', 'b_wm.png', 'png', null, { sourceAssetId: b.id }),
+      outputOf('b.tif', 'b_lq_wm.webp', 'webp', 50, { variant: 'resized' }),
+    ]);
+    expect(skipped.outputs.every((output) => !('incumbent' in output))).toBe(true);
+
+    // With overwrite enabled the foreign file refuses the whole operation.
+    await expect(specify(true)).rejects.toMatchObject({ code: 'OUTPUT_DESTINATION_CONFLICT' });
+
+    // CreatorCrate's own indexed outputs are offered for replacement with their recorded digests.
+    fs.rmSync(foreign);
+    await service.watermarkAssets(project.id, [a.id], options(true));
+    const owned = assetRepository.findByProjectIdAndPath(project.id, 'wm/a_wm.png');
+    const replacing = await specify(true, [a.id]);
+    expect(replacing.outputs).toEqual([
+      outputOf('a.png', 'a_wm.png', 'png', null, {
+        destination: expect.objectContaining({ id: owned.id, source_generation: owned.source_generation }),
+      }),
+      outputOf('a.png', 'a_lq_wm.webp', 'webp', 50),
+    ]);
+    expect(replacing.outputs[0].incumbent).toEqual({ sha256: owned.generated_output_sha256.toLowerCase() });
+    expect(replacing.outputs[1].incumbent.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // A recorded size that differs refuses the destination without reading it.
+    fs.appendFileSync(path.join(projectDir, 'wm', 'a_wm.png'), 'edited');
+    await expect(specify(true, [a.id])).rejects.toMatchObject({ code: 'OUTPUT_DESTINATION_CONFLICT' });
+
+    // Workflows native processing does not perform yet are refused before planning.
+    for (const [extra, code] of [
+      [{ deleteSource: true }, 'NATIVE_SOURCE_REMOVAL_UNAVAILABLE'],
+      [{ makeCbz: true }, 'NATIVE_WATERMARK_ARCHIVES_UNAVAILABLE'],
+    ]) {
+      expect(() => service.watermarkCreateJob(project.id, [a.id], { ...options(true), ...extra }))
+        .toThrow(expect.objectContaining({ code }));
+    }
+  });
+
+  it('registers native Watermark rounds and presents complete, partial and skipped results', async () => {
+    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot });
+    const logo = path.join(projectsRoot, 'watermarks', 'logo.png');
+    fs.mkdirSync(path.dirname(logo), { recursive: true });
+    fs.writeFileSync(logo, await makeWatermark());
+    await globalService.scanWatermarks();
+    const watermarkId = globalService.listWatermarks()[0].id;
+    const service = createConfiguredService(undefined, undefined, coordinator, { watermarkService: globalService });
+    const a = await writeIndexedImage('Final/a.png');
+    const options = (overwrite) => ({
+      mode: 'custom', primaryFormat: 'png', resizedFormat: 'webp', maxDimension: 50, deleteSource: false,
+      outputCategorySlug: 'wm', watermarkId, overwrite,
+    });
+    const planned = async (overwrite) => {
+      const job = service.watermarkCreateJob(project.id, [a.id], options(overwrite));
+      const { specification } = await job.plan({ project: projectRepository.findById(project.id) });
+      return { job, specification: JSON.parse(specification) };
+    };
+    // The facts the native operation records with a published output's item.
+    const facts = (output, bytes) => {
+      const absPath = path.join(projectDir, output.path);
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.rmSync(absPath, { force: true });
+      fs.writeFileSync(absPath, bytes);
+      const stats = fs.statSync(absPath, { bigint: true });
+      return JSON.stringify({
+        plan: output.registration,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        size_bytes: bytes.length,
+        modified: { seconds: Number(stats.mtimeNs / 1000000000n), nanoseconds: Number(stats.mtimeNs % 1000000000n) },
+        provenance: `v1:${stats.dev}:${stats.ino}:${stats.birthtimeNs}`,
+      });
+    };
+    const register = (specification, items, label = 'Watermark') => db.transaction(() => service.registerNativeProcessing({
+      operation: {
+        operationId: 'b'.repeat(32), projectId: project.id, label, context: JSON.stringify(specification.registration),
+      },
+      round: 1,
+      items,
+    }))();
+    const images = (specification, states, items) => specification.outputs.map((output, index) => ({
+      path: output.path,
+      state: states[index],
+      size_bytes: JSON.parse(items[index].context).size_bytes,
+      sha256: JSON.parse(items[index].context).sha256,
+    }));
+
+    // New outputs are inserted from the recorded facts, with the existing Watermark provenance.
+    const { job, specification } = await planned(false);
+    const items = specification.outputs.map((output, ordinal) => ({
+      ordinal, effect: 'publish', path: output.path, sourcePath: null,
+      context: facts(output, Buffer.from(`published ${ordinal}`)),
+    }));
+    const reply = register(specification, items);
+    expect(reply.assets.map((asset) => asset.relativePath)).toEqual(['wm/a_wm.png', 'wm/a_lq_wm.webp']);
+    for (const [index, output] of specification.outputs.entries()) {
+      const recorded = JSON.parse(items[index].context);
+      expect(assetRepository.findByProjectIdAndPath(project.id, output.path)).toMatchObject({
+        id: reply.assets[index].id, generated_by: 'watermark', generated_source_asset_id: a.id,
+        generated_mode: 'custom', generated_variant: output.registration.variant,
+        generated_output_sha256: recorded.sha256, generated_watermark_id: watermarkId,
+        size_bytes: recorded.size_bytes, extension: output.registration.extension,
+      });
+    }
+
+    const complete = job.present({
+      operation: 'watermark_create', registered: true, images: images(specification, ['published', 'published'], items),
+    });
+    expect(complete).toMatchObject({
+      status: 'completed', operation: 'watermarkAssets', generatedCount: 2,
+      generatedAssetIds: reply.assets.map((asset) => asset.id), deleteSource: false,
+    });
+    const statuses = (result) => result.sourceResults[0].variants.flatMap((variant) => variant.outputs.map((output) => output.status));
+    expect(statuses(complete)).toEqual(['written', 'written']);
+    // What a job that failed or was stopped after it began established.
+    for (const [states, registered, expected] of [
+      [['published', 'not_attempted'], true, ['written', 'not-attempted']],
+      [['published', 'stopped'], true, ['written', 'not-written']],
+      [['not_published', 'published'], true, ['failed', 'written']],
+      [['replaced', 'uncertain'], false, ['registration-pending', 'uncertain']],
+    ]) {
+      const partial = job.present({ operation: 'watermark_create', registered, images: images(specification, states, items) });
+      expect(partial.status).toBe('incomplete');
+      expect(statuses(partial)).toEqual(expected);
+      expect(partial.generatedCount).toBe(expected.filter((status) => status === 'written').length);
+    }
+    expect(job.present({ operation: 'watermark_create', registered: null, images: [] })).toBeNull();
+    expect(() => job.present({
+      operation: 'watermark_create', registered: true, images: images(specification, ['published', 'published'], items).reverse(),
+    })).toThrow(expect.objectContaining({ code: 'NATIVE_RESULT_INVALID' }));
+
+    // Every output skipped: no operation and no retained result, presented as the skips.
+    const skipped = await planned(false);
+    expect(skipped.specification.outputs).toEqual([]);
+    const allSkipped = skipped.job.present(null);
+    expect(allSkipped).toMatchObject({ status: 'completed', generatedCount: 0, generatedAssetIds: [] });
+    expect(statuses(allSkipped)).toEqual(['skipped-existing', 'skipped-existing']);
+
+    // A replacement round: the authorized incumbent is replaced and an output whose recorded
+    // file was absent is published again, each updating its row under the state planning read.
+    fs.rmSync(path.join(projectDir, 'wm', 'a_lq_wm.webp'));
+    const again = await planned(true);
+    expect(again.specification.outputs.map((output) => Boolean(output.incumbent))).toEqual([true, false]);
+    const [primary, resized] = again.specification.outputs;
+    const replacing = [
+      { ordinal: 0, effect: 'capture', path: primary.path, sourcePath: null, context: '{"superseded":"dispose_file"}' },
+      { ordinal: 1, effect: 'replace', path: primary.path, sourcePath: null, context: facts(primary, Buffer.from('replacement')) },
+      { ordinal: 2, effect: 'publish', path: resized.path, sourcePath: null, context: facts(resized, Buffer.from('republished')) },
+    ];
+    const before = reply.assets.map((asset) => assetRepository.findById(asset.id));
+
+    // A row changed since planning is not this operation's to update: nothing commits.
+    db.prepare('UPDATE assets SET size_bytes = size_bytes + 1 WHERE id = ?').run(before[0].id);
+    expect(() => register(again.specification, replacing)).toThrow(expect.objectContaining({ code: 'STALE_STATE' }));
+    db.prepare('UPDATE assets SET size_bytes = size_bytes - 1 WHERE id = ?').run(before[0].id);
+    expect(assetRepository.findById(before[0].id)).toEqual(before[0]);
+
+    expect(register(again.specification, replacing).assets).toEqual(reply.assets);
+    for (const [index, row] of before.entries()) {
+      const recorded = JSON.parse(replacing[index + 1].context);
+      expect(assetRepository.findById(row.id)).toMatchObject({
+        generated_output_sha256: recorded.sha256, size_bytes: recorded.size_bytes,
+        source_generation: row.source_generation + 1,
+        // Still images: WebP is classified as not animated, other formats are not classified.
+        source_animated: index === 1 ? 0 : null,
+      });
+    }
+
+    // A round it does not recognize commits nothing.
+    const [item] = items;
+    for (const attempt of [
+      () => register(specification, [item], 'Archive'),
+      () => register({ registration: { ...specification.registration, version: 2 } }, [item]),
+      () => register(specification, [{ ...item, path: 'wm/elsewhere.png' }]),
+      () => register(specification, [{ ...item, context: JSON.stringify({ ...JSON.parse(item.context), sha256: 'x' }) }]),
+      () => register(specification, [{ ...item, effect: 'replace' }]),
+      () => register(specification, [{ ...item, effect: 'move' }]),
+    ]) {
+      expect(attempt).toThrow(expect.objectContaining({ code: 'NATIVE_REGISTRATION_INVALID' }));
+    }
   });
 
   it('uses global Watermark IDs for planning, cross-project apply, and archive provenance', async () => {

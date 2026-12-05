@@ -34,13 +34,61 @@
 //! so a stop never hides a failure. A body that returns successfully settles
 //! as `cancelled` if a stop was accepted while it ran, else `succeeded`.
 //!
+//! **Execution gate.** A job admitted gated ([`Engine::submit_gated`]) stops
+//! at its gate as soon as an execution thread selects it, holding its
+//! execution slot and project grant, before its body runs at all. Only
+//! [`Engine::proceed`] opens the gate: it names the job and the gate's token
+//! and delivers the job's detailed specification in ordered bounded pages,
+//! the last of them authorizing execution. The specification is declared at
+//! the gate, not at admission, because the client builds it only once the
+//! job holds its grants: the first page declares its size and affected
+//! paths, which are validated against the limits and then fixed for that
+//! gate, and every page is checked against them. Nothing is reserved for a
+//! queued job. A partly delivered specification never authorizes anything. A stop (cancellation
+//! or shutdown) while the job waits closes the gate for good: the body is
+//! dropped without running, the pages received are released, and the job
+//! settles `cancelled`, releasing its grants. Nothing here times out: the
+//! client that holds the job decides when it proceeds or cancels. The gate
+//! lets a client take further coordination of its own between the native
+//! grant and execution; queued jobs hold no such coordination.
+//!
+//! **Registration wait.** A running body that must have a registration round
+//! registered by its client presents the round's authority at the same gate
+//! ([`Execution::await_registration`]) and waits there, still holding every
+//! grant, until the client reports its attempt ([`Engine::registered`]) or
+//! the session retires; a stop accepted before the presentation withholds
+//! it. A report says only that the client's transaction attempt is over and how it ended; it is never authority for what the
+//! attempt established, which the body reads from the durable records. As at
+//! the execution gate nothing times out, so the client that holds the job,
+//! and any coordination it took for it, decides when the wait ends.
+//!
+//! **Legacy bodies.** Until their migration, the Conversion and Workflow
+//! Prompt bodies still execute in Node.js (`Work::LegacyBody`), but are
+//! admitted, ordered, selected and granted here like every other job, so a
+//! project never runs a native job and a legacy body at once. Gated and
+//! without a specification, such a job is authorized at its gate as any
+//! other; its body then presents an executing wait at the same gate, under
+//! the same token, and only from then may the client start the legacy body.
+//! A stop accepted before that presentation keeps the legacy body from
+//! starting. Once presented, the wait holds every grant until the client
+//! reports the legacy body's own outcome ([`Engine::report`]), or until the
+//! session retires: a stop never interrupts a legacy body, so it neither ends
+//! the wait nor turns a reported success into `cancelled`. Progress is
+//! reported the same way while the body executes.
+//!
+//! A native body whose work completed declares it ([`Execution::complete`]),
+//! as a legacy body's report does: a stop accepted after that found nothing
+//! left to stop, so it no longer turns the body's success into `cancelled`.
+//!
 //! A body may retain a result ([`Execution::retain`]), which is reported only
 //! once the job is terminal and is kept exactly as long as its terminal
 //! record. Only the job's kind interprets it. A result its client must still
 //! use after the job settles is retained held ([`Execution::retain_held`]):
 //! the record is then exempt from expiry and eviction until the client
-//! releases it ([`Engine::release`]). A project has at most one held record,
-//! the latest, so holds stay bounded even if a client never releases one.
+//! releases it ([`Engine::release`]). Each hold belongs to its own job:
+//! holding a result never releases another job's hold, even in the same
+//! project. A hold its client never releases ends with the worker, as the
+//! table lives only in its memory.
 //!
 //! Unexpected internal failures are fail-stop: if the table lock is poisoned
 //! or an execution thread fails outside a job body, the authoritative state
@@ -51,6 +99,7 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,17 +123,45 @@ pub struct Limits {
     pub terminal_retention: Duration,
     /// Running jobs that may hold a codec grant at once.
     pub codec_slots: usize,
+    /// The largest detailed specification a gated job may declare.
+    pub specification_bytes: usize,
+    /// The most affected paths a gated job may declare. An upper bound on
+    /// one operation's footprint, not a number of assets.
+    pub affected_paths: usize,
 }
 
 impl Limits {
     /// Initial qualification settings; not approved production capacity.
+    /// Qualification sessions admit no gated jobs.
     pub const QUALIFICATION: Limits = Limits {
         execution_threads: 2,
         waiting_jobs: 16,
         retained_terminal: 100,
         terminal_retention: Duration::from_secs(5 * 60),
         codec_slots: 1,
+        specification_bytes: 0,
+        affected_paths: 0,
     };
+
+    /// The approved production configuration. The specification bound is
+    /// provisional.
+    pub fn production() -> Limits {
+        Limits {
+            execution_threads: 4,
+            waiting_jobs: 100,
+            retained_terminal: 100,
+            terminal_retention: Duration::from_secs(5 * 60),
+            codec_slots: codec_slots(thread::available_parallelism().ok().map(|n| n.get())),
+            specification_bytes: 32 << 20,
+            affected_paths: 60_000,
+        }
+    }
+}
+
+/// One to four codec slots from the available parallelism, the policy of
+/// `getDefaultProcessingConcurrency` (src/services/processing-concurrency-service.js).
+fn codec_slots(parallelism: Option<usize>) -> usize {
+    parallelism.unwrap_or(1).clamp(1, 4)
 }
 
 /// The finite set of job bodies the engine can execute.
@@ -113,6 +190,36 @@ pub enum Work {
         codec: Arc<crate::codec::Codec>,
         request: crate::watermark::WatermarkJob,
     },
+    /// Production Archive staging of project grant `project`, admitted only
+    /// gated by the production composition, which supplies the roots and the
+    /// codec: every planned archive is staged privately and nothing is
+    /// published (`crate::archive::run_staging`).
+    #[cfg(target_os = "linux")]
+    ArchiveStaging {
+        composition: Arc<crate::recovery::job::Composition>,
+        codec: Arc<crate::codec::Codec>,
+        project: String,
+    },
+    /// Durable production Archive of project grant `project`, admitted only
+    /// as `ArchiveStaging` is: every planned archive is staged, then
+    /// published or authorizedly replaced and registered through one durable
+    /// native operation (`crate::archive::run_create`).
+    #[cfg(target_os = "linux")]
+    ArchiveCreate {
+        composition: Arc<crate::recovery::job::Composition>,
+        codec: Arc<crate::codec::Codec>,
+        project: String,
+    },
+    /// Durable production Watermark of project grant `project`, admitted
+    /// only as `ArchiveCreate` is: every planned image is staged, then
+    /// published or authorizedly replaced and registered through one durable
+    /// native operation (`crate::watermark::production::run_create`).
+    #[cfg(target_os = "linux")]
+    WatermarkCreate {
+        composition: Arc<crate::recovery::job::Composition>,
+        codec: Arc<crate::codec::Codec>,
+        project: String,
+    },
     /// Native recovery of one project, admitted only by the recovery
     /// qualification composition, which supplies the database and the roots.
     #[cfg(target_os = "linux")]
@@ -120,8 +227,55 @@ pub enum Work {
         composition: Arc<crate::recovery::job::Composition>,
         request: crate::recovery::job::Request,
     },
+    /// A transitional legacy body executed by Node.js under this job's grants
+    /// (see the module documentation). Admitted only gated.
+    LegacyBody(LegacyOperation),
     #[cfg(test)]
     Test(Box<dyn FnOnce(&Execution) -> Result<(), String> + Send>),
+}
+
+/// The legacy bodies granted here until their approved migration; no other
+/// operation runs outside native execution under a native grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyOperation {
+    Convert,
+    WorkflowPrompt,
+}
+
+impl LegacyOperation {
+    pub const KINDS: [&'static str; 2] = ["legacy_convert", "legacy_workflow_prompt"];
+
+    pub fn from_kind(kind: &str) -> Option<LegacyOperation> {
+        match kind {
+            "legacy_convert" => Some(LegacyOperation::Convert),
+            "legacy_workflow_prompt" => Some(LegacyOperation::WorkflowPrompt),
+            _ => None,
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            LegacyOperation::Convert => Self::KINDS[0],
+            LegacyOperation::WorkflowPrompt => Self::KINDS[1],
+        }
+    }
+}
+
+/// The outcome of a legacy body, as the client that executed it reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// How a legacy body's executing wait ended.
+enum LegacyWait {
+    /// A stop was accepted before the wait was presented: the legacy body
+    /// never started.
+    Stopped,
+    Reported(LegacyOutcome),
+    /// The session ended with the outcome unreported.
+    Retired,
 }
 
 impl Work {
@@ -135,7 +289,14 @@ impl Work {
             #[cfg(target_os = "linux")]
             Work::Watermark { .. } => "watermark",
             #[cfg(target_os = "linux")]
+            Work::ArchiveStaging { .. } => "archive_staging",
+            #[cfg(target_os = "linux")]
+            Work::ArchiveCreate { .. } => "archive_create",
+            #[cfg(target_os = "linux")]
+            Work::WatermarkCreate { .. } => "watermark_create",
+            #[cfg(target_os = "linux")]
             Work::Recovery { .. } => "recovery",
+            Work::LegacyBody(operation) => operation.kind(),
             #[cfg(test)]
             Work::Test(_) => "test",
         }
@@ -161,10 +322,39 @@ impl Work {
                 request,
             } => crate::watermark::watermark(&staging, &codec, &request, execution),
             #[cfg(target_os = "linux")]
+            Work::ArchiveStaging {
+                composition,
+                codec,
+                project,
+            } => crate::archive::run_staging(&composition, &codec, &project, execution),
+            #[cfg(target_os = "linux")]
+            Work::ArchiveCreate {
+                composition,
+                codec,
+                project,
+            } => crate::archive::run_create(&composition, &codec, &project, execution),
+            #[cfg(target_os = "linux")]
+            Work::WatermarkCreate {
+                composition,
+                codec,
+                project,
+            } => crate::watermark::production::run_create(&composition, &codec, &project, execution),
+            #[cfg(target_os = "linux")]
             Work::Recovery {
                 composition,
                 request,
             } => crate::recovery::job::run(&composition, request, execution),
+            Work::LegacyBody(_) => match execution.await_legacy_body() {
+                // Settles cancelled, as the stop was accepted.
+                LegacyWait::Stopped | LegacyWait::Reported(LegacyOutcome::Succeeded) => Ok(()),
+                LegacyWait::Reported(LegacyOutcome::Failed) => {
+                    Err("the legacy body failed".to_owned())
+                }
+                LegacyWait::Retired => Err(
+                    "the session ended before the legacy body reported; its outcome is unknown"
+                        .to_owned(),
+                ),
+            },
             #[cfg(test)]
             Work::Test(body) => body(execution),
         }
@@ -198,6 +388,184 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// What a gated job's client declared at its gate: the bytes of the detailed
+/// specification delivered there, and the most paths that specification may
+/// affect. The count bounds the specification; it is not evidence of the
+/// operation's actual footprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    pub bytes: usize,
+    pub paths: usize,
+}
+
+/// The complete specification of a gated job, handed to its body once the
+/// gate has authorized execution. The body refuses one that affects more
+/// paths than `declared.paths` before anything consequential.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Specification {
+    pub declared: Declared,
+    pub bytes: Vec<u8>,
+}
+
+/// The gate of a gated job.
+enum Gate {
+    /// Not yet selected for execution.
+    Pending,
+    /// Selected and waiting for the client to proceed.
+    Waiting {
+        token: String,
+        /// Set once by the first page the gate accepts, and never replaced.
+        declared: Option<Declared>,
+        /// Unallocated until a page carries bytes; then reserved exactly
+        /// for the declared size (see [`Engine::proceed`]).
+        received: Vec<u8>,
+    },
+    /// Execution authorized; the execution thread has yet to take the
+    /// specification.
+    Authorized(Specification),
+    Passed,
+    /// A stop ended the wait before execution; the gate never opens again.
+    Closed,
+    /// The running body waits for its client to attempt the registration of
+    /// a round. Once presented, the attempt may already be under way, so a
+    /// stop does not end the wait; only the report or the session's
+    /// retirement does. `gated` restores `Passed` once the wait ends.
+    Registering {
+        token: String,
+        registration: Registration,
+        gated: bool,
+    },
+    /// The client reported its attempt; the body has yet to take it.
+    Attempted { attempt: Attempt, gated: bool },
+    /// A legacy body may execute in the client, which reports its progress
+    /// and outcome under `token`. A stop does not end the wait.
+    Executing { token: String },
+    /// The client reported the legacy body's outcome; the body has yet to
+    /// take it.
+    Reported(LegacyOutcome),
+}
+
+/// The authority of one registration round, exactly as the client's
+/// registration transaction verifies it, presented at a job's gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub operation_id: String,
+    pub generation: String,
+    pub round: u32,
+    pub permit_token: String,
+}
+
+/// How the client reports its registration attempt ended. Never authority
+/// for what it established: a lost commit is reported as anything at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    /// The transaction returned: committed now or replayed.
+    Committed,
+    /// The registration was definitively refused.
+    Refused,
+    /// The attempt failed for a reason unrelated to the request; it may be
+    /// requested again.
+    Failed,
+}
+
+/// How a registration wait ended ([`Execution::await_registration`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationWait {
+    /// A stop was accepted before the round was presented, so the client
+    /// cannot have attempted it.
+    Withheld,
+    Reported(Attempt),
+    /// The session ended with the attempt unreported.
+    Retired,
+}
+
+/// What a snapshot reports of a gate, bounded whatever the specification's
+/// size. Nothing is reported while the job is queued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateView {
+    Waiting {
+        token: String,
+        /// `None` until the client declares the specification.
+        declared: Option<Declared>,
+        received: usize,
+    },
+    Authorized,
+    Closed,
+    /// The running body waits for the registration of `registration`.
+    Registration {
+        token: String,
+        registration: Registration,
+    },
+    /// The client's report awaits the body.
+    Attempted,
+    /// A legacy body may execute in the client.
+    Executing { token: String },
+    /// The legacy body's reported outcome awaits the body.
+    Reported,
+}
+
+impl Gate {
+    fn view(&self) -> Option<GateView> {
+        match self {
+            Gate::Pending => None,
+            Gate::Executing { token } => Some(GateView::Executing {
+                token: token.clone(),
+            }),
+            Gate::Reported(_) => Some(GateView::Reported),
+            Gate::Registering {
+                token,
+                registration,
+                ..
+            } => Some(GateView::Registration {
+                token: token.clone(),
+                registration: registration.clone(),
+            }),
+            Gate::Attempted { .. } => Some(GateView::Attempted),
+            Gate::Waiting {
+                token,
+                declared,
+                received,
+            } => Some(GateView::Waiting {
+                token: token.clone(),
+                declared: *declared,
+                received: received.len(),
+            }),
+            Gate::Authorized(_) | Gate::Passed => Some(GateView::Authorized),
+            Gate::Closed => Some(GateView::Closed),
+        }
+    }
+}
+
+/// Why [`Engine::proceed`] refused a page, or [`Engine::registered`] a
+/// report. A refused request changes nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProceedError {
+    Unknown(UnknownJob),
+    /// The job is not waiting at an open gate: it was never gated, is still
+    /// queued, already proceeded, or a stop closed its gate; for a report,
+    /// it is not waiting for a registration or for its legacy body.
+    NotWaiting,
+    /// The token is not the one of this job's gate, or a report names
+    /// another operation or round than the one awaited.
+    Mismatch,
+    /// A page declared the specification again; the first declaration
+    /// stands.
+    AlreadyDeclared,
+    /// A page carried bytes, or did not authorize, before the specification
+    /// was declared.
+    Undeclared,
+    /// The declaration exceeds the limits.
+    Exceeds(&'static str),
+    /// The page does not start where the received specification ends.
+    OutOfOrder { received: usize },
+    /// The page would exceed the declared specification.
+    TooLarge { declared: usize },
+    /// Proceeding requires the complete declared specification.
+    Incomplete { received: usize, declared: usize },
+    /// The storage for the declared specification could not be allocated.
+    Unavailable { declared: usize },
+}
+
 /// The result a body retained, shared with every snapshot that reports it.
 /// It is never changed once retained.
 #[derive(Clone)]
@@ -229,6 +597,8 @@ pub struct Snapshot {
     pub progress: Progress,
     /// What the body retained, reported only once the job is terminal.
     pub result: Option<Retained>,
+    /// The gate of a gated job, once selected.
+    pub gate: Option<GateView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +671,12 @@ struct Job {
     result: Option<Retained>,
     /// Exempt from pruning; set only by `Execution::retain_held`.
     held: bool,
+    /// Present only for a gated job.
+    gate: Option<Gate>,
+    /// Set once the job's work completed: its legacy body reported its
+    /// outcome, as no stop interrupts one, or its native body declared it
+    /// ([`Execution::complete`]).
+    completed: bool,
 }
 
 impl Job {
@@ -313,6 +689,7 @@ impl Job {
             stop_requested: self.state == JobState::Running && self.stop.load(Ordering::Acquire),
             progress: self.progress,
             result: self.settled_at.and_then(|_| self.result.clone()),
+            gate: self.gate.as_ref().and_then(Gate::view),
         }
     }
 
@@ -326,12 +703,23 @@ struct Table {
     jobs: HashMap<u64, Job>,
     /// Queued job IDs in submission order.
     queue: VecDeque<u64>,
+    /// IDs are issued only by admission, consecutively from 1, in the same
+    /// critical section that inserts the record, and records leave only by
+    /// pruning once terminal: an ID below this without a record was issued
+    /// and pruned, never refused or skipped.
     next_id: u64,
     /// Submission number of the last admission. Submission numbers must
     /// increase, so duplicate protection needs no request history and is
     /// unaffected by terminal records expiring.
     last_submission: Option<u64>,
     admission: Admission,
+    /// Distinguishes this engine's gate tokens from those of any other
+    /// worker session, whose job IDs start at 1 as well, so a proceed meant
+    /// for another session's job is refused. Not a security mechanism.
+    nonce: u64,
+    /// Set once the session has ended (see [`Engine::join`]): no client can
+    /// report a registration attempt any more, and nothing is selected again.
+    retired: bool,
 }
 
 impl Table {
@@ -351,28 +739,51 @@ impl Table {
             .any(|job| job.state == JobState::Running && job.project == project)
     }
 
-    /// Moves the first queued job whose project holds no grant to `running`.
-    /// Called with the lock held, so no two threads can claim the same job.
-    fn claim(&mut self) -> Option<(u64, Work, Arc<AtomicBool>)> {
+    /// The token of job `id`'s gate, at execution and registration alike.
+    fn token(&self, id: u64) -> String {
+        format!("{:016x}{id:016x}", self.nonce)
+    }
+
+    /// Moves the first queued job whose project holds no grant to `running`,
+    /// and a gated one to waiting at its gate in the same transition. Called
+    /// with the lock held, so no two threads can claim the same job. Returns
+    /// whether the job is gated.
+    fn claim(&mut self) -> Option<(u64, Work, Arc<AtomicBool>, bool)> {
         let position = self.queue.iter().position(|id| {
             self.jobs
                 .get(id)
                 .is_some_and(|job| !self.project_busy(&job.project))
         })?;
         let id = self.queue.remove(position)?;
+        let token = self.token(id);
         let job = self.jobs.get_mut(&id)?;
         job.state = JobState::Running;
-        Some((id, job.work.take()?, Arc::clone(&job.stop)))
+        if matches!(job.gate, Some(Gate::Pending)) {
+            job.gate = Some(Gate::Waiting {
+                token,
+                declared: None,
+                received: Vec::new(),
+            });
+        }
+        Some((
+            id,
+            job.work.take()?,
+            Arc::clone(&job.stop),
+            job.gate.is_some(),
+        ))
     }
 
     /// Records the outcome of a body that has returned; its grants are
     /// released by this transition. An error always settles as `failed`; a
-    /// stop accepted before this point only turns a success into `cancelled`.
+    /// stop accepted before this point only turns a success into `cancelled`,
+    /// unless the job's work had completed, which no stop interrupted.
     fn settle_execution(&mut self, id: u64, result: Result<(), String>, now: Instant) {
         if let Some(job) = self.jobs.get_mut(&id) {
             let state = match result {
                 Err(message) => JobState::Failed(bounded(message)),
-                Ok(()) if job.stop.load(Ordering::Acquire) => JobState::Cancelled,
+                Ok(()) if job.stop.load(Ordering::Acquire) && !job.completed => {
+                    JobState::Cancelled
+                }
                 Ok(()) => JobState::Succeeded,
             };
             job.settle(state, now);
@@ -450,6 +861,29 @@ fn bounded(mut message: String) -> String {
 
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
+/// The failure a processing body reports, by the precedence every processing
+/// job shares. `completed` is the feature's own finding that every required
+/// effect of the requested work was applied and registered, whatever its
+/// business rules require: generated outputs alone, or source effects too.
+/// Completed work is never a failure, whatever a later step reported.
+/// Otherwise `failure`, the error that ended the work, comes before
+/// `incomplete`, the feature's account of the work it did not complete; with
+/// neither, the body settles as its stop decides.
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only Linux bodies settle processing")
+)]
+pub fn processing_failure(
+    completed: bool,
+    failure: Option<&str>,
+    incomplete: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if completed {
+        return None;
+    }
+    failure.map(str::to_owned).or_else(incomplete)
+}
+
 /// Ends the process after an unexpected internal engine failure. Writes go to
 /// the unlocked stderr handle so this cannot wait on a lock another thread
 /// holds.
@@ -476,6 +910,8 @@ struct Shared {
     /// Signalled when a codec grant is released or a stop may end a wait for
     /// one.
     codec_free: Condvar,
+    /// Signalled when a gate is authorized or a stop may close one.
+    gate: Condvar,
     limits: Limits,
     clock: Clock,
 }
@@ -501,11 +937,145 @@ pub struct Execution<'a> {
     shared: &'a Shared,
     id: u64,
     stop: Arc<AtomicBool>,
+    specification: Mutex<Option<Specification>>,
 }
 
 impl Execution<'_> {
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Takes the specification a gated job received at its gate; `None` for
+    /// a job admitted without a gate, and after it was taken.
+    #[cfg_attr(
+        not(any(test, target_os = "linux")),
+        expect(dead_code, reason = "only Linux bodies read a specification")
+    )]
+    pub fn specification(&self) -> Option<Specification> {
+        self.specification
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Waits at the job's gate until the client authorizes execution, and
+    /// returns the complete specification, or `None` once a stop is
+    /// requested, which closes the gate and releases what was received. A
+    /// stop wins over an authorization the body has not yet taken, so a job
+    /// cancelled before it began never begins.
+    fn wait_at_gate(&self) -> Option<Specification> {
+        let mut table = self.shared.lock();
+        loop {
+            // Checked under the lock that `cancel` and `shutdown` hold when
+            // they set the stop, and they notify after it, so no wakeup is
+            // lost.
+            let job = table.jobs.get_mut(&self.id)?;
+            if self.stop_requested() {
+                job.gate = Some(Gate::Closed);
+                return None;
+            }
+            match job.gate.take() {
+                Some(Gate::Authorized(specification)) => {
+                    job.gate = Some(Gate::Passed);
+                    return Some(specification);
+                }
+                gate => job.gate = gate,
+            }
+            table = unpoisoned(self.shared.gate.wait(table));
+        }
+    }
+
+    /// Presents `registration` at the job's gate and waits, holding every
+    /// grant, until the client reports how its registration attempt ended or
+    /// the session retires. A stop requested before the presentation returns
+    /// `Withheld` without presenting, so nothing can be attempted. Once
+    /// presented, the client may have started its
+    /// transaction, which no stop can withdraw: releasing the grants before
+    /// the report would let another job of the project be selected while it
+    /// is outstanding. Either way the caller settles from the durable
+    /// records, never from the report.
+    pub fn await_registration(&self, registration: Registration) -> RegistrationWait {
+        let mut table = self.shared.lock();
+        let token = table.token(self.id);
+        // A retirement is recorded with the stop it requests (`retire`), so
+        // a stop seen here without it was requested.
+        let retired = table.retired;
+        let Some(job) = table.jobs.get_mut(&self.id) else {
+            return RegistrationWait::Retired;
+        };
+        if retired {
+            return RegistrationWait::Retired;
+        }
+        if self.stop_requested() {
+            return RegistrationWait::Withheld;
+        }
+        // Only a gated job that has passed its gate has one here.
+        let gated = job.gate.is_some();
+        job.gate = Some(Gate::Registering {
+            token,
+            registration,
+            gated,
+        });
+        loop {
+            // Checked under the lock that retirement and `registered` hold,
+            // and they notify after it.
+            let retired = table.retired;
+            let Some(job) = table.jobs.get_mut(&self.id) else {
+                return RegistrationWait::Retired;
+            };
+            match job.gate.take() {
+                Some(Gate::Attempted { attempt, gated }) => {
+                    job.gate = gated.then_some(Gate::Passed);
+                    return RegistrationWait::Reported(attempt);
+                }
+                Some(Gate::Registering { gated, .. }) if retired => {
+                    job.gate = gated.then_some(Gate::Passed);
+                    return RegistrationWait::Retired;
+                }
+                gate => job.gate = gate,
+            }
+            table = unpoisoned(self.shared.gate.wait(table));
+        }
+    }
+
+    /// Presents the executing wait of a legacy body at the job's gate and
+    /// waits, holding every grant, until the client reports the legacy body's
+    /// outcome or the session retires. A stop accepted before the
+    /// presentation returns `Stopped` without presenting, so the client never
+    /// starts the legacy body. Once presented, the legacy body may be running
+    /// in the client, which no stop can interrupt: releasing the grants before
+    /// its report would let another job of the project run beside it.
+    fn await_legacy_body(&self) -> LegacyWait {
+        let mut table = self.shared.lock();
+        let token = table.token(self.id);
+        let Some(job) = table.jobs.get_mut(&self.id) else {
+            return LegacyWait::Retired;
+        };
+        if self.stop_requested() {
+            return LegacyWait::Stopped;
+        }
+        job.gate = Some(Gate::Executing { token });
+        loop {
+            // Checked under the lock that retirement and `report` hold, and
+            // they notify after it.
+            let retired = table.retired;
+            let Some(job) = table.jobs.get_mut(&self.id) else {
+                return LegacyWait::Retired;
+            };
+            match job.gate.take() {
+                Some(Gate::Reported(outcome)) => {
+                    job.gate = Some(Gate::Passed);
+                    job.completed = true;
+                    return LegacyWait::Reported(outcome);
+                }
+                Some(Gate::Executing { .. }) if retired => {
+                    job.gate = Some(Gate::Passed);
+                    return LegacyWait::Retired;
+                }
+                gate => job.gate = gate,
+            }
+            table = unpoisoned(self.shared.gate.wait(table));
+        }
     }
 
     /// Records progress. Completed work never decreases: an update below the
@@ -523,6 +1093,44 @@ impl Execution<'_> {
         }
     }
 
+    /// Settles a processing body from what it established, by the precedence
+    /// every processing job shares ([`processing_failure`]), and returns the
+    /// body's result. Once the feature's own rules find the requested work
+    /// `completed`, the body declares it so, as its durable outcome
+    /// established: a stop accepted while it ran, which interrupted none of
+    /// that work, does not turn its success into `cancelled`, and the
+    /// `failure` of a later step is reported to diagnostics as an obligation
+    /// left to recovery and to the session's own retirement. `subject` names
+    /// the work in that report.
+    #[cfg_attr(
+        not(any(test, target_os = "linux")),
+        expect(dead_code, reason = "only Linux bodies settle processing")
+    )]
+    pub fn settle_processing(
+        &self,
+        subject: &str,
+        completed: bool,
+        failure: Option<&str>,
+        incomplete: impl FnOnce() -> Option<String>,
+    ) -> Result<(), String> {
+        if completed {
+            let mut table = self.shared.lock();
+            if let Some(job) = table.jobs.get_mut(&self.id)
+                && job.state == JobState::Running
+            {
+                job.completed = true;
+            }
+            drop(table);
+            if let Some(outstanding) = failure {
+                let _ = writeln!(
+                    io::stderr(),
+                    "creatorcrate-native-worker: {subject} completed; outstanding: {outstanding}"
+                );
+            }
+        }
+        processing_failure(completed, failure, incomplete).map_or(Ok(()), Err)
+    }
+
     /// Retains `result` for the job's terminal record, replacing anything
     /// retained before. It is reported only once the job has settled, so a
     /// result is never mistaken for the outcome of a body still running.
@@ -537,23 +1145,16 @@ impl Execution<'_> {
 
     /// Retains `result` as `retain` does, and holds the record once terminal
     /// until the client releases it, so neither its age nor later records
-    /// remove it while the client still uses it. Any earlier hold of the same
-    /// project is released: only its latest held result is protected.
+    /// remove it while the client still uses it. Only this job's hold is set:
+    /// a hold belongs to the job that retained it, so no other job's hold,
+    /// of the same project or another, is affected.
     pub fn retain_held(&self, result: Arc<dyn Any + Send + Sync>) {
         let mut table = self.shared.lock();
-        let Some(project) = table
-            .jobs
-            .get(&self.id)
-            .filter(|job| job.state == JobState::Running)
-            .map(|job| job.project.clone())
-        else {
-            return;
-        };
-        for (id, job) in table.jobs.iter_mut() {
-            job.held = *id == self.id || (job.held && job.project != project);
-        }
-        if let Some(job) = table.jobs.get_mut(&self.id) {
+        if let Some(job) = table.jobs.get_mut(&self.id)
+            && job.state == JobState::Running
+        {
             job.result = Some(Retained(result));
+            job.held = true;
         }
     }
 
@@ -620,10 +1221,13 @@ impl Engine {
                 next_id: 1,
                 last_submission: None,
                 admission: Admission::Open,
+                nonce: RandomState::new().hash_one(std::process::id()),
+                retired: false,
             }),
             dispatch: Condvar::new(),
             settled: Condvar::new(),
             codec_free: Condvar::new(),
+            gate: Condvar::new(),
             limits,
             clock,
         });
@@ -664,6 +1268,28 @@ impl Engine {
         project: &str,
         work: Work,
     ) -> Result<Snapshot, AdmissionError> {
+        self.admit(submission, project, work, false)
+    }
+
+    /// Admits a job as `submit` does, which once selected waits at its gate
+    /// for its specification and the client's authorization (see
+    /// [`Engine::proceed`]).
+    pub fn submit_gated(
+        &self,
+        submission: u64,
+        project: &str,
+        work: Work,
+    ) -> Result<Snapshot, AdmissionError> {
+        self.admit(submission, project, work, true)
+    }
+
+    fn admit(
+        &self,
+        submission: u64,
+        project: &str,
+        work: Work,
+        gated: bool,
+    ) -> Result<Snapshot, AdmissionError> {
         if project.is_empty() || project.len() > MAX_PROJECT_BYTES {
             return Err(AdmissionError::Invalid(
                 "the project must be 1 to 128 bytes",
@@ -692,6 +1318,8 @@ impl Engine {
             codec: false,
             result: None,
             held: false,
+            gate: gated.then_some(Gate::Pending),
+            completed: false,
         };
         let snapshot = job.snapshot(id);
         table.jobs.insert(id, job);
@@ -728,7 +1356,191 @@ impl Engine {
             self.shared.settled.notify_all();
         }
         self.shared.codec_free.notify_all();
+        self.shared.gate.notify_all();
         drop(discarded);
+        Ok(snapshot)
+    }
+
+    /// Delivers one page of the specification of the job waiting at the gate
+    /// `token`, starting at byte `offset` of it, and with `authorize` opens
+    /// the gate once the declared specification is complete. The first page
+    /// the gate accepts carries the `declaration`, unless it authorizes an
+    /// empty specification, which declares itself; once accepted, the
+    /// declaration is fixed. Every check precedes every change, so a refused
+    /// page changes nothing. A job with an accepted stop is no longer
+    /// waiting: its gate is closing.
+    pub fn proceed(
+        &self,
+        id: u64,
+        token: &str,
+        declaration: Option<Declared>,
+        offset: usize,
+        page: &[u8],
+        authorize: bool,
+    ) -> Result<Snapshot, ProceedError> {
+        let limits = self.shared.limits;
+        let (mut table, _) = self.shared.lock_pruned();
+        let expired = id > 0 && id < table.next_id;
+        let job = table
+            .jobs
+            .get_mut(&id)
+            .ok_or(ProceedError::Unknown(UnknownJob { expired }))?;
+        let stopping = job.stop.load(Ordering::Acquire);
+        let Some(Gate::Waiting {
+            token: expected,
+            declared: accepted,
+            received,
+        }) = job.gate.as_mut().filter(|_| !stopping)
+        else {
+            return Err(ProceedError::NotWaiting);
+        };
+        if token != expected {
+            return Err(ProceedError::Mismatch);
+        }
+        let declared = match (declaration, *accepted) {
+            (Some(_), Some(_)) => return Err(ProceedError::AlreadyDeclared),
+            (Some(declared), None) => {
+                if declared.bytes > limits.specification_bytes {
+                    return Err(ProceedError::Exceeds(
+                        "the specification exceeds the specification limit",
+                    ));
+                }
+                if declared.paths > limits.affected_paths {
+                    return Err(ProceedError::Exceeds(
+                        "the specification affects more paths than one operation may",
+                    ));
+                }
+                declared
+            }
+            (None, Some(declared)) => declared,
+            (None, None) if authorize && page.is_empty() => Declared::default(),
+            (None, None) => return Err(ProceedError::Undeclared),
+        };
+        if offset != received.len() {
+            return Err(ProceedError::OutOfOrder {
+                received: received.len(),
+            });
+        }
+        let total = received.len() + page.len();
+        if total > declared.bytes {
+            return Err(ProceedError::TooLarge {
+                declared: declared.bytes,
+            });
+        }
+        if authorize && total != declared.bytes {
+            return Err(ProceedError::Incomplete {
+                received: total,
+                declared: declared.bytes,
+            });
+        }
+        // The first page that carries bytes reserves the whole declared
+        // specification exactly once, so the buffer never grows past the
+        // validated declaration: growth by `extend_from_slice` alone could
+        // nearly double the capacity it requests.
+        if !page.is_empty() && received.capacity() < declared.bytes {
+            received
+                .try_reserve_exact(declared.bytes - received.len())
+                .map_err(|_| ProceedError::Unavailable {
+                    declared: declared.bytes,
+                })?;
+        }
+        *accepted = Some(declared);
+        received.extend_from_slice(page);
+        if authorize {
+            let specification = Specification {
+                declared,
+                bytes: std::mem::take(received),
+            };
+            job.gate = Some(Gate::Authorized(specification));
+        }
+        let snapshot = job.snapshot(id);
+        drop(table);
+        if authorize {
+            self.shared.gate.notify_all();
+        }
+        Ok(snapshot)
+    }
+
+    /// Reports how the client's attempt to register the round job `id` waits
+    /// for at its gate `token` ended. The report must name exactly that
+    /// operation and round; a refused report changes nothing. A job whose
+    /// stop is accepted still waits for, and takes, its report.
+    pub fn registered(
+        &self,
+        id: u64,
+        token: &str,
+        operation_id: &str,
+        round: u32,
+        attempt: Attempt,
+    ) -> Result<Snapshot, ProceedError> {
+        let (mut table, _) = self.shared.lock_pruned();
+        let expired = id > 0 && id < table.next_id;
+        let job = table
+            .jobs
+            .get_mut(&id)
+            .ok_or(ProceedError::Unknown(UnknownJob { expired }))?;
+        let Some(Gate::Registering {
+            token: expected,
+            registration,
+            gated,
+        }) = &job.gate
+        else {
+            return Err(ProceedError::NotWaiting);
+        };
+        if token != expected
+            || operation_id != registration.operation_id
+            || round != registration.round
+        {
+            return Err(ProceedError::Mismatch);
+        }
+        job.gate = Some(Gate::Attempted {
+            attempt,
+            gated: *gated,
+        });
+        let snapshot = job.snapshot(id);
+        drop(table);
+        self.shared.gate.notify_all();
+        Ok(snapshot)
+    }
+
+    /// Reports, under the gate `token` of job `id`, the progress and, once it
+    /// has finished, the outcome of the legacy body the job is waiting for.
+    /// Completed work never decreases, as for [`Execution::progress`]. A
+    /// stop does not refuse the report: the legacy body ran regardless. A
+    /// refused report changes nothing.
+    pub fn report(
+        &self,
+        id: u64,
+        token: &str,
+        progress: Option<Progress>,
+        outcome: Option<LegacyOutcome>,
+    ) -> Result<Snapshot, ProceedError> {
+        let (mut table, _) = self.shared.lock_pruned();
+        let expired = id > 0 && id < table.next_id;
+        let job = table
+            .jobs
+            .get_mut(&id)
+            .ok_or(ProceedError::Unknown(UnknownJob { expired }))?;
+        let Some(Gate::Executing { token: expected }) = &job.gate else {
+            return Err(ProceedError::NotWaiting);
+        };
+        if token != expected {
+            return Err(ProceedError::Mismatch);
+        }
+        if let Some(progress) = progress
+            && progress.completed <= progress.total
+            && progress.completed >= job.progress.completed
+        {
+            job.progress = progress;
+        }
+        if let Some(outcome) = outcome {
+            job.gate = Some(Gate::Reported(outcome));
+        }
+        let snapshot = job.snapshot(id);
+        drop(table);
+        if outcome.is_some() {
+            self.shared.gate.notify_all();
+        }
         Ok(snapshot)
     }
 
@@ -759,9 +1571,19 @@ impl Engine {
 
     /// Closes admission, cancels every queued job and asks every running body
     /// to stop. Running jobs keep their grants until their bodies return, so
-    /// the returned summary is settled only if nothing was running.
+    /// the returned summary is settled only if nothing was running. A body
+    /// awaiting a registration report still awaits it: the client remains
+    /// connected and its attempt may be outstanding.
     pub fn shutdown(&self) -> Summary {
+        self.stop_all(false)
+    }
+
+    /// `shutdown`, also retiring the session if `retire`, in the same lock
+    /// acquisition as the stop requests, so a body that sees the stop its
+    /// retirement requested also sees the retirement.
+    fn stop_all(&self, retire: bool) -> Summary {
         let (mut table, now) = self.shared.lock_pruned();
+        table.retired |= retire;
         table.admission = Admission::Stopping;
         let queued: Vec<u64> = table.queue.iter().copied().collect();
         let discarded: Vec<Option<Work>> = queued
@@ -779,6 +1601,7 @@ impl Engine {
         self.shared.dispatch.notify_all();
         self.shared.settled.notify_all();
         self.shared.codec_free.notify_all();
+        self.shared.gate.notify_all();
         drop(discarded);
         summary
     }
@@ -799,11 +1622,23 @@ impl Engine {
         }
     }
 
-    /// Shuts the engine down and waits until every execution thread has
-    /// exited, which happens only after every running body has returned and
-    /// settled. Blocks for as long as a body does. Returns the final summary.
+    /// Retires the session, once its client can no longer report anything:
+    /// shuts the engine down and also ends every registration wait, whose
+    /// body then settles from the durable records. Releasing its grants then
+    /// lets no other job be selected, as admission is closed and the queue
+    /// empty. The bodies' stop requests carry the retirement, so none
+    /// mistakes the session's loss for a requested stop. Returns the summary
+    /// as `shutdown` does.
+    pub fn retire(&self) -> Summary {
+        self.stop_all(true)
+    }
+
+    /// Retires the session (see `retire`) and waits until every execution
+    /// thread has exited, which happens only after every running body has
+    /// returned and settled. Blocks for as long as a body does. Returns the
+    /// final summary.
     pub fn join(&self) -> Summary {
-        self.shutdown();
+        self.retire();
         let handles = std::mem::take(&mut *self.threads_lock());
         for handle in handles {
             if let Err(_payload) = handle.join() {
@@ -817,19 +1652,39 @@ impl Engine {
 impl Drop for Engine {
     // Signals only: blocking here could hang on a body that never returns.
     fn drop(&mut self) {
-        self.shutdown();
+        self.retire();
     }
 }
 
 fn execute(shared: &Shared) {
     let mut table = shared.lock();
     loop {
-        if let Some((id, work, stop)) = table.claim() {
+        if let Some((id, work, stop, gated)) = table.claim() {
             drop(table);
-            let execution = Execution { shared, id, stop };
+            let execution = Execution {
+                shared,
+                id,
+                stop,
+                specification: Mutex::new(None),
+            };
             // Containing a panic lets the job settle and release its grants.
-            let result = panic::catch_unwind(AssertUnwindSafe(|| work.run(&execution)))
-                .unwrap_or_else(|_| Err("execution panicked".to_owned()));
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                if gated {
+                    let Some(specification) = execution.wait_at_gate() else {
+                        // Stopped before execution was authorized: the body
+                        // never runs, and the accepted stop settles the job
+                        // as cancelled.
+                        drop(work);
+                        return Ok(());
+                    };
+                    *execution
+                        .specification
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(specification);
+                }
+                work.run(&execution)
+            }))
+            .unwrap_or_else(|_| Err("execution panicked".to_owned()));
             table = shared.lock();
             let now = (shared.clock)();
             table.settle_execution(id, result, now);
@@ -862,6 +1717,8 @@ mod tests {
             retained_terminal: 100,
             terminal_retention: Duration::from_secs(300),
             codec_slots: 1,
+            specification_bytes: 64,
+            affected_paths: 8,
         }
     }
 
@@ -1473,7 +2330,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_record_outlives_expiry_and_eviction_until_released_or_superseded() {
+    fn held_results_survive_pruning_until_their_own_release() {
         let clock = ManualClock::new();
         let engine = Engine::with_clock(
             Limits {
@@ -1495,33 +2352,63 @@ mod tests {
                 Ok(())
             })
         };
-        engine.submit(1, "p", held(1)).unwrap();
-        engine.submit(2, "q", held(2)).unwrap();
-        for n in 3..=5 {
+        let value = |id: u64| {
+            engine
+                .status(id)
+                .unwrap()
+                .result
+                .map(|Retained(result)| *result.downcast_ref::<u32>().unwrap())
+        };
+        // A and then B of project p each hold their own result; q's is a
+        // foreign-project control.
+        engine.submit(1, "p", held(11)).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(value(1), Some(11));
+        engine.submit(2, "p", held(22)).unwrap();
+        engine.submit(3, "q", held(33)).unwrap();
+        for n in 4..=6 {
             engine.submit(n, "r", ordinary()).unwrap();
         }
         assert!(engine.wait_settled(WAIT).settled());
-        clock.advance(Duration::from_secs(301));
-        // Neither age nor later records removed the held results.
-        for id in [1, 2] {
-            assert!(engine.status(id).unwrap().result.is_some());
-        }
+        assert_eq!(value(1), Some(11));
+        assert_eq!(value(2), Some(22));
+        assert_eq!(value(3), Some(33));
+        // Ordinary records are evicted by count, not the held ones.
+        assert_eq!(engine.status(4), Err(UnknownJob { expired: true }));
         assert_eq!(engine.status(5), Err(UnknownJob { expired: true }));
+        assert_eq!(state(&engine, 6), JobState::Succeeded);
 
-        // A later hold of project p releases p's earlier one, not q's.
-        engine.submit(6, "p", held(6)).unwrap();
+        clock.advance(Duration::from_secs(301));
+        // Age expires the ordinary record, not the held ones.
+        assert_eq!(engine.status(6), Err(UnknownJob { expired: true }));
+        assert_eq!(value(1), Some(11));
+        assert_eq!(value(2), Some(22));
+        assert_eq!(value(3), Some(33));
+
+        // A later hold of project p releases neither A's nor B's.
+        engine.submit(7, "p", held(77)).unwrap();
         assert!(engine.wait_settled(WAIT).settled());
-        assert_eq!(engine.status(1), Err(UnknownJob { expired: true }));
-        assert!(engine.status(2).unwrap().result.is_some());
+        assert_eq!(value(1), Some(11));
+        assert_eq!(value(2), Some(22));
+        assert_eq!(value(7), Some(77));
 
-        // Released, a record is an ordinary terminal record again.
+        // Released, a record is an ordinary terminal record again; the other
+        // holds are untouched.
+        assert_eq!(engine.release(1).unwrap().state, JobState::Succeeded);
+        assert_eq!(engine.status(1), Err(UnknownJob { expired: true }));
+        assert_eq!(value(2), Some(22));
+        assert_eq!(value(3), Some(33));
+        assert_eq!(value(7), Some(77));
         assert_eq!(engine.release(2).unwrap().state, JobState::Succeeded);
         assert_eq!(engine.status(2), Err(UnknownJob { expired: true }));
-        assert!(engine.release(6).is_ok());
-        assert_eq!(state(&engine, 6), JobState::Succeeded);
+        assert_eq!(value(3), Some(33));
+        assert_eq!(value(7), Some(77));
+        assert!(engine.release(7).is_ok());
+        assert_eq!(value(7), Some(77));
         clock.advance(Duration::from_secs(300));
-        assert_eq!(engine.status(6), Err(UnknownJob { expired: true }));
-        assert_eq!(engine.release(6), Err(UnknownJob { expired: true }));
+        assert_eq!(engine.status(7), Err(UnknownJob { expired: true }));
+        assert_eq!(engine.release(7), Err(UnknownJob { expired: true }));
+        assert_eq!(value(3), Some(33));
     }
 
     #[test]
@@ -1553,6 +2440,584 @@ mod tests {
             Err(AdmissionError::Closed)
         );
         engine.join();
+    }
+
+    fn waiting_token(engine: &Engine, id: u64) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(GateView::Waiting { token, .. }) = engine.status(id).unwrap().gate {
+                return token;
+            }
+            assert!(Instant::now() < deadline, "job {id} never reached its gate");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn received(engine: &Engine, id: u64) -> usize {
+        match engine.status(id).unwrap().gate {
+            Some(GateView::Waiting { received, .. }) => received,
+            other => panic!("job {id} is not waiting: {other:?}"),
+        }
+    }
+
+    /// A body that records that it ran and the specification it was given.
+    fn recording(
+        ran: &Arc<Mutex<Option<Option<Specification>>>>,
+    ) -> Work {
+        let ran = Arc::clone(ran);
+        work(move |execution| {
+            *ran.lock().unwrap() = Some(execution.specification());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_gated_job_runs_only_once_its_complete_specification_authorizes_it() {
+        let engine = engine(1, 16);
+        let ran = Arc::new(Mutex::new(None));
+        let declared = Declared { bytes: 6, paths: 2 };
+        engine.submit_gated(1, "p", recording(&ran)).unwrap();
+        engine.submit(2, "p", work(|_| Ok(()))).unwrap();
+        let token = waiting_token(&engine, 1);
+        let waiting = engine.status(1).unwrap();
+        assert_eq!(waiting.state, JobState::Running);
+        // The selected job holds its project grant while it waits.
+        assert_eq!(state(&engine, 2), JobState::Queued);
+
+        let other = format!("{:032x}", 1);
+        assert_eq!(
+            engine.proceed(1, &other, Some(declared), 0, b"abcdef", true),
+            Err(ProceedError::Mismatch)
+        );
+        assert_eq!(
+            engine.proceed(9, &token, None, 0, b"", false),
+            Err(ProceedError::Unknown(UnknownJob { expired: false }))
+        );
+        // The queued job has no gate yet, and an ungated one never has.
+        assert_eq!(
+            engine.proceed(2, &token, None, 0, b"", true),
+            Err(ProceedError::NotWaiting)
+        );
+        assert_eq!(
+            engine.proceed(1, &token, Some(declared), 0, b"abc", true),
+            Err(ProceedError::Incomplete {
+                received: 3,
+                declared: 6
+            })
+        );
+        assert_eq!(received(&engine, 1), 0);
+        engine
+            .proceed(1, &token, Some(declared), 0, b"abc", false)
+            .unwrap();
+        assert_eq!(
+            engine.proceed(1, &token, None, 0, b"abc", false),
+            Err(ProceedError::OutOfOrder { received: 3 })
+        );
+        assert_eq!(
+            engine.proceed(1, &token, None, 3, b"defg", true),
+            Err(ProceedError::TooLarge { declared: 6 })
+        );
+        assert_eq!(received(&engine, 1), 3);
+        // Nothing of the body has run while the specification is partial.
+        thread::sleep(Duration::from_millis(20));
+        assert!(ran.lock().unwrap().is_none());
+
+        let authorized = engine
+            .proceed(1, &token, None, 3, b"def", true)
+            .unwrap();
+        assert_eq!(authorized.gate, Some(GateView::Authorized));
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(
+            ran.lock().unwrap().take(),
+            Some(Some(Specification {
+                declared,
+                bytes: b"abcdef".to_vec()
+            }))
+        );
+        assert_eq!(state(&engine, 1), JobState::Succeeded);
+        assert_eq!(state(&engine, 2), JobState::Succeeded);
+        // A repeated proceed is stale.
+        assert_eq!(
+            engine.proceed(1, &token, None, 6, b"", true),
+            Err(ProceedError::NotWaiting)
+        );
+    }
+
+    /// The capacity of the buffer that receives job `id`'s specification at
+    /// its gate, or `None` while the job is not waiting there.
+    fn specification_capacity(engine: &Engine, id: u64) -> Option<usize> {
+        let (table, _) = engine.shared.lock_pruned();
+        match table.jobs.get(&id)?.gate.as_ref()? {
+            super::Gate::Waiting { received, .. } => Some(received.capacity()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_specification_buffer_is_reserved_once_within_its_declaration() {
+        let engine = Engine::new(Limits {
+            specification_bytes: usize::MAX,
+            ..limits(1, 16)
+        })
+        .unwrap();
+        let ran = Arc::new(Mutex::new(None));
+        // An unsatisfiable reservation refuses the page and changes nothing.
+        let huge = Declared {
+            bytes: isize::MAX as usize + 1,
+            paths: 0,
+        };
+        engine.submit_gated(1, "p", recording(&ran)).unwrap();
+        let declared = Declared { bytes: 5, paths: 0 };
+        engine.submit_gated(2, "p", recording(&ran)).unwrap();
+        let token = waiting_token(&engine, 1);
+        assert_eq!(specification_capacity(&engine, 1), Some(0));
+        assert_eq!(
+            engine.proceed(1, &token, Some(huge), 0, b"a", false),
+            Err(ProceedError::Unavailable { declared: huge.bytes })
+        );
+        assert_eq!(received(&engine, 1), 0);
+        assert_eq!(specification_capacity(&engine, 1), Some(0));
+        engine.cancel(1).unwrap();
+
+        // A declaration alone reserves nothing; pages of a satisfiable
+        // declaration fill exactly one reservation.
+        let token = waiting_token(&engine, 2);
+        assert_eq!(specification_capacity(&engine, 2), Some(0));
+        engine
+            .proceed(2, &token, Some(declared), 0, b"", false)
+            .unwrap();
+        assert_eq!(specification_capacity(&engine, 2), Some(0));
+        for (offset, page) in [(0, &b"ab"[..]), (2, b"cd")] {
+            engine.proceed(2, &token, None, offset, page, false).unwrap();
+            assert_eq!(specification_capacity(&engine, 2), Some(5));
+        }
+        engine.proceed(2, &token, None, 4, b"e", true).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(state(&engine, 1), JobState::Cancelled);
+        let given = ran.lock().unwrap().take().flatten().unwrap();
+        assert_eq!((given.bytes.as_slice(), given.bytes.capacity()), (&b"abcde"[..], 5));
+    }
+
+    #[test]
+    fn a_stop_at_the_gate_closes_it_without_running_the_body_and_releases_the_grants() {
+        let engine = engine(1, 16);
+        let ran = Arc::new(Mutex::new(None));
+        let declared = Declared { bytes: 4, paths: 0 };
+        engine.submit_gated(1, "p", recording(&ran)).unwrap();
+        engine.submit(2, "p", work(|_| Ok(()))).unwrap();
+        let token = waiting_token(&engine, 1);
+        engine
+            .proceed(1, &token, Some(declared), 0, b"ab", false)
+            .unwrap();
+
+        let cancelled = engine.cancel(1).unwrap();
+        assert!(cancelled.stop_requested);
+        // Once the stop is accepted, the gate no longer accepts anything.
+        assert_eq!(
+            engine.proceed(1, &token, None, 2, b"cd", true),
+            Err(ProceedError::NotWaiting)
+        );
+        assert!(engine.wait_settled(WAIT).settled());
+        let settled = engine.status(1).unwrap();
+        assert_eq!(settled.state, JobState::Cancelled);
+        assert_eq!(settled.gate, Some(GateView::Closed));
+        assert!(ran.lock().unwrap().is_none());
+        // Its grants were released: the project's next job ran.
+        assert_eq!(state(&engine, 2), JobState::Succeeded);
+
+        // A stop before any declaration refuses a late declaration as well.
+        engine.submit_gated(3, "p", recording(&ran)).unwrap();
+        let undeclared = waiting_token(&engine, 3);
+        assert!(engine.cancel(3).unwrap().stop_requested);
+        assert_eq!(
+            engine.proceed(3, &undeclared, Some(declared), 0, b"abcd", true),
+            Err(ProceedError::NotWaiting)
+        );
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(state(&engine, 3), JobState::Cancelled);
+
+        // A shutdown (the session ending) closes a waiting gate, however much
+        // of the specification arrived, and cancels the queued gated job.
+        engine.submit_gated(4, "p", recording(&ran)).unwrap();
+        let token = waiting_token(&engine, 4);
+        engine.submit_gated(5, "q", recording(&ran)).unwrap();
+        engine
+            .proceed(4, &token, Some(declared), 0, b"abcd", false)
+            .unwrap();
+        engine.join();
+        assert_eq!(state(&engine, 4), JobState::Cancelled);
+        assert_eq!(state(&engine, 5), JobState::Cancelled);
+        assert!(ran.lock().unwrap().is_none());
+        assert_eq!(
+            engine.proceed(4, &token, None, 4, b"", true),
+            Err(ProceedError::NotWaiting)
+        );
+    }
+
+    /// The registration a body awaits, the token it waits under, once seen.
+    fn awaited(engine: &Engine, id: u64) -> (String, Registration) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(GateView::Registration {
+                token,
+                registration,
+            }) = engine.status(id).unwrap().gate
+            {
+                return (token, registration);
+            }
+            assert!(Instant::now() < deadline, "job {id} never awaited a registration");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_registration_wait_holds_the_grants_until_the_report_or_retirement_ends_it() {
+        // Two threads, so a queued job of the project waits for its grant
+        // alone.
+        let engine = engine(2, 16);
+        let registration = Registration {
+            operation_id: "ab".repeat(16),
+            generation: "cd".repeat(16),
+            round: 2,
+            permit_token: "ef".repeat(16),
+        };
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let waiting = |reports: &Arc<Mutex<Vec<RegistrationWait>>>| {
+            let (reports, registration) = (Arc::clone(reports), registration.clone());
+            work(move |execution| {
+                let attempt = execution.await_registration(registration);
+                reports.lock().unwrap().push(attempt);
+                Ok(())
+            })
+        };
+        // A gated job, once proceeded, and an ungated one wait alike.
+        engine.submit_gated(1, "p", waiting(&reports)).unwrap();
+        engine.submit(2, "p", work(|_| Ok(()))).unwrap();
+        let gate = waiting_token(&engine, 1);
+        engine.proceed(1, &gate, None, 0, b"", true).unwrap();
+        let (token, presented) = awaited(&engine, 1);
+        assert_eq!((token.as_str(), &presented), (gate.as_str(), &registration));
+        // The project grant is still held.
+        assert_eq!(state(&engine, 2), JobState::Queued);
+
+        let op = registration.operation_id.as_str();
+        let (other_op, other_token) = ("00".repeat(16), "0".repeat(32));
+        for (token, op, round) in [
+            (gate.as_str(), other_op.as_str(), 2),
+            (gate.as_str(), op, 1),
+            (other_token.as_str(), op, 2),
+        ] {
+            assert_eq!(
+                engine.registered(1, token, op, round, Attempt::Committed),
+                Err(ProceedError::Mismatch)
+            );
+        }
+        assert_eq!(
+            engine.registered(2, &gate, op, 2, Attempt::Committed),
+            Err(ProceedError::NotWaiting)
+        );
+        let reported = engine.registered(1, &gate, op, 2, Attempt::Refused).unwrap();
+        assert_eq!(reported.gate, Some(GateView::Attempted));
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(state(&engine, 1), JobState::Succeeded);
+        assert_eq!(engine.status(1).unwrap().gate, Some(GateView::Authorized));
+        assert_eq!(state(&engine, 2), JobState::Succeeded);
+        // The wait is over: a repeated report is stale.
+        assert_eq!(
+            engine.registered(1, &gate, op, 2, Attempt::Committed),
+            Err(ProceedError::NotWaiting)
+        );
+
+        // A stop does not end a presented wait, since the attempt may be
+        // outstanding: the job keeps its project grant until the attempt is
+        // reported, and then settles cancelled.
+        engine.submit(3, "p", waiting(&reports)).unwrap();
+        engine.submit(4, "p", work(|_| Ok(()))).unwrap();
+        let (token, _) = awaited(&engine, 3);
+        assert!(engine.cancel(3).unwrap().stop_requested);
+        assert!(!engine.wait_settled(Duration::from_millis(50)).settled());
+        let stopped = engine.status(3).unwrap();
+        assert_eq!(stopped.state, JobState::Running);
+        assert!(matches!(stopped.gate, Some(GateView::Registration { .. })));
+        assert_eq!(state(&engine, 4), JobState::Queued);
+        engine.registered(3, &token, op, 2, Attempt::Committed).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(state(&engine, 3), JobState::Cancelled);
+        assert_eq!(engine.status(3).unwrap().gate, None);
+        assert_eq!(state(&engine, 4), JobState::Succeeded);
+
+        // A stop accepted before the presentation withholds the round.
+        let withheld_body = |reports: &Arc<Mutex<Vec<RegistrationWait>>>, registration: &Registration| {
+            let (reports, registration) = (Arc::clone(reports), registration.clone());
+            work(move |execution| {
+                while !execution.stop_requested() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                reports.lock().unwrap().push(execution.await_registration(registration));
+                Ok(())
+            })
+        };
+        engine.submit(5, "p", withheld_body(&reports, &registration)).unwrap();
+        wait_for_state(&engine, 5, JobState::Running);
+        assert!(engine.cancel(5).unwrap().stop_requested);
+        wait_for_state(&engine, 5, JobState::Cancelled);
+        assert_eq!(engine.status(5).unwrap().gate, None);
+
+        // Nor does a shutdown while the client can still report; only the
+        // session's retirement ends a wait without a report.
+        engine.submit(6, "p", waiting(&reports)).unwrap();
+        let (token, _) = awaited(&engine, 6);
+        engine.shutdown();
+        assert!(!engine.wait_settled(Duration::from_millis(50)).settled());
+        engine.join();
+        assert_eq!(state(&engine, 6), JobState::Cancelled);
+        assert_eq!(
+            engine.registered(6, &token, op, 2, Attempt::Committed),
+            Err(ProceedError::NotWaiting)
+        );
+        assert_eq!(
+            *reports.lock().unwrap(),
+            vec![
+                RegistrationWait::Reported(Attempt::Refused),
+                RegistrationWait::Reported(Attempt::Committed),
+                RegistrationWait::Withheld,
+                RegistrationWait::Retired,
+            ]
+        );
+
+        // The stop a retirement requests is the session's loss, not a stop
+        // that withholds the round.
+        let engine = self::engine(1, 16);
+        engine.submit(1, "p", withheld_body(&reports, &registration)).unwrap();
+        wait_for_state(&engine, 1, JobState::Running);
+        engine.join();
+        assert_eq!(reports.lock().unwrap().last(), Some(&RegistrationWait::Retired));
+    }
+
+    /// The token of the executing gate job `id` presents for its legacy body.
+    fn executing_token(engine: &Engine, id: u64) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(GateView::Executing { token }) = engine.status(id).unwrap().gate {
+                return token;
+            }
+            assert!(Instant::now() < deadline, "job {id} never executed its legacy body");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Authorizes gated job `id`, which carries no specification, at its gate.
+    fn authorize(engine: &Engine, id: u64) -> String {
+        let token = waiting_token(engine, id);
+        engine.proceed(id, &token, None, 0, b"", true).unwrap();
+        token
+    }
+
+    #[test]
+    fn a_legacy_body_shares_the_project_grant_with_native_jobs_until_its_reported_outcome() {
+        use LegacyOperation::{Convert, WorkflowPrompt};
+        // Two threads, so only the project grant keeps same-project jobs apart.
+        let engine = engine(2, 16);
+        let legacy = |operation| Work::LegacyBody(operation);
+
+        // A running native job holds the project: a legacy body queued behind
+        // it is not selected, so it presents nothing its client could start.
+        let (native, body) = gated();
+        engine.submit_gated(1, "p", native).unwrap();
+        authorize(&engine, 1);
+        body.wait_started();
+        let admitted = engine.submit_gated(2, "p", legacy(Convert)).unwrap();
+        assert_eq!(admitted.kind, "legacy_convert");
+        thread::sleep(Duration::from_millis(50));
+        let queued = engine.status(2).unwrap();
+        assert_eq!((queued.state, queued.gate), (JobState::Queued, None));
+        body.finish(Ok(()));
+        wait_for_state(&engine, 1, JobState::Succeeded);
+
+        // Selected, the legacy body holds the project while waiting at its
+        // gate and while it executes: a native job submitted meanwhile waits.
+        let token = authorize(&engine, 2);
+        assert_eq!(executing_token(&engine, 2), token);
+        let ran = Arc::new(Mutex::new(None));
+        engine.submit_gated(3, "p", recording(&ran)).unwrap();
+        let progress = Progress {
+            completed: 1,
+            total: 2,
+        };
+        assert_eq!(
+            engine.report(2, &token, Some(progress), None).unwrap().progress,
+            progress
+        );
+        // A stop, as a shutdown requests, neither ends the execution nor
+        // releases the grant: only the legacy body's own outcome does.
+        assert!(engine.cancel(2).unwrap().stop_requested);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(state(&engine, 2), JobState::Running);
+        assert_eq!(state(&engine, 3), JobState::Queued);
+        assert_eq!(
+            engine.report(2, &"0".repeat(32), None, Some(LegacyOutcome::Succeeded)),
+            Err(ProceedError::Mismatch)
+        );
+        let reported = engine
+            .report(2, &token, None, Some(LegacyOutcome::Succeeded))
+            .unwrap();
+        assert_eq!(reported.gate, Some(GateView::Reported));
+        // The reported success stands despite the stop.
+        wait_for_state(&engine, 2, JobState::Succeeded);
+        assert_eq!(
+            engine.report(2, &token, None, Some(LegacyOutcome::Failed)),
+            Err(ProceedError::NotWaiting)
+        );
+        authorize(&engine, 3);
+        wait_for_state(&engine, 3, JobState::Succeeded);
+        assert!(ran.lock().unwrap().is_some());
+
+        // A stop accepted at the gate settles the job before its legacy body
+        // was ever presented as executing.
+        engine.submit_gated(4, "p", legacy(WorkflowPrompt)).unwrap();
+        let token = waiting_token(&engine, 4);
+        engine.cancel(4).unwrap();
+        wait_for_state(&engine, 4, JobState::Cancelled);
+        assert_eq!(
+            engine.report(4, &token, None, Some(LegacyOutcome::Succeeded)),
+            Err(ProceedError::NotWaiting)
+        );
+
+        // A reported failure settles failed.
+        engine.submit_gated(5, "p", legacy(WorkflowPrompt)).unwrap();
+        let token = authorize(&engine, 5);
+        executing_token(&engine, 5);
+        engine
+            .report(5, &token, None, Some(LegacyOutcome::Failed))
+            .unwrap();
+        wait_for_state(&engine, 5, JobState::Failed("the legacy body failed".into()));
+
+        // Only the session's retirement ends an unreported execution, never
+        // with a success; until then the project stays held.
+        engine.submit_gated(6, "p", legacy(Convert)).unwrap();
+        let token = authorize(&engine, 6);
+        executing_token(&engine, 6);
+        engine.shutdown();
+        assert!(!engine.wait_settled(Duration::from_millis(50)).settled());
+        engine.join();
+        assert!(matches!(state(&engine, 6), JobState::Failed(_)));
+        assert_eq!(
+            engine.report(6, &token, None, Some(LegacyOutcome::Succeeded)),
+            Err(ProceedError::NotWaiting)
+        );
+    }
+
+    /// What the gate of waiting job `id` reports as declared.
+    fn declared_at(engine: &Engine, id: u64) -> Option<Declared> {
+        match engine.status(id).unwrap().gate {
+            Some(GateView::Waiting { declared, .. }) => declared,
+            other => panic!("job {id} is not waiting: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_specification_is_declared_once_at_its_gate_within_the_limits() {
+        let engine = engine(1, 16);
+        let ran = Arc::new(Mutex::new(None));
+        // Admission declares nothing; a queued job reports no gate.
+        let admitted = engine.submit_gated(1, "p", recording(&ran)).unwrap();
+        assert_eq!(admitted.gate, None);
+        let token = waiting_token(&engine, 1);
+        assert_eq!(declared_at(&engine, 1), None);
+
+        // Before a declaration, only an empty authorization is accepted.
+        for (page, authorize) in [(&b"a"[..], false), (b"a", true), (b"", false)] {
+            assert_eq!(
+                engine.proceed(1, &token, None, 0, page, authorize),
+                Err(ProceedError::Undeclared)
+            );
+        }
+        for beyond in [
+            Declared { bytes: 65, paths: 0 },
+            Declared { bytes: 0, paths: 9 },
+        ] {
+            assert!(matches!(
+                engine.proceed(1, &token, Some(beyond), 0, b"", false),
+                Err(ProceedError::Exceeds(_))
+            ));
+        }
+        // A refused page declares nothing.
+        assert_eq!(
+            engine.proceed(1, &token, Some(Declared { bytes: 4, paths: 8 }), 1, b"ab", false),
+            Err(ProceedError::OutOfOrder { received: 0 })
+        );
+        assert_eq!(declared_at(&engine, 1), None);
+
+        // The largest declaration the limits admit, then fixed: neither
+        // another nor the same declaration replaces it.
+        let declared = Declared { bytes: 64, paths: 8 };
+        engine
+            .proceed(1, &token, Some(declared), 0, b"", false)
+            .unwrap();
+        assert_eq!(declared_at(&engine, 1), Some(declared));
+        for again in [Declared { bytes: 2, paths: 0 }, declared] {
+            assert_eq!(
+                engine.proceed(1, &token, Some(again), 0, b"ab", true),
+                Err(ProceedError::AlreadyDeclared)
+            );
+        }
+        assert_eq!(
+            engine.proceed(1, &token, None, 0, b"ab", true),
+            Err(ProceedError::Incomplete {
+                received: 2,
+                declared: 64
+            })
+        );
+        assert_eq!((declared_at(&engine, 1), received(&engine, 1)), (Some(declared), 0));
+        let bytes = [b'x'; 64];
+        engine.proceed(1, &token, None, 0, &bytes, true).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(
+            ran.lock().unwrap().take(),
+            Some(Some(Specification {
+                declared,
+                bytes: bytes.to_vec()
+            }))
+        );
+
+        // Another job's gate is bound to its own token and declaration; an
+        // empty authorization declares an empty specification.
+        engine.submit_gated(2, "p", recording(&ran)).unwrap();
+        let second = waiting_token(&engine, 2);
+        assert_eq!(
+            engine.proceed(2, &token, Some(declared), 0, b"", false),
+            Err(ProceedError::Mismatch)
+        );
+        assert_eq!(declared_at(&engine, 2), None);
+        engine.proceed(2, &second, None, 0, b"", true).unwrap();
+        assert!(engine.wait_settled(WAIT).settled());
+        assert_eq!(
+            ran.lock().unwrap().take(),
+            Some(Some(Specification {
+                declared: Declared::default(),
+                bytes: Vec::new()
+            }))
+        );
+    }
+
+    #[test]
+    fn production_limits_are_the_approved_configuration() {
+        let limits = Limits::production();
+        assert_eq!(
+            (
+                limits.execution_threads,
+                limits.waiting_jobs,
+                limits.retained_terminal,
+                limits.terminal_retention,
+                limits.specification_bytes,
+                limits.affected_paths,
+            ),
+            (4, 100, 100, Duration::from_secs(300), 32 << 20, 60_000)
+        );
+        assert!((1..=4).contains(&limits.codec_slots));
+        for (parallelism, slots) in [(None, 1), (Some(0), 1), (Some(3), 3), (Some(64), 4)] {
+            assert_eq!(codec_slots(parallelism), slots);
+        }
     }
 
     #[test]

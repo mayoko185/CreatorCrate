@@ -108,8 +108,13 @@ const entries = (page) => editor(page).locator('[data-archive-entry]');
 const field = (entry, name) => entry.locator(`[data-archive-field="${name}"]`);
 const formatTrigger = (entry) => entry.locator('[data-cc-dropdown]').first().locator('summary');
 
+const outputDirectory = (page) => editor(page).locator('#archive-output-directory-dropdown');
+
 async function choose(entry, name, label) {
-  const dropdown = field(entry, name).locator('..').locator('[data-cc-dropdown]');
+  await chooseOption(field(entry, name).locator('..').locator('[data-cc-dropdown]'), label);
+}
+
+async function chooseOption(dropdown, label) {
   await dropdown.locator('summary').click();
   const radio = dropdown.getByRole('radio', { name: label, exact: true });
   await dropdown.locator(`label[for="${await radio.getAttribute('id')}"]`).click();
@@ -175,8 +180,9 @@ test('independent dynamic entries serialize every container and conditional imag
     await field(jpeg, 'setName').fill('Set wins');
     await field(jpeg, 'prefix').fill('ignored-');
     await field(lossy, 'prefix').fill('pre-');
+    await chooseOption(outputDirectory(page), 'WIP');
+    await dialog.getByLabel('Replace existing archives', { exact: true }).check();
     await dialog.locator('[data-archive-advanced] > summary').click();
-    await dialog.locator('[data-archive-replace]').check();
     await dialog.locator('[data-archive-naming]').nth(0).locator('input').fill('ignored-base');
     await dialog.locator('[data-archive-naming]').nth(1).locator('input').fill('independent');
     const { body, payload } = await previewArchive(page);
@@ -186,7 +192,8 @@ test('independent dynamic entries serialize every container and conditional imag
       { archiveFormat: '7z', imageFormat: 'webp', quality: 74, lossless: false, prefix: 'pre-', baseName: 'independent' },
       { archiveFormat: 'cb7', imageFormat: 'webp', lossless: true },
       { archiveFormat: 'cbz', imageFormat: 'png' },
-    ], replaceExistingArchives: true });
+    ], replaceExistingArchives: true, outputDirectory: 'wip' });
+    expect(payload.plan.archives[0].relativePath).toBe('wip/Set wins_jpg_q63.zip');
     expect(payload.plan.archives.map((archive) => archive.filename)).toEqual([
       'Set wins_jpg_q63.zip', 'pre-independent_webp_q74.7z',
       `archive_${fixture.project.slug}_webp_lossless.cb7`, `archive_${fixture.project.slug}_png.cbz`,
@@ -239,8 +246,9 @@ test('configuration edits, membership and overlapping delayed previews cannot au
       () => field(entries(page).nth(1), 'lossless').check(),
       () => dialog.locator('[data-archive-add]').click(),
       () => entries(page).last().locator('[data-archive-remove]').click(),
-      async () => { await dialog.locator('[data-archive-advanced] > summary').click(); await dialog.locator('[data-archive-replace]').check(); },
-      () => dialog.locator('[data-archive-naming]').first().locator('input').fill('base'),
+      () => dialog.locator('[data-archive-replace]').check(),
+      () => chooseOption(outputDirectory(page), 'WIP'),
+      async () => { await dialog.locator('[data-archive-advanced] > summary').click(); await dialog.locator('[data-archive-naming]').first().locator('input').fill('base'); },
       () => dialog.locator('[data-processing-scope-option="category"]').check(),
     ];
     for (const change of changes) {
@@ -370,7 +378,7 @@ test('one mixed batch freezes submission, survives polling interruption and reop
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click();
     await accepted.promise;
     await expect(dialog.locator('[data-archive-add]')).toBeDisabled();
-    for (const control of await dialog.locator('[data-archive-field], [data-archive-remove], [data-processing-scope-option], [data-archive-replace]').all()) await expect(control).toBeDisabled();
+    for (const control of await dialog.locator('[data-archive-field], [data-archive-remove], [data-processing-scope-option], [data-archive-replace], [data-processing-field="outputDirectory"], #archive-output-directory-dropdown input').all()) await expect(control).toBeDisabled();
     await dialog.locator('[data-processing-apply]').evaluate((button) => { button.click(); button.click(); });
     expect(applyCount).toBe(1);
     await expect(dialog.locator('[data-processing-result]')).toBeHidden();
@@ -424,7 +432,6 @@ test('one mixed batch freezes submission, survives polling interruption and reop
     await previewArchive(page);
     await expect(dialog.locator('[data-processing-archive-plan-details]')).toContainText('Enable Replace existing archives');
     await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled();
-    await dialog.locator('[data-archive-advanced] > summary').click();
     await dialog.locator('[data-archive-replace]').check();
     await previewArchive(page);
     await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeEnabled();
@@ -508,17 +515,25 @@ test('job failure and recovery-required outcomes never report archive success or
   } finally { await fixture.close(); }
 });
 
-test('Archive editor has two configuration sections, one ZIP/JPEG default and valid control relationships', async ({ page }) => {
+test('Archive editor has three configuration sections, one ZIP/JPEG default and valid control relationships', async ({ page }) => {
   const fixture = await createFixture(page);
   try {
     await openArchive(page);
     const dialog = editor(page);
     const configuration = dialog.locator('.processing-dialog-body > :is(section, details)').filter({ visible: true });
-    await expect(configuration).toHaveCount(2);
+    await expect(configuration).toHaveCount(3);
     await expect(configuration.nth(0).locator(':scope > h3')).toHaveText('Create archives');
-    await expect(configuration.nth(1).locator(':scope > summary')).toHaveText('Advanced options');
+    await expect(configuration.nth(1).locator(':scope > h3')).toHaveText('Output');
+    await expect(configuration.nth(2).locator(':scope > summary')).toHaveText('Advanced options');
     await expect(dialog.locator('[data-archive-advanced]')).not.toHaveAttribute('open');
     await expect(dialog.locator('[data-archive-replace]')).toHaveCount(1);
+    await expect(configuration.nth(1).locator('#archive-output-directory-dropdown summary')).toBeVisible();
+    await expect(configuration.nth(1).locator('#archive-output-directory-dropdown [data-cc-dropdown-summary-current]')).toHaveText('Project root');
+    await expect(configuration.nth(1).locator('[data-processing-field="outputDirectory"]')).toHaveValue('');
+    await expect(configuration.nth(1).locator('[data-processing-field="outputDirectory"] option').first()).toHaveText('Project root');
+    await expect(configuration.nth(1).locator('[data-processing-field="outputDirectory"] option[value="wip"]')).toHaveText('WIP');
+    await expect(configuration.nth(1).getByLabel('Replace existing archives', { exact: true })).toBeVisible();
+    await expect(configuration.nth(1).getByLabel('Replace existing archives', { exact: true })).not.toBeChecked();
     const jpeg = entries(page).first();
     for (const entry of [jpeg]) {
       await expect(field(entry, 'archiveFormat')).toHaveValue('zip');
@@ -676,10 +691,13 @@ test('idle reopen resets entries, advanced options and conditional controls with
       await field(entries(page).nth(1), 'lossless').check();
       await dialog.locator('[data-archive-advanced] > summary').click();
       await dialog.locator('[data-archive-replace]').check();
+      await chooseOption(outputDirectory(page), 'WIP');
       await dialog.getByRole('button', { name: 'Close Archives', exact: true }).click();
       await openArchive(page);
       await expect(dialog.locator('[data-archive-advanced]')).not.toHaveAttribute('open');
       await expect(dialog.locator('[data-archive-replace]')).not.toBeChecked();
+      await expect(dialog.locator('[data-processing-field="outputDirectory"]')).toHaveValue('');
+      await expect(outputDirectory(page).locator('[data-cc-dropdown-summary-current]')).toHaveText('Project root');
       await expect(field(entries(page).first(), 'imageFormat')).toHaveValue('jpeg');
       await expect(entries(page).first().locator('[data-archive-jpeg-options]')).toBeVisible();
       await expect(field(entries(page).first(), 'jpegQuality')).toHaveValue('80');
@@ -743,6 +761,7 @@ test('active Archive reopening retains entries, disclosure, output and status wh
     await openArchive(page);
     const dialog = editor(page);
     await field(entries(page).first(), 'setName').fill('Retained configuration');
+    await chooseOption(outputDirectory(page), 'WIP');
     const key = await entries(page).first().getAttribute('data-archive-entry');
     await dialog.locator('[data-archive-advanced] > summary').click();
     await dialog.getByRole('button', { name: 'Close Archives', exact: true }).click();
@@ -757,6 +776,8 @@ test('active Archive reopening retains entries, disclosure, output and status wh
     await expect(dialog).toBeVisible();
     await expect(entries(page).first()).toHaveAttribute('data-archive-entry', key);
     await expect(field(entries(page).first(), 'setName')).toHaveValue('Retained configuration');
+    await expect(dialog.locator('[data-processing-field="outputDirectory"]')).toHaveValue('wip');
+    await expect(outputDirectory(page).locator('[data-cc-dropdown-summary-current]')).toHaveText('WIP');
     await expect(dialog.locator('[data-archive-advanced]')).toHaveAttribute('open', '');
     await expect(dialog.locator('[data-processing-status]')).toHaveText('Processing… 1 of 2.');
     await expect(dialog.locator('[data-processing-result-body]')).toHaveText('Retained result');

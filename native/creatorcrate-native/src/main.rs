@@ -18,6 +18,8 @@ mod effects_qualification;
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod fs_qualification;
+#[cfg(target_os = "linux")]
+mod generated;
 // Off Linux the job engine has no workload, so parts of it are unused.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
@@ -69,6 +71,14 @@ const DATABASE_FLAG: &str = "--database";
 /// over that database and those roots only. Not an operator interface either.
 #[cfg(target_os = "linux")]
 const RECOVERY_FLAG: &str = "--recovery";
+/// Follows the protocol flag, with the application database, its generation,
+/// the projects root, the Node.js executable and the codec adapter script, to
+/// compose the production worker: the approved production limits, every job
+/// gated, the recovery capability over the reserved native workspace of the
+/// projects root that the database owns, and the codec. No qualification workload. Dormant: nothing
+/// in the application starts it. Not an operator interface either.
+#[cfg(target_os = "linux")]
+const PRODUCTION_FLAG: &str = "--production";
 /// Native effect write adapter for the mixed-process SQLite qualification;
 /// not an operator interface, so absent from the usage text.
 #[cfg(target_os = "linux")]
@@ -232,6 +242,22 @@ fn run(
             )
         }
         #[cfg(target_os = "linux")]
+        [flag, production, database, generation, projects, node, adapter]
+            if flag == PROTOCOL_FLAG
+                && production == PRODUCTION_FLAG
+                && generation.to_str().is_some() =>
+        {
+            serve_production(
+                Path::new(database),
+                generation.to_str().unwrap_or_default(),
+                Path::new(projects),
+                (Path::new(node), Path::new(adapter)),
+                input,
+                out,
+                err,
+            )
+        }
+        #[cfg(target_os = "linux")]
         [flag, database, generation] if flag == EFFECTS_FLAG && generation.to_str().is_some() => {
             effects_qualification::writer(
                 Path::new(database),
@@ -334,7 +360,7 @@ fn serve_jobs(
         };
     let codec = match codec
         .map(|(node, adapter)| {
-            codec::Codec::node(node, adapter, codec::Codec::QUALIFICATION_DEADLINE)
+            codec::Codec::node(node, adapter, Some(codec::Codec::QUALIFICATION_DEADLINE))
         })
         .transpose()
     {
@@ -376,18 +402,92 @@ fn serve_jobs(
     };
     let jobs = protocol::Jobs {
         engine: &engine,
-        staging: &staging,
+        staging: Some(&staging),
         codec: codec.as_ref(),
         recovery: store
             .as_ref()
             .zip(composition.as_ref())
             .map(|(store, composition)| protocol::Recovery { store, composition }),
+        gated: false,
     };
     let code = protocol::serve(input, out, err, &IDENTITY, Some(&jobs));
     drop(jobs);
     let settled = settle_jobs(&engine, err);
     // Only after settlement, so no job body can still be using the store.
     let closed = store.is_none_or(|store| close_store(store, err));
+    Ok(if settled && closed { code } else { 1 })
+}
+
+/// Runs the production worker session: the session's store for the
+/// generation it was started for, the recovery composition over the reserved
+/// native workspace of `projects_root` under the production root label (bound
+/// to the database on first use, and otherwise granted only while it carries
+/// the database's ownership token), the
+/// codec, and a job engine with the production limits whose every job waits
+/// at its execution gate. Its lifecycle is that of `serve_jobs`: the process
+/// exits only after every job has settled and then the store has closed.
+#[cfg(target_os = "linux")]
+fn serve_production(
+    database: &Path,
+    generation: &str,
+    projects_root: &Path,
+    (node, adapter): (&Path, &Path),
+    input: &mut impl Read,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    // No elapsed-time deadline: a healthy but slow production run must not
+    // fail for its duration alone.
+    let codec = match codec::Codec::node(node, adapter, None) {
+        Ok(codec) => std::sync::Arc::new(codec),
+        Err(e) => {
+            writeln!(err, "{NAME}: cannot use the codec: {e}")?;
+            return Ok(1);
+        }
+    };
+    let mut store = match persistence::Store::open_expecting(database, generation) {
+        Ok(store) => store,
+        Err(e) => {
+            writeln!(err, "{NAME}: cannot open the native database: {e}")?;
+            return Ok(1);
+        }
+    };
+    let composition =
+        match recovery::job::Composition::open_production(&mut store, database, projects_root) {
+            // Recovery after a restart or registration retry disposes of what
+            // a job's own cleanup pass would have.
+            Ok(composition) => {
+                std::sync::Arc::new(composition.with_dispositions(generated::disposition))
+            }
+            Err(e) => {
+                writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}")?;
+                close_store(store, err);
+                return Ok(1);
+            }
+        };
+    let engine = match jobs::Engine::new(jobs::Limits::production()) {
+        Ok(engine) => engine,
+        Err(e) => {
+            writeln!(err, "{NAME}: cannot start job engine: {e}")?;
+            close_store(store, err);
+            return Ok(1);
+        }
+    };
+    let jobs = protocol::Jobs {
+        engine: &engine,
+        staging: None,
+        codec: Some(&codec),
+        recovery: Some(protocol::Recovery {
+            store: &store,
+            composition: &composition,
+        }),
+        gated: true,
+    };
+    let code = protocol::serve(input, out, err, &IDENTITY, Some(&jobs));
+    drop(jobs);
+    let settled = settle_jobs(&engine, err);
+    // Only after settlement, so no job body can still be using the store.
+    let closed = close_store(store, err);
     Ok(if settled && closed { code } else { 1 })
 }
 
@@ -408,12 +508,13 @@ fn close_store(store: persistence::Store, err: &mut impl Write) -> bool {
     }
 }
 
-/// Shuts the engine down and waits for its execution threads. Settlement is
-/// reported, and true returned, only when the engine confirms it; an internal
-/// engine failure aborts the process before this returns.
+/// Retires the session, whose client is gone, and waits for its execution
+/// threads. Settlement is reported, and true returned, only when the engine
+/// confirms it; an internal engine failure aborts the process before this
+/// returns.
 #[cfg(target_os = "linux")]
 fn settle_jobs(engine: &jobs::Engine, err: &mut impl Write) -> bool {
-    let summary = engine.shutdown();
+    let summary = engine.retire();
     if !summary.settled() {
         let _ = writeln!(
             err,
@@ -558,6 +659,12 @@ mod tests {
                 "projects",
                 "extra",
             ],
+            // The production composition takes exactly its five operands,
+            // after the protocol flag only.
+            &["--protocol-stdio", "--production", "/db", "g", "/p", "/node"],
+            &["--protocol-stdio", "--production", "/db", "g", "/p", "/node", "/a", "x"],
+            &["--production", "/db", "g", "/p", "/node", "/a"],
+            &["--protocol-stdio", "--qualify-jobs", "--production", "/db", "g", "/p", "/node"],
             &["--qualify-effects"],
             &["--qualify-effects", "/db"],
             &["--qualify-effects", "/db", "g", "extra"],
@@ -594,6 +701,63 @@ mod tests {
         assert!(!usage().contains("--qualify-effects"));
         assert!(!usage().contains("--database"));
         assert!(!usage().contains("--recovery"));
+        assert!(!usage().contains("--production"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn production_session_composes_its_bound_workspace_and_closes_its_store_last() {
+        use persistence::tests::{GENERATION, database};
+
+        let scratch = filesystem::workspace::tests::Scratch::new();
+        let db = database(&scratch, "app.db", Some(include_str!("../schema/effects.sql")));
+        let projects = scratch.subdir("projects");
+        let adapter = scratch.path.join("adapter.js");
+        std::fs::write(&adapter, b"").unwrap();
+        let session = |generation: &str, projects: &Path, node: &str| {
+            invoke(&[
+                "--protocol-stdio",
+                "--production",
+                db.to_str().unwrap(),
+                generation,
+                projects.to_str().unwrap(),
+                node,
+                adapter.to_str().unwrap(),
+            ])
+        };
+        let node = "/bin/sh";
+
+        let (code, out, err) = session(GENERATION, &projects, node);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("protocol session started (protocol 2)"), "{err}");
+        assert!(
+            err.ends_with("job engine settled\ncreatorcrate-native-worker: native database closed\n"),
+            "{err}"
+        );
+        assert!(projects.join(".creatorcrate-native/.creatorcrate-owner").is_file());
+        // The bound workspace is reopened as it is.
+        let (code, _, err) = session(GENERATION, &projects, node);
+        assert_eq!(code, 0, "{err}");
+
+        // An existing workspace without this database's marker is never adopted.
+        let unbound = scratch.subdir("unbound");
+        std::fs::create_dir(unbound.join(".creatorcrate-native")).unwrap();
+        for (generation, projects, node, refusal) in [
+            ("fedcba9876543210fedcba9876543210", projects.clone(), node, "cannot open the native database"),
+            (GENERATION, scratch.path.join("missing"), node, "the projects root cannot be opened"),
+            (GENERATION, unbound.clone(), node, "the reserved native workspace .creatorcrate-native is refused"),
+            (GENERATION, projects.clone(), "relative-node", "cannot use the codec"),
+        ] {
+            let (code, out, err) = session(generation, &projects, node);
+            assert_eq!(code, 1);
+            assert!(out.is_empty());
+            assert!(err.contains(refusal), "{err}");
+            assert!(!err.contains("protocol session started"), "{err}");
+        }
+        // A session that had opened its store closes it again.
+        let (_, _, err) = session(GENERATION, &scratch.path.join("missing"), node);
+        assert!(err.ends_with("native database closed\n"), "{err}");
     }
 
     #[cfg(target_os = "linux")]

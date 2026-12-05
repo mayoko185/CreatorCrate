@@ -77,6 +77,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
         return { id, displayName: 'Oliver' };
       },
       resolveForProcessing(id) { return { watermark: this.getWatermark(id), filePath: 'not-exposed-to-presets' }; },
+      readCurrent(id) { return { watermark: this.getWatermark(id) }; },
     };
     const processingPresetService = createProcessingPresetService({ repository, watermarkService, scaleMapService });
     processingPresetService.seedReferencePresets();

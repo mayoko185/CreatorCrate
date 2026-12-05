@@ -17,7 +17,6 @@ describe('processing preset service', () => {
   let tmpDir;
   let db;
   let repository;
-  let watermarkService;
   let service;
 
   beforeEach(() => {
@@ -25,14 +24,7 @@ describe('processing preset service', () => {
     db = openDatabase(path.join(tmpDir, 'test.db'));
     runMigrations(db, MIGRATIONS_DIR);
     repository = createProcessingPresetRepository(db);
-    watermarkService = {
-      getWatermark(id) {
-        if (id !== 1) throw Object.assign(new Error('Watermark not found.'), { code: 'WATERMARK_NOT_FOUND' });
-        return { id, displayName: 'Managed watermark' };
-      },
-      resolveForProcessing(id) { return { watermark: this.getWatermark(id), filePath: 'not-exposed-to-presets' }; },
-    };
-    service = createProcessingPresetService({ repository, watermarkService });
+    service = createProcessingPresetService({ repository });
   });
 
   afterEach(() => {
@@ -286,7 +278,7 @@ describe('processing preset service', () => {
     const patreon = service.listPresets().find(({ systemKey }) => systemKey === 'watermark-patreon');
     expect(() => service.resolvePresetForExecution(patreon.id)).toThrow(expect.objectContaining({ code: 'WATERMARK_REQUIRED' }));
     const resolved = service.resolvePresetForExecution(patreon.id, { watermarkId: 1 });
-    expect(resolved).toMatchObject({ watermark: { id: 1 }, watermarkId: 1 });
+    expect(resolved).toMatchObject({ watermarkId: 1, options: { watermarkId: 1 } });
     expect(resolved).not.toHaveProperty('scaleMap');
     expect(resolved).not.toHaveProperty('scaleMapId');
     expect(resolved.options).not.toHaveProperty('scaleMapId');
@@ -299,7 +291,9 @@ describe('processing preset service', () => {
     for (const systemKey of ['watermark-patreon', 'watermark-social']) {
       const preset = service.listPresets().find((candidate) => candidate.systemKey === systemKey);
       const resolved = service.resolvePresetForExecution(preset.id, { watermarkId: 1 });
-      expect(resolved).toMatchObject({ watermarkId: 1, watermark: { id: 1 } });
+      // The planner resolves the selected Watermark; preset resolution reads none.
+      expect(resolved).toMatchObject({ watermarkId: 1 });
+      expect(resolved).not.toHaveProperty('watermark');
       expect(resolved).not.toHaveProperty('scaleMapId');
       expect(resolved.options).toMatchObject({ watermarkId: 1 });
       expect(resolved.options).not.toHaveProperty('watermarkAssetId');
@@ -342,7 +336,7 @@ describe('processing preset service', () => {
     expect(() => service.resolvePresetForExecution(preset.id)).toThrow(expect.objectContaining({ code: 'WATERMARK_REQUIRED' }));
     expect(service.resolvePresetForExecution(preset.id, { watermarkId: 1 })).toMatchObject({
       watermarkId: 1,
-      watermark: { id: 1 },
+      options: { watermarkId: 1 },
     });
   });
 

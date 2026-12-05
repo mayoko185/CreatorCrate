@@ -461,12 +461,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // this fallback only matters for callers (tests, ad-hoc scripts) that
   // construct createApp directly without app-context.
   const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
-  // The isolated native recovery acceptance composition
+  // The isolated native acceptance composition
   // (tests/native-qualification/recovery-acceptance.mjs); ordinary startup
-  // never supplies it. Native recovery jobs run inside the project's
-  // coordination, so there the project lifecycle takes it too: a project
-  // cannot be renamed, archived or deleted while a recovery job holds it.
+  // never supplies it. Native jobs run inside the project's coordination, so
+  // there the project lifecycle takes it too: a project cannot be renamed,
+  // archived or deleted while a native job holds it. When it also offers
+  // `createProcessing`, its native processing client is the graph's one
+  // processing job authority (see the processing router).
   const nativeRecoveryComposition = opts.nativeRecoveryComposition || null;
+  const nativeProcessing = typeof nativeRecoveryComposition?.createProcessing === 'function';
 
   const tagRepository = opts.tagRepository || createTagRepository(db);
   const projectService = createProjectService(db, projectsRoot, {
@@ -537,19 +540,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     ...(nativeRecoveryComposition ? { nativePendingPaths: nativeRecoveryComposition.pendingPaths } : {}),
   });
   app.locals.assetScanner = assetScanner;
-  // The graph's one native recovery client, over this graph's scanner and
-  // coordination; Recovery Details presents it instead of legacy evidence.
-  const nativeRecovery = nativeRecoveryComposition
-    ? nativeRecoveryComposition.createRecovery({
-      db,
-      projectsRoot,
-      projects: projectRepository,
-      projectOperationCoordinator,
-      projectDirectoryOwnershipRepository,
-      scanner: assetScanner,
-    })
-    : null;
-  app.locals.nativeRecoveryDetails = nativeRecovery !== null;
 
   const bookRepository = opts.bookRepository || createBookRepository(db);
   const bookPrimaryImageRepository = opts.bookPrimaryImageRepository
@@ -737,7 +727,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const processingPresetRepository = opts.processingPresetRepository || createProcessingPresetRepository(db);
   const processingPresetService = opts.processingPresetService || createProcessingPresetService({
     repository: processingPresetRepository,
-    watermarkService,
     scaleMapService: watermarkScaleMapService,
   });
   // A version marker makes these editable examples a one-time database setup,
@@ -764,6 +753,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       watermarkScaleMap: opts.watermarkScaleMap,
       renamePlanner: assetActionProcessingPlanner,
       projectDirectoryOwnershipRepository,
+      // Preview and Apply admission plan Archive and Watermark for the executor that runs them.
+      nativeArchiveReplacement: nativeProcessing,
+      nativeWatermark: nativeProcessing,
     })
     : null);
   app.locals.assetProcessingPlanner = assetProcessingPlanner;
@@ -810,8 +802,30 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       processingRecoveryEvidenceRecorder,
       processingRecoveryEvidenceRepository,
       applicationLogger,
+      ...(nativeRecoveryComposition ? { nativePendingPaths: nativeRecoveryComposition.pendingPaths } : {}),
     })
     : null);
+  // The graph's one native recovery client and, where the composition offers
+  // it, its one native processing client, over this graph's scanner,
+  // coordination and ownership. Both attempt a native operation's registration
+  // round with `register`, the domain registration of native Archive and Watermark.
+  // Recovery Details presents native recovery instead of legacy evidence.
+  const nativeCollaborators = nativeRecoveryComposition ? {
+    db,
+    projectsRoot,
+    projects: projectRepository,
+    projectOperationCoordinator,
+    projectDirectoryOwnershipRepository,
+    register: (round) => assetProcessingService.registerNativeProcessing(round),
+    applicationLogger,
+  } : null;
+  const nativeRecovery = nativeRecoveryComposition
+    ? nativeRecoveryComposition.createRecovery({ ...nativeCollaborators, scanner: assetScanner })
+    : null;
+  app.locals.nativeRecoveryDetails = nativeRecovery !== null;
+  const nativeProcessingClient = nativeProcessing
+    ? nativeRecoveryComposition.createProcessing(nativeCollaborators)
+    : null;
   const alreadyCoordinatedProcessingExecutor = opts.alreadyCoordinatedProcessingExecutor
     || Object.freeze({
       ...assetProcessingService?.createAlreadyCoordinatedExecutor?.(processingJobExecutionCapability),
@@ -1216,6 +1230,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     watermarkScaleMapService,
     processingPresetService,
     processingJobService,
+    nativeProcessingClient,
     processingRecoveryGate,
     alreadyCoordinatedProcessingExecutor,
     applicationLogger,

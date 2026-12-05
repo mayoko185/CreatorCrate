@@ -8,14 +8,26 @@
 // to stderr, so stdout can be decoded as frames without filtering.
 //
 // Job requests need the `jobs` capability, requested in `hello` and granted
-// only by the worker's job-qualification composition. The records-only
+// only by the worker's job-qualification and production compositions. The records-only
 // recovery requests need the `recovery` capability as well, granted only by
-// the recovery qualification composition. The worker owns every job and
+// the recovery qualification and production compositions. The worker owns every job and
 // recovery decision; these helpers only shape requests and check that replies
 // are well-formed and correlated.
+//
+// Protocol 2 adds the execution gate of the production composition: a job
+// reply may carry `gate`, and `job_proceed` declares a waiting job's
+// specification with its first page, delivers its pages and authorizes its
+// execution. A waiting gate reports `bytes` and `paths` once declared. A running job of any
+// composition may also wait at its gate for a registration round
+// (`registration`), and `job_registration` reports how the attempt ended.
+// A transitional legacy body of the production composition executes in
+// Node.js only once its job reports `executing` at its gate; `job_report`
+// reports its progress and outcome, which the gate then reports as
+// `reported` until the job settles.
 
 export const WORKER_PROTOCOL = Object.freeze({
-  version: 1,
+  // Must equal PROTOCOL_VERSION in protocol.rs; only the exact version is spoken.
+  version: 2,
   headerBytes: 4,
   // Must equal MAX_MESSAGE_BYTES in protocol.rs; applies in both directions.
   maxMessageBytes: 64 * 1024,
@@ -30,6 +42,9 @@ const JOB_REQUESTS = new Map([
   ['job_query', 'job'],
   ['job_cancel', 'job'],
   ['job_release', 'job'],
+  ['job_proceed', 'job'],
+  ['job_registration', 'job'],
+  ['job_report', 'job'],
   ['engine_query', 'engine'],
   ['engine_drain', 'engine'],
   ['engine_shutdown', 'engine'],
@@ -54,6 +69,7 @@ const IDENTIFIER_FIELDS = new Map([
   ['job_id', new Set(['job', 'recovery_result'])],
 ]);
 const DIGEST = /^[0-9a-f]{32}$/;
+const GATE_TOKEN = /^[0-9a-f]{32}$/;
 const JOB_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
 const ADMISSION_STATES = new Set(['open', 'draining', 'stopping']);
 
@@ -351,17 +367,94 @@ function jobReplyProblem(message, request) {
   if (state === 'failed' ? typeof failure !== 'string' : failure !== undefined) {
     return ['malformed_message', 'failure must be a string exactly when the job failed'];
   }
-  // A retained result is reported only once the job is terminal.
+  // A retained result is reported only once the job is terminal. Each kind
+  // defines its own summary; a recovery outcome names its `status`, an
+  // `archive_create` or `watermark_create` outcome its operation
+  // (crate::generated::summary).
   if (message.result !== undefined
-    && (!isPlainObject(message.result) || typeof message.result.status !== 'string'
-      || state === 'queued' || state === 'running')) {
-    return ['malformed_message', "result must be a terminal job's object with a string status"];
+    && (!isPlainObject(message.result) || state === 'queued' || state === 'running'
+      || (kind === 'recovery' && typeof message.result.status !== 'string'))) {
+    return ['malformed_message', "result must be a terminal job's object, with a string status for recovery"];
   }
+  const gateProblem = message.gate === undefined ? null : jobGateProblem(message.gate, state);
+  if (gateProblem) return ['malformed_message', gateProblem];
   if (request.type === 'job_submit' && state !== 'queued') {
     return ['malformed_message', `a newly admitted job is reported as ${state}`];
   }
   if (request.type !== 'job_submit' && jobId !== request.job_id) {
     return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
+  }
+  if (request.type === 'job_proceed') {
+    const proceedProblem = proceededGateProblem(message.gate, request);
+    if (proceedProblem) return ['malformed_message', proceedProblem];
+  }
+  // The report is taken under the worker's lock before the job can act on it.
+  if (request.type === 'job_registration' && message.gate?.state !== 'attempted') {
+    return ['malformed_message', 'a reported registration is not reported as attempted at its gate'];
+  }
+  // Taken under the worker's lock, as a registration report is.
+  if (request.type === 'job_report') {
+    const expected = request.outcome === undefined ? 'executing' : 'reported';
+    if (message.gate?.state !== expected) {
+      return ['malformed_message', `a legacy body report does not leave its gate ${expected}`];
+    }
+  }
+  return null;
+}
+
+// Returns why the gate of a successful `job_proceed` reply contradicts the
+// page `request` delivered, or null. The final page authorizes execution;
+// any other page leaves the gate waiting under the request's token with the
+// page's UTF-8 bytes received after its offset, as the worker counts them,
+// and with the declaration the page carried, if any.
+function proceededGateProblem(gate, request) {
+  if (request.proceed === true) {
+    return gate?.state === 'authorized' ? null : 'a proceeded job is not reported as authorized at its gate';
+  }
+  const data = request.data ?? '';
+  if (gate?.state !== 'waiting' || gate.token !== request.token || typeof data !== 'string'
+    || gate.received !== request.offset + Buffer.byteLength(data, 'utf8')) {
+    return 'a delivered page does not leave the gate waiting with its bytes received';
+  }
+  const declared = request.specification;
+  if (declared !== undefined
+    && (gate.bytes !== (declared?.bytes ?? 0) || gate.paths !== (declared?.paths ?? 0))) {
+    return 'a declaring page does not leave the gate waiting with its declaration';
+  }
+  return null;
+}
+
+// Returns why the `gate` of a job reply in `state` is outside the reply
+// contract, or null. A queued job reports no gate; only a running job waits.
+function jobGateProblem(gate, state) {
+  if (!isPlainObject(gate) || state === 'queued') return 'gate is not the gate of a selected job';
+  if (gate.state === 'authorized' || gate.state === 'closed') return null;
+  if (!['waiting', 'registration', 'attempted', 'executing', 'reported'].includes(gate.state)) {
+    return `gate state ${JSON.stringify(gate.state)} is not a gate state`;
+  }
+  if (state !== 'running') return `a ${state} job is reported as waiting at its gate`;
+  if (gate.state === 'attempted' || gate.state === 'reported') return null;
+  if (gate.state === 'executing') {
+    return typeof gate.token === 'string' && GATE_TOKEN.test(gate.token) ? null : 'an executing gate has no token';
+  }
+  if (gate.state === 'registration') {
+    const { token, operation_id: operationId, generation, round, permit_token: permitToken } = gate;
+    if (typeof token !== 'string' || !GATE_TOKEN.test(token)
+      || ![operationId, generation, permitToken].every((value) => typeof value === 'string' && DIGEST.test(value))
+      || !Number.isSafeInteger(round) || round < 1 || round > 0xffffffff) {
+      return 'a registration wait has no token, or no operation, generation, round and permit';
+    }
+    return null;
+  }
+  if (typeof gate.token !== 'string' || !GATE_TOKEN.test(gate.token) || !isCount(gate.received)) {
+    return 'a waiting gate has no token or no received count';
+  }
+  // Nothing is received before the declaration.
+  if (gate.bytes === undefined && gate.paths === undefined) {
+    return gate.received === 0 ? null : 'an undeclared gate reports received bytes';
+  }
+  if (![gate.bytes, gate.paths].every(isCount) || gate.received > gate.bytes) {
+    return 'a waiting gate has no declared bytes and paths, or received more than it declared';
   }
   return null;
 }

@@ -67,8 +67,14 @@ impl RegistrationRequest {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoundSettlement {
     /// The receipt exists, so the business registration committed. `reply`
-    /// is the reply that transaction recorded.
-    Committed { reply: String },
+    /// is the reply that transaction recorded. `unsettled` is the error that
+    /// kept the operation from moving on once the receipt was established
+    /// ([`Store::settle_registration`]): it stays `registering`, and recovery
+    /// settles it from the same receipt.
+    Committed {
+        reply: String,
+        unsettled: Option<String>,
+    },
     /// No receipt exists. The business registration has not committed, which
     /// says nothing about the physical effects of the round.
     Uncommitted,
@@ -229,6 +235,19 @@ impl Write<'_> {
         next: Phase,
         refused: bool,
     ) -> Result<RoundSettlement, PersistenceError> {
+        self.settle_round(id, round, next, refused, &mut None)
+    }
+
+    /// `settle_registration`, noting in `established` the reply of a receipt
+    /// that matched its permit before the operation is moved on.
+    fn settle_round(
+        &self,
+        id: &OperationId,
+        round: u32,
+        next: Phase,
+        refused: bool,
+        established: &mut Option<String>,
+    ) -> Result<RoundSettlement, PersistenceError> {
         if !matches!(next, Phase::Executing | Phase::Cleanup | Phase::Attention) {
             return Err(PersistenceError::Conflict(format!(
                 "a settled round cannot move to phase {}",
@@ -249,10 +268,14 @@ impl Write<'_> {
                         id.as_str()
                     )));
                 }
+                *established = Some(reply.clone());
                 if registering {
                     self.advance(id, Phase::Registering, next)?;
                 }
-                Ok(RoundSettlement::Committed { reply })
+                Ok(RoundSettlement::Committed {
+                    reply,
+                    unsettled: None,
+                })
             }
             None if registering => {
                 if refused {
@@ -303,6 +326,30 @@ impl Write<'_> {
 }
 
 impl Store {
+    /// [`Write::settle_registration`] in its own transaction. A receipt that
+    /// matched its permit establishes the committed registration whatever
+    /// follows: if moving the operation on, or committing that move, then
+    /// fails, the round is still reported committed, with the error as
+    /// `unsettled`. Any error before the receipt was established is returned
+    /// as it is, since nothing about the round is then known.
+    pub fn settle_registration(
+        &mut self,
+        id: &OperationId,
+        round: u32,
+        next: Phase,
+        refused: bool,
+    ) -> Result<RoundSettlement, PersistenceError> {
+        let mut established = None;
+        let settled = self.write(|w| w.settle_round(id, round, next, refused, &mut established));
+        match (settled, established) {
+            (Err(error), Some(reply)) => Ok(RoundSettlement::Committed {
+                reply,
+                unsettled: Some(error.to_string()),
+            }),
+            (settled, _) => settled,
+        }
+    }
+
     /// The rounds of the operation that have a committed receipt, ascending.
     pub fn committed_rounds(&self, id: &OperationId) -> Result<Vec<u32>, PersistenceError> {
         let mut statement = self.conn.prepare(

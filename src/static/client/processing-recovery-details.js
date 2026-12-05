@@ -1217,7 +1217,14 @@ function unsettledText(job, what) {
 
 /** The result of Check again, as its job settled. */
 export function nativeCheckMessage(job) {
-  if (job?.state !== 'succeeded' || job.result?.status !== 'checked') return unsettledText(job, 'Check again');
+  if (job?.state !== 'succeeded' || job.result?.status !== 'checked') {
+    // A check can end early after results were already recorded; that stays true.
+    const committed = job?.result?.status === 'checked' ? job.result.registrations?.committed || 0 : 0;
+    const recorded = committed > 0
+      ? ` Results were recorded in the catalogue ${committed === 1 ? 'once' : `${committed} times`} before it ended, and that stays recorded.`
+      : '';
+    return `${unsettledText(job, 'Check again')}${recorded}`;
+  }
   const { operations = 0, settled = 0, native_pass: nativePass } = job.result;
   const parts = [operations === 0
     ? 'Check complete. Nothing needed recovery.'

@@ -1,5 +1,6 @@
 //! The shared native filesystem implementation used by every native operation.
 
+pub mod directory;
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]
 pub mod movement;
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until callers migrate"))]

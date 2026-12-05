@@ -1,48 +1,62 @@
 /**
  * Thin Node.js client of native recovery (native/creatorcrate-native/src/
- * recovery/job.rs), for the worker's recovery qualification composition
- * only. Nothing in production composes it.
+ * recovery/job.rs), over the production composition or the recovery
+ * qualification composition. Nothing in production composes it yet.
  *
  * Rust decides everything about recovery: which actions the records support,
  * what a pass or an action did, what a confirmation still covers and what a
  * scan's coverage settles. This client only delivers requests, awaits job
  * settlement, returns the worker's authoritative results and, for a
  * reconciliation, runs the existing scanner between the native request and
- * the native settlement. It keeps no recovery state of its own.
+ * the native settlement. It keeps no recovery state of its own. Jobs are
+ * delivered as src/native/job-delivery.js describes, over the channel it
+ * shares with the processing client of the same worker.
  *
  * Authority. A request names its project by identity only; the project's
  * directory and archived status are read from the application's own project
  * record, never taken from a caller, and the worker validates them again.
- * Every recovery job runs inside the project's operation coordination, as
- * native admission for a project must, so no Node.js operation of the
- * project interleaves with it; a composition that runs recovery also gives
- * the project service that coordinator, so the project cannot be renamed,
- * archived or deleted while a job runs. Inside that coordination the record
- * is read and its directory proven to be the project's own (the canonical
- * ownership verification beneath the composition's projects root) before
- * the job is submitted. Records-only requests and acknowledgement open no
- * project storage and are not verified. A reconciliation scan takes that
- * coordination itself; between the native request, the scan and the native
- * settlement the requested paths stay protected, and each step validates the
- * request against the current records again. The worker holds one retained
- * request per project, so this client runs one reconciliation of a project
- * at a time, from its request until its release, and refuses another
- * meanwhile rather than let it displace the active one.
+ * Every recovery job runs inside the project's operation coordination, so no
+ * Node.js operation of the project interleaves with it; a composition that
+ * runs recovery also gives the project service that coordinator, so the
+ * project cannot be renamed, archived or deleted while a job runs. In a
+ * gated session the job is submitted without that coordination and takes it
+ * only once the worker has selected it and holds its project grant; inside
+ * it the record is read again, must still be the one submitted, and its
+ * directory is proven the project's own (the canonical ownership
+ * verification beneath the composition's projects root) before the job is
+ * authorized. A refusal there stops the job before it runs. In an ungated
+ * session, where a selected job runs at once, the coordination is taken and
+ * the project verified before submitting. Records-only requests and
+ * acknowledgement open no project storage and are not verified. A
+ * reconciliation scan takes that coordination itself; between the native
+ * request, the scan and the native settlement the requested paths stay
+ * protected, and each step validates the request against the current records
+ * again. This client runs one reconciliation of a project at a time, from its
+ * request until its release, and refuses another meanwhile.
  *
  * Settlement is reported as the worker reports it. A job that the worker
- * refused, failed or stopped is reported so. Once a submission is sent, the
- * project's coordination is released only when the job is seen terminal or
- * the worker process has exited: a lost submission reply or a connection that
- * fails before the job settles ends the worker session, and the client waits
- * for its confirmed exit, however long that takes, before reporting the job
- * as interrupted with its outcome unknown, never as settled. The durable
- * records keep whatever the interrupted job left protected. A failed scan
- * settles nothing.
+ * refused, failed or stopped is reported so. The project's coordination is
+ * released only when the job is seen terminal or the worker process has
+ * exited: a lost submission reply or a connection that fails before the job
+ * settles ends the worker session, and the client waits for its confirmed
+ * exit, however long that takes, before reporting the job as interrupted
+ * with its outcome unknown, never as settled. The durable records keep
+ * whatever the interrupted job left protected. A failed scan settles nothing.
+ *
+ * Registration. A job that must have a registration round registered, a
+ * "Check again" that found one due or a retry of a refused one, waits at its
+ * gate for it. This client attempts the existing registration transaction
+ * (`registration`, see `attemptRegistration`) inside the project coordination
+ * it already holds for the job, never acquiring it again, and reports how the
+ * attempt ended; the worker settles the round from the persisted receipt
+ * alone. Without `registration`, a round is reported failed unattempted and
+ * stays due. Nothing here retries a registration on its own.
  */
 import { isProjectArchived } from '../services/project-state.js';
-import { WorkerErrorResponse } from './worker-protocol.js';
+import {
+  NativeJobError, absent, contradicted, nativeJobChannel,
+} from './job-delivery.js';
 
-const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 // One code per requested path, as the worker reads a settlement's coverage.
 // Anything the scan did not report is indeterminate, which settles nothing.
 const COVERAGE_CODES = Object.freeze({
@@ -58,10 +72,17 @@ export class NativeRecoveryError extends Error {
   }
 }
 
+// A delivery failure, in this client's terms.
+function recoveryError(err) {
+  if (!(err instanceof NativeJobError)) return err;
+  return new NativeRecoveryError(err.code, err.message, { cause: err.cause, jobId: err.jobId });
+}
+
 /**
  * @param {object} deps
- * @param {object} deps.worker - a connection from `startNativeWorker` with
- *   `qualifyJobs.recovery`, dedicated to this client
+ * @param {object} deps.worker - a connection from `startNativeWorker` granted
+ *   the recovery capability: the production composition, or one with
+ *   `qualifyJobs.recovery`
  * @param {string} deps.generation - the database generation the worker
  *   session was started for
  * @param {{ findById(id: number): object|undefined }} deps.projects - the
@@ -74,10 +95,14 @@ export class NativeRecoveryError extends Error {
  *   `pendingPaths`
  * @param {object} deps.pendingPaths - `createNativePendingPaths` for the
  *   worker's root label
+ * @param {(gate: object) => 'committed'|'refused'|'failed'} [deps.registration] -
+ *   attempts the round a job's gate presents, as `attemptRegistration` over
+ *   the application's receipts and its domain registration
  * @param {number} [deps.pollMs] - interval between job status requests
  */
 export function createNativeRecovery({
-  worker, generation, projects, projectOperationCoordinator, ownershipVerifier, scanner, pendingPaths, pollMs = 20,
+  worker, generation, projects, projectOperationCoordinator, ownershipVerifier, scanner, pendingPaths,
+  registration = null, pollMs = 20,
 }) {
   if (!worker?.recovery) throw new Error('createNativeRecovery requires a worker granted the recovery capability.');
   for (const [name, value] of Object.entries({
@@ -85,15 +110,9 @@ export function createNativeRecovery({
   })) {
     if (!value) throw new Error(`createNativeRecovery requires ${name}.`);
   }
-  let submission = 0;
-  // The supervisor carries one request at a time: requests of overlapping
-  // calls wait for their turn instead of failing.
-  let tail = Promise.resolve();
-  function request(type, fields) {
-    const sent = tail.then(() => worker.jobRequest(type, fields));
-    tail = sent.catch(() => {});
-    return sent;
-  }
+  const channel = nativeJobChannel(worker);
+  const { request } = channel;
+  const gated = worker.gated === true;
   // Projects with a reconciliation between its request and its release.
   const reconciling = new Set();
 
@@ -118,26 +137,6 @@ export function createNativeRecovery({
     return { project_id: projectId, directory: project.project_dir, archived: isProjectArchived(project) };
   }
 
-  // Only the worker's exit proves that a job whose settlement can no longer
-  // be observed is not still running. Termination is requested (or, after a
-  // connection failure, already under way) and its exit awaited without a
-  // deadline: while it cannot be confirmed the project stays protected.
-  async function confirmedExit() {
-    try {
-      return await worker.close();
-    } catch {
-      return worker.exited;
-    }
-  }
-
-  async function awaitJob(jobId) {
-    for (;;) {
-      const reply = await request('job_query', { job_id: jobId });
-      if (TERMINAL.has(reply.state)) return reply;
-      await new Promise((resolve) => { setTimeout(resolve, pollMs); });
-    }
-  }
-
   // As the worker reports it: `refused` only for a refusal the worker
   // retained; the summary and failure are its own words.
   function settled(jobId, reply) {
@@ -150,29 +149,58 @@ export function createNativeRecovery({
     });
   }
 
+  const recoveryJob = (projectId, submitted, fields) => ({
+    kind: 'recovery', project: String(projectId), scope: submitted, ...fields,
+  });
+
+  // Gated: submitted without coordination; once selected, the project is
+  // validated inside it and the job authorized with its empty specification.
+  async function runSelected(projectId, fields, verified) {
+    const submitted = scope(projectId);
+    const jobId = await channel.admit(projectId, recoveryJob(projectId, submitted, fields));
+    const delivery = { cancelRequested: false, authorizing: null, authorized: false, refusal: undefined, release: false };
+    const reply = await channel.follow(delivery, {
+      projectId,
+      jobId,
+      projectOperationCoordinator,
+      registration,
+      pollMs,
+      prepare: () => {
+        const current = scope(projectId, { verified });
+        if (current.directory !== submitted.directory || current.archived !== submitted.archived) {
+          throw new NativeRecoveryError(
+            'project_changed',
+            `Project ${projectId} changed after its recovery job was submitted; try again.`,
+          );
+        }
+        return { text: '', paths: 0 };
+      },
+    });
+    if (delivery.refusal !== undefined) throw delivery.refusal;
+    return settled(jobId, reply);
+  }
+
+  // Ungated: a selected job runs at once, so the coordination is taken and
+  // the project verified before submitting.
+  function runCoordinated(projectId, fields, verified) {
+    return projectOperationCoordinator.runAsync(projectId, async () => {
+      const jobId = await channel.admit(projectId, recoveryJob(projectId, scope(projectId, { verified }), fields));
+      return settled(jobId, await channel.followUngated(jobId, { registration, pollMs }));
+    });
+  }
+
   // `verified: false` only for actions that decide on the records alone and
   // touch no storage, so unavailable storage never withholds them.
-  function runJob(projectId, fields, { verified = true } = {}) {
-    return projectOperationCoordinator.runAsync(projectId, async () => {
-      const job = { kind: 'recovery', project: String(projectId), scope: scope(projectId, { verified }), ...fields };
-      submission += 1;
-      const number = submission;
-      let jobId;
-      try {
-        jobId = (await request('job_submit', { submission: number, job })).job_id;
-        return settled(jobId, await awaitJob(jobId));
-      } catch (err) {
-        // The worker's refusal of a submission admitted nothing.
-        if (jobId === undefined && err instanceof WorkerErrorResponse) throw err;
-        await confirmedExit();
-        const which = jobId === undefined ? `submitted as ${number}, whose admission is unknown,` : jobId;
-        throw new NativeRecoveryError(
-          'interrupted',
-          `Native recovery job ${which} did not report a settlement before the worker exited; what it did is unknown.`,
-          { cause: err, jobId },
-        );
-      }
-    });
+  async function runJob(projectId, fields, { verified = true } = {}) {
+    let reservation;
+    try {
+      reservation = channel.reserve(projectId);
+      return gated ? await runSelected(projectId, fields, verified) : await runCoordinated(projectId, fields, verified);
+    } catch (err) {
+      throw recoveryError(err);
+    } finally {
+      reservation?.release();
+    }
   }
 
   // The reconciliation request the job retained, assembled from its pages.
@@ -205,14 +233,23 @@ export function createNativeRecovery({
   // Requests the scan, runs it and settles exactly what it covered. The
   // worker holds the request it retained until this releases it, settled or
   // abandoned; a hold left behind by a lost connection ends with the worker.
-  // A later request of the same project would displace the hold, so a second
-  // reconciliation is refused until this one has released its own.
+  // A second reconciliation of the same project is refused until this one has
+  // released its own. One
+  // reservation spans it all, its result pages, scan, settlement and release
+  // included, so the session is never idle between its native jobs; a
+  // connected shutdown waits for it without admitting its settlement anew.
   async function reconcile(projectId, fields) {
     if (reconciling.has(projectId)) {
       throw new NativeRecoveryError(
         'reconciliation_in_progress',
         `A reconciliation of project ${projectId} is still in progress; try again once it has finished.`,
       );
+    }
+    let reservation;
+    try {
+      reservation = channel.reserve(projectId);
+    } catch (err) {
+      throw recoveryError(err);
     }
     reconciling.add(projectId);
     try {
@@ -229,10 +266,45 @@ export function createNativeRecovery({
         }
         return await scanAndSettle(projectId, requested);
       } finally {
-        await request('job_release', { job_id: requested.jobId }).catch(() => {});
+        await releaseRequest(requested);
       }
     } finally {
       reconciling.delete(projectId);
+      reservation.release();
+    }
+  }
+
+  // Only the worker's answer, or its confirmed exit, ends the hold on a
+  // retained request. A refused, unanswered or unsent release leaves it with
+  // the worker, so the session is retired and its exit awaited without a
+  // deadline before the reconciliation's reservation is released; the
+  // outcome already reported stands. A record already pruned held nothing,
+  // since a held record never is: the worker holds every reconciliation
+  // request it reports retained, whatever the job's terminal state, so only
+  // the record of a job that reported none may have expired. A worker denying
+  // that it issued the request, or reporting expired one it reported held,
+  // contradicts the outcome it reported, which is then not returned.
+  async function releaseRequest({ jobId, result }) {
+    const held = result?.status === 'reconciliation';
+    try {
+      await request('job_release', { job_id: jobId });
+    } catch (err) {
+      if (absent(err) && !held) return;
+      await channel.retire();
+      if (absent(err)) {
+        throw new NativeRecoveryError(
+          'protocol_error',
+          `The worker reported job ${jobId} expired while it held the request the job retained; the native session was ended.`,
+          { cause: err, jobId },
+        );
+      }
+      if (contradicted(err)) {
+        throw new NativeRecoveryError(
+          'protocol_error',
+          `The worker denied issuing job ${jobId}, which it had admitted; the native session was ended.`,
+          { cause: err, jobId },
+        );
+      }
     }
   }
 
@@ -301,6 +373,11 @@ export function createNativeRecovery({
     /** "Check again": the native and legacy recovery passes of the project. */
     checkAgain(projectId) {
       return runJob(projectId, { action: 'check' });
+    },
+
+    /** Requests a refused registration round again, unchanged, then passes that operation alone again. */
+    retryRegistration(projectId, operationId) {
+      return runJob(projectId, { action: 'retry_registration', operation_id: operationId });
     },
 
     /** Keeps the operation; a legacy one names the digest of its presented obligations. */

@@ -612,7 +612,7 @@ describe('Recovery Details HTTP API', () => {
 
     // The composition seam as the isolated acceptance entrypoint supplies it,
     // with a recording stand-in for the native recovery client.
-    function nativeApp({ client = {}, authConfig } = {}) {
+    function nativeApp({ client = {}, authConfig, processing = null } = {}) {
       const calls = [];
       const record = (name, value) => (...args) => { calls.push([name, ...args]); return Promise.resolve(value); };
       const recovery = {
@@ -638,6 +638,7 @@ describe('Recovery Details HTTP API', () => {
         nativeRecoveryComposition: {
           pendingPaths: { heldBy: () => () => false, reconciliationExemption: () => null, generation: () => 'g' },
           createRecovery: (collaborators) => { built.push(collaborators); return recovery; },
+          ...(processing ? { createProcessing: (collaborators) => { built.push(collaborators); return processing; } } : {}),
         },
       });
       return { instance, calls, built };
@@ -654,10 +655,12 @@ describe('Recovery Details HTTP API', () => {
       await request(instance).get(`${url(projectA.id, 'obligations')}?operation=${OP}&decision=keep`).expect(404);
     });
 
-    it('nothing ordinary startup loads composes native recovery', () => {
+    it('nothing ordinary startup loads composes native recovery or processing', () => {
       const read = (file) => fs.readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8');
-      for (const file of ['server.js', 'app-context.js', 'app.js', 'routes/processing-recovery.js']) {
-        expect(read(file)).not.toMatch(/native\/(?:recovery|worker-supervisor|pending-paths)|startNativeWorker|createNativeRecovery/);
+      for (const file of ['server.js', 'app-context.js', 'app.js', 'routes/processing-recovery.js', 'routes/processing.js']) {
+        expect(read(file)).not.toMatch(
+          /native\/(?:recovery|worker-supervisor|pending-paths|processing-client|registration-receipts)|startNativeWorker|createNativeRecovery|createNativeProcessingClient/,
+        );
       }
       expect(read('server.js')).not.toMatch(/nativeRecoveryComposition/);
       expect(read('app-context.js')).not.toMatch(/nativeRecoveryComposition/);
@@ -682,6 +685,27 @@ describe('Recovery Details HTTP API', () => {
       expect(ordinary.locals.projectService.archive(projectB.id)).toBeTruthy();
       release();
       await again;
+    });
+
+    it('makes the native processing client of the composition the one job authority, sharing the recovery collaborators', async () => {
+      const job = { id: 'native-job', projectId: projectA.id, state: 'queued', progress: null, result: null, error: null };
+      const processing = {
+        submit: vi.fn(), submitLegacyBody: vi.fn(), reserveSubmission: vi.fn(), cancel: vi.fn(async () => false),
+        getJob: vi.fn(async (id) => (id === job.id ? job : null)),
+      };
+      const { instance, built } = nativeApp({ processing });
+      expect(built).toHaveLength(2);
+      const [recovery, native] = built;
+      expect(recovery.scanner).toBe(instance.locals.assetScanner);
+      expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator, register: recovery.register });
+      // Both register a round through the graph's own native registration.
+      const registerNativeProcessing = vi.spyOn(instance.locals.assetProcessingService, 'registerNativeProcessing')
+        .mockReturnValue({ artifacts: [] });
+      expect(native.register({ round: 1 })).toEqual({ artifacts: [] });
+      expect(registerNativeProcessing).toHaveBeenCalledWith({ round: 1 });
+      const polled = await request(instance).get('/processing/jobs/native-job').expect(200);
+      expect(polled.body.job).toEqual({ id: 'native-job', state: 'queued', progress: null, result: null, error: null });
+      expect(processing.getJob).toHaveBeenCalledWith('native-job');
     });
 
     it('names the project only by the route and passes validated decisions through unchanged', async () => {

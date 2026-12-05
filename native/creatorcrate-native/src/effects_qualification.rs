@@ -282,9 +282,9 @@ fn registration_command(store: &mut Store, line: &str) -> Option<Value> {
                 _ => return None,
             };
             Some(outcome(
-                store.write(|w| w.settle_registration(&id, round, next, refused)),
+                store.settle_registration(&id, round, next, refused),
                 |settlement| match settlement {
-                    RoundSettlement::Committed { reply } => {
+                    RoundSettlement::Committed { reply, .. } => {
                         json!({ "settlement": "committed", "reply": reply })
                     }
                     RoundSettlement::Uncommitted => json!({ "settlement": "uncommitted" }),

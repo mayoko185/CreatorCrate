@@ -65,7 +65,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker supervisor with the compiled w
   it('starts, validates the handshake, pings and exits cleanly at end of input', async () => {
     const worker = await start();
     expect(worker.identity).toMatchObject({
-      protocol: 1,
+      protocol: 2,
       name: 'creatorcrate-native-worker',
       version: buildInfo.split('\n')[0].split(' ')[1],
       target: field('target'),
@@ -79,7 +79,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker supervisor with the compiled w
     expect(exit).toEqual({ pid, code: 0, signal: null, escalation: 'none' });
     expect(pidGone(pid)).toBe(true);
     const { stderr } = worker.diagnostics();
-    expect(stderr).toContain('protocol session started (protocol 1)');
+    expect(stderr).toContain('protocol session started (protocol 2)');
     expect(stderr).toContain('input ended');
   });
 
@@ -126,7 +126,7 @@ describe.skipIf(!RUN_WORKER_TESTS)('native worker supervisor with the compiled w
 
   async function expectQualificationPass(entry) {
     const { stdout } = await promisify(execFile)(process.execPath, [entry, '--worker', WORKER], { encoding: 'utf8' });
-    expect(stdout).toContain(`handshake: protocol 1, creatorcrate-native-worker ${buildInfo.split('\n')[0].split(' ')[1]}, target ${field('target')}`);
+    expect(stdout).toContain(`handshake: protocol 2, creatorcrate-native-worker ${buildInfo.split('\n')[0].split(' ')[1]}, target ${field('target')}`);
     expect(stdout).toMatch(/ping 3: echoed \d+ bytes/);
     expect(stdout).toContain('shutdown: exit status 0, signal none, escalation none');
     expect(stdout).toContain('pid signalable afterwards: no (ESRCH)');

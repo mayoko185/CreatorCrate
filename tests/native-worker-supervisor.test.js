@@ -718,6 +718,32 @@ describe('native worker supervisor job requests', () => {
     await expect(startFixture('jobs-recovery', { qualifyJobs: { ...roots, codec: true, database, recovery } })).rejects.toThrow(TypeError);
   });
 
+  it('starts the production composition with its fixed codec and requires the job and recovery capabilities', async () => {
+    const production = {
+      database: { path: path.resolve('/fixture/app.db'), generation: '0123456789abcdef0123456789abcdef' },
+      projectsRoot: path.resolve('/fixture/projects'),
+    };
+    let spawnargs;
+    const worker = await startFixture('jobs-recovery', { production, hooks: { spawned: (child) => { spawnargs = child.spawnargs; } } });
+    expect(spawnargs.slice(-7)).toEqual([
+      '--protocol-stdio', '--production', production.database.path, production.database.generation,
+      production.projectsRoot, process.execPath, CODEC_ADAPTER,
+    ]);
+    expect(worker.jobs).toBe(true);
+    expect(worker.recovery).toBe(true);
+    await worker.close();
+
+    const err = await rejectionOf(startFixture('jobs', { production }));
+    expectWorkerError(err, 'capability_unavailable');
+    expect(pidGone(err.exit.pid)).toBe(true);
+    for (const invalid of [true, null, {}, { ...production, projectsRoot: 'projects' }, { ...production, database: undefined },
+      { ...production, codec: { node: 'node', adapter: '/a.js' } }]) {
+      await expect(startFixture('jobs-recovery', { production: invalid })).rejects.toThrow(TypeError);
+    }
+    // Production and the qualification job composition are exclusive.
+    await expect(startFixture('jobs-recovery', { production, qualifyJobs: roots })).rejects.toThrow(TypeError);
+  });
+
   it('ends the connection on a recovery reply outside its contract', async () => {
     const digest = 'a'.repeat(32);
     const cases = [

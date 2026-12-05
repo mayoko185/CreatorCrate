@@ -19,11 +19,19 @@ import { runCreationDelivery, sendCreationDisposition } from './creation-operati
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const FORBIDDEN_PATH_KEYS = new Set(['watermarkPath', 'scaleMapPath', 'projectRoot']);
+// `native` is how a native processing client executes the operation: its
+// existing body under a worker grant (`legacy-body`), or the native job the
+// named asset processing service method describes. An operation without it
+// is not offered while native processing owns the application's jobs.
 const OPERATION_METHODS = Object.freeze({
-  [PROCESSING_PRESET_OPERATION_TYPES.CONVERT]: { plan: 'planConvert', apply: 'convertAssets' },
-  [PROCESSING_PRESET_OPERATION_TYPES.WORKFLOW_PROMPT]: { plan: 'planWorkflowPromptEdit', apply: 'editWorkflowPrompts' },
-  [PROCESSING_PRESET_OPERATION_TYPES.WATERMARK]: { plan: 'planWatermark', apply: 'watermarkAssets' },
-  archive: { plan: 'planArchives', apply: 'createArchives' },
+  [PROCESSING_PRESET_OPERATION_TYPES.CONVERT]: { plan: 'planConvert', apply: 'convertAssets', native: 'legacy-body' },
+  [PROCESSING_PRESET_OPERATION_TYPES.WORKFLOW_PROMPT]: {
+    plan: 'planWorkflowPromptEdit', apply: 'editWorkflowPrompts', native: 'legacy-body',
+  },
+  [PROCESSING_PRESET_OPERATION_TYPES.WATERMARK]: {
+    plan: 'planWatermark', apply: 'watermarkAssets', native: 'watermarkCreateJob',
+  },
+  archive: { plan: 'planArchives', apply: 'createArchives', native: 'archiveCreateJob' },
   rename: {
     plan: 'planRename',
     apply: 'renameAssets',
@@ -135,7 +143,20 @@ function isExpectedError(error) {
     || error instanceof ProcessingPresetServiceError;
 }
 
+// A native processing client's refusal to accept or report a job. Its codes
+// and messages are internal; the client receives the processing contract's.
+function isNativeProcessingError(error) {
+  return error?.name === 'NativeProcessingError' || error?.name === 'NativeJobError';
+}
+
+function sendNativeProcessingError(res, error) {
+  return error?.code === 'native_unavailable'
+    ? sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing is unavailable; restart the server to use it again.')
+    : sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing could not accept the job. Try again.');
+}
+
 function handleError(error, res, next) {
+  if (isNativeProcessingError(error)) return sendNativeProcessingError(res, error);
   if (!isExpectedError(error)) return next(error);
   return sendError(res, errorStatus(error), error.code, error.message, error.field);
 }
@@ -320,8 +341,38 @@ function sendRecoveryRequired(res) {
   return sendError(res, 409, code, message);
 }
 
-function createExecutionHandler({ operation, mode, projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, processingRecoveryGate, alreadyCoordinatedProcessingExecutor }) {
+// Submits the accepted Apply to the application's one processing job
+// authority and resolves with its public job ID. Every path completes with the
+// same `{ result, refreshUrl }` envelope.
+function submitProcessingJob({
+  operation, methods, projectId, assetIds, options, reservation, execute, refreshUrl,
+  processingJobService, nativeProcessingClient, assetProcessingService, processingRecoveryGate,
+}) {
+  const job = { projectId, operation, assetCount: assetIds.length, reservation };
+  if (!nativeProcessingClient) return processingJobService.enqueue({ ...job, execute });
+  if (methods.native === 'legacy-body') return nativeProcessingClient.submitLegacyBody({ ...job, execute });
+  const native = assetProcessingService[methods.native](projectId, assetIds, options);
+  return nativeProcessingClient.submit({
+    ...job,
+    kind: native.kind,
+    // Selected inside the project's coordination: a job queued behind one
+    // that left the project gated is refused before it is planned.
+    plan: async (context) => {
+      if (processingRecoveryGate.isRecoveryRequired(projectId)) {
+        throw new AssetProcessingError(PROCESSING_RECOVERY_REQUIRED_FAILURE.message, { code: 'RECOVERY_REQUIRED' });
+      }
+      return native.plan(context);
+    },
+    present: (retained) => {
+      const result = native.present(retained);
+      return result === null ? null : { result, refreshUrl };
+    },
+  });
+}
+
+function createExecutionHandler({ operation, mode, projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, alreadyCoordinatedProcessingExecutor }) {
   const methods = OPERATION_METHODS[operation];
+  const jobs = nativeProcessingClient ?? processingJobService;
   return async (req, res, next) => {
     let reservation = null;
     try {
@@ -339,7 +390,7 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
         operation, projectId, assetRepository, processingPresetService,
       });
 
-      reservation = mode === 'apply' ? processingJobService.reserveSubmission(projectId) : null;
+      reservation = mode === 'apply' ? jobs.reserveSubmission(projectId) : null;
       const plan = await assetProcessingPlanner[methods.plan](projectId, scope, options);
       // Another job may have left the project gated while the planner ran:
       // no usable plan and no new job once the gate exists.
@@ -354,11 +405,18 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
       // execution receives the exact data that was synchronously accepted.
       options = plan.options;
       const refreshUrl = `/projects/${projectId}/assets`;
-      const jobId = processingJobService.enqueue({
-        projectId,
+      const jobId = await submitProcessingJob({
         operation,
-        assetCount: assetIds.length,
+        methods,
+        projectId,
+        assetIds,
+        options,
         reservation,
+        refreshUrl,
+        processingJobService,
+        nativeProcessingClient,
+        assetProcessingService,
+        processingRecoveryGate,
         execute: async ({ jobId, updateProgress }) => {
           // The gate row is durable before any file is touched: a job queued
           // behind one that left the project gated is refused here, and a
@@ -410,6 +468,7 @@ export function createProcessingRouter({
   watermarkScaleMapService,
   processingPresetService,
   processingJobService,
+  nativeProcessingClient = null,
   processingRecoveryGate,
   alreadyCoordinatedProcessingExecutor,
   applicationLogger = null,
@@ -454,6 +513,10 @@ export function createProcessingRouter({
       || typeof processingJobService.reserveSubmission !== 'function') {
       throw new TypeError('processingJobService is required for processing execution routes');
     }
+    if (nativeProcessingClient && ['submit', 'submitLegacyBody', 'getJob', 'cancel', 'reserveSubmission']
+      .some((method) => typeof nativeProcessingClient[method] !== 'function')) {
+      throw new TypeError('nativeProcessingClient must be a native processing client');
+    }
     if (!processingRecoveryGate
       || typeof processingRecoveryGate.isRecoveryRequired !== 'function'
       || typeof processingRecoveryGate.holdForProcessing !== 'function') {
@@ -470,15 +533,20 @@ export function createProcessingRouter({
       if (typeof assetProcessingPlanner[methods.plan] !== 'function'
         || typeof operationService?.[methods.serviceMethod || methods.apply] !== 'function'
         || typeof alreadyCoordinatedProcessingExecutor[methods.apply] !== 'function') continue;
+      // Under native processing an operation it cannot execute is not
+      // offered, so no job runs outside the one job authority.
+      if (nativeProcessingClient && !(methods.native === 'legacy-body'
+        || typeof assetProcessingService[methods.native] === 'function')) continue;
       router.post(`/projects/:id/assets/processing/${operation}/plan`, createExecutionHandler({
         operation, mode: 'plan', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingRecoveryGate,
       }));
       router.post(`/projects/:id/assets/processing/${operation}/apply`, createExecutionHandler({
-        operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, processingRecoveryGate, alreadyCoordinatedProcessingExecutor,
+        operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, alreadyCoordinatedProcessingExecutor,
       }));
     }
 
-    if (typeof assetProcessingPlanner.renderWatermarkPreview === 'function') {
+    if (typeof assetProcessingPlanner.renderWatermarkPreview === 'function'
+      && !(nativeProcessingClient && typeof assetProcessingService[OPERATION_METHODS.watermark.native] !== 'function')) {
       router.post('/projects/:id/assets/processing/watermark/preview-image', async (req, res, next) => {
         try {
           const projectId = parsePositiveId(req.params.id, 'projectId');
@@ -512,20 +580,36 @@ export function createProcessingRouter({
     }
   }
 
-  if (processingJobService) {
-    router.get('/processing/jobs/:id', (req, res) => {
-      const job = processingJobService.getJob(req.params.id);
-      if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-      return res.json({ ok: true, job: clientJobSnapshot(job) });
+  // Every job is read from the one authority that accepted it: the native
+  // processing client when composed, otherwise the processing job service.
+  // Both may answer asynchronously.
+  const jobs = nativeProcessingClient ?? processingJobService;
+  if (jobs) {
+    router.get('/processing/jobs/:id', async (req, res, next) => {
+      try {
+        const job = await jobs.getJob(req.params.id);
+        if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+        return res.json({ ok: true, job: clientJobSnapshot(job) });
+      } catch (error) {
+        return handleError(error, res, next);
+      }
     });
 
-    router.post('/processing/jobs/:id/cancel', (req, res) => {
-      const job = processingJobService.getJob(req.params.id);
-      if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-      if (!processingJobService.cancel(req.params.id)) {
-        return sendError(res, 409, 'PROCESSING_JOB_NOT_CANCELLABLE', 'Only queued processing jobs can be cancelled.');
+    router.post('/processing/jobs/:id/cancel', async (req, res, next) => {
+      try {
+        const job = await jobs.getJob(req.params.id);
+        if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+        if (!await jobs.cancel(req.params.id)) {
+          return sendError(res, 409, 'PROCESSING_JOB_NOT_CANCELLABLE', 'Only queued processing jobs can be cancelled.');
+        }
+        // A native job stopped before it started is reported queued until the
+        // worker reports it settled, here and on every later read.
+        const current = await jobs.getJob(req.params.id);
+        if (!current) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+        return res.json({ ok: true, job: clientJobSnapshot(current) });
+      } catch (error) {
+        return handleError(error, res, next);
       }
-      return res.json({ ok: true, job: clientJobSnapshot(processingJobService.getJob(req.params.id)) });
     });
   }
 
@@ -559,9 +643,11 @@ export function createProcessingRouter({
   });
   router.get('/processing/watermarks/:id/image', (req, res, next) => {
     try {
-      const resolved = watermarkService.resolveForProcessing(parsePositiveId(req.params.id, 'watermarkId'));
-      const response = res.type('png').set('Cache-Control', 'private, max-age=3600');
-      return resolved.bytes ? response.send(resolved.bytes) : response.sendFile(resolved.filePath);
+      const { bytes } = watermarkService.readCurrent(parsePositiveId(req.params.id, 'watermarkId'));
+      // The file may be replaced between operations under the same URL, so the
+      // browser revalidates against the content ETag instead of reusing an
+      // earlier image.
+      return res.type('png').set('Cache-Control', 'private, no-cache').send(bytes);
     } catch (error) { return handleError(error, res, next); }
   });
 

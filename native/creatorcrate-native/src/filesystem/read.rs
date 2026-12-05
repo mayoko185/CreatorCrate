@@ -78,7 +78,7 @@ pub(super) enum Component {
 /// Looking a name up beneath such a handle still requires search permission.
 /// The final component is opened read-only, non-blocking so that a FIFO cannot
 /// hold the open waiting for a peer.
-fn open_component(
+pub(super) fn open_component(
     parent: BorrowedFd<'_>,
     name: &str,
     component: Component,

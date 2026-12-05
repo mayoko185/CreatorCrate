@@ -100,7 +100,7 @@ describe('frame encoding', () => {
   });
 
   it('builds requests only with valid ids and payloads', () => {
-    expect(helloMessage()).toEqual({ type: 'hello', protocol: 1 });
+    expect(helloMessage()).toEqual({ type: 'hello', protocol: 2 });
     expect(pingMessage(0)).toEqual({ type: 'ping', id: 0 });
     expect(pingMessage(Number.MAX_SAFE_INTEGER, 'a')).toEqual({ type: 'ping', id: Number.MAX_SAFE_INTEGER, payload: 'a' });
     for (const id of [-1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1, null]) {
@@ -239,15 +239,15 @@ describe('frame decoding', () => {
   it('ignores an unknown id field on a successful hello, as with any unknown field', () => {
     const worker = JSON.stringify(identity);
     const hellos = [
-      `{"type":"hello","protocol":1,"worker":${worker}}`,
-      `{"type":"hello","protocol":1,"worker":${worker},"id":0.5}`,
-      `{"type":"hello","protocol":1,"worker":${worker},"id":1e0}`,
-      `{"type":"hello","protocol":1,"worker":${worker},"id":-1,"extra":{"id":2.5},"note":"x"}`,
-      `{"type":"hello","protocol":1,"worker":{"extra":[1],"id":0.5,${worker.slice(1)},"unknown":true}`,
+      `{"type":"hello","protocol":2,"worker":${worker}}`,
+      `{"type":"hello","protocol":2,"worker":${worker},"id":0.5}`,
+      `{"type":"hello","protocol":2,"worker":${worker},"id":1e0}`,
+      `{"type":"hello","protocol":2,"worker":${worker},"id":-1,"extra":{"id":2.5},"note":"x"}`,
+      `{"type":"hello","protocol":2,"worker":{"extra":[1],"id":0.5,${worker.slice(1)},"unknown":true}`,
     ];
     for (const frame of hellos) {
       const [message] = new FrameDecoder().push(rawFrame(frame));
-      expect(readHelloReply(message)).toEqual({ protocol: 1, ...identity });
+      expect(readHelloReply(message)).toEqual({ protocol: 2, ...identity });
     }
   });
 
@@ -273,15 +273,15 @@ describe('frame decoding', () => {
 
 describe('reply validation', () => {
   it('returns the worker identity from a compatible hello', () => {
-    expect(readHelloReply({ type: 'hello', protocol: 1, worker: identity })).toEqual({ protocol: 1, ...identity });
+    expect(readHelloReply({ type: 'hello', protocol: 2, worker: identity })).toEqual({ protocol: 2, ...identity });
   });
 
   it('rejects an incompatible or unidentified worker', () => {
-    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 2, worker: identity }), 'incompatible_protocol');
+    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 1, worker: identity }), 'incompatible_protocol');
     expectProtocolError(() => readHelloReply({ type: 'hello', protocol: '1', worker: identity }), 'incompatible_protocol');
-    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 1, worker: { ...identity, name: 'other' } }), 'incompatible_protocol');
-    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 1 }), 'malformed_message');
-    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 1, worker: { ...identity, target: '' } }), 'malformed_message');
+    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 2, worker: { ...identity, name: 'other' } }), 'incompatible_protocol');
+    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 2 }), 'malformed_message');
+    expectProtocolError(() => readHelloReply({ type: 'hello', protocol: 2, worker: { ...identity, target: '' } }), 'malformed_message');
     expectProtocolError(() => readHelloReply({ type: 'pong', id: 1 }), 'handshake_required');
   });
 
@@ -303,7 +303,7 @@ describe('reply validation', () => {
     expect(readPingReply({ type: 'pong', id: 4, payload: 'p' }, 4)).toBe('p');
     expectProtocolError(() => readPingReply({ type: 'pong', id: 5 }, 4), 'correlation_mismatch');
     expectProtocolError(() => readPingReply({ type: 'pong', id: 4, payload: 1 }, 4), 'malformed_message');
-    expectProtocolError(() => readPingReply({ type: 'hello', protocol: 1 }, 4), 'unsupported_message');
+    expectProtocolError(() => readPingReply({ type: 'hello', protocol: 2 }, 4), 'unsupported_message');
   });
 
   it('accepts request ids at both ends of the supported range', () => {
@@ -343,7 +343,7 @@ describe('reply validation', () => {
 
 describe('job capability and job requests', () => {
   const identity = { name: 'creatorcrate-native-worker', version: '1.2.3', target: 't', profile: 'debug' };
-  const hello = (extra = {}) => ({ type: 'hello', protocol: 1, worker: identity, ...extra });
+  const hello = (extra = {}) => ({ type: 'hello', protocol: 2, worker: identity, ...extra });
   const job = (extra = {}) => ({
     type: 'job', id: 3, job_id: 7, kind: 'stage_file', project: 'p', state: 'running',
     stop_requested: false, progress: { completed: 1, total: 4 }, ...extra,
@@ -353,8 +353,8 @@ describe('job capability and job requests', () => {
   });
 
   it('requests capabilities only when asked, keeping the original hello otherwise', () => {
-    expect(helloMessage()).toEqual({ type: 'hello', protocol: 1 });
-    expect(helloMessage(undefined, [JOB_CAPABILITY])).toEqual({ type: 'hello', protocol: 1, capabilities: ['jobs'] });
+    expect(helloMessage()).toEqual({ type: 'hello', protocol: 2 });
+    expect(helloMessage(undefined, [JOB_CAPABILITY])).toEqual({ type: 'hello', protocol: 2, capabilities: ['jobs'] });
     for (const capabilities of ['jobs', [''], ['jobs', 'jobs'], [1], null]) {
       expectProtocolError(() => helloMessage(1, capabilities), 'malformed_message');
     }
@@ -362,11 +362,11 @@ describe('job capability and job requests', () => {
 
   it('reports granted capabilities, which must be a requested subset', () => {
     const requested = { capabilities: ['jobs'] };
-    expect(readHelloReply(hello({ capabilities: ['jobs'] }), requested)).toEqual({ protocol: 1, ...identity, capabilities: ['jobs'] });
+    expect(readHelloReply(hello({ capabilities: ['jobs'] }), requested)).toEqual({ protocol: 2, ...identity, capabilities: ['jobs'] });
     expect(readHelloReply(hello({ capabilities: [] }), requested).capabilities).toEqual([]);
     expect(Object.isFrozen(readHelloReply(hello({ capabilities: ['jobs'] }), requested).capabilities)).toBe(true);
     // Without a request the identity keeps its original shape.
-    expect(readHelloReply(hello({ capabilities: ['jobs'] }))).toEqual({ protocol: 1, ...identity });
+    expect(readHelloReply(hello({ capabilities: ['jobs'] }))).toEqual({ protocol: 2, ...identity });
     for (const capabilities of [undefined, 'jobs', [3], ['jobs', 'jobs']]) {
       expectProtocolError(() => readHelloReply(hello({ capabilities }), requested), 'malformed_message');
     }
@@ -489,14 +489,76 @@ describe('job capability and job requests', () => {
     expect(() => readHelloReply({ ...rejection, id: null, code: 'incompatible_protocol' })).toThrow(WorkerErrorResponse);
   });
 
-  it('accepts a retained result only on a terminal job reply', () => {
+  it('accepts a retained result only on a terminal job reply, with a status for recovery', () => {
+    const recovery = (extra) => job({ kind: 'recovery', ...extra });
     const result = { status: 'refused', reason: 'r' };
-    expect(readJobReply(job({ state: 'failed', failure: 'refused: r', result }), query()).result).toEqual(result);
-    expect(readJobReply(job({ state: 'succeeded', result: { status: 'kept' } }), query()).result).toEqual({ status: 'kept' });
+    expect(readJobReply(recovery({ state: 'failed', failure: 'refused: r', result }), query()).result).toEqual(result);
+    expect(readJobReply(recovery({ state: 'succeeded', result: { status: 'kept' } }), query()).result).toEqual({ status: 'kept' });
+    // An Archive outcome is its own summary, without a status.
+    const archive = { operation: 'archive_create', registered: true, archives: [] };
+    expect(readJobReply(job({ kind: 'archive_create', state: 'succeeded', result: archive }), query()).result).toEqual(archive);
     for (const fields of [{ result }, { state: 'succeeded', result: 'kept' }, { state: 'succeeded', result: {} },
       { state: 'succeeded', result: null }]) {
+      expectProtocolError(() => readJobReply(recovery(fields), query()), 'malformed_message');
+    }
+    for (const fields of [{ result: archive }, { state: 'succeeded', result: [] }, { state: 'succeeded', result: null }]) {
+      expectProtocolError(() => readJobReply(job({ kind: 'archive_create', ...fields }), query()), 'malformed_message');
+    }
+  });
+
+  it('relays job_proceed and accepts a gate only in its reply contract', () => {
+    const token = 'ab'.repeat(16);
+    const waiting = { state: 'waiting', token, bytes: 9, paths: 2, received: 5 };
+    const proceed = jobRequestMessage(3, 'job_proceed', { job_id: 7, token, offset: 5, data: '[1]}', proceed: true });
+    expect(proceed).toEqual({ type: 'job_proceed', id: 3, job_id: 7, token, offset: 5, data: '[1]}', proceed: true });
+    expect(readJobReply(job({ gate: { state: 'authorized' } }), proceed).gate).toEqual({ state: 'authorized' });
+    expect(readJobReply(job({ gate: waiting }), query()).gate).toEqual(waiting);
+    // Selected but not yet declared: nothing received.
+    const undeclared = { state: 'waiting', token, received: 0 };
+    expect(readJobReply(job({ gate: undeclared }), query()).gate).toEqual(undeclared);
+    expect(readJobReply(job({ state: 'cancelled', gate: { state: 'closed' } }), query()).gate).toEqual({ state: 'closed' });
+    expectProtocolError(() => readJobReply(job({ job_id: 8, gate: waiting }), proceed), 'correlation_mismatch');
+    for (const fields of [
+      { state: 'queued', gate: waiting },
+      { state: 'cancelled', gate: waiting },
+      { gate: { ...waiting, received: 10 } },
+      { gate: { ...undeclared, received: 1 } },
+      { gate: { state: 'waiting', token, bytes: 9, received: 5 } },
+      { gate: { ...waiting, token: 'x' } },
+      { gate: { state: 'open' } },
+      { gate: null },
+    ]) {
       expectProtocolError(() => readJobReply(job(fields), query()), 'malformed_message');
     }
+  });
+
+  it('accepts a successful job_proceed reply only with the gate its page leads to', () => {
+    const token = 'ab'.repeat(16);
+    const waiting = (received) => ({ state: 'waiting', token, bytes: 9, paths: 2, received });
+    const final = jobRequestMessage(3, 'job_proceed', { job_id: 7, token, offset: 5, data: 'abcd', proceed: true });
+    // 'é' and '€' are 2 and 3 UTF-8 bytes: the worker counts bytes, not code units.
+    const page = jobRequestMessage(3, 'job_proceed', { job_id: 7, token, offset: 1, data: 'é€' });
+    const empty = jobRequestMessage(3, 'job_proceed', { job_id: 7, token, offset: 0 });
+    const declaring = jobRequestMessage(3, 'job_proceed', {
+      job_id: 7, token, specification: { bytes: 9, paths: 2 }, offset: 0, data: 'abc',
+    });
+    expect(readJobReply(job({ gate: waiting(6) }), page).gate).toEqual(waiting(6));
+    expect(readJobReply(job({ gate: waiting(0) }), empty).gate).toEqual(waiting(0));
+    // A declaring page leaves the gate reporting exactly its declaration.
+    expect(readJobReply(job({ gate: waiting(3) }), declaring).gate).toEqual(waiting(3));
+    for (const gate of [{ ...waiting(3), paths: 1 }, { ...waiting(3), bytes: 8 }, { state: 'waiting', token, received: 3 }]) {
+      expectProtocolError(() => readJobReply(job({ gate }), declaring), 'malformed_message');
+    }
+    for (const gate of [undefined, waiting(9), { state: 'closed' }]) {
+      expectProtocolError(() => readJobReply(job({ gate }), final), 'malformed_message');
+    }
+    for (const gate of [
+      undefined, { state: 'authorized' }, waiting(3), waiting(5), { ...waiting(6), token: 'cd'.repeat(16) },
+    ]) {
+      expectProtocolError(() => readJobReply(job({ gate }), page), 'malformed_message');
+    }
+    // Correlation is still checked first.
+    expectProtocolError(() => readJobReply(job({ job_id: 8, gate: { state: 'authorized' } }), final), 'correlation_mismatch');
   });
 
   it('validates the shape and correlation of records-only recovery replies', () => {

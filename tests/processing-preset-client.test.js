@@ -536,7 +536,9 @@ function buildWatermarkRoot(doc, projectId = '1', dialogId = 'processing-waterma
   const defaultStatus = makeNode('p', { 'data-processing-watermark-default-status': '', hidden: '' });
   root.append(watermarkSelect, setDefaultButton, defaultStatus);
 
-  const mode = makeNode('input', { type: 'hidden', 'data-processing-field': 'mode', 'data-processing-type': 'string', value: 'custom' });
+  const mode = makeNode('input', {
+    type: 'hidden', 'data-processing-field': 'mode', 'data-processing-type': 'string', value: 'custom', 'data-processing-default-value': 'custom',
+  });
   root.appendChild(mode);
 
   const scope = makeNode('fieldset', { 'data-processing-scope': '' });
@@ -1811,6 +1813,98 @@ describe('Processing dialog preset management', () => {
       expect(previewCall.body).not.toHaveProperty('options');
       expect(previewCall.body.runtimeResources).not.toHaveProperty('watermarkAssetId');
       expect(previewCall.body.runtimeResources).not.toHaveProperty('scaleMapId');
+    });
+
+    // The shim's selects have no defaultSelected option, so reset picks the
+    // first option ('none'); choosing an output format is a valid user step.
+    function chooseCustomOutput(fixture) {
+      fixture.primaryFormat.value = 'png';
+      fixture.primaryFormat.dispatch('change', { target: fixture.primaryFormat });
+      fixture.watermarkSelect.value = '7';
+      fixture.watermarkSelect.dispatch('change', { target: fixture.watermarkSelect });
+    }
+
+    it('resets the hidden mode to custom with the displayed Custom preset when an idle dialog reopens', async () => {
+      const fixture = buildWatermarkRoot(doc);
+      fetchState.seed({
+        id: 6, operationType: 'watermark', displayName: 'Social Watermark',
+        config: { mode: 'social', position: 'bl', marginRatio: 0.02, maxDimension: 1100, outputFormat: 'png', unresizedSuffix: '_wm', resizedSuffix: '_lq_wm' },
+        watermarkId: null,
+      });
+      enhanceProcessingDialogs(doc);
+      await openDialog(fixture);
+      const mode = fixture.root.querySelector('[data-processing-field="mode"]');
+
+      fixture.preset.select.value = '6';
+      fixture.preset.select.dispatch('change', { target: fixture.preset.select });
+      expect(mode.value).toBe('social');
+      expect(fixture.maxDimension.value).toBe('1100');
+
+      await openDialog(fixture);
+      expect(fixture.preset.select.value).toBe('');
+      expect(mode.value).toBe('custom');
+      expect(fixture.maxDimension.value).toBe('');
+
+      chooseCustomOutput(fixture);
+      fixture.footer.previewBtn.dispatch('click');
+      await flush();
+      const previewCall = fetchState.calls.find((c) => c.url === '/projects/1/assets/processing/watermark/plan');
+      expect(previewCall.body).not.toHaveProperty('presetId');
+      expect(previewCall.body.options.mode).toBe('custom');
+      expect(previewCall.body.options).not.toHaveProperty('maxDimension');
+    });
+
+    it('a failed current Preview withdraws the earlier successful Preview until a later Preview succeeds', async () => {
+      const createObjectURL = vi.fn(() => 'blob:watermark-preview');
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+      let failPlan = false;
+      vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        if (failPlan && url === '/projects/1/assets/processing/watermark/plan') {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({ ok: false, error: { code: 'WATERMARK_FILE_INVALID', message: 'The trusted Watermark file is invalid.' } }),
+          };
+        }
+        return fetchState.fetchMock(url, init);
+      }));
+      const fixture = buildWatermarkRoot(doc);
+      enhanceProcessingDialogs(doc);
+      await openDialog(fixture);
+      chooseCustomOutput(fixture);
+
+      fixture.footer.previewBtn.dispatch('click');
+      await flush();
+      expect(fixture.footer.applyBtn.disabled).toBe(false);
+      expect(fixture.previewImageWrap.hidden).toBe(false);
+
+      failPlan = true;
+      fixture.footer.previewBtn.dispatch('click');
+      await flush();
+      expect(fixture.footer.error.hidden).toBe(false);
+      expect(fixture.footer.errorText.textContent).toBe('The trusted Watermark file is invalid.');
+      expect(fixture.root.__ccPreviewValid).toBe(false);
+      expect(fixture.footer.applyBtn.disabled).toBe(true);
+      expect(fixture.footer.previewBtn.disabled).toBe(false);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:watermark-preview');
+      expect(fixture.previewSection.hidden).toBe(true);
+      expect(fixture.previewImageWrap.hidden).toBe(true);
+      expect(fixture.previewImage.getAttribute('src')).toBeNull();
+      expect(fixture.previewSource.textContent).toBe('');
+
+      const applyCount = () => fetchState.calls.filter((c) => c.url === '/projects/1/assets/processing/watermark/apply').length;
+      fixture.footer.applyBtn.dispatch('click');
+      await flush();
+      expect(applyCount()).toBe(0);
+
+      failPlan = false;
+      fixture.footer.previewBtn.dispatch('click');
+      await flush();
+      expect(fixture.footer.error.hidden).toBe(true);
+      expect(fixture.footer.applyBtn.disabled).toBe(false);
+      expect(fixture.previewImageWrap.hidden).toBe(false);
+      expect(fixture.previewSource.textContent).toContain('Previewing source.png');
     });
   });
 

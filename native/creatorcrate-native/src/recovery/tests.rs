@@ -331,29 +331,59 @@ fn replace(
 }
 
 #[test]
-fn interrupted_preparations_settle_without_acquiring_their_directory() {
+fn interrupted_preparations_clear_only_their_own_bound_staging() {
+    use std::os::unix::fs::PermissionsExt;
+
     let fx = Fixture::new();
     let scope = fx.scope();
     let mut store = fx.store();
 
-    // 1: interrupted with nothing created; 2: with only its empty directory;
-    // 3: with private data staged in it; 4: refused by a foreign directory
-    // already holding the name.
-    for n in 1..=3 {
+    // 1: interrupted with nothing created; 2: with only its bound empty
+    // directory; 3: with private staging written in it and in a workspace of
+    // its area; 4: refused by a foreign directory already holding the name;
+    // 5: its directory's marker names another operation; 6: staging that
+    // cannot be removed yet; 7: a preparing record that, contradictorily,
+    // records items.
+    for n in [1, 2, 3, 5, 6, 7] {
         let (prepared, dir) = prepare(&mut store, &scope, spec(n), BYTES).unwrap();
         if n == 3 {
             drop(staged(dir.workspace(), "private.png", "staged"));
+            let workspace = dir.area().create().unwrap();
+            drop(staged(&workspace, "nested.png", "staged"));
+            std::mem::forget(workspace);
         }
         drop((prepared, dir));
     }
-    std::fs::remove_dir(fx.operation_dir(1)).unwrap();
+    std::fs::remove_dir_all(fx.operation_dir(1)).unwrap();
     std::fs::create_dir(fx.operation_dir(4)).unwrap();
     std::fs::write(fx.operation_dir(4).join("foreign"), "kept").unwrap();
     assert!(prepare(&mut store, &scope, spec(4), BYTES).is_err());
+    let marker = |n| fx.operation_dir(n).join(durable::OPERATION_MARKER);
+    std::fs::write(marker(5), std::fs::read(marker(7)).unwrap()).unwrap();
+    std::fs::write(fx.operation_dir(5).join("data"), "kept").unwrap();
+    let locked = fx.operation_dir(6).join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("stage"), "staged").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    store
+        .write(|w| {
+            w.insert_item(
+                &id(7),
+                &crate::persistence::records::NewItem {
+                    ordinal: 0,
+                    effect: Effect::Publish,
+                    path: "out.png".to_owned(),
+                    source_path: None,
+                    registration_context: None,
+                },
+            )
+        })
+        .unwrap();
+    std::fs::write(fx.operation_dir(7).join("data"), "kept").unwrap();
 
     // Storage that does not answer establishes nothing: all stay preparing.
     let reports = pass(&mut store, &fx.unreachable_scope(), &no_disposal);
-    for n in 1..=4 {
+    for n in 1..=6 {
         let report = of(&reports, n);
         assert_eq!(report.phase, Phase::Preparing);
         assert!(
@@ -362,32 +392,60 @@ fn interrupted_preparations_settle_without_acquiring_their_directory() {
         );
     }
 
+    // A stop between removals leaves the bound directory bound, so the next
+    // pass resumes it.
+    recover_operation(&mut store, &scope, BYTES, &no_disposal, &mut continue_for(0), &id(3))
+        .unwrap();
+    assert_eq!(phase(&store, 3), (Phase::Preparing, None));
+    assert!(marker(3).exists());
+
     for _ in 0..2 {
         let reports = pass(&mut store, &scope, &no_disposal);
-        for n in [1, 2] {
+        for n in [1, 2, 3] {
             assert_eq!(
                 phase(&store, n),
                 (Phase::Settled, Some(ABANDONED.to_owned()))
             );
+            assert!(!fx.operation_dir(n).exists());
         }
-        assert!(!fx.operation_dir(2).exists());
-        for n in [3, 4] {
+        for n in [4, 5] {
             let report = of(&reports, n);
             assert_eq!(report.phase, Phase::Preparing);
             assert_eq!(report.conditions, [Condition::UnadoptedDirectory]);
         }
+        let report = of(&reports, 6);
+        assert_eq!(report.phase, Phase::Preparing);
+        assert!(
+            matches!(report.conditions[..], [Condition::Residue(_)]),
+            "{report:?}"
+        );
+        let report = of(&reports, 7);
+        assert_eq!(report.phase, Phase::Preparing);
+        assert!(
+            matches!(report.conditions[..], [Condition::Refused(_)]),
+            "{report:?}"
+        );
     }
-    assert_eq!(fx.kept(3, "staged"), 1);
     assert_eq!(fx.kept(4, "kept"), 1);
-    // No item was ever recorded, so nothing is restricted.
-    assert!(pending(&store).is_empty());
+    assert_eq!(fx.kept(5, "kept"), 1);
+    assert!(marker(6).exists());
+    assert_eq!(fx.kept(7, "kept"), 1);
+    // Only the contradictory record's item restricts a path, and it stays
+    // protected.
+    assert_eq!(pending(&store), [path(7, "out.png")]);
 
-    // Keeping settles the record and leaves the data where it is; the
+    // Once the obstacle is gone, the bound staging is cleared.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pass(&mut store, &scope, &no_disposal);
+    assert_eq!(phase(&store, 6), (Phase::Settled, Some(ABANDONED.to_owned())));
+    assert!(!fx.operation_dir(6).exists());
+
+    // Keeping settles an unbound record and leaves the data where it is; the
     // directory is still never the operation's.
-    keep(&mut store, &id(3)).unwrap();
-    assert_eq!(phase(&store, 3), (Phase::Settled, Some(KEPT.to_owned())));
-    assert_eq!(fx.kept(3, "staged"), 1);
-    let record = store.operation(&id(3)).unwrap().unwrap();
+    keep(&mut store, &id(5)).unwrap();
+    assert_eq!(phase(&store, 5), (Phase::Settled, Some(KEPT.to_owned())));
+    assert_eq!(fx.kept(5, "kept"), 1);
+    let record = store.operation(&id(5)).unwrap().unwrap();
     assert!(reopen_operation(&scope, GENERATION, &record, BYTES).is_err());
 }
 

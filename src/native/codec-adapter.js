@@ -1,23 +1,29 @@
 #!/usr/bin/env node
 // Fixed one-shot codec adapter for the native worker. The worker launches it as
 //
-//   <node> src/native/codec-adapter.js <operation>
+//   <node> src/native/codec-adapter.js <operation> [<expected>]
 //
 // with a private prepared file as standard input, reads its standard output and
 // supervises, kills and reaps it. It performs exactly one bounded codec
 // operation with existing application codec functionality and exits: it never
 // opens a path, chooses inputs, writes a file, starts a process or decides a
-// job outcome. Operations:
+// job outcome. <expected> is a decimal value the worker knows from the input it
+// produced; the operations that take one refuse an input that disagrees with
+// it before allocating for what the input claims. Operations:
 //
-// - zip_encode: standard input holds entry bytes back to back, then a JSON
-//   manifest {"entries":[{"name","size"}]}, then the manifest length as a
-//   4-byte big-endian integer. The ZIP container of those entries, in manifest
-//   order, is streamed to standard output (streamZipArchive).
-// - zip_inspect: standard input is a ZIP container. Lists its entries from the
-//   central directory, checking that each local header and data descriptor
-//   agrees and that the member paths pass CreatorCrate's Archive reader rules.
-// - zip_verify: as zip_inspect, and decompresses every entry, checking its
-//   size and CRC-32.
+// - zip_encode <manifest-bytes>: standard input holds entry bytes back to
+//   back, then a JSON manifest {"entries":[{"name","size"}]}, then the
+//   manifest length as a 4-byte big-endian integer, which must equal
+//   <manifest-bytes>. The ZIP container of those entries, in manifest order,
+//   is streamed to standard output (streamZipArchive).
+// - zip_inspect <entries>: standard input is a ZIP container, which must
+//   declare <entries> entries. Lists its entries from the central directory,
+//   checking that each local header and data descriptor agrees and that the
+//   member paths pass the path safety and ambiguity rules of CreatorCrate's
+//   Archive reader.
+// - zip_verify [<entries>]: as zip_inspect, and decompresses every entry,
+//   checking its size and CRC-32. The count is optional: the read
+//   qualification verifies archives the worker did not produce.
 //
 // A listing is one JSON object on standard output:
 // {"entries":[{"name","size","compressedSize","crc32","method","mode","mtime"}]}
@@ -25,26 +31,47 @@
 // Info-ZIP extended timestamp in seconds (null if absent).
 //
 // Watermark operations use the existing Watermark renderer, one image per
-// invocation. Their prepared input holds parts back to back, then a JSON
-// header {"parts":[sizes],"options",...}, then the header length as a 4-byte
-// big-endian integer. `options` are raw renderer options, normalized here by
-// the renderer's own normalizeWatermarkOptions.
+// invocation, with production's own Sharp decoding. Their prepared input holds
+// parts back to back, then a JSON header {"parts":[sizes],"options",...}, then
+// the header length as a 4-byte big-endian integer, which must equal
+// <header-bytes>. `options` are raw renderer options, normalized here by the
+// renderer's own normalizeWatermarkOptions.
 //
-// - watermark_prepare: one part, the watermark image. Writes the prepared
-//   (trimmed or alpha-ensured) watermark PNG (prepareWatermark).
-// - watermark_render: two parts, the source image and a prepared watermark;
-//   the header also names "format" (png, jpeg or webp) and "maxDimension"
-//   (null or the longest side). Writes the encoded rendition
-//   (renderWatermarkedImage).
-// - image_inspect: standard input is an encoded image. Decodes it and writes
+// - watermark_prepare <header-bytes>: one part, the watermark image. Writes
+//   the prepared (trimmed or alpha-ensured) watermark PNG (prepareWatermark).
+// - watermark_render <header-bytes>: two parts, the source image and a
+//   prepared watermark; the header also names "format" (a renderer output
+//   format), "maxDimension" (null or the longest side) and optionally
+//   "scaleMap" (the managed scale map, or null for none; absent means the
+//   built-in map). Writes the encoded rendition (renderWatermarkedImage),
+//   whose format and size the renderer checks before returning it.
+// - image_inspect: standard input is an encoded image. Decodes it within the
+//   Watermark qualification bounds and writes
 //   {"format","width","height","channels","pixels","orientation","exif","icc"}
 //   where pixels is the SHA-256 of the decoded pixels in hex.
 //
-// Sharp runs with one libvips thread and no operation cache, and every decode
-// is limited to the worker's pixel bounds, so the decoder refuses an image
-// whose header announces too many pixels before allocating for it. Every
-// resize the renderer requests is checked against the same bounds before its
-// pipeline runs, so no intermediate raster exceeds them either.
+// Archive operations use the existing Archive member renderer and 7z encoder.
+//
+// - archive_render: a Watermark-style prepared input with one part, the
+//   source image; the header names "sourceExtension" (the lower-case
+//   extension of the source's name, which selects the BMP decoder as in
+//   production) and "options" {"imageFormat","quality","lossless"} as an
+//   Archive plan carries them. Writes the encoded member (renderArchiveImage).
+// - sevenzip_encode <manifest-bytes>: the zip_encode prepared input and
+//   argument. Writes the 7z container of
+//   those entries, in manifest order (create7zArchive). The encoder holds
+//   every entry, the whole container and a verifying extraction of it in
+//   memory at once, inside a WebAssembly heap of at most 2 GiB per instance,
+//   and writes nothing until the container is complete.
+//
+// Sharp runs with one libvips thread and no operation cache. Watermark
+// rendering decodes under Sharp's default input pixel limit, as production
+// does, so the decoder refuses an image whose header announces more pixels
+// before allocating for it. Every resize the renderer requests is checked
+// against the same limit before its pipeline runs, so no intermediate raster
+// exceeds it either. archive_render keeps the Archive renderer's own decoding:
+// Sharp's default pixel limit, and a BMP decoded whole by its JavaScript
+// decoder before Sharp sees it.
 //
 // Exit status: 0 done, 1 the operation failed (reason on standard error),
 // 2 usage error.
@@ -56,25 +83,29 @@ import { Readable } from 'node:stream';
 import { crc32 } from 'node:zlib';
 import yauzl from 'yauzl';
 import { assertSafeMemberPath, assertUnambiguous } from '../services/archive-member-listing.js';
-import { streamZipArchive } from '../services/archive-processing.js';
+import { ARCHIVE_SOURCE_IMAGE_EXTENSIONS, streamZipArchive } from '../services/archive-processing.js';
+import { create7zArchive } from '../services/watermark-7z.js';
 
-// The worker's own bounds; the adapter checks them again so a malformed input
-// cannot make it allocate more.
-const MAX_ENTRIES = 1000;
-const MAX_MANIFEST_BYTES = 1 << 20;
+// An Archive holds as many entries as its plan names, so the worker's expected
+// manifest length and entry count, not a cap, bound what the adapter holds.
 const READ_CHUNK_BYTES = 1 << 20;
 const STDIN = 0;
-// The CBZ page reader's member path bound.
-const MAX_PATH_LENGTH = 1024;
-// The worker's Watermark qualification bounds (native watermark.rs).
-const SOURCE_BYTES = 64 * 1024 * 1024;
-const WATERMARK_BYTES = 16 * 1024 * 1024;
+// What a ZIP name field can hold (16-bit length). Member names follow the
+// Archive writer's rules, not the CBZ page reader's tighter path bound.
+const ZIP_NAME_LENGTH = 0xffff;
+// Sharp's default input pixel limit (0x3FFF * 0x3FFF), under which production
+// renders Watermark images.
+const RENDER_PIXELS = 268_402_689;
+// The Watermark qualification bounds of image_inspect (native watermark.rs).
 const SOURCE_PIXELS = 50_000_000;
 const SOURCE_SIDE = 16_384;
-const WATERMARK_PIXELS = 16_777_216;
-const PREPARED_WATERMARK_BYTES = 8 * WATERMARK_PIXELS + 1024 * 1024;
 const OUTPUT_BYTES = 8 * SOURCE_PIXELS + 16 * 1024 * 1024;
+// The header of an archive_render input, which names only a source extension
+// and member settings.
 const MAX_HEADER_BYTES = 64 * 1024;
+// The renderers read a source whole and production sets no size bound on it;
+// what the worker prepares is the worker's to bound.
+const UNBOUNDED_INPUT_BYTES = Number.MAX_SAFE_INTEGER;
 const IMAGE_FORMATS = Object.freeze(['png', 'jpeg', 'webp']);
 const DATA_DESCRIPTOR_FLAG = 0x8;
 const DATA_DESCRIPTOR_SIGNATURE = 0x08074b50;
@@ -93,13 +124,18 @@ function readExactly(position, length) {
   return buffer;
 }
 
-function preparedEntries() {
+function preparedEntries(expectedManifestBytes) {
   const stats = fstatSync(STDIN);
   if (!stats.isFile()) throw new CodecInputError('standard input is not a regular file');
   const size = stats.size;
   if (size < 4) throw new CodecInputError('the prepared input has no manifest');
   const manifestBytes = readExactly(size - 4, 4).readUInt32BE(0);
-  if (manifestBytes > MAX_MANIFEST_BYTES || manifestBytes > size - 4) {
+  // The trailer only claims where the manifest starts, so it never sizes the
+  // manifest buffer: the worker's length does.
+  if (manifestBytes !== expectedManifestBytes) {
+    throw new CodecInputError(`the prepared manifest length ${manifestBytes} is not the expected ${expectedManifestBytes}`);
+  }
+  if (manifestBytes > size - 4) {
     throw new CodecInputError('the prepared manifest length is invalid');
   }
   let manifest;
@@ -109,8 +145,8 @@ function preparedEntries() {
     throw new CodecInputError('the prepared manifest is not JSON');
   }
   const entries = manifest?.entries;
-  if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_ENTRIES) {
-    throw new CodecInputError(`the manifest must list 1 to ${MAX_ENTRIES} entries`);
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new CodecInputError('the manifest must list at least one entry');
   }
   let offset = 0;
   const placed = entries.map((entry) => {
@@ -127,8 +163,8 @@ function preparedEntries() {
   return placed;
 }
 
-async function zipEncode() {
-  const entries = preparedEntries().map(({ name, offset, size }) => ({
+async function zipEncode(expectedManifestBytes) {
+  const entries = preparedEntries(expectedManifestBytes).map(({ name, offset, size }) => ({
     name,
     // Positioned reads of the shared standard input; it is never closed here.
     open: () => (size === 0 ? Readable.from([])
@@ -235,15 +271,20 @@ function checkLocalMetadata(entry, local, centralDirectoryOffset) {
   }
 }
 
-async function zipList(verify) {
+// `expectedEntries` is null only for the read qualification's zip_verify.
+async function zipList(verify, expectedEntries) {
   const zipfile = await openArchive();
-  if (zipfile.entryCount > MAX_ENTRIES) throw new CodecInputError(`the archive lists more than ${MAX_ENTRIES} entries`);
   // Before any entry is read, yauzl's entry cursor is the central directory
   // offset (the CBZ page reader relies on the same).
   const centralDirectoryOffset = zipfile.readEntryCursor;
   const listed = [];
   const members = [];
   try {
+    // yauzl takes the count from the end records as it opens the archive;
+    // refused here, no more entries are held than the worker expects.
+    if (expectedEntries !== null && zipfile.entryCount !== expectedEntries) {
+      throw new CodecInputError(`the archive declares ${zipfile.entryCount} entries, not the expected ${expectedEntries}`);
+    }
     for (;;) {
       const entry = await new Promise((resolve, reject) => {
         const onEntry = (value) => { zipfile.off('error', onError); zipfile.off('end', onEnd); resolve(value); };
@@ -258,7 +299,7 @@ async function zipList(verify) {
       }
       const directory = entry.fileName.endsWith('/');
       const memberPath = directory ? entry.fileName.slice(0, -1) : entry.fileName;
-      assertSafeMemberPath(memberPath, MAX_PATH_LENGTH);
+      assertSafeMemberPath(memberPath, ZIP_NAME_LENGTH);
       members.push({ path: memberPath, type: directory ? 'directory' : 'file' });
       // Reading the local header proves it agrees with the central directory.
       const local = await new Promise((resolve, reject) => {
@@ -300,12 +341,17 @@ function inputSize(limit) {
   return stats.size;
 }
 
-// The header and parts of a Watermark prepared input with `count` parts.
-function framedInput(count, limit) {
-  const size = inputSize(limit);
+// The header and parts of a Watermark-style prepared input with `count` parts.
+// With `expectedHeaderBytes` the header must have exactly the length the
+// worker wrote; without it, at most MAX_HEADER_BYTES.
+function framedInput(count, expectedHeaderBytes = null) {
+  const size = inputSize(UNBOUNDED_INPUT_BYTES);
   if (size < 4) throw new CodecInputError('the prepared input has no header');
   const headerBytes = readExactly(size - 4, 4).readUInt32BE(0);
-  if (headerBytes > MAX_HEADER_BYTES || headerBytes > size - 4) {
+  if (expectedHeaderBytes !== null && headerBytes !== expectedHeaderBytes) {
+    throw new CodecInputError(`the prepared header length ${headerBytes} is not the expected ${expectedHeaderBytes}`);
+  }
+  if ((expectedHeaderBytes === null && headerBytes > MAX_HEADER_BYTES) || headerBytes > size - 4) {
     throw new CodecInputError('the prepared header length is invalid');
   }
   let header;
@@ -332,11 +378,11 @@ function framedInput(count, limit) {
   return { header, parts };
 }
 
-// The output of a resize the renderer requests, checked against the decoded
-// bounds before the pipeline runs. A resize that cannot enlarge (fit inside
-// without enlargement) is at most its input, which the decoder bounds; any
-// other must name both sides, and its output is at most that box. Every other
-// form is refused rather than modelled.
+// The output of a resize the renderer requests, checked against the decoder's
+// pixel limit before the pipeline runs. A resize that cannot enlarge (fit
+// inside without enlargement) is at most its input, which the decoder bounds;
+// any other must name both sides, and its output is at most that box. Every
+// other form is refused rather than modelled.
 const NON_ENLARGING_FITS = Object.freeze(['fill', 'cover', 'contain', 'inside']);
 function checkResize(args, pixels) {
   const [options] = args;
@@ -349,11 +395,8 @@ function checkResize(args, pixels) {
     || width < 1 || height < 1) {
     throw new CodecInputError('the renderer requested a resize without a bounded output size');
   }
-  if (width > SOURCE_SIDE || height > SOURCE_SIDE) {
-    throw new CodecInputError(`a resize to ${width}x${height} is outside 1 to ${SOURCE_SIDE} pixels per side`);
-  }
-  // Both sides are at most SOURCE_SIDE, so the product is exact.
-  if (width * height > pixels) {
+  // Each side is checked first, so the product compared is exact.
+  if (width > pixels || height > pixels || width * height > pixels) {
     throw new CodecInputError(`a resize to ${width}x${height} exceeds ${pixels} pixels`);
   }
 }
@@ -403,30 +446,26 @@ function emit(bytes) {
   });
 }
 
-async function watermarkPrepare() {
-  const { header, parts: [watermark] } = framedInput(1, WATERMARK_BYTES + MAX_HEADER_BYTES + 4);
+async function watermarkPrepare(expectedHeaderBytes) {
+  const { header, parts: [watermark] } = framedInput(1, expectedHeaderBytes);
   const { engine, bounded } = await imaging();
   const options = engine.normalizeWatermarkOptions(header.options, { requireOutputCategory: false });
-  const construct = bounded(WATERMARK_PIXELS);
-  await checkedImage(construct, watermark, 'watermark');
-  const prepared = await engine.prepareWatermark(watermark, construct, options.trimWatermark);
+  const prepared = await engine.prepareWatermark(watermark, bounded(RENDER_PIXELS), options.trimWatermark);
   await emit(prepared.buffer);
 }
 
-async function watermarkRender() {
-  const { header, parts: [source, watermark] } = framedInput(
-    2, SOURCE_BYTES + PREPARED_WATERMARK_BYTES + MAX_HEADER_BYTES + 4,
-  );
-  if (!IMAGE_FORMATS.includes(header.format)) throw new CodecInputError('the prepared header names no output format');
+async function watermarkRender(expectedHeaderBytes) {
+  const { header, parts: [source, watermark] } = framedInput(2, expectedHeaderBytes);
+  if (typeof header.format !== 'string') throw new CodecInputError('the prepared header names no output format');
   const { maxDimension = null } = header;
-  if (maxDimension !== null && !(Number.isSafeInteger(maxDimension) && maxDimension > 0 && maxDimension <= SOURCE_SIDE)) {
+  if (maxDimension !== null && !(Number.isSafeInteger(maxDimension) && maxDimension > 0)) {
     throw new CodecInputError('the prepared header has an invalid maxDimension');
   }
   const { engine, bounded } = await imaging();
-  const options = engine.normalizeWatermarkOptions(header.options, { requireOutputCategory: false });
-  const construct = bounded(SOURCE_PIXELS);
-  await checkedImage(construct, source, 'source image');
-  const prepared = await checkedImage(bounded(WATERMARK_PIXELS), watermark, 'prepared watermark');
+  const scaleMap = Object.hasOwn(header, 'scaleMap') ? header.scaleMap : engine.WATERMARK_WINDOW_SCALE_MAP;
+  const options = engine.normalizeWatermarkOptions(header.options, { scaleMap, requireOutputCategory: false });
+  const construct = bounded(RENDER_PIXELS);
+  const prepared = await construct(watermark).metadata();
   // As production renders each output: the batch's prepared watermark and
   // the rendition's own maximum dimension.
   const rendered = await engine.renderWatermarkedImage({
@@ -460,23 +499,83 @@ async function imageInspect() {
   }));
 }
 
+// The member settings of an Archive plan (deriveArchivePlans): JPEG and WebP
+// carry a quality from 1 to 100, WebP also lossless, PNG neither. Any other
+// image format is left to the renderer, which refuses it.
+const ARCHIVE_MEMBER_SETTINGS = Object.freeze({ jpeg: ['quality'], webp: ['quality', 'lossless'], png: [] });
+
+function archiveMemberSettings(options) {
+  const { imageFormat, ...settings } = options;
+  if (!Object.hasOwn(ARCHIVE_MEMBER_SETTINGS, imageFormat)) return { imageFormat };
+  const expected = ARCHIVE_MEMBER_SETTINGS[imageFormat];
+  const { quality, lossless } = settings;
+  if (Object.keys(settings).length !== expected.length || !expected.every((name) => Object.hasOwn(settings, name))
+    || (expected.includes('quality') && !(Number.isInteger(quality) && quality >= 1 && quality <= 100))
+    || (expected.includes('lossless') && typeof lossless !== 'boolean')) {
+    throw new CodecInputError(`the prepared header has invalid ${imageFormat} member settings`);
+  }
+  return options;
+}
+
+async function archiveRender() {
+  const { header, parts: [source] } = framedInput(1);
+  const { sourceExtension } = header;
+  if (typeof sourceExtension !== 'string' || !ARCHIVE_SOURCE_IMAGE_EXTENSIONS.has(sourceExtension)) {
+    throw new CodecInputError('the prepared header names no Archive source extension');
+  }
+  const options = archiveMemberSettings(header.options);
+  const [{ default: sharp }, { renderArchiveImage }] = await Promise.all([
+    import('sharp'), import('../services/archive-image.js'),
+  ]);
+  sharp.concurrency(1);
+  sharp.cache(false);
+  const rendered = await renderArchiveImage({
+    sourceBuffer: source, sourceExtension, ...options, sharpImplementation: sharp,
+  });
+  // Production refuses an empty member before it stages the archive.
+  if (!Buffer.isBuffer(rendered) || rendered.length === 0) throw new Error('the Archive renderer returned no bytes');
+  await emit(rendered);
+}
+
+async function sevenZipEncode(expectedManifestBytes) {
+  // The existing encoder takes every entry whole.
+  const entries = preparedEntries(expectedManifestBytes).map(({ name, offset, size }) => ({ name, buffer: readExactly(offset, size) }));
+  await emit(await create7zArchive(entries));
+}
+
+// Each operation and the expected value it takes: required, optional
+// (bracketed) or none.
 const OPERATIONS = Object.freeze({
-  zip_encode: zipEncode,
-  zip_inspect: () => zipList(false),
-  zip_verify: () => zipList(true),
-  watermark_prepare: watermarkPrepare,
-  watermark_render: watermarkRender,
-  image_inspect: imageInspect,
+  zip_encode: [zipEncode, '<manifest-bytes>'],
+  zip_inspect: [(entries) => zipList(false, entries), '<entries>'],
+  zip_verify: [(entries) => zipList(true, entries), '[<entries>]'],
+  watermark_prepare: [watermarkPrepare, '<header-bytes>'],
+  watermark_render: [watermarkRender, '<header-bytes>'],
+  image_inspect: [imageInspect, null],
+  archive_render: [archiveRender, null],
+  sevenzip_encode: [sevenZipEncode, '<manifest-bytes>'],
 });
+const DECIMAL = /^(0|[1-9][0-9]*)$/;
+
+// The operation and its expected value (null when absent), or null for a
+// usage error: an unknown operation, or a missing, extra or invalid value.
+function invocation([name, ...values]) {
+  if (!Object.hasOwn(OPERATIONS, name) || values.length > 1) return null;
+  const [operation, argument] = OPERATIONS[name];
+  if (values.length === 0) return argument === null || argument.startsWith('[') ? { operation, expected: null } : null;
+  const expected = DECIMAL.test(values[0]) ? Number(values[0]) : NaN;
+  return argument !== null && Number.isSafeInteger(expected) ? { operation, expected } : null;
+}
 
 const args = process.argv.slice(2);
-const operation = args.length === 1 && Object.hasOwn(OPERATIONS, args[0]) ? OPERATIONS[args[0]] : null;
-if (!operation) {
-  process.stderr.write(`usage: codec-adapter.js ${Object.keys(OPERATIONS).join(' | ')}\n`);
+const invoked = invocation(args);
+if (!invoked) {
+  const forms = Object.entries(OPERATIONS).map(([name, [, argument]]) => (argument ? `${name} ${argument}` : name));
+  process.stderr.write(`usage: codec-adapter.js ${forms.join(' | ')}\n`);
   process.exitCode = 2;
 } else {
   try {
-    await operation();
+    await invoked.operation(invoked.expected);
   } catch (err) {
     // The renderer wraps decoder errors; their cause says what failed.
     const cause = err.cause?.message ? ` (${err.cause.message})` : '';

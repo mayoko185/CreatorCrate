@@ -28,6 +28,11 @@ use records::{ItemRecord, OperationId, OperationRecord, Write};
 /// The `app_meta` key of the existing database generation, rotated only when
 /// a managed Restore adopts another database.
 const GENERATION_KEY: &str = "creation_operation_generation";
+/// The `app_meta` key of the token that binds this database to the reserved
+/// native workspace, which holds the same token in its ownership marker. The
+/// only `app_meta` key Rust writes. It is independent of the generation, so
+/// it survives a generation rotation and travels with the database file.
+pub const WORKSPACE_TOKEN_KEY: &str = "native_workspace_ownership_token";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -176,6 +181,51 @@ impl Store {
         records::read_pending(&self.conn, project_id, root_label)
     }
 
+    /// The workspace ownership token, if the database holds one. A value
+    /// that is not a well-formed token is refused, never treated as absent,
+    /// so it can never lead to a new binding.
+    pub fn workspace_token(&self) -> Result<Option<String>, PersistenceError> {
+        read_workspace_token(&self.conn)
+    }
+
+    /// Persists a new workspace ownership token, before the workspace it
+    /// binds exists. Refused with `Conflict` if the database already holds
+    /// a token, or holds any native operation of `root_label`, which could
+    /// only have used an earlier workspace: binding is for a database no
+    /// native effect depends on yet, never a re-binding.
+    pub fn bind_workspace(&mut self, root_label: &str) -> Result<String, PersistenceError> {
+        self.write(|w| {
+            if read_workspace_token(w.conn)?.is_some() {
+                return Err(PersistenceError::Conflict(
+                    "the database already holds a native workspace ownership token".into(),
+                ));
+            }
+            let dependent: bool = w.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM native_operations
+                                WHERE origin = 'native' AND root_label = ?1)",
+                [root_label],
+                |row| row.get(0),
+            )?;
+            if dependent {
+                return Err(PersistenceError::Conflict(format!(
+                    "native operations of root label {root_label} already exist, so a workspace they used existed before"
+                )));
+            }
+            // SQLite seeds randomblob() from the operating system's randomness.
+            let token: String =
+                w.conn
+                    .query_row("SELECT lower(hex(randomblob(32)))", [], |row| row.get(0))?;
+            if !is_workspace_token(&token) {
+                return Err(PersistenceError::Conflict(format!("malformed random token {token:?}")));
+            }
+            w.conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES (?1, ?2)",
+                [WORKSPACE_TOKEN_KEY, &token],
+            )?;
+            Ok(token)
+        })
+    }
+
     /// Closes the connection, reporting a close failure instead of ignoring
     /// it, so a caller that must release the database (before a Restore) knows
     /// whether it did.
@@ -219,6 +269,27 @@ fn read_generation(conn: &Connection) -> Result<String, PersistenceError> {
         Some(value) if records::is_hex128(&value) => Ok(value),
         _ => Err(PersistenceError::GenerationInvalid),
     }
+}
+
+fn read_workspace_token(conn: &Connection) -> Result<Option<String>, PersistenceError> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            [WORKSPACE_TOKEN_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match value {
+        Some(token) if !is_workspace_token(&token) => Err(PersistenceError::Configuration(
+            format!("{WORKSPACE_TOKEN_KEY} is not a well-formed token"),
+        )),
+        token => Ok(token),
+    }
+}
+
+/// 64 lowercase hex digits, as project ownership tokens are.
+pub fn is_workspace_token(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn now_ms() -> i64 {

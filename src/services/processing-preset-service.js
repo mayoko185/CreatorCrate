@@ -325,28 +325,15 @@ const SEEDED_PRESETS = Object.freeze([
   { operationType: 'workflow-prompt', displayName: 'Rory', systemKey: 'workflow-rory', config: seededWorkflow([{ type: 'remove', text: '<lora:Illustrious\\style\\heightRatioSliderIllustrious.safetensors:0.5>' }, { type: 'replace', search: '<lora:Mayoko\\rory\\rory_run2_2026-06-1280.safetensors:0.8>', replacement: '<lora:Mayoko/rory/rory_run2_2026-06-1280:0.7>' }]) },
 ]);
 
-export function createProcessingPresetService({ repository, watermarkService } = {}) {
+export function createProcessingPresetService({ repository } = {}) {
   if (!repository || !['findById', 'list', 'create', 'rename', 'replace', 'delete', 'seedReferenceData'].every((method) => typeof repository[method] === 'function')) {
     throw new Error('createProcessingPresetService requires a processing preset repository.');
-  }
-  if (!watermarkService || typeof watermarkService.getWatermark !== 'function' || typeof watermarkService.resolveForProcessing !== 'function') {
-    throw new Error('createProcessingPresetService requires a managed Watermark service.');
   }
   function requireRecord(id) {
     if (!isPositiveId(id)) throw new ProcessingPresetServiceError('presetId must be a positive integer.', { code: 'INVALID_PRESET_ID' });
     const record = repository.findById(id);
     if (!record) throw new ProcessingPresetServiceError('Processing preset not found.', { code: 'PRESET_NOT_FOUND' });
     return record;
-  }
-
-  function resolveWatermarkForExecution(watermarkId) {
-    try {
-      return watermarkService.resolveForProcessing(watermarkId).watermark;
-    } catch (cause) {
-      throw new ProcessingPresetServiceError(cause?.message || 'Watermark is unavailable.', {
-        code: cause?.code || 'WATERMARK_NOT_FOUND', cause,
-      });
-    }
   }
 
   function mapRepositoryError(cause) {
@@ -409,12 +396,19 @@ export function createProcessingPresetService({ repository, watermarkService } =
       if (!record) throw new ProcessingPresetServiceError('Processing preset not found.', { code: 'PRESET_NOT_FOUND' });
       return publicRecord(record);
     },
+    /**
+     * A preset's options for one execution. A Watermark preset carries the
+     * runtime-selected Watermark ID without reading the Watermark: the
+     * processing planner resolves it for every Preview and Apply, exactly as
+     * for Custom options, and remains the one authority that refuses a missing
+     * or invalid file and accepts a valid PNG replaced since the last Scan.
+     */
     resolvePresetForExecution(id, runtimeResources = {}) {
       const preset = publicRecord(requireRecord(id));
       if (!runtimeResources || typeof runtimeResources !== 'object' || Array.isArray(runtimeResources)) {
         throw new ProcessingPresetServiceError('Runtime preset resources must be an object.', { code: 'INVALID_PRESET_RESOURCES' });
       }
-      if (preset.operationType !== 'watermark') return { ...preset, options: preset.config, watermark: null };
+      if (preset.operationType !== 'watermark') return { ...preset, options: preset.config };
       const hasWatermarkOverride = Object.hasOwn(runtimeResources, 'watermarkId');
       if (!hasWatermarkOverride || runtimeResources.watermarkId === null || runtimeResources.watermarkId === undefined) {
         throw new ProcessingPresetServiceError('A global Watermark must be selected before execution.', { code: 'WATERMARK_REQUIRED' });
@@ -423,12 +417,10 @@ export function createProcessingPresetService({ repository, watermarkService } =
         throw new ProcessingPresetServiceError('watermarkId must be a positive integer.', { code: 'INVALID_WATERMARK_ID' });
       }
       const watermarkId = runtimeResources.watermarkId;
-      const watermark = resolveWatermarkForExecution(watermarkId);
       return {
         ...preset,
         options: { ...preset.config, watermarkId },
         watermarkId,
-        watermark,
       };
     },
     seedReferencePresets() {

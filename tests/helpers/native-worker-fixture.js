@@ -11,8 +11,8 @@ if (flag !== '--protocol-stdio') {
 
 const identity = { name: 'creatorcrate-native-worker', version: '0.0.0', target: 'fixture', profile: 'test' };
 const send = (message) => process.stdout.write(encodeFrame(message));
-const sendHello = (overrides = {}) => send({ type: 'hello', protocol: 1, worker: identity, ...overrides });
-const helloFrame = () => encodeFrame({ type: 'hello', protocol: 1, worker: identity });
+const sendHello = (overrides = {}) => send({ type: 'hello', protocol: 2, worker: identity, ...overrides });
+const helloFrame = () => encodeFrame({ type: 'hello', protocol: 2, worker: identity });
 const sendRaw = (text) => {
   const body = Buffer.from(text);
   const header = Buffer.alloc(4);
@@ -25,9 +25,9 @@ const STAYS_AFTER_EOF = new Set(['silent', 'ignore-eof', 'ignore-term', 'close-s
 
 const onHello = {
   silent: () => {},
-  incompatible: () => sendHello({ protocol: 2 }),
+  incompatible: () => sendHello({ protocol: 1 }),
   'wrong-name': () => sendHello({ worker: { ...identity, name: 'some-other-worker' } }),
-  'echo-hello': () => send({ type: 'hello', protocol: 1 }),
+  'echo-hello': () => send({ type: 'hello', protocol: 2 }),
   jobs: () => sendHello({ capabilities: ['jobs'] }),
   'jobs-wrong-id': () => sendHello({ capabilities: ['jobs'] }),
   'jobs-denied': () => sendHello({ capabilities: [] }),

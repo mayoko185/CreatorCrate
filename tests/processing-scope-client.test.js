@@ -403,6 +403,55 @@ describe('Processing dialog scope defaults', () => {
     expect(quality.value).toBe('');
   });
 
+  it('reopens with each enhanced select showing the value it was reset to', async () => {
+    const { root, trigger } = buildDialogRoot(doc, { operation: 'watermark' });
+    // processingSelect markup: the cc-dropdown is a sibling of its native select.
+    const field = makeNode('div', { class: 'field app-dialog-field' });
+    const select = makeNode('select', {
+      class: 'cc-dropdown-native-select', 'data-cc-dropdown-native-select': '',
+      'data-processing-field': 'position', 'data-processing-type': 'string',
+    });
+    const dropdown = makeNode('details', {
+      'data-cc-dropdown': '', 'data-cc-dropdown-mode': 'single', 'data-cc-dropdown-dispatch-native-change': '',
+    });
+    const summary = makeNode('summary');
+    const current = makeNode('span', { 'data-cc-dropdown-summary-current': '' });
+    summary.appendChild(current);
+    dropdown.appendChild(summary);
+    const panel = makeNode('div', { class: 'asset-filter-multiselect-panel' });
+    [['br', 'Bottom-right'], ['bl', 'Bottom-left'], ['tr', 'Top-right']].forEach(([value, label]) => {
+      const option = makeOption(value, label, { selected: value === 'bl' });
+      option.defaultSelected = value === 'bl';
+      select.appendChild(option);
+      const row = makeNode('label');
+      row.textContent = label;
+      row.appendChild(makeNode('input', { type: 'radio', value }));
+      panel.appendChild(row);
+    });
+    select.value = 'bl';
+    dropdown.appendChild(panel);
+    field.append(select, dropdown);
+    root.appendChild(field);
+    const radio = (value) => dropdown.querySelector(`input[value="${value}"]`);
+
+    enhanceDropdowns(doc);
+    enhanceProcessingDialogs(doc);
+    trigger.dispatch('click', { target: trigger });
+    await flush();
+    radio('tr').checked = true;
+    radio('tr').dispatch('change', { target: radio('tr') });
+    expect(select.value).toBe('tr');
+    expect(current.textContent).toBe('Top-right');
+
+    trigger.dispatch('click', { target: trigger });
+    await flush();
+
+    expect(select.value).toBe('bl');
+    expect(radio('bl').checked).toBe(true);
+    expect(radio('tr').checked).toBe(false);
+    expect(current.textContent).toBe('Bottom-left');
+  });
+
   it('A. selects "Selected assets" when assets are checked even on a concrete category page', async () => {
     const checkbox = makeCheckbox(42, true);
     doc.appendChild(checkbox);
@@ -747,6 +796,149 @@ describe('Processing background-job polling', () => {
     expect(fixture.errorText.textContent).toBe('Processing could not be completed.');
     expect(fixture.status.textContent).toBe('');
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('presents the partial Archive result of a failed or cancelled job beside its own terminal message', async () => {
+    const artifact = (relativePath, status) => ({
+      relativePath, format: 'zip', containerFormat: 'zip', quality: 80, entryCount: 1, status,
+    });
+    const partial = {
+      result: {
+        status: 'incomplete', operation: 'archives', requestedCount: 1, sourceCount: 1, generatedCount: 1,
+        artifacts: [
+          artifact('a/one.zip', 'written'),
+          artifact('a/two.zip', 'registration-pending'),
+          artifact('a/three.zip', 'uncertain'),
+          artifact('a/four.zip', 'not-written'),
+        ],
+      },
+      refreshUrl: '/projects/1/assets',
+    };
+    for (const [state, error] of [
+      ['failed', { code: 'PROCESSING_FAILED', message: 'Processing could not be completed.' }],
+      ['cancelled', null],
+    ]) {
+      doc = makeDocument();
+      vi.stubGlobal('document', doc);
+      fetchMock = vi.fn(async (url) => {
+        if (url.endsWith('/plan')) {
+          return ok({ ok: true, plan: {
+            operation: 'archive', items: [], counts: { total: 1, eligible: 1 },
+            archives: [{ kind: 'archive-jpg', format: 'zip', relativePath: 'a/one.zip', quality: 80, entryCount: 1, status: 'ready' }],
+          } });
+        }
+        if (url.endsWith('/apply')) return ok({ ok: true, operation: 'archive', jobId: `job-${state}` }, 202);
+        if (url === `/processing/jobs/job-${state}`) return ok(job(`job-${state}`, state, { result: partial, error }));
+        throw new Error(`Unhandled fetch: ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const fixture = buildDialogRoot(doc, { operation: 'archive' });
+
+      await previewAndApply(fixture);
+      await flush();
+
+      expect(fixture.result.hidden).toBe(false);
+      const [summary, list] = fixture.resultBody.children;
+      expect(summary.textContent).toBe('Generated 1 of 4 planned archive artifacts from 1 source asset.');
+      expect(list.children.map((li) => li.dataset.archiveStatus)).toEqual(
+        [undefined, 'registration-pending', 'uncertain', 'not-written'],
+      );
+      expect(list.children[1].textContent).toContain('registration is pending');
+      expect(list.children[2].textContent).toContain('Outcome uncertain');
+      expect(list.children[3].textContent).toContain('Not written.');
+      if (state === 'failed') {
+        expect(fixture.errorText.textContent).toBe('Processing could not be completed.');
+        expect(fixture.status.textContent).toBe('');
+      } else {
+        expect(fixture.status.textContent).toBe('Processing cancelled.');
+      }
+    }
+  });
+
+  async function applyWatermarkJob(state, jobResult) {
+    fetchMock = vi.fn(async (url) => {
+      if (url === '/processing/watermarks') return ok({ ok: true, watermarks: [{ id: 7, filename: 'mark.png', relativePath: 'mark.png' }] });
+      if (url === '/processing/watermarks/default') return ok({ ok: true, watermarkId: 7 });
+      if (url.endsWith('/watermark/preview-image')) return { ok: true, status: 204 };
+      if (url.endsWith('/watermark/plan')) {
+        return ok({ ok: true, plan: { operation: 'watermark', counts: { total: 4, eligible: 4 }, items: [] } });
+      }
+      if (url.endsWith('/watermark/apply')) return ok({ ok: true, operation: 'watermark', jobId: 'job-wm' }, 202);
+      if (url === '/processing/jobs/job-wm') return ok(job('job-wm', state, { result: jobResult }));
+      return ok({ ok: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = buildDialogRoot(doc, { operation: 'watermark' });
+    const watermarkSelect = makeNode('select', { id: 'watermark-resource-select' });
+    watermarkSelect.id = 'watermark-resource-select';
+    fixture.root.append(
+      watermarkSelect,
+      makeNode('input', { type: 'hidden', 'data-processing-field': 'outputCategorySlug', 'data-processing-type': 'string', value: 'wm' }),
+      makeNode('input', { type: 'hidden', 'data-processing-field': 'primaryFormat', 'data-processing-type': 'string', value: 'png' }),
+    );
+    fixture.scope.projectRadio.checked = true;
+    enhanceProcessingDialogs(doc);
+    fixture.trigger.dispatch('click', { target: fixture.trigger });
+    await flush();
+    watermarkSelect.value = '7';
+    fixture.previewBtn.dispatch('click', { target: fixture.previewBtn });
+    await flush();
+    fixture.applyBtn.dispatch('click', { target: fixture.applyBtn });
+    await flush();
+    await flush();
+    return fixture;
+  }
+
+  const watermarkOutput = (relativePath, status, format = 'png') => ({ format, relativePath, status });
+
+  it('presents written, skipped and unfinished Watermark outputs of a cancelled job', async () => {
+    const output = watermarkOutput;
+    const partial = {
+      result: {
+        status: 'incomplete', operation: 'watermarkAssets', requestedCount: 5, generatedCount: 2,
+        sourceResults: [
+          { assetId: 1, variants: [{ variant: 'unresized', outputs: [output('wm/a_wm.png', 'written')] }] },
+          { assetId: 2, variants: [{ variant: 'unresized', outputs: [output('wm/b_wm.png', 'skipped-existing')] }] },
+          { assetId: 3, variants: [{ variant: 'unresized', outputs: [output('wm/c_wm.png', 'not-attempted')] }] },
+          { assetId: 4, variants: [{ variant: 'unresized', outputs: [output('wm/d_wm.png', 'failed')] }] },
+          // A source with one output written and another unfinished is not watermarked.
+          { assetId: 5, variants: [{ variant: 'unresized', outputs: [
+            output('wm/e_wm.png', 'written'), output('wm/e_wm.jpg', 'not-written', 'jpeg'),
+          ] }] },
+        ],
+      },
+      refreshUrl: '/projects/1/assets',
+    };
+    const fixture = await applyWatermarkJob('cancelled', partial);
+
+    expect(fixture.status.textContent).toBe('Processing cancelled.');
+    const [summary, created, skipped, list] = fixture.resultBody.children;
+    expect(summary.textContent).toBe('Watermarked 1 of 5 assets.');
+    expect(created.textContent).toBe('2 output images created.');
+    expect(skipped.textContent).toBe('Skipped 1 existing output.');
+    expect(list.children.map((li) => [li.dataset.outputStatus, li.textContent])).toEqual([
+      ['not-attempted', 'wm/c_wm.png: Not attempted.'],
+      ['failed', 'wm/d_wm.png: Not written; it could not be published.'],
+      ['not-written', 'wm/e_wm.jpg: Not written.'],
+    ]);
+  });
+
+  it('counts watermarked source assets apart from the output images they produced', async () => {
+    const sourceResults = Array.from({ length: 7 }, (_, index) => ({
+      assetId: index + 1,
+      variants: [{ variant: 'unresized', outputs: [
+        watermarkOutput(`wm/s${index + 1}_wm.png`, 'written'),
+        watermarkOutput(`wm/s${index + 1}_wm.jpg`, 'written', 'jpeg'),
+      ] }],
+    }));
+    const fixture = await applyWatermarkJob('succeeded', {
+      result: { status: 'completed', operation: 'watermarkAssets', requestedCount: 7, generatedCount: 14, sourceResults },
+    });
+
+    expect(fixture.resultBody.children.map((child) => child.textContent)).toEqual([
+      'Watermarked 7 of 7 assets.',
+      '14 output images created.',
+    ]);
   });
 
   it('terminates cancelled jobs without leaving a poll timer', async () => {
