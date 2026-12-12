@@ -4,6 +4,7 @@
 // As in the worker, a stop at a waiting gate leaves the job running until
 // its execution thread settles it (`settle`).
 import { describe, expect, it, vi } from 'vitest';
+import { nativeJobChannel } from '../src/native/job-delivery.js';
 import { createNativeProcessingClient } from '../src/native/processing-client.js';
 import { WorkerErrorResponse, encodeFrame, jobRequestMessage } from '../src/native/worker-protocol.js';
 import { NativeWorkerError } from '../src/native/worker-supervisor.js';
@@ -51,12 +52,16 @@ function fakeWorker({ specificationBytes = 32 << 20 } = {}) {
       return exited;
     },
     refuseSubmit: null,
-    async jobRequest(type, fields) {
+    // As the supervisor does: the reply is handed to the caller's consume.
+    jobRequest(type, fields, { consume = (reply) => reply } = {}) {
+      return worker.answer(type, fields).then((reply) => consume(reply));
+    },
+    async answer(type, fields) {
       // As the supervisor does, a request that cannot be encoded is refused unwritten.
       try {
         encodeFrame(jobRequestMessage(1, type, fields));
       } catch (err) {
-        throw new NativeWorkerError('invalid_request', err.message, { cause: err });
+        throw Object.assign(new NativeWorkerError('invalid_request', err.message, { cause: err }), { sent: false });
       }
       sent.push({ type, ...fields });
       if (worker.failure) throw worker.failure;
@@ -144,9 +149,9 @@ function fakeWorker({ specificationBytes = 32 << 20 } = {}) {
 function deferred(fake, type) {
   const held = [];
   const relay = fake.worker.jobRequest;
-  fake.worker.jobRequest = (requestType, fields) => {
-    if (requestType !== type) return relay(requestType, fields);
-    return new Promise((resolve) => { held.push(() => resolve(relay(requestType, fields))); });
+  fake.worker.jobRequest = (requestType, fields, options) => {
+    if (requestType !== type) return relay(requestType, fields, options);
+    return new Promise((resolve) => { held.push(() => resolve(relay(requestType, fields, options))); });
   };
   return held;
 }
@@ -155,9 +160,9 @@ function deferred(fake, type) {
 function observed(fake, coordinator) {
   const held = [];
   const relay = fake.worker.jobRequest;
-  fake.worker.jobRequest = (type, fields) => {
+  fake.worker.jobRequest = (type, fields, options) => {
     held.push([type, coordinator.isActive(7)]);
-    return relay(type, fields);
+    return relay(type, fields, options);
   };
   return held;
 }
@@ -206,7 +211,9 @@ describe('native processing client', () => {
     expect(coordinator.isActive(7)).toBe(false);
     expect(held.every(([, active]) => !active)).toBe(true);
     expect(steps).toEqual([]);
-    expect(await client.getJob(id)).toEqual({ id, projectId: 7, state: 'queued', progress: null, result: null, error: null });
+    expect(await client.getJob(id)).toEqual({
+      id, projectId: 7, state: 'queued', progress: null, result: null, error: null, report: null, presentation: 'result',
+    });
     expect(client.hasActiveJobs()).toBe(true);
 
     fake.select(1);
@@ -235,10 +242,40 @@ describe('native processing client', () => {
     expect(held.at(-1)).toEqual(['job_release', true]);
     await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
     expect(await client.getJob(id)).toEqual({
-      id, projectId: 7, state: 'succeeded', progress: null, result: { result: { status: 'done', convertedCount: 2 } }, error: null,
+      id, projectId: 7, state: 'succeeded', progress: null, result: { result: { status: 'done', convertedCount: 2 } }, error: null, report: null,
+      presentation: 'result',
     });
     // One lifecycle event per transition, however often the same state was polled.
     expect(events).toEqual(['processing.job.queued', 'processing.job.started', 'processing.job.succeeded']);
+  });
+
+  // EA-02-WP2: the permanent selected delivery that takes no project
+  // coordination (the one a phased native job's composition uses; today the
+  // category deletion's) validates, plans, declares and authorizes while
+  // another caller holds the project's coordination, never entering it.
+  it('serves an uncoordinated selected delivery while the project coordination is held elsewhere, never taking it', async () => {
+    const fake = fakeWorker();
+    const coordinator = createProjectOperationCoordinator();
+    let unblock;
+    const blocker = coordinator.runAsync(7, () => new Promise((resolve) => { unblock = resolve; }));
+    const entered = [];
+    const runAsync = coordinator.runAsync;
+    coordinator.runAsync = (projectId, callback) => { entered.push(projectId); return runAsync(projectId, callback); };
+    const client = processing(fake, { coordinator });
+    const deletion = client.deleteCategory({ projectId: 7, categoryId: 3, slug: 'art' });
+    await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+    fake.select(1);
+    await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
+    expect(fake.jobs.get(1).received).toBe(JSON.stringify({
+      scope: { project_id: 7, directory: '7-p', archived: false }, category: { id: 3, slug: 'art' },
+    }));
+    expect(coordinator.isActive(7)).toBe(true);
+    expect(entered).toEqual([]);
+    fake.finish(1, 'succeeded', { category_deletion: { deleted: true } });
+    expect(await deletion).toEqual({ deleted: true });
+    expect(entered).toEqual([]);
+    unblock();
+    await blocker;
   });
 
   it('presents the retained result of a native job that failed or was stopped after it began', async () => {
@@ -393,7 +430,8 @@ describe('native processing client', () => {
     await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
     expect(held.filter(([type]) => type === 'job_report').every(([, active]) => active)).toBe(true);
     expect(await client.getJob(id)).toEqual({
-      id, projectId: 7, state: 'succeeded', progress: { completed: 1, total: 2 }, result, error: null,
+      id, projectId: 7, state: 'succeeded', progress: { completed: 1, total: 2 }, result, error: null, report: null,
+      presentation: 'result',
     });
     expect(events).toEqual([
       'processing.job.queued', 'processing.job.cancel_rejected', 'processing.job.started', 'processing.job.succeeded',
@@ -455,7 +493,7 @@ describe('native processing client', () => {
     await expect(client.getJob(id)).rejects.toMatchObject({ code: 'native_unavailable' });
   });
 
-  it('leaves admission to the worker, which alone refuses a submission for capacity', async () => {
+  it('leaves admission to the worker, whose refusal for capacity is answered as busy after a bounded wait', async () => {
     const fake = fakeWorker();
     const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
     // More outstanding reservations than the worker queues and runs at once.
@@ -464,8 +502,30 @@ describe('native processing client', () => {
     for (const reservation of reservations) reservation.release();
     expect(client.hasActiveJobs()).toBe(false);
     fake.worker.refuseSubmit = 'capacity_reached';
-    await expect(client.submit(submission())).rejects.toMatchObject({ name: 'NativeProcessingError', code: 'capacity_reached' });
+    await expect(client.submit(submission())).rejects.toMatchObject({ name: 'NativeProcessingError', code: 'native_busy' });
+    expect(fake.sent.filter((request) => request.type === 'job_submit').length).toBeGreaterThan(1);
     expect(client.hasActiveJobs()).toBe(false);
+    // Nothing was admitted, so the session is kept and the next submission is taken.
+    fake.worker.refuseSubmit = null;
+    expect(await client.submit(submission())).toEqual(expect.any(String));
+    expect(fake.sent.some((request) => request.type === 'close')).toBe(false);
+  });
+
+  it('answers a status request it cannot queue as busy, and shares one still waiting for the same job', async () => {
+    const fake = fakeWorker();
+    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const id = await client.submit(submission());
+    const queries = deferred(fake, 'job_query');
+    // The delivery's own poll holds the exchange; status requests wait behind it.
+    await vi.waitFor(() => expect(queries).toHaveLength(1));
+    const asked = fake.sent.length;
+    const statuses = [client.getJob(id), client.getJob(id), client.getJob(id)];
+    queries.shift()();
+    await vi.waitFor(() => expect(queries.length).toBeGreaterThan(0));
+    while (queries.length > 0) queries.shift()();
+    for (const status of await Promise.all(statuses)) expect(status).toMatchObject({ id, state: 'queued' });
+    // One query answered all three.
+    expect(fake.sent.slice(asked).filter((request) => request.type === 'job_query').length).toBeLessThanOrEqual(2);
   });
 
   it('keeps coordination until the worker exit is confirmed and its own Node.js work has finished', async () => {
@@ -534,7 +594,13 @@ describe('native processing client', () => {
 
     fake.finish(1, 'cancelled');
     fake.exit();
-    await expect(shutdown).resolves.toEqual({ code: 0, signal: null });
+    await expect(shutdown).resolves.toMatchObject({
+      complete: true, exit: { code: 0, signal: null }, unconfirmed: false, outstanding: { deliveries: 0, jobs: [] },
+    });
+    // The worker was given the shutdown's budget, less what this side keeps to end it.
+    const budget = fake.sent.find((request) => request.type === 'engine_shutdown').budget_ms;
+    expect(budget).toBeGreaterThan(8000);
+    expect(budget).toBeLessThanOrEqual(8500);
     expect(fake.sent.at(-1)).toEqual({ type: 'close' });
     await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
   });
@@ -729,13 +795,85 @@ describe('native processing client', () => {
     expect(fake.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
 
     // A refused submission releases its own reservation once, and no other.
-    fake.worker.refuseSubmit = 'capacity_reached';
+    fake.worker.refuseSubmit = 'malformed_message';
     const refused = client.reserveSubmission(7);
     const other = client.reserveSubmission(7);
-    await expect(client.submit(submission({ reservation: refused }))).rejects.toMatchObject({ code: 'capacity_reached' });
+    await expect(client.submit(submission({ reservation: refused }))).rejects.toMatchObject({ code: 'malformed_message' });
     expect(refused.release()).toBe(false);
     expect(client.hasActiveJobs()).toBe(true);
     expect(other.release()).toBe(true);
     expect(client.hasActiveJobs()).toBe(false);
+  });
+
+  it('presents a report summary first, reads its detail by page from its own record, and maps every refusal (N1)', async () => {
+    const fake = fakeWorker();
+    const coordinator = createProjectOperationCoordinator();
+    const real = nativeJobChannel(fake.worker);
+    let observer = null;
+    const answers = [];
+    const channel = {
+      ...real,
+      observeReports(listener) {
+        observer = listener;
+        return () => {};
+      },
+      readReport: vi.fn(async () => {
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer;
+      }),
+    };
+    const client = createNativeProcessingClient({
+      worker: fake.worker,
+      projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null } : undefined) },
+      projectOperationCoordinator: coordinator,
+      ownershipVerifier: { verifyProject: () => {} },
+      pollMs: 1,
+      channel,
+    });
+    const id = await client.submit(submission());
+    const jobId = Number(fake.sent[0].submission);
+    expect(await client.getJobReport('unknown', { section: 'sources' })).toBeNull();
+    await expect(client.getJobReport(id, { section: 'sources' })).rejects.toMatchObject({ code: 'report_unavailable' });
+    expect((await client.getJob(id)).report).toBeNull();
+    // Its publication confirmed: the summary is the job's own record from now on.
+    const summary = { outputs: 2, identities: { state: 'recorded', count: 2 } };
+    const record = Object.freeze({ jobId, result: { session: '5', job: String(jobId) }, summary, expired: false });
+    observer(record);
+    expect((await client.getJob(id)).report).toEqual({ state: 'published', summary, detail: 'available' });
+    const body = Buffer.from('{"section":"sources","items":[]}');
+    answers.push({ section: 'sources', total: 0, next: null, summary, body });
+    expect(await client.getJobReport(id, { section: 'sources', cursor: { position: 0, offset: 0 } }))
+      .toEqual({ section: 'sources', total: 0, next: null, summary, body });
+    expect(channel.readReport).toHaveBeenLastCalledWith(jobId, { section: 'sources', cursor: { position: 0, offset: 0 } }, record);
+    answers.push(new WorkerErrorResponse({ code: 'report_cursor', message: 'cursor', id: null }));
+    await expect(client.getJobReport(id, { section: 'sources' })).rejects.toMatchObject({ code: 'report_cursor' });
+    answers.push(new NativeWorkerError('busy', 'every exchange is in use'));
+    await expect(client.getJobReport(id, { section: 'sources' })).rejects.toMatchObject({ name: 'NativeProcessingError' });
+    // Expired: the summary stays, the detail is refused as expired.
+    observer(Object.freeze({ ...record, expired: true }));
+    await expect(client.getJobReport(id, { section: 'sources' })).rejects.toMatchObject({ code: 'report_expired' });
+    expect((await client.getJob(id)).report).toEqual({ state: 'published', summary, detail: 'expired' });
+    expect(channel.readReport).toHaveBeenCalledTimes(3);
+  });
+
+  it('fixes each job\'s presentation contract at submission: outgoing by default, report-bearing only without present (EA-10A)', async () => {
+    const fake = fakeWorker();
+    const client = createNativeProcessingClient({
+      worker: fake.worker,
+      projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null } : undefined) },
+      projectOperationCoordinator: createProjectOperationCoordinator(),
+      ownershipVerifier: { verifyProject: () => {} },
+      pollMs: 1,
+    });
+    await expect(client.submit(submission({ presentation: 'summary' }))).rejects.toThrow(TypeError);
+    await expect(client.submit(submission({ presentation: 'report' }))).rejects.toThrow(TypeError);
+    expect(fake.sent).toHaveLength(0);
+    const outgoing = await client.submit(submission());
+    const reporting = await client.submit(submission({ presentation: 'report', present: null }));
+    expect((await client.getJob(outgoing)).presentation).toBe('result');
+    // Before any report is published, and whatever becomes of it, the job
+    // stays report-bearing.
+    expect(await client.getJob(reporting)).toMatchObject({ presentation: 'report', result: null, report: null });
   });
 });

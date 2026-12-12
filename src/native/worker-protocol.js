@@ -25,9 +25,33 @@
 // reports its progress and outcome, which the gate then reports as
 // `reported` until the job settles.
 
+//
+// Protocol 3 answers every exchange promptly. A records-only request that
+// reads the database (`recovery_view`, `recovery_obligations`) is accepted
+// with a `read` reply (`read_id`, `state: 'pending'`); `read_query` then
+// reports the read `pending`, `completed` with its `result` (the reply the
+// request names) or `failed` with its `error` (`{ code, message }`), and
+// `read_release` ends it (`released`). Acceptance is not completion. A job
+// whose continuation waits for the worker's database write owner reports
+// `write`: `accepted`, or `deferred` with its failure class `reason` and
+// whether an attempt's commit was `uncertain`.
+//
+// Correlated sessions (D3-DEC11 to DEC14). A client that asks for the
+// `correlated` capability gets bounded exchanges answered by id as each
+// completes, out of order: 8 ordinary, 8 protected bulk, 8 protected control
+// and 1 retirement exchange, named in the `hello` reply with the session's
+// identity. Exchange ids must increase strictly in the order the worker reads
+// them, so a request is encoded without its id (`encodeRequestBody`) and the
+// id is bound when its frame is written (`requestFrame`). A request presenting
+// the owner token of what it names is protected; a bare job or read number
+// grants nothing. Full-width identities, counts and positions are canonical
+// decimal strings and stay strings here. A frame is routed by its envelope
+// (`scanEnvelope`) before it is decoded, so a result page is never parsed
+// whole (src/native/result-consumer.js).
+
 export const WORKER_PROTOCOL = Object.freeze({
   // Must equal PROTOCOL_VERSION in protocol.rs; only the exact version is spoken.
-  version: 2,
+  version: 3,
   headerBytes: 4,
   // Must equal MAX_MESSAGE_BYTES in protocol.rs; applies in both directions.
   maxMessageBytes: 64 * 1024,
@@ -36,6 +60,20 @@ export const WORKER_PROTOCOL = Object.freeze({
 
 export const JOB_CAPABILITY = 'jobs';
 export const RECOVERY_CAPABILITY = 'recovery';
+export const CORRELATED_CAPABILITY = 'correlated';
+// Must equal transport::{ORDINARY, BULK, CONTROL, RETIREMENT} in the worker,
+// which names them in a correlated `hello` reply.
+export const EXCHANGES = Object.freeze({ ordinary: 8, bulk: 8, control: 8, retirement: 1 });
+// Protected classes of a request presenting the owner of what it names
+// (protocol.rs CONTROL_REQUESTS and BULK_REQUESTS).
+export const CONTROL_REQUESTS = Object.freeze(new Set([
+  'job_proceed', 'job_cancel', 'job_registration', 'job_report', 'result_release', 'result_publish_report',
+]));
+export const BULK_REQUESTS = Object.freeze(new Set([
+  'job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_release',
+]));
+// The largest canonical decimal identity (u64::MAX).
+export const MAX_DECIMAL = '18446744073709551615';
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
   ['job_submit', 'job'],
@@ -48,11 +86,29 @@ const JOB_REQUESTS = new Map([
   ['engine_query', 'engine'],
   ['engine_drain', 'engine'],
   ['engine_shutdown', 'engine'],
+  ['recovery_view', 'read'],
+  ['recovery_obligations', 'read'],
+  ['recovery_result', 'recovery_result'],
+  ['read_query', 'read'],
+  ['read_release', 'read'],
+  ['job_status', 'job_status'],
+  ['result_read', 'result_page'],
+  ['result_release', 'result_released'],
+  ['result_publish_report', 'report_published'],
+  ['report_read', 'report_page'],
+  ['report_release', 'report_released'],
+]);
+// The requests that need the recovery capability.
+export const RECOVERY_REQUESTS = Object.freeze([
+  'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_release',
+]);
+// The records-only requests answered by a read, and the reply type its result has.
+export const READ_REQUESTS = Object.freeze(new Map([
   ['recovery_view', 'recovery_view'],
   ['recovery_obligations', 'recovery_obligations'],
-  ['recovery_result', 'recovery_result'],
-]);
-export const RECOVERY_REQUESTS = Object.freeze(['recovery_view', 'recovery_obligations', 'recovery_result']);
+]));
+const READ_STATES = new Set(['pending', 'completed', 'failed', 'released']);
+const WRITE_STATES = new Set(['accepted', 'deferred']);
 
 const MAX_REQUEST_ID = Number.MAX_SAFE_INTEGER;
 const { headerBytes, maxMessageBytes } = WORKER_PROTOCOL;
@@ -65,9 +121,16 @@ const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
 // Top-level identifier fields and the message types that define them; on any
 // other type (notably `hello`) such a field is unknown and must be ignored.
 const IDENTIFIER_FIELDS = new Map([
-  ['id', new Set(['ping', 'pong', 'error', 'job', 'engine', ...RECOVERY_REQUESTS])],
-  ['job_id', new Set(['job', 'recovery_result'])],
+  ['id', new Set([
+    'ping', 'pong', 'error', 'job', 'engine', 'read', 'recovery_result', 'job_status', 'result_released',
+    'report_published', 'report_page', 'report_released',
+  ])],
+  ['job_id', new Set([
+    'job', 'recovery_result', 'job_status', 'result_released', 'report_published', 'report_page', 'report_released',
+  ])],
+  ['read_id', new Set(['read'])],
 ]);
+const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]{0,19})$/;
 const DIGEST = /^[0-9a-f]{32}$/;
 const GATE_TOKEN = /^[0-9a-f]{32}$/;
 const JOB_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
@@ -114,6 +177,12 @@ function assertRequestId(id, what) {
   }
 }
 
+/** A canonical decimal identity within u64: digits, no sign, no leading zero, at most u64::MAX. */
+export function isCanonicalDecimal(value) {
+  return typeof value === 'string' && CANONICAL_DECIMAL.test(value)
+    && (value.length < MAX_DECIMAL.length || value <= MAX_DECIMAL);
+}
+
 export function encodeFrame(message) {
   if (!isPlainObject(message) || typeof message.type !== 'string') {
     throw new WorkerProtocolError('malformed_message', 'a message must be an object with a string "type"');
@@ -129,6 +198,91 @@ export function encodeFrame(message) {
   frame.writeUInt32BE(payload.length, 0);
   payload.copy(frame, headerBytes);
   return frame;
+}
+
+// What binding an exchange id adds to a body: `,"id":`, at most 16 digits
+// (2^53 - 1) and the closing brace.
+const ID_SUFFIX_BYTES = 6 + 16 + 1;
+
+/**
+ * Encodes request `type` with `fields` as a frame body without its exchange
+ * id: the JSON object up to, not including, its closing brace. The id is
+ * bound when the frame is written (`requestFrame`), because a correlated
+ * session requires exchange ids to increase in the order it reads them,
+ * whatever order requests were queued in. Refuses, before anything is sent,
+ * a body that could not fit one frame with any id.
+ */
+export function encodeRequestBody(type, fields = {}) {
+  if (!JOB_REQUESTS.has(type) && type !== 'ping') {
+    throw new WorkerProtocolError('malformed_message', `"${type}" is not a request type`);
+  }
+  if (!isPlainObject(fields) || Object.hasOwn(fields, 'type') || Object.hasOwn(fields, 'id')) {
+    throw new WorkerProtocolError('malformed_message', 'request fields must be an object without "type" or "id"');
+  }
+  const text = JSON.stringify({ ...fields, type });
+  const body = Buffer.from(text.slice(0, -1), 'utf8');
+  if (body.length + ID_SUFFIX_BYTES > maxMessageBytes) {
+    throw new WorkerProtocolError(
+      'message_too_large',
+      `request of ${body.length + ID_SUFFIX_BYTES} bytes exceeds the ${maxMessageBytes}-byte limit`,
+    );
+  }
+  return body;
+}
+
+/** The complete frame of `body` (from encodeRequestBody) bound to exchange `id`. */
+export function requestFrame(body, id) {
+  assertRequestId(id, 'an exchange id');
+  const suffix = `,"id":${id}}`;
+  const length = body.length + suffix.length;
+  const frame = Buffer.allocUnsafe(headerBytes + length);
+  frame.writeUInt32BE(length, 0);
+  body.copy(frame, headerBytes);
+  frame.write(suffix, headerBytes + body.length, 'latin1');
+  return frame;
+}
+
+/**
+ * What validating a reply to request `type` with `fields` and exchange `id`
+ * needs, without the request's bulk: a page's data is kept as its UTF-8
+ * byte count and a submission's job is dropped, so an answer can be checked
+ * after the request was encoded and written.
+ */
+export function requestExpectation(type, id, fields = {}) {
+  const { data, job, ...rest } = fields;
+  const expectation = { ...rest, type, id };
+  if (type === 'job_proceed') expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
+  return expectation;
+}
+
+/**
+ * Decodes one complete frame payload into its message: UTF-8, then JSON,
+ * with every identifier written as a non-negative integer. Throws
+ * WorkerProtocolError; the caller decides whether that ends its stream.
+ */
+export function decodeMessage(payload) {
+  const sources = new WeakMap();
+  let message;
+  try {
+    message = JSON.parse(utf8.decode(payload), function captureIdentifierSource(key, value, context) {
+      if (IDENTIFIER_FIELDS.has(key) && typeof value === 'number') {
+        if (!sources.has(this)) sources.set(this, new Map());
+        sources.get(this).set(key, context.source);
+      }
+      return value;
+    });
+  } catch (err) {
+    throw new WorkerProtocolError('malformed_message', `frame is not valid UTF-8 JSON: ${err.message}`);
+  }
+  if (!isPlainObject(message) || typeof message.type !== 'string') {
+    throw new WorkerProtocolError('malformed_message', 'frame is not an object with a string "type"');
+  }
+  for (const [field, source] of sources.get(message) ?? []) {
+    if (IDENTIFIER_FIELDS.get(field).has(message.type) && !INTEGER_SOURCE.test(source)) {
+      throw new WorkerProtocolError('malformed_message', `frame ${field} ${source} is not written as a non-negative integer`);
+    }
+  }
+  return message;
 }
 
 // Copies as much of `chunk` from `offset` as fits after `filled`; returns the count.
@@ -207,29 +361,208 @@ export class FrameDecoder {
   }
 
   #parse(payload) {
-    const sources = new WeakMap();
-    let message;
     try {
-      message = JSON.parse(utf8.decode(payload), function captureIdentifierSource(key, value, context) {
-        if (IDENTIFIER_FIELDS.has(key) && typeof value === 'number') {
-          if (!sources.has(this)) sources.set(this, new Map());
-          sources.get(this).set(key, context.source);
-        }
-        return value;
-      });
+      return decodeMessage(payload);
     } catch (err) {
-      this.#fail('malformed_message', `frame is not valid UTF-8 JSON: ${err.message}`);
+      return this.#fail(err.code, err.message);
     }
-    if (!isPlainObject(message) || typeof message.type !== 'string') {
-      this.#fail('malformed_message', 'frame is not an object with a string "type"');
-    }
-    for (const [field, source] of sources.get(message) ?? []) {
-      if (IDENTIFIER_FIELDS.get(field).has(message.type) && !INTEGER_SOURCE.test(source)) {
-        this.#fail('malformed_message', `frame ${field} ${source} is not written as a non-negative integer`);
-      }
-    }
-    return message;
   }
+}
+
+/**
+ * Incremental reader of a frame stream that yields one complete frame
+ * payload at a time and decodes nothing. `feed(chunk)` takes the next chunk
+ * once the previous one is exhausted; `next()` returns the next complete
+ * payload, an owned buffer of exactly its declared length, or null once the
+ * chunk is exhausted. Between calls it holds at most the current chunk, one
+ * header and one payload of at most the frame limit, checked from the
+ * header before any payload byte is copied. Any error leaves it failed.
+ */
+export class FrameReader {
+  #header = Buffer.alloc(headerBytes);
+  #headerFilled = 0;
+  #payload = null;
+  #payloadFilled = 0;
+  #chunk = null;
+  #offset = 0;
+  #failure = null;
+
+  feed(chunk) {
+    if (this.#failure) throw this.#failure;
+    if (this.#chunk !== null) throw new Error('the previous chunk was not read to its end');
+    this.#chunk = chunk;
+    this.#offset = 0;
+  }
+
+  next() {
+    if (this.#failure) throw this.#failure;
+    const chunk = this.#chunk;
+    if (chunk === null) return null;
+    while (this.#offset < chunk.length) {
+      if (this.#payload === null) {
+        const copied = copyInto(this.#header, this.#headerFilled, chunk, this.#offset);
+        this.#headerFilled += copied;
+        this.#offset += copied;
+        if (this.#headerFilled < headerBytes) break;
+        const length = this.#header.readUInt32BE(0);
+        if (length > maxMessageBytes) {
+          this.#failure = new WorkerProtocolError('message_too_large', `frame of ${length} bytes exceeds the ${maxMessageBytes}-byte limit`);
+          this.#chunk = null;
+          throw this.#failure;
+        }
+        this.#payload = Buffer.alloc(length);
+        this.#payloadFilled = 0;
+      }
+      const copied = copyInto(this.#payload, this.#payloadFilled, chunk, this.#offset);
+      this.#payloadFilled += copied;
+      this.#offset += copied;
+      if (this.#payloadFilled < this.#payload.length) break;
+      const payload = this.#payload;
+      this.#headerFilled = 0;
+      this.#payload = null;
+      this.#payloadFilled = 0;
+      if (this.#offset >= chunk.length) this.#chunk = null;
+      return payload;
+    }
+    this.#chunk = null;
+    return null;
+  }
+
+  /** Bytes of an incomplete frame held. */
+  get buffered() {
+    return this.#headerFilled + this.#payloadFilled;
+  }
+
+  // Call when the stream ends. Throws if it ended inside a frame.
+  end() {
+    if (this.#failure) throw this.#failure;
+    if (this.buffered > 0) {
+      this.#failure = new WorkerProtocolError('truncated_message', `stream ended with ${this.buffered} bytes of an incomplete frame`);
+      throw this.#failure;
+    }
+  }
+}
+
+// JSON scanning of a frame's top level, byte by byte, without decoding it.
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const isSpace = (byte) => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+
+function scanFailure(reason) {
+  return new WorkerProtocolError('malformed_message', `frame envelope ${reason}`);
+}
+
+// The index after the JSON string that starts at `at`.
+function skipString(payload, at) {
+  let i = at + 1;
+  while (i < payload.length) {
+    const byte = payload[i];
+    if (byte === BACKSLASH) i += 2;
+    else if (byte === QUOTE) return i + 1;
+    else i += 1;
+  }
+  throw scanFailure('holds an unterminated string');
+}
+
+// The index after the JSON value that starts at `at`.
+function skipValue(payload, at) {
+  const first = payload[at];
+  if (first === QUOTE) return skipString(payload, at);
+  if (first === 0x7b || first === 0x5b) {
+    let depth = 0;
+    let i = at;
+    while (i < payload.length) {
+      const byte = payload[i];
+      if (byte === QUOTE) {
+        i = skipString(payload, i);
+        continue;
+      }
+      if (byte === 0x7b || byte === 0x5b) depth += 1;
+      else if (byte === 0x7d || byte === 0x5d) {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+      i += 1;
+    }
+    throw scanFailure('holds an unterminated object or array');
+  }
+  let i = at;
+  while (i < payload.length && payload[i] !== 0x2c && payload[i] !== 0x7d && !isSpace(payload[i])) i += 1;
+  if (i === at) throw scanFailure('holds an empty value');
+  return i;
+}
+
+/**
+ * The routing facts of one frame payload, read from its top-level members
+ * without decoding the rest: its `type`, and the source text of its `id` and
+ * `exchange` (a number's digits, `null`, or undefined when absent). Nested
+ * content is only skipped, so a result page is never parsed here. Throws
+ * WorkerProtocolError for a payload that is not a JSON object, or that names
+ * a routing member twice. Full validation happens where the frame is
+ * consumed.
+ */
+export function scanEnvelope(payload) {
+  let i = 0;
+  const skipSpace = () => { while (i < payload.length && isSpace(payload[i])) i += 1; };
+  skipSpace();
+  if (payload[i] !== 0x7b) throw scanFailure('is not a JSON object');
+  i += 1;
+  let type;
+  let id;
+  let exchange;
+  skipSpace();
+  if (payload[i] === 0x7d) throw scanFailure('is an empty object');
+  for (;;) {
+    skipSpace();
+    if (payload[i] !== QUOTE) throw scanFailure('has a member without a string name');
+    const nameEnd = skipString(payload, i);
+    const name = payload.subarray(i + 1, nameEnd - 1);
+    i = nameEnd;
+    skipSpace();
+    if (payload[i] !== 0x3a) throw scanFailure('has a member without a value');
+    i += 1;
+    skipSpace();
+    const valueEnd = skipValue(payload, i);
+    const routing = name.length <= 8 ? name.toString('latin1') : '';
+    if (routing === 'type' || routing === 'id' || routing === 'exchange') {
+      const source = payload.toString('utf8', i, valueEnd);
+      const seen = routing === 'type' ? type : routing === 'id' ? id : exchange;
+      if (seen !== undefined) throw scanFailure(`names "${routing}" twice`);
+      if (routing === 'type') {
+        if (payload[i] !== QUOTE) throw scanFailure('has a "type" that is not a string');
+        try {
+          type = JSON.parse(source);
+        } catch {
+          throw scanFailure('has a malformed "type"');
+        }
+      } else if (routing === 'id') id = source;
+      else exchange = source;
+    }
+    i = valueEnd;
+    skipSpace();
+    if (payload[i] === 0x2c) {
+      i += 1;
+      continue;
+    }
+    if (payload[i] === 0x7d) break;
+    throw scanFailure('is not a well-formed object');
+  }
+  i += 1;
+  skipSpace();
+  if (i !== payload.length) throw scanFailure('continues after its object');
+  if (typeof type !== 'string') throw scanFailure('has no string "type"');
+  return { type, id, exchange };
+}
+
+/**
+ * The exchange id `source` (from scanEnvelope) names: a request id, null for
+ * `null` or an absent member, and undefined for anything else.
+ */
+export function routedId(source) {
+  if (source === undefined || source === 'null') return null;
+  if (!INTEGER_SOURCE.test(source)) return undefined;
+  const value = Number(source);
+  return isRequestId(value) ? value : undefined;
 }
 
 function assertCapabilities(capabilities) {
@@ -325,7 +658,26 @@ export function readHelloReply(message, { capabilities: requested } = {}) {
   if (unrequested !== undefined) {
     throw new WorkerProtocolError('malformed_message', `worker granted unrequested capability "${unrequested}"`);
   }
-  return Object.freeze({ ...identity, capabilities: Object.freeze([...granted]) });
+  if (!granted.includes(CORRELATED_CAPABILITY)) {
+    return Object.freeze({ ...identity, capabilities: Object.freeze([...granted]) });
+  }
+  // The exchange limits are the transport's; a worker naming others would be
+  // refused requests this side believes it may send, or end the session.
+  const { exchanges, session } = message;
+  if (!isPlainObject(exchanges) || Object.keys(exchanges).length !== Object.keys(EXCHANGES).length
+    || Object.entries(EXCHANGES).some(([name, limit]) => exchanges[name] !== limit)) {
+    throw new WorkerProtocolError('incompatible_protocol', 'worker "hello" names exchange limits other than the transport\'s');
+  }
+  const jobsGranted = granted.includes(JOB_CAPABILITY);
+  if (jobsGranted ? !isCanonicalDecimal(session) : session !== undefined) {
+    throw new WorkerProtocolError('malformed_message', 'worker "hello" has no canonical session identity for its jobs');
+  }
+  return Object.freeze({
+    ...identity,
+    capabilities: Object.freeze([...granted]),
+    exchanges: EXCHANGES,
+    ...(jobsGranted ? { session } : {}),
+  });
 }
 
 // Validates the reply to the ping with `expectedId`; returns the echoed payload.
@@ -378,6 +730,22 @@ function jobReplyProblem(message, request) {
   }
   const gateProblem = message.gate === undefined ? null : jobGateProblem(message.gate, state);
   if (gateProblem) return ['malformed_message', gateProblem];
+  // Engine state of a running continuation's pending database write.
+  if (message.write !== undefined) {
+    const { write } = message;
+    if (state !== 'running' || !isPlainObject(write) || !WRITE_STATES.has(write.state)
+      || (write.state === 'deferred'
+        ? typeof write.reason !== 'string' || write.reason === '' || typeof write.uncertain !== 'boolean'
+        : write.reason !== undefined || write.uncertain !== undefined)) {
+      return ['malformed_message', "write must be a running job's accepted or deferred write"];
+    }
+  }
+  // The delivery owner an admission issues, or a release passes on to the
+  // result it bears, in a correlated session; nothing else carries one.
+  if (message.owner !== undefined
+    && (!isCanonicalDecimal(message.owner) || !['job_submit', 'job_release'].includes(request.type))) {
+    return ['malformed_message', 'owner is not a canonical owner token of an admission or a release'];
+  }
   if (request.type === 'job_submit' && state !== 'queued') {
     return ['malformed_message', `a newly admitted job is reported as ${state}`];
   }
@@ -411,9 +779,10 @@ function proceededGateProblem(gate, request) {
   if (request.proceed === true) {
     return gate?.state === 'authorized' ? null : 'a proceeded job is not reported as authorized at its gate';
   }
+  // An expectation (requestExpectation) keeps the page's byte count only.
   const data = request.data ?? '';
-  if (gate?.state !== 'waiting' || gate.token !== request.token || typeof data !== 'string'
-    || gate.received !== request.offset + Buffer.byteLength(data, 'utf8')) {
+  const bytes = request.dataBytes ?? (typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : NaN);
+  if (gate?.state !== 'waiting' || gate.token !== request.token || gate.received !== request.offset + bytes) {
     return 'a delivered page does not leave the gate waiting with its bytes received';
   }
   const declared = request.specification;
@@ -459,6 +828,134 @@ function jobGateProblem(gate, state) {
   return null;
 }
 
+const RESULT_STATES = new Set(['pending', 'available', 'released']);
+const RELEASED_HOW = new Set(['acknowledged', 'surrendered']);
+
+function resultIdentityProblem(result) {
+  return isPlainObject(result) && isCanonicalDecimal(result.session) && isCanonicalDecimal(result.job)
+    ? null : 'result is not an identity of canonical session and job decimals';
+}
+
+// Returns why a compact `job_status` reply does not match its contract for
+// `request`, as [code, reason], or null: one coherent observation, its
+// counters canonical decimals, and `result` null for a job bearing no owned
+// result, else its exact identity and disposition.
+function statusReplyProblem(message, request) {
+  const { job_id: jobId, kind, project, state, stop_requested: stopRequested, progress, failure, result } = message;
+  if (!isJobId(jobId)) return ['malformed_message', 'job_id is not an integer from 1 to 2^53-1'];
+  if (jobId !== request.job_id) {
+    return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
+  }
+  if (typeof kind !== 'string' || kind === '' || typeof project !== 'string' || project === '') {
+    return ['malformed_message', 'kind and project are not non-empty strings'];
+  }
+  if (!JOB_STATES.has(state) || typeof stopRequested !== 'boolean' || (stopRequested && state !== 'running')) {
+    return ['malformed_message', 'state and stop_requested are not a consistent job state'];
+  }
+  if (!isPlainObject(progress) || !isCanonicalDecimal(progress.completed) || !isCanonicalDecimal(progress.total)
+    || BigInt(progress.completed) > BigInt(progress.total)) {
+    return ['malformed_message', 'progress is not canonical decimals with completed within total'];
+  }
+  if (state === 'failed' ? typeof failure !== 'string' : failure !== undefined) {
+    return ['malformed_message', 'failure must be a string exactly when the job failed'];
+  }
+  const gateProblem = message.gate === undefined ? null : jobGateProblem(message.gate, state);
+  if (gateProblem) return ['malformed_message', gateProblem];
+  if (result === null) return null;
+  const identity = resultIdentityProblem(result);
+  if (identity) return ['malformed_message', identity];
+  if (result.job !== String(jobId)) return ['correlation_mismatch', 'the result identity names another job'];
+  if (!RESULT_STATES.has(result.state)
+    || (result.state === 'released' ? !RELEASED_HOW.has(result.how) : result.how !== undefined)) {
+    return ['malformed_message', 'the result state is not pending, available or released with how'];
+  }
+  if (result.state !== 'pending' && (state === 'queued' || state === 'running')) {
+    return ['malformed_message', 'a result of a job still under way is reported sealed'];
+  }
+  return null;
+}
+
+// Returns why a `result_released` reply does not match its contract for
+// `request`, as [code, reason], or null: the exact identity released and
+// the disposition recorded, `repeated` when an earlier release recorded it.
+function releasedReplyProblem(message, request) {
+  if (message.job_id !== request.job_id) return ['correlation_mismatch', 'job_id does not match the requested job'];
+  const identity = resultIdentityProblem(message.result);
+  if (identity) return ['malformed_message', identity];
+  if (message.result.session !== request.result?.session || message.result.job !== request.result?.job) {
+    return ['correlation_mismatch', 'the released identity is not the one the release named'];
+  }
+  if (!RELEASED_HOW.has(message.how) || typeof message.repeated !== 'boolean') {
+    return ['malformed_message', 'how and repeated are not a recorded release'];
+  }
+  // A first release records what it asked for; a repeat reports the record.
+  if (!message.repeated && message.how !== request.how) {
+    return ['malformed_message', 'a first release recorded another disposition than it asked for'];
+  }
+  return null;
+}
+
+export const REPORT_SECTIONS = Object.freeze(['sources', 'artifacts', 'members', 'identities', 'diagnostics']);
+const REPORT_SECTION_SET = new Set(REPORT_SECTIONS);
+
+function isSafeCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+// Why a report reply names other than the result its request named, or null.
+function reportIdentityProblem(message, request) {
+  if (message.job_id !== request.job_id) return ['correlation_mismatch', 'job_id does not match the requested job'];
+  const identity = resultIdentityProblem(message.result);
+  if (identity) return ['malformed_message', identity];
+  if (message.result.session !== request.result?.session || message.result.job !== request.result?.job) {
+    return ['correlation_mismatch', 'the report is not of the result the request named'];
+  }
+  return null;
+}
+
+// Why a report summary is not the worker's compact summary, or null: its
+// operation, project, state and counts, nothing of the report's pages.
+function reportSummaryProblem(summary) {
+  if (!isPlainObject(summary) || typeof summary.operation !== 'string' || typeof summary.state !== 'string'
+    || !Number.isSafeInteger(summary.project) || !isPlainObject(summary.counts)
+    || !Object.values(summary.counts).every(isSafeCount)
+    || ![summary.outputs, summary.sources, summary.members, summary.diagnostics, summary.conditions, summary.bytes]
+      .every(isSafeCount)) {
+    return 'summary is not a report summary';
+  }
+  return null;
+}
+
+// Returns why a `report_published` reply does not match its contract for
+// `request`, as [code, reason], or null.
+function publishedReplyProblem(message, request) {
+  const identity = reportIdentityProblem(message, request);
+  if (identity) return identity;
+  if (typeof message.replayed !== 'boolean') return ['malformed_message', 'replayed is not a boolean'];
+  const summary = reportSummaryProblem(message.summary);
+  return summary ? ['malformed_message', summary] : null;
+}
+
+// Returns why a `report_page` reply does not match its contract for
+// `request`, as [code, reason], or null: a page of the section asked for,
+// its items, the section's total and the next cursor, null at its end.
+function reportPageReplyProblem(message, request) {
+  const identity = reportIdentityProblem(message, request);
+  if (identity) return identity;
+  if (message.section !== request.section || !REPORT_SECTION_SET.has(message.section)) {
+    return ['correlation_mismatch', 'the page is not of the section the request named'];
+  }
+  if (!Array.isArray(message.items) || !isSafeCount(message.total)) {
+    return ['malformed_message', 'items and total are not a page of a section'];
+  }
+  const { next } = message;
+  if (next !== null && !(isPlainObject(next) && isSafeCount(next.position) && isSafeCount(next.offset))) {
+    return ['malformed_message', 'next is not null or a cursor'];
+  }
+  const summary = reportSummaryProblem(message.summary);
+  return summary ? ['malformed_message', summary] : null;
+}
+
 // Returns why an `engine` reply does not match the worker's reply contract
 // for request type `requestType`, as [code, reason], or null.
 function engineReplyProblem(message, requestType) {
@@ -481,6 +978,13 @@ function engineReplyProblem(message, requestType) {
   }
   if (requestType === 'engine_shutdown' && (admission !== 'stopping' || queued !== 0)) {
     return ['malformed_message', 'the engine is not stopping with an empty queue after a shutdown'];
+  }
+  // Present once retirement began, which stops admission for good.
+  const { retirement } = message;
+  if (retirement !== undefined && (!isPlainObject(retirement) || admission !== 'stopping'
+    || ![retirement.remaining_ms, retirement.issuing, retirement.writing].every(isCount)
+    || retirement.writing > running || (running === 0 && retirement.issuing !== 0))) {
+    return ['malformed_message', 'retirement is not a report of a stopping engine'];
   }
   return null;
 }
@@ -521,6 +1025,61 @@ function recoveryReplyProblem(message, request) {
   return null;
 }
 
+// Returns why a `read` reply does not match its contract for `request`, as
+// [code, reason], or null. A records-only read request is only accepted;
+// `read_query` reports the read named, and `read_release` releases it.
+function readReplyProblem(message, request) {
+  const { read_id: readId, state } = message;
+  if (!isJobId(readId)) return ['malformed_message', 'read_id is not an integer from 1 to 2^53-1'];
+  if (!READ_STATES.has(state)) return ['malformed_message', `state ${JSON.stringify(state)} is not a read state`];
+  // A correlated session issues the read's owner with its acceptance only.
+  if (message.owner !== undefined && (!READ_REQUESTS.has(request.type) || !isCanonicalDecimal(message.owner))) {
+    return ['malformed_message', 'owner is not a canonical owner token of an accepted read'];
+  }
+  if (READ_REQUESTS.has(request.type)) {
+    return state === 'pending' ? null : ['malformed_message', 'an accepted read is not reported pending'];
+  }
+  if (readId !== request.read_id) {
+    return ['correlation_mismatch', `read_id ${readId} does not match the requested read ${JSON.stringify(request.read_id)}`];
+  }
+  if (request.type === 'read_release') {
+    return state === 'released' ? null : ['malformed_message', 'a released read is not reported released'];
+  }
+  if (state === 'released') return ['malformed_message', 'a queried read is reported released'];
+  if (state === 'completed' ? !isPlainObject(message.result) : message.result !== undefined) {
+    return ['malformed_message', 'result must be an object exactly when the read completed'];
+  }
+  if (state === 'failed'
+    ? !isPlainObject(message.error) || typeof message.error.code !== 'string' || message.error.code === ''
+      || typeof message.error.message !== 'string'
+    : message.error !== undefined) {
+    return ['malformed_message', 'error must be { code, message } exactly when the read failed'];
+  }
+  return null;
+}
+
+/**
+ * Validates the `result` of a completed read against the records-only
+ * request `request` (as built by jobRequestMessage) that the read was
+ * accepted for, and returns its fields without `type`.
+ */
+export function readReadResult(result, request) {
+  const expected = READ_REQUESTS.get(request?.type);
+  if (expected === undefined) {
+    throw new WorkerProtocolError('malformed_message', `"${request?.type}" is not answered by a read`);
+  }
+  if (!isPlainObject(result) || result.type !== expected) {
+    throw new WorkerProtocolError('unsupported_message', `a completed read is not a "${expected}" result`);
+  }
+  const problem = recoveryReplyProblem(result, request);
+  if (problem) {
+    const [code, reason] = problem;
+    throw new WorkerProtocolError(code, `worker sent an invalid "${expected}" result: ${reason}`);
+  }
+  const { type, ...fields } = result;
+  return Object.freeze(fields);
+}
+
 // Validates the reply to `request`, a job request built by jobRequestMessage,
 // and returns the reply's fields without `type` and `id`. A worker error frame
 // carrying the request's id is thrown as WorkerErrorResponse; any other error
@@ -550,6 +1109,14 @@ export function readJobReply(message, request) {
   let problem;
   if (replyType === 'job') problem = jobReplyProblem(message, request);
   else if (replyType === 'engine') problem = engineReplyProblem(message, requestType);
+  else if (replyType === 'read') problem = readReplyProblem(message, request);
+  else if (replyType === 'job_status') problem = statusReplyProblem(message, request);
+  else if (replyType === 'result_released') problem = releasedReplyProblem(message, request);
+  else if (replyType === 'report_published') problem = publishedReplyProblem(message, request);
+  else if (replyType === 'report_page') problem = reportPageReplyProblem(message, request);
+  else if (replyType === 'report_released') problem = reportIdentityProblem(message, request);
+  // A result page is validated incrementally where it is consumed, never decoded whole.
+  else if (replyType === 'result_page') problem = ['unsupported_message', 'a result page is consumed incrementally'];
   else problem = recoveryReplyProblem(message, request);
   if (problem) {
     const [code, reason] = problem;

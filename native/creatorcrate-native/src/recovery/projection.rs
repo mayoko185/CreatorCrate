@@ -10,7 +10,10 @@
 //! report with what that pass established, and nothing of that is persisted.
 //!
 //! **What it shows.** Unsettled operations are active recovery, in creation
-//! order ([`Standing::Active`]); a pass report distinguishes storage that did
+//! order ([`Standing::Active`]), except that one a job owns right now, a live
+//! producer or an outstanding request, is shown in progress
+//! ([`OperationCondition::InProgress`]) with no decision offered: it is not
+//! interrupted work. Showing that takes no ownership; a pass report distinguishes storage that did
 //! not answer ([`Standing::Unavailable`]) and a genuine conflict, a
 //! restoration refused such as by an occupied destination
 //! ([`Standing::Conflict`]). After them come the unacknowledged resolved
@@ -23,7 +26,8 @@
 //! decision its execution makes ([`super::keep`],
 //! [`super::retry_registration`], [`legacy::keepable`],
 //! [`legacy::acceptable`], [`legacy::targets`], `legacy::reconciliation_due`,
-//! `super::disposable`, `super::restorable`), as of the records read;
+//! `super::disposable_under` under the complete registration standing and
+//! `super::withholding`, `super::restorable`), as of the records read;
 //! execution re-validates the
 //! records, the scope and, at its mutation boundary, storage, and may
 //! legitimately refuse.
@@ -42,6 +46,8 @@
 //! **Encoding.** [`Page::to_json`] is the protocol form; the cost estimates
 //! below bound exactly that form, so the two change together.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 use crate::durable::DurableError;
@@ -52,18 +58,22 @@ use crate::persistence::{PersistenceError, Store};
 
 use super::legacy::{self, Access};
 use super::{
-    Condition, NOTABLE, Presence, RESOLVED, Report, acknowledgeable, disposable, holds_entry,
-    keep_refusal, restorable,
+    Condition, NOTABLE, Presence, RESOLVED, Report, acknowledgeable, disposable_under, holds_entry,
+    keep_refusal, restorable, returned, withholding,
 };
 
-/// A page budget that leaves the 64 KiB protocol message room for its
-/// envelope. Under the schema's column bounds and worst-case escaping, an
+/// A page budget whose pages are results the read service accepts
+/// ([`READ_RESULT_BYTES`](crate::jobs::resources::READ_RESULT_BYTES)), so the
+/// `read` reply delivers each in one 64 KiB frame. Under the schema's column
+/// bounds and worst-case escaping, an
 /// entry alone stays below about 19 KiB, and a continuation's summary with
 /// one item, two maximal paths and its stage included, below about 58 KiB.
 pub const DEFAULT_BUDGET: usize = 48 * 1024;
 
 /// How many settled records are read per history query.
 const HISTORY_BATCH: u32 = 32;
+/// How many unsettled records are read per active query.
+const UNSETTLED_BATCH: u32 = 32;
 /// Pass diagnostics are transient, so they are shortened and capped, never
 /// the records.
 const MESSAGES: usize = 8;
@@ -119,11 +129,29 @@ pub enum OperationCondition {
     UnadoptedDirectory,
     RegistrationDue { round: u32 },
     RegistrationRefused { round: u32 },
+    /// The round's registration failed for a database reason, not a
+    /// refusal (REG-01, [`Condition::RegistrationUnresolved`]).
+    RegistrationUnresolved {
+        round: u32,
+        failure: &'static str,
+        recoverable: bool,
+        uncertain: bool,
+        detail: String,
+    },
     PrivateDataMissing,
     Residue(String),
     Refused(String),
+    /// [`Condition::DatabaseFailure`].
+    DatabaseFailure {
+        failure: &'static str,
+        recoverable: bool,
+        detail: String,
+    },
     AcceptanceRequired,
     Archived,
+    /// A job owns the operation now: it is live work, or a decision about it
+    /// is under way, not interrupted work.
+    InProgress,
 }
 
 /// An item condition a pass reported.
@@ -243,7 +271,8 @@ pub struct Page {
 
 /// The projection page of the recorded scope `project_id` and `root_label`
 /// that resumes at `after` (the first page without one), enriched by
-/// `reports` of a pass just run, if any. `access` is what the composition
+/// `reports` of a pass just run, if any. `live` names the operations a job
+/// owns as the page is read (`crate::jobs::Engine::owned_operations`). `access` is what the composition
 /// grants the project: on an archived project no physical mutation or scan
 /// is offered, and "Check again" only where its pass observes without
 /// mutating (adopted legacy records), while records-only decisions and
@@ -254,6 +283,7 @@ pub fn project(
     root_label: &str,
     access: Access,
     reports: &[Report],
+    live: &HashSet<String>,
     after: Option<&Cursor>,
     budget: usize,
 ) -> Result<Page, PersistenceError> {
@@ -261,6 +291,7 @@ pub fn project(
         store,
         access,
         reports,
+        live,
         budget,
         spent: PAGE_OVERHEAD,
         page: Page {
@@ -271,20 +302,33 @@ pub fn project(
     };
     let history = after.filter(|cursor| cursor.section == Section::History);
     if history.is_none() {
-        for record in store.unsettled(project_id, root_label)? {
-            let resume = match after {
-                None => None,
-                Some(cursor) => {
-                    let at = (record.created_at, record.id.as_str());
-                    match at.cmp(&(cursor.key, cursor.operation_id.as_str())) {
-                        std::cmp::Ordering::Less => continue,
-                        std::cmp::Ordering::Equal => cursor.item,
-                        std::cmp::Ordering::Greater => None,
-                    }
+        // From the cursor's own operation, which the page resumes inside.
+        let mut from = after.map(|cursor| (cursor.key, cursor.operation_id.clone()));
+        let mut including = true;
+        loop {
+            let batch = store.unsettled_batch(
+                project_id,
+                root_label,
+                from.as_ref().map(|(key, id)| (*key, id)),
+                including,
+                UNSETTLED_BATCH,
+            )?;
+            including = false;
+            let exhausted = batch.len() < UNSETTLED_BATCH as usize;
+            for record in batch {
+                let resume = after
+                    .filter(|cursor| {
+                        (cursor.key, cursor.operation_id.as_str())
+                            == (record.created_at, record.id.as_str())
+                    })
+                    .and_then(|cursor| cursor.item);
+                from = Some((record.created_at, record.id.clone()));
+                if !builder.place(record, Section::Active, resume)? {
+                    return Ok(builder.page);
                 }
-            };
-            if !builder.place(record, Section::Active, resume)? {
-                return Ok(builder.page);
+            }
+            if exhausted {
+                break;
             }
         }
     }
@@ -331,6 +375,7 @@ struct Builder<'s> {
     store: &'s Store,
     access: Access,
     reports: &'s [Report],
+    live: &'s HashSet<String>,
     budget: usize,
     spent: usize,
     page: Page,
@@ -368,8 +413,18 @@ impl Builder<'_> {
             .iter()
             .find(|report| report.operation_id == record.id);
         let continued = resume.is_some();
-        let eligibility = self.eligibility(&record, &items, section)?;
+        // Live work is offered no decision; executing one would find the
+        // operation owned and refuse anyway.
+        let live = section == Section::Active && self.live.contains(record.id.as_str());
+        let eligibility = if live {
+            Eligibility::default()
+        } else {
+            self.eligibility(&record, &items, section)?
+        };
         let mut entry = self.entry(&record, section, report, continued, &eligibility);
+        if live && !continued && !entry.conditions.contains(&OperationCondition::InProgress) {
+            entry.conditions.insert(0, OperationCondition::InProgress);
+        }
         let next = |item: Option<u32>| Cursor {
             section,
             key,
@@ -542,20 +597,31 @@ impl Builder<'_> {
         };
         match record.origin {
             Origin::Native => {
-                if mutable {
-                    let committed = store.committed_rounds(&record.id)?;
+                // The complete registration standing, as the actions decide:
+                // evidence contradicting it anywhere offers no retry,
+                // restoration or disposal.
+                let standings = store.standings(&record.id)?;
+                if mutable && withholding(&standings).is_none() {
+                    let committed = |round: u32| standings.committed(round);
                     // Outside `registering`, an unconfirmed round is one that
-                    // was definitively refused, and only it is retried.
+                    // was definitively refused, and only it is retried; a
+                    // removal round is closed and its entries restored
+                    // instead, never retried.
                     let round = record.registration_round;
-                    if record.phase == Phase::Attention && round > 0 && !committed.contains(&round)
+                    let reversed = record.registration_closed().then_some(round);
+                    if record.phase == Phase::Attention
+                        && round > 0
+                        && !committed(round)
+                        && reversed.is_none()
+                        && !store.removal_round(&record.id, round)?
                     {
                         eligibility.actions.push(Action::RetryRegistration);
                     }
                     for (index, item) in items.iter().enumerate() {
-                        if restorable(items, index) {
+                        if restorable(items, index) || returned(item, reversed) {
                             eligibility.restore.push(item.ordinal);
                         }
-                        if disposable(item, &committed) {
+                        if disposable_under(item, &committed) {
                             eligibility.dispose.push(item.ordinal);
                         }
                     }
@@ -626,6 +692,19 @@ fn operation_conditions(conditions: &[Condition]) -> Vec<OperationCondition> {
             Condition::RegistrationRefused { round } => {
                 OperationCondition::RegistrationRefused { round: *round }
             }
+            Condition::RegistrationUnresolved {
+                round,
+                failure,
+                recoverable,
+                uncertain,
+                detail,
+            } => OperationCondition::RegistrationUnresolved {
+                round: *round,
+                failure,
+                recoverable: *recoverable,
+                uncertain: *uncertain,
+                detail: bounded(detail),
+            },
             Condition::PrivateDataMissing | Condition::OtherGeneration(Presence::Absent) => {
                 OperationCondition::PrivateDataMissing
             }
@@ -641,6 +720,16 @@ fn operation_conditions(conditions: &[Condition]) -> Vec<OperationCondition> {
             }
             Condition::AcceptanceRequired => OperationCondition::AcceptanceRequired,
             Condition::Archived => OperationCondition::Archived,
+            Condition::InProgress { .. } => OperationCondition::InProgress,
+            Condition::DatabaseFailure {
+                failure,
+                recoverable,
+                detail,
+            } => OperationCondition::DatabaseFailure {
+                failure,
+                recoverable: *recoverable,
+                detail: bounded(detail),
+            },
             Condition::Unavailable(_)
             | Condition::OtherGeneration(Presence::Present | Presence::Unobservable(_))
             | Condition::ReconciliationDue(_)
@@ -649,7 +738,8 @@ fn operation_conditions(conditions: &[Condition]) -> Vec<OperationCondition> {
             | Condition::RestorationRefused { .. }
             | Condition::KeptStage { .. }
             | Condition::CandidateDue { .. }
-            | Condition::Unauthorized { .. } => continue,
+            | Condition::Unauthorized { .. }
+            | Condition::Deferred { .. } => continue,
         };
         if !shown.contains(&condition) {
             shown.push(condition);
@@ -763,11 +853,24 @@ impl Entry {
                 OperationCondition::RegistrationRefused { round } => {
                     json!(["registration_refused", round])
                 }
+                OperationCondition::RegistrationUnresolved {
+                    round,
+                    failure,
+                    recoverable,
+                    uncertain,
+                    detail,
+                } => json!(["registration_unresolved", round, failure, recoverable, uncertain, detail]),
                 OperationCondition::PrivateDataMissing => json!("private_data_missing"),
                 OperationCondition::Residue(message) => json!(["residue", message]),
                 OperationCondition::Refused(message) => json!(["refused", message]),
+                OperationCondition::DatabaseFailure {
+                    failure,
+                    recoverable,
+                    detail,
+                } => json!(["database_failure", failure, recoverable, detail]),
                 OperationCondition::AcceptanceRequired => json!("acceptance_required"),
                 OperationCondition::Archived => json!("archived"),
+                OperationCondition::InProgress => json!("in_progress"),
             }).collect::<Vec<_>>(),
             "actions": self.actions.iter().map(|action| match action {
                 Action::CheckAgain => "check_again",
@@ -992,8 +1095,9 @@ mod tests {
         );
 
         // The worst page that may exceed its budget, a continuation holding
-        // one item with two maximal paths, still fits one protocol message
-        // with its envelope.
+        // one item with two maximal paths, is still a result the read
+        // service accepts, which its `read` reply then delivers in one
+        // frame.
         let mut continued = entry(Vec::new());
         continued.actions.clear();
         continued.continued = true;
@@ -1008,16 +1112,14 @@ mod tests {
                 item: Some(u32::MAX),
             }),
         };
-        let envelope =
-            json!({ "type": "recovery_view", "id": (1u64 << 53) - 1, "page": page.to_json() });
+        let result = json!({ "type": "recovery_view", "page": page.to_json() });
         let estimate =
             PAGE_OVERHEAD + entry_cost(&page.entries[0]) + item_cost(&page.entries[0].items[0]);
+        assert!(encoded(&result) <= estimate, "{} > {estimate}", encoded(&result));
         assert!(
-            encoded(&envelope) <= estimate,
-            "{} > {estimate}",
-            encoded(&envelope)
+            estimate as u64 <= crate::jobs::resources::READ_RESULT_BYTES,
+            "{estimate}"
         );
-        assert!(estimate <= crate::protocol::MAX_MESSAGE_BYTES, "{estimate}");
     }
 
     #[test]

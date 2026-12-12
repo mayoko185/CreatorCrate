@@ -16,6 +16,11 @@
  * registering again, whatever phase the operation has reached since. This
  * module never writes native operation or item records and never interprets
  * physical outcomes: membership of the round is the native worker's decision.
+ *
+ * A round the native worker closed (a removal round whose registration
+ * definitively did not commit, `Write::close_registration`) holds the closed
+ * permit and is never `registering` again, so every request for it is refused
+ * here: a delayed or repeated request can never commit it.
  */
 import { readCreationGeneration } from '../data/creation-operation-repository.js';
 
@@ -23,6 +28,8 @@ import { readCreationGeneration } from '../data/creation-operation-repository.js
 export const MAX_REGISTRATION_REPLY_BYTES = 65536;
 
 const HEX_128 = /^[0-9a-f]{32}$/;
+/** The permit a closed round holds (native `registration::CLOSED_PERMIT`); no request carries it. */
+export const CLOSED_PERMIT = '0'.repeat(32);
 // Contention and storage failures leave nothing committed and say nothing
 // about the request itself, so the same round may be requested again.
 const TRANSIENT_SQLITE = /^SQLITE_(BUSY|LOCKED|IOERR|FULL|INTERRUPT)/;
@@ -37,9 +44,10 @@ const TRANSIENT_SQLITE = /^SQLITE_(BUSY|LOCKED|IOERR|FULL|INTERRUPT)/;
  * settles the round from the receipt alone, so this report never establishes
  * what the attempt did.
  *
- * Synchronous, and it takes no coordination of its own: it runs inside the
- * project coordination the caller already holds for the job, and no IPC can
- * interleave with its transaction.
+ * Synchronous, and it takes no coordination of its own: no IPC can
+ * interleave with its transaction, which alone decides the round. Most callers
+ * hold the project coordination for the job; a native category deletion's
+ * caller holds none, and needs none.
  *
  * @param {{ registerOnce: Function }} receipts - `createRegistrationReceipts(db)`
  * @param {{ operation_id: string, generation: string, round: number, permit_token: string }} gate
@@ -86,6 +94,9 @@ function requireRequest(request) {
     || !HEX_128.test(permitToken ?? '') || !Number.isSafeInteger(round) || round < 1) {
     refuse('INVALID_REQUEST', 'Registration request requires an operation, generation, round and permit token.');
   }
+  if (permitToken === CLOSED_PERMIT) {
+    refuse('INVALID_REQUEST', 'The closed permit authorizes no registration.');
+  }
   return { operationId, generation, round, permitToken };
 }
 
@@ -103,7 +114,7 @@ export function createRegistrationReceipts(db) {
     WHERE operation_id = ? AND registration_round = ?
   `);
   const membersStmt = db.prepare(`
-    SELECT ordinal, effect, path, source_path, registration_context
+    SELECT ordinal, effect, path, source_path, state, registration_context
     FROM native_operation_items WHERE operation_id = ? AND registered_round = ?
     ORDER BY ordinal
   `);
@@ -146,6 +157,9 @@ export function createRegistrationReceipts(db) {
       effect: item.effect,
       path: item.path,
       sourcePath: item.source_path,
+      // The member's recorded physical outcome: `applied`, or `not_applied`
+      // for a removal whose entry was established absent.
+      state: item.state,
       context: item.registration_context,
     }));
     if (items.length === 0) {

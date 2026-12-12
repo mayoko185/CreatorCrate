@@ -7,13 +7,15 @@ use cap_std::fs::Dir;
 use rusqlite::Connection;
 
 use super::*;
-use crate::durable::{self, ItemSpec, OperationSpec, prepare, private_dir};
-use crate::filesystem::movement::Hop;
+use crate::durable::{self, ItemSpec, OperationSpec, prepare_unsupervised as prepare, private_dir};
+use crate::durable::Names;
+use crate::filesystem::movement::{Capture, Hop, Restoration};
+use crate::filesystem::publish::Unpublished;
 use crate::filesystem::read::EntryKind;
 use crate::filesystem::replacement::Authority;
 use crate::filesystem::workspace::tests::Scratch;
 use crate::filesystem::workspace::{Stage, Workspace, WorkspaceArea};
-use crate::jobs::{Engine, JobState, Limits, Work};
+use crate::jobs::{Engine, JobState, Limits, Unsupervised, Work};
 use crate::persistence::records::PendingPath;
 use crate::persistence::tests::GENERATION;
 
@@ -248,7 +250,7 @@ fn no_disposal(_: &OperationRecord, _: &ItemRecord) -> Option<DisposalMode> {
 }
 
 fn pass(store: &mut Store, scope: &Scope, dispositions: Dispositions<'_>) -> Vec<Report> {
-    recover(store, scope, BYTES, dispositions, &mut go).unwrap()
+    recover(store, scope, BYTES, dispositions, &mut go, &Unsupervised).unwrap()
 }
 
 fn of(reports: &[Report], n: u8) -> &Report {
@@ -320,7 +322,7 @@ fn replace(
             &dir,
             candidate,
             stage,
-            Authority::IncumbentRequired(&|_| true),
+            Authority::IncumbentRequired(&|_| Ok(())),
             decide,
         )
         .unwrap();
@@ -376,7 +378,9 @@ fn interrupted_preparations_clear_only_their_own_bound_staging() {
                     source_path: None,
                     registration_context: None,
                 },
-            )
+            )?;
+            // As a record written before admission existed shows it.
+            w.admit_item(&id(7), 0)
         })
         .unwrap();
     std::fs::write(fx.operation_dir(7).join("data"), "kept").unwrap();
@@ -394,7 +398,9 @@ fn interrupted_preparations_clear_only_their_own_bound_staging() {
 
     // A stop between removals leaves the bound directory bound, so the next
     // pass resumes it.
-    recover_operation(&mut store, &scope, BYTES, &no_disposal, &mut continue_for(0), &id(3))
+    let owners = Unsupervised;
+    let owned = owners.own(GENERATION, id(3).as_str()).unwrap();
+    recover_operation(&mut store, &scope, BYTES, &no_disposal, &mut continue_for(0), &owned)
         .unwrap();
     assert_eq!(phase(&store, 3), (Phase::Preparing, None));
     assert!(marker(3).exists());
@@ -476,6 +482,7 @@ fn an_interrupted_execution_keeps_completed_effects_and_protects_only_possibly_i
         .recorded
         .unwrap();
     let two = staged(dir.workspace(), "two", "2");
+    executing.admit_next(1);
     drop((executing, two, dir));
 
     // 2: an ordered movement whose second hop was stopped: its completed
@@ -503,12 +510,13 @@ fn an_interrupted_execution_keeps_completed_effects_and_protects_only_possibly_i
 
     // 3: an ordered movement interrupted in flight, before any outcome.
     let (prepared, dir) = prepare(&mut store, &scope, spec(3), BYTES).unwrap();
-    let executing = prepared
+    let mut executing = prepared
         .begin(vec![
             intent(Effect::Move, "q/1.txt", Some("q/0.txt")),
             intent(Effect::Move, "q/2.txt", Some("q/1.txt")),
         ])
         .unwrap();
+    executing.admit_next(2);
     drop((executing, dir));
 
     let reports = pass(&mut store, &scope, &no_disposal);
@@ -761,7 +769,7 @@ fn a_restored_originals_candidate_never_restricts_its_path_and_is_removed_at_mos
         recover(&mut store, &scope, BYTES, &no_disposal, &mut || {
             assert!(fx.read("art/p.png").is_none(), "interrupted at the candidate's removal");
             Flow::Continue
-        })
+        }, &Unsupervised)
     }));
     assert!(interrupted.is_err());
     assert_eq!(fx.read("art/p.png").as_deref(), Some("original p"));
@@ -794,7 +802,7 @@ fn a_restored_originals_candidate_never_restricts_its_path_and_is_removed_at_mos
             std::fs::remove_file(&stage).unwrap();
         }
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     assert_eq!(fx.read("art/p.png").as_deref(), Some("original p"));
     assert_eq!(candidate(&store), (recorded, false, false));
@@ -819,7 +827,7 @@ fn a_restored_originals_candidate_never_restricts_its_path_and_is_removed_at_mos
             std::fs::create_dir(&stage).unwrap();
         }
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     for _ in 0..2 {
         assert_eq!(candidate(&store), (recorded.clone(), true, false));
@@ -862,7 +870,7 @@ fn a_restored_originals_candidate_never_restricts_its_path_and_is_removed_at_mos
             std::fs::create_dir(&stage).unwrap();
         }
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     assert_eq!(candidate(&store), (recorded.clone(), true, false));
     fx.file("art/q.png", "original q");
@@ -1012,6 +1020,7 @@ fn a_committed_replacement_settles_from_its_receipt_and_disposes_only_authorized
         &id(2),
         0,
         DisposalMode::EmptyDirectory,
+        &no_disposal,
         BYTES,
         &mut go,
     )
@@ -1030,6 +1039,7 @@ fn a_committed_replacement_settles_from_its_receipt_and_disposes_only_authorized
             &id(2),
             1,
             DisposalMode::File,
+            &no_disposal,
             BYTES,
             &mut go
         )
@@ -1041,6 +1051,7 @@ fn a_committed_replacement_settles_from_its_receipt_and_disposes_only_authorized
         &id(2),
         0,
         DisposalMode::File,
+        &no_disposal,
         BYTES,
         &mut go,
     )
@@ -1052,6 +1063,87 @@ fn a_committed_replacement_settles_from_its_receipt_and_disposes_only_authorized
         (Phase::Settled, Some(RESOLVED.to_owned()))
     );
     assert!(pass(&mut store, &scope, &no_disposal).is_empty());
+}
+
+/// E2D-B2-WP3 §10, §17 G: the explicit disposal, Keep, the pass and the
+/// Recovery Details eligibility read the complete registration standing,
+/// never a receipt's presence alone. With a refusal recorded beside the
+/// receipt of a committed replacement's round, Recovery Details offers no
+/// disposal, the pass reports the contradiction and changes no item, and
+/// the explicit disposal and Keep are refused: the retained original stays
+/// in its slot, protected. With the refusal removed, the same disposal is
+/// offered and carried out.
+#[test]
+fn contradicted_registration_evidence_withholds_every_recovery_decision() {
+    use projection::{Action, DEFAULT_BUDGET};
+    let details = |store: &Store| {
+        projection::project(
+            store,
+            Some(7),
+            "projects",
+            legacy::Access::default(),
+            &[],
+            &Default::default(),
+            None,
+            DEFAULT_BUDGET,
+        )
+        .unwrap()
+    };
+    let authorized = |_: &OperationRecord, _: &ItemRecord| Some(DisposalMode::File);
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    fx.file("art/a.png", "old 1");
+    let finished = replace(&mut store, &scope, 1, "art/a.png", "new 1", go);
+    let request = finished.registration.unwrap();
+    fx.commit(&request);
+    assert_eq!(details(&store).entries[0].actions, [Action::CheckAgain, Action::Dispose]);
+    let refusals = |sql: &str| {
+        Connection::open(&fx.db)
+            .unwrap()
+            .execute(
+                sql,
+                rusqlite::params![request.operation_id.as_str(), request.round, request.permit_token],
+            )
+            .unwrap();
+    };
+    refusals(
+        "INSERT INTO native_registration_refusals
+             (operation_id, registration_round, permit_token, reason, refused_at) VALUES (?1, ?2, ?3, 'inserted', 0)",
+    );
+
+    let page = details(&store);
+    assert_eq!(page.entries[0].actions, [Action::CheckAgain], "no disposal is offered");
+    assert!(page.entries[0].items.iter().all(|item| !item.disposable && !item.restorable));
+    let items = store.items(&id(1)).unwrap();
+    let reports = pass(&mut store, &scope, &authorized);
+    assert!(
+        of(&reports, 1)
+            .conditions
+            .iter()
+            .any(|c| matches!(c, Condition::Refused(why) if why.starts_with("contradicted"))),
+        "{reports:?}"
+    );
+    assert_eq!(store.items(&id(1)).unwrap(), items, "no item changed");
+    assert_ne!(phase(&store, 1).0, Phase::Settled);
+    let disposal = dispose(&mut store, &scope, &id(1), 0, DisposalMode::File, &authorized, BYTES, &mut go);
+    assert!(
+        matches!(&disposal, Err(DurableError::Refused(why)) if why.contains("contradicted")),
+        "{disposal:?}"
+    );
+    assert!(keep(&mut store, &id(1)).is_err());
+    assert_eq!(fx.kept(1, "old 1"), 1, "the retained original is kept");
+    assert!(store.items(&id(1)).unwrap()[0].retained_kind.is_some());
+
+    refusals(
+        "DELETE FROM native_registration_refusals
+         WHERE operation_id = ?1 AND registration_round = ?2 AND permit_token = ?3",
+    );
+    assert!(details(&store).entries[0].actions.contains(&Action::Dispose));
+    dispose(&mut store, &scope, &id(1), 0, DisposalMode::File, &authorized, BYTES, &mut go).unwrap();
+    assert_eq!(fx.kept(1, "old 1"), 0);
+    pass(&mut store, &scope, &authorized);
+    assert_eq!(phase(&store, 1), (Phase::Settled, Some(RESOLVED.to_owned())));
 }
 
 #[test]
@@ -1159,6 +1251,7 @@ fn records_of_a_restored_older_generation_are_only_observed() {
     let fx = Fixture::new();
     fx.file("art/p.png", "original p");
     fx.file("art/q.png", "original q");
+    fx.file("art/r.png", "original r");
     let scope = fx.scope();
     let mut store = fx.store();
     replace(
@@ -1219,8 +1312,18 @@ fn records_of_a_restored_older_generation_are_only_observed() {
     assert_eq!(phase(&store, 3), (Phase::Settled, Some(KEPT.to_owned())));
     assert!(fx.operation_dir(3).exists());
 
-    // 4: an independent current-generation operation on 2's path.
-    replace(&mut store, &scope, 4, "art/q.png", "newer q", continue_for(1));
+    // 4: an independent current-generation operation that needs attention.
+    replace(&mut store, &scope, 4, "art/r.png", "newer r", continue_for(1));
+    // 5: a current-generation replacement of 2's path is not admitted while
+    // the historical record protects it: nothing of it is attempted.
+    replace(&mut store, &scope, 5, "art/q.png", "newer q", go);
+    assert_eq!(
+        states(&store, 5),
+        [(ItemState::NotApplied, false), (ItemState::NotApplied, false)]
+    );
+    let refusal = store.items(&id(5)).unwrap()[0].detail.clone().unwrap();
+    assert!(refusal.contains("not admitted") && refusal.contains(id(2).as_str()), "{refusal}");
+    assert_eq!(fx.read("art/q.png").as_deref(), Some("new q"));
     use legacy::{Access, Coverage, ProjectCoverage, Relinquished};
     use projection::Action;
     let actions = |store: &Store, n: u8| {
@@ -1230,6 +1333,7 @@ fn records_of_a_restored_older_generation_are_only_observed() {
             "projects",
             Access::default(),
             &[],
+            &Default::default(),
             None,
             projection::DEFAULT_BUDGET,
         )
@@ -1315,9 +1419,13 @@ fn records_of_a_restored_older_generation_are_only_observed() {
     assert_eq!((fx.kept(1, "original p"), fx.kept(1, "replacement")), (1, 1));
     let protected = pending(&store);
     assert_eq!(protected.len(), 4);
-    assert!(protected.iter().all(|entry| entry.1 == "art/q.png"));
+    assert!(protected.iter().all(|entry| match entry.0 {
+        2 => entry.1 == "art/q.png",
+        _ => entry == &path(4, "art/r.png"),
+    }));
 
-    // 2's path is held by 4: nothing of it is released.
+    // 2's path is reported held, such as by another writer: nothing of it
+    // is released.
     let accepted = legacy::acceptable(&store, &id(2), access).unwrap();
     let request =
         legacy::accept_current_situation(&mut store, &scope, &id(2), &accepted, access).unwrap();
@@ -1346,9 +1454,10 @@ fn a_historical_movement_is_accepted_only_with_its_whole_footprint() {
     // 1: a movement interrupted in flight, protecting its destination and
     // its source.
     let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
-    let executing = prepared
+    let mut executing = prepared
         .begin(vec![intent(Effect::Move, "art/m.png", Some("art/s.png"))])
         .unwrap();
+    executing.admit_next(1);
     drop((executing, dir));
     store.close().unwrap();
     fx.rotate_generation();
@@ -1452,7 +1561,7 @@ fn recovery_runs_as_a_job_of_its_project() {
             true => Flow::Stop,
             false => Flow::Continue,
         };
-        recover(&mut store, &scope, BYTES, &no_disposal, &mut decide).map_err(|e| e.to_string())?;
+        recover(&mut store, &scope, BYTES, &no_disposal, &mut decide, &Unsupervised).map_err(|e| e.to_string())?;
         store.close().map_err(|e| e.to_string())
     };
     // The project grant: the job of project 7 runs alone for that project.
@@ -1561,6 +1670,7 @@ fn recovery_details_show_native_recovery_but_never_ordinary_completions() {
             "projects",
             legacy::Access::default(),
             reports,
+            &Default::default(),
             None,
             DEFAULT_BUDGET,
         )
@@ -1640,6 +1750,7 @@ fn recovery_details_show_native_recovery_but_never_ordinary_completions() {
             "projects",
             access,
             reports,
+            &Default::default(),
             None,
             DEFAULT_BUDGET,
         )
@@ -1727,4 +1838,417 @@ fn recovery_details_show_native_recovery_but_never_ordinary_completions() {
     assert_eq!(record.outcome.as_deref(), Some(RESOLVED));
     assert_eq!(fx.read("art/p.png").as_deref(), Some("original"));
     assert_eq!(fx.read("art/q.png").as_deref(), Some("newcomer"));
+}
+
+/// Executes operation `n`: one publication per path, in order, each staged
+/// with `content`, then finishes it. Returns each output's typed outcome:
+/// `None` once published, otherwise the refusal's classification.
+fn publish_batch(
+    store: &mut Store,
+    scope: &Scope,
+    n: u8,
+    paths: &[&str],
+) -> (Vec<Option<FsErrorKind>>, durable::Finished) {
+    let (prepared, dir) = prepare(store, scope, spec(n), BYTES).unwrap();
+    let mut executing = prepared
+        .begin(paths.iter().map(|path| intent(Effect::Publish, path, None)).collect())
+        .unwrap();
+    let mut outcomes = Vec::new();
+    for (index, _) in paths.iter().enumerate() {
+        let stage = staged(dir.workspace(), &format!("{index}"), &format!("{n}"));
+        let executed = executing.publish(&dir, dir.workspace(), stage).unwrap();
+        executed.recorded.unwrap();
+        outcomes.push(match executed.outcome {
+            Ok(_) => None,
+            Err(unpublished) => {
+                if let Some(stage) = unpublished.stage {
+                    dir.workspace().discard(stage).unwrap();
+                }
+                Some(unpublished.error.kind)
+            }
+        });
+    }
+    (outcomes, executing.finish().unwrap())
+}
+
+/// Protection lasts exactly as long as a consequential obligation: an
+/// admitted call that may have been issued stays protected through recovery
+/// until an explicit decision, while the never-admitted rest of its plan
+/// protects nothing; a replacement group stays protected until its
+/// registration commits, not while only its retained private original
+/// remains, after which the no-replace primitive decides a later creation.
+#[test]
+fn protection_lasts_only_while_consequential_obligations_are_open() {
+    use ItemState::{Applied as A, NotApplied as N, Uncertain as U};
+    let fx = Fixture::new();
+    fx.file("art/p.png", "old p");
+    std::fs::create_dir(fx.root_path.join("out")).unwrap();
+    let scope = fx.scope();
+    let mut store = fx.store();
+
+    // 1: interrupted with its first publication admitted, its second never.
+    let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut executing = prepared
+        .begin(vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Publish, "out/b.png", None),
+        ])
+        .unwrap();
+    executing.admit_next(1);
+    drop((executing, dir));
+    pass(&mut store, &scope, &no_disposal);
+    assert_eq!(states(&store, 1), [(U, true), (N, false)]);
+    assert_eq!(phase(&store, 1).0, Phase::Attention);
+
+    // 2: a replacement awaiting its registration.
+    let round = replace(&mut store, &scope, 2, "art/p.png", "new p", go)
+        .registration
+        .unwrap();
+
+    // 3: one batch. The uncertain path and the replaced path are refused at
+    // once and precisely; the path that 1 only planned is published.
+    let (outcomes, _) = publish_batch(
+        &mut store,
+        &scope,
+        3,
+        &["out/a.png", "out/b.png", "art/p.png"],
+    );
+    let refused = Some(FsErrorKind::NotAdmitted);
+    assert_eq!(outcomes, [refused, None, refused]);
+    assert_eq!(states(&store, 3), [(N, false), (A, true), (N, false)]);
+    assert_eq!(fx.read("out/b.png").as_deref(), Some("3"));
+    assert_eq!(fx.read("art/p.png").as_deref(), Some("new p"));
+
+    // Once 2's registration commits its protection is released, although
+    // its retained original stays for a decision: a later creation at the
+    // path is admitted, and the primitive refuses it as occupied.
+    fx.commit(&round);
+    let reports = pass(&mut store, &scope, &no_disposal);
+    assert!(
+        of(&reports, 2)
+            .conditions
+            .contains(&Condition::Retained { ordinal: 0, path: "art/p.png".to_owned() }),
+        "{reports:?}"
+    );
+    assert_eq!(states(&store, 2), [(A, false), (A, false)]);
+    let (outcomes, _) = publish_batch(&mut store, &scope, 4, &["art/p.png"]);
+    assert_eq!(outcomes, [Some(FsErrorKind::Occupied)]);
+
+    // The uncertain item stays protected until it is explicitly kept.
+    pass(&mut store, &scope, &no_disposal);
+    assert_eq!(states(&store, 1), [(U, true), (N, false)]);
+    keep(&mut store, &id(1)).unwrap();
+    let (outcomes, _) = publish_batch(&mut store, &scope, 5, &["out/a.png"]);
+    assert_eq!(outcomes, [None]);
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("5"));
+}
+
+/// A restoration is admitted like any creation: an original whose
+/// replacement did not publish is not restored over a path another
+/// operation's unsettled effect holds, and stays retained and protected for
+/// a later pass, which restores it once that effect is settled.
+#[test]
+fn a_restoration_is_admitted_against_other_operations_effects() {
+    let fx = Fixture::new();
+    fx.file("art/p.png", "old p");
+    let scope = fx.scope();
+    let mut store = fx.store();
+    // 1: the original is captured; its replacement stopped before publication.
+    replace(&mut store, &scope, 1, "art/p.png", "new p", continue_for(1));
+    assert!(fx.read("art/p.png").is_none());
+    // 2: an uncertain publication of another operation on the same path, as
+    // a record written before admission existed could hold one.
+    store
+        .write(|w| {
+            w.insert_operation(&crate::persistence::records::NewOperation {
+                id: id(2),
+                label: "Watermark".to_owned(),
+                project_id: Some(7),
+                root_label: "projects".to_owned(),
+                private_dir: private_dir(&id(2)),
+                registration_context: None,
+            })?;
+            w.advance(&id(2), Phase::Preparing, Phase::Executing)?;
+            w.insert_item(
+                &id(2),
+                &crate::persistence::records::NewItem {
+                    ordinal: 0,
+                    effect: Effect::Publish,
+                    path: "art/p.png".to_owned(),
+                    source_path: None,
+                    registration_context: None,
+                },
+            )?;
+            w.record_item(
+                &id(2),
+                0,
+                &ItemOutcome {
+                    state: ItemState::Uncertain,
+                    stage_name: None,
+                    stage_length: None,
+                    retained_slot: None,
+                    retained_kind: None,
+                    pending: true,
+                    detail: None,
+                },
+            )
+        })
+        .unwrap();
+    let owners = Unsupervised;
+    let owned = owners.own(GENERATION, id(1).as_str()).unwrap();
+    let reports =
+        recover_operation(&mut store, &scope, BYTES, &no_disposal, &mut go, &owned).unwrap();
+    let refusal = of(&reports, 1)
+        .conditions
+        .iter()
+        .find_map(|condition| match condition {
+            Condition::RestorationRefused { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("the restoration is refused");
+    assert!(refusal.contains("not admitted") && refusal.contains(id(2).as_str()), "{refusal}");
+    assert!(fx.read("art/p.png").is_none());
+    assert_eq!(fx.kept(1, "old p"), 1);
+    assert!(store.items(&id(1)).unwrap()[0].pending);
+
+    // Once the other effect is settled, the next pass restores it.
+    store
+        .write(|w| {
+            let mut released = facts(&w.items(&id(2))?[0]);
+            released.state = ItemState::NotApplied;
+            released.pending = false;
+            w.record_item(&id(2), 0, &released)?;
+            w.settle(&id(2), Phase::Executing, KEPT)
+        })
+        .unwrap();
+    drop(owned);
+    pass(&mut store, &scope, &no_disposal);
+    assert_eq!(fx.read("art/p.png").as_deref(), Some("old p"));
+}
+
+fn not_admitted(error: &FsError) -> bool {
+    error.kind == FsErrorKind::NotAdmitted
+}
+
+/// Admission is decided and recorded in one transaction of each operation's
+/// own connection: of two operations capturing one entry at once, exactly one
+/// is admitted, and the other is refused with nothing attempted.
+#[test]
+fn admission_never_grants_contradictory_authority_across_connections() {
+    let fx = Fixture::new();
+    fx.file("race/q.png", "q");
+    let barrier = std::sync::Barrier::new(2);
+    let admitted: Vec<bool> = std::thread::scope(|threads| {
+        let racers: Vec<_> = [1u8, 2]
+            .map(|n| {
+                let (fx, barrier) = (&fx, &barrier);
+                threads.spawn(move || {
+                    let scope = fx.scope();
+                    let mut store = fx.store();
+                    let (prepared, dir) =
+                        prepare(&mut store, &scope, spec(n), BYTES).unwrap();
+                    let mut operation = prepared
+                        .begin(vec![intent(Effect::Capture, "race/q.png", None)])
+                        .unwrap();
+                    barrier.wait();
+                    let captured = operation
+                        .capture(&dir, EntryKind::File, || Flow::Continue)
+                        .unwrap();
+                    captured.recorded.unwrap();
+                    match captured.outcome {
+                        Capture::Captured(_) => true,
+                        Capture::Refused { error, .. } if not_admitted(&error) => false,
+                        _ => panic!("operation {n}: an unexpected capture outcome"),
+                    }
+                })
+            })
+            .into();
+        racers.into_iter().map(|racer| racer.join().unwrap()).collect()
+    });
+    assert_eq!(admitted.iter().filter(|&&a| a).count(), 1, "{admitted:?}");
+    assert!(fx.read("race/q.png").is_none(), "captured once");
+    let reader = fx.store();
+    let refused = if admitted[0] { 2 } else { 1 };
+    let item = &reader.items(&id(refused)).unwrap()[0];
+    assert_eq!((item.state, item.pending), (ItemState::NotApplied, false));
+    assert!(item.detail.as_deref().unwrap().contains("not admitted"));
+}
+
+/// Names compare as the scope's binding grants, checked against what the
+/// storage under test actually does with a differently spelled name: under
+/// the default `Folded` grant a creation at an alias of an entry another
+/// operation holds captured is refused on every storage; an `Exact` grant
+/// admits it, which keeps two distinct entries only where the storage is
+/// case-sensitive, and where it folds case lets the creation occupy the
+/// captured entry's own name.
+#[test]
+fn names_compare_as_the_binding_grants() {
+    let fx = Fixture::new();
+    // Probed on a name of its own: a network client may cache a looked-up
+    // alias of the test's own path for a moment after it is captured.
+    fx.file("probe/Case.txt", "");
+    let folds_case = fx.root_path.join("probe/case.txt").exists();
+    fx.file("Exports/Cover.png", "original");
+    std::fs::create_dir_all(fx.root_path.join("exports")).unwrap();
+    let folded = fx.scope();
+    let exact = fx.scope().with_names(Names::Exact);
+    let mut store = fx.store();
+
+    let (prepared, dir) = prepare(&mut store, &folded, spec(1), BYTES).unwrap();
+    let mut capturing = prepared
+        .begin(vec![intent(Effect::Capture, "Exports/Cover.png", None)])
+        .unwrap();
+    let captured = capturing
+        .capture(&dir, EntryKind::File, || Flow::Continue)
+        .unwrap();
+    captured.recorded.unwrap();
+    let Capture::Captured(retained) = captured.outcome else {
+        panic!("captured");
+    };
+
+    let publish_alias = |n: u8, scope: &Scope| {
+        let mut store = fx.store();
+        let (prepared, dir) = prepare(&mut store, scope, spec(n), BYTES).unwrap();
+        let mut operation = prepared
+            .begin(vec![intent(Effect::Publish, "exports/cover.png", None)])
+            .unwrap();
+        let stage = staged(dir.workspace(), "cover.png", "other");
+        let executed = operation.publish(&dir, dir.workspace(), stage).unwrap();
+        executed.recorded.unwrap();
+        let published = match executed.outcome {
+            Ok(_) => true,
+            Err(Unpublished { error, stage }) => {
+                assert!(not_admitted(&error), "{error}");
+                drop(stage);
+                false
+            }
+        };
+        operation.finish().unwrap();
+        published
+    };
+    assert!(!publish_alias(2, &folded), "a possible alias is not admitted");
+    assert!(publish_alias(3, &exact), "an exact grant admits the other spelling");
+
+    let restored = retained.restore(folded.root(), "Exports/Cover.png", || Flow::Continue);
+    if folds_case {
+        // Both spellings are one entry: the exact grant let another operation
+        // take the captured entry's name, and its restoration is refused.
+        assert!(matches!(restored, Restoration::Refused { .. }));
+        assert_eq!(fx.read("Exports/Cover.png").as_deref(), Some("other"));
+    } else {
+        // Distinct entries on case-sensitive storage: both stand.
+        assert!(matches!(restored, Restoration::Restored { .. }));
+        assert_eq!(fx.read("Exports/Cover.png").as_deref(), Some("original"));
+        assert_eq!(fx.read("exports/cover.png").as_deref(), Some("other"));
+    }
+    eprintln!("storage folds case: {folds_case}");
+}
+
+/// Two ordinary creations of one free name are left to the no-replace
+/// primitive. The one whose link is refused because the other took the name
+/// after its lookup is definitely not applied: it keeps no protection,
+/// registers nothing, settles without a decision and leaves the winner's
+/// output intact, which registers and is later replaced as usual.
+#[test]
+fn a_creation_that_loses_a_name_to_another_is_definitely_not_applied() {
+    use ItemState::{Applied as A, NotApplied as N};
+    let fx = Fixture::new();
+    std::fs::create_dir(fx.root_path.join("out")).unwrap();
+    let scope = fx.scope();
+    let (mut store, mut other) = (fx.store(), fx.store());
+    let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut winner = prepared
+        .begin(vec![intent(Effect::Publish, "out/a.png", None)])
+        .unwrap();
+    let (prepared, loser_dir) = prepare(&mut other, &scope, spec(2), BYTES).unwrap();
+    let mut loser = prepared
+        .begin(vec![intent(Effect::Publish, "out/a.png", None)])
+        .unwrap();
+
+    // Both are admitted; the winner publishes after the loser's admission
+    // and lookup, immediately before the loser's link.
+    let mut won = None;
+    let stage = staged(loser_dir.workspace(), "a.png", "2");
+    let lost = loser
+        .publish_unless_stopped(&loser_dir, loser_dir.workspace(), stage, || {
+            if won.is_none() {
+                let stage = staged(dir.workspace(), "a.png", "1");
+                won = Some(winner.publish(&dir, dir.workspace(), stage).unwrap());
+            }
+            Flow::Continue
+        })
+        .unwrap();
+    lost.recorded.unwrap();
+    let Err(Unpublished {
+        error,
+        stage: Some(stage),
+    }) = lost.outcome
+    else {
+        panic!("the losing link was not definitely refused");
+    };
+    assert_eq!(error.kind, FsErrorKind::Occupied, "{error}");
+    loser_dir.workspace().discard(stage).unwrap();
+    let won = won.expect("the winner published first");
+    won.recorded.unwrap();
+    assert!(won.outcome.is_ok());
+
+    assert!(loser.finish().unwrap().registration.is_none());
+    let round = winner.finish().unwrap().registration.unwrap();
+    drop((loser_dir, dir));
+    assert_eq!(states(&store, 1), [(A, true)]);
+    assert_eq!(states(&store, 2), [(N, false)]);
+    assert_eq!(pending(&store), [path(1, "out/a.png")]);
+
+    // The loser settles on its own, with nothing left for a decision, and
+    // the winner's output is untouched.
+    let reports = pass(&mut store, &scope, &no_disposal);
+    assert_eq!(phase(&store, 2), (Phase::Settled, Some(RESOLVED.to_owned())));
+    assert!(of(&reports, 2).conditions.is_empty(), "{reports:?}");
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("1"));
+    assert!(!fx.operation_dir(2).exists(), "its private staging is cleaned up");
+
+    // Once the winner's registration commits, nothing holds the name: a
+    // replacement is admitted without any decision.
+    fx.commit(&round);
+    pass(&mut store, &scope, &no_disposal);
+    assert!(pending(&store).is_empty());
+    replace(&mut store, &scope, 3, "out/a.png", "3", go);
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("3"));
+}
+
+/// A publication's missing directories are created only once it is
+/// admitted. A directory therefore never takes the name of an entry another
+/// operation holds captured, live or interrupted, which then stays
+/// restorable; a creation beside it, or a shared new parent, is unaffected.
+#[test]
+fn a_directory_is_never_created_at_a_name_awaiting_restoration() {
+    use ItemState::{Applied as A, NotApplied as N};
+    let fx = Fixture::new();
+    fx.file("out/p", "original p");
+    let scope = fx.scope();
+    let mut store = fx.store();
+
+    // 1: its original is captured and its replacement stopped before
+    // publication: the original awaits restoration to out/p.
+    replace(&mut store, &scope, 1, "out/p", "new p", continue_for(1));
+    assert!(fx.read("out/p").is_none());
+
+    // 2: a publication beneath out/p is refused before any directory is
+    // created; its siblings beneath one new parent are published.
+    let (outcomes, finished) = publish_batch(
+        &mut store,
+        &scope,
+        2,
+        &["out/p/a.png", "out/q/a.png", "out/q/b.png"],
+    );
+    assert_eq!(outcomes, [Some(FsErrorKind::NotAdmitted), None, None]);
+    assert_eq!(states(&store, 2), [(N, false), (A, true), (A, true)]);
+    assert!(!fx.root_path.join("out/p").exists(), "no directory took the name");
+    fx.commit(&finished.registration.unwrap());
+
+    // The original is restored where it was, and nothing stays pending.
+    pass(&mut store, &scope, &no_disposal);
+    assert_eq!(fx.read("out/p").as_deref(), Some("original p"));
+    assert_eq!(fx.read("out/q/b.png").as_deref(), Some("2"));
+    assert!(pending(&store).is_empty());
 }

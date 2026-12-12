@@ -85,6 +85,7 @@ dependencies = [
  "cap-std",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
 ]

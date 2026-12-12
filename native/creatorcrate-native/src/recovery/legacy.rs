@@ -119,10 +119,11 @@ use std::time::UNIX_EPOCH;
 
 use rustix::fs::Stat;
 
-use crate::durable::{DurableError, Scope};
+use crate::durable::{DurableError, Scope, restoration_conflict};
 use crate::filesystem::movement::move_entry_checked;
 use crate::filesystem::read::EntryKind;
 use crate::filesystem::workspace::{ContainedRoot, Flow, FsError, FsErrorKind, InputFile};
+use crate::jobs::Owners;
 use crate::persistence::legacy::{
     HistoricalItem, HistoricalOperation, LegacyCohort, LegacyEvidence, LegacyGroup,
 };
@@ -133,7 +134,7 @@ use crate::persistence::records::{
 use crate::persistence::{PersistenceError, Store};
 
 use super::projection::CopyRole;
-use super::{Attempt, Condition, KEPT, Pass, Presence, Report, facts, stage_cleared};
+use super::{Acquired, Attempt, Condition, KEPT, Pass, Presence, Report, facts, stage_cleared};
 
 /// Display labels only: the origin, never the label, identifies an adopted
 /// record.
@@ -868,25 +869,39 @@ pub struct Settlement {
 }
 
 /// Reconciles every unsettled adopted legacy operation of `scope`, in
-/// creation order, with the shared recovery pass. Repeatable; the caller
-/// holds the project grant of the scope's project for the whole pass, as for
-/// `recover`.
+/// creation order, with the shared recovery pass. Repeatable. As for
+/// `recover`, each operation is reconciled only under its ownership, taken
+/// from `owners` with its record read again under it, and one another job
+/// owns, such as one whose reconciliation request is outstanding, is
+/// reported in progress and left alone.
 pub fn recover_legacy(
     store: &mut Store,
     scope: &Scope,
     access: Access,
     decide: &mut dyn FnMut() -> Flow,
+    owners: &dyn Owners,
 ) -> Result<Vec<Report>, PersistenceError> {
     let records = store.unsettled(scope.project_id(), scope.root_label())?;
     let mut reports = Vec::new();
-    for record in records
+    for enumerated in records
         .into_iter()
         .filter(|record| record.origin == Origin::Legacy)
     {
         if decide() == Flow::Stop {
             break;
         }
-        let mut pass = Pass::new(store, scope, 0, decide, record.id.clone());
+        // Held until this operation's report is taken, and no longer.
+        let (owned, record) = match super::acquire(store, owners, &enumerated.id)? {
+            Acquired::Owned(owned, record) => (owned, record),
+            Acquired::InProgress(job) => {
+                reports.push(super::in_progress(&enumerated, job));
+                continue;
+            }
+            Acquired::Settled => continue,
+            Acquired::Retired => break,
+        };
+        let mut pass =
+            Pass::new(store, scope, 0, decide, record.id.clone()).settled_by(owned.settler());
         pass.archived = access.archived;
         pass.legacy_operation(&record)?;
         let stopped = pass.stopped;
@@ -1166,7 +1181,20 @@ impl Pass<'_, '_> {
         planned.state = ItemState::Planned;
         planned.pending = true;
         planned.detail = Some("its restoration to its live target may have been issued".to_owned());
-        self.record(item, &planned)?;
+        // Admitted against the other operations' pending effects in the
+        // same transaction that records it as possibly issued.
+        let scope = self.scope;
+        let conflict = self.store.write(|w| {
+            let conflict = restoration_conflict(w, scope, &item.operation_id, &item.path)?;
+            if conflict.is_none() {
+                w.record_item(&item.operation_id, item.ordinal, &planned)?;
+            }
+            Ok(conflict)
+        })?;
+        if let Some(conflict) = conflict {
+            let error = FsError::new(FsErrorKind::NotAdmitted, conflict.to_string());
+            return self.settle_restoration(item, false, Attempt::Refused(error), facts(item));
+        }
         let decide = &mut *self.decide;
         let moved = move_entry_checked(
             staging,

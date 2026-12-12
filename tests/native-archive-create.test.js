@@ -27,12 +27,13 @@ function sha256(bytes) {
 }
 
 // The facts the native operation records with a published archive's item, read as the
-// operation reads them from its stage.
-function publishedFacts(absPath, planContext) {
+// operation reads them from its stage, beside the authorization its admission checked.
+function publishedFacts(absPath, planContext, authorization) {
   const stats = fs.statSync(absPath, { bigint: true });
   const bytes = fs.readFileSync(absPath);
   return JSON.stringify({
     plan: planContext,
+    ...(authorization ? { authorization } : {}),
     sha256: sha256(bytes),
     size_bytes: bytes.length,
     modified: { seconds: Number(stats.mtimeNs / 1000000000n), nanoseconds: Number(stats.mtimeNs % 1000000000n) },
@@ -111,29 +112,104 @@ describe('native Archive planning and registration', () => {
     return { job, specification: JSON.parse(specification), paths };
   }
 
-  function register(specification, items) {
-    return db.transaction(() => service.registerNativeArchives({
-      operation: {
-        operationId: 'a'.repeat(32),
-        projectId: project.id,
-        label: 'Archive',
-        context: JSON.stringify(specification.registration),
-      },
-      round: 1,
-      items,
-    }))();
+  // The rows the worker's native registration writes for a version 2 round's new archives
+  // (native `persistence::generated`, verified there), so presentation reads them.
+  function registered(items) {
+    const insert = db.prepare(`INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by,
+      generated_mode, generated_watermark_id, sha256, size_bytes, output_provenance)
+      VALUES (?, ?, ?, 'archives', 'standalone', NULL, ?, ?, ?)`);
+    for (const item of items) {
+      const facts = JSON.parse(item.context);
+      insert.run(project.id, item.path, facts.authorization.archive.kind, facts.sha256, facts.size_bytes, facts.provenance);
+    }
   }
+
+  // RESUME3-C1 M1: the dormant compact staging specification names every
+  // selected source once (its asset id and path, in selection order) with the
+  // submitted owner, lists no members, and otherwise states exactly what the
+  // expanded specification of the same selection states; the members the
+  // native decoder derives are the expanded entries. With
+  // CC_COMPACT_FIXTURES set, the specifications and their expanded members
+  // are written there for the native decoder's connected check.
+  it('builds the compact staging specification with the selection once and the expanded plans otherwise', async () => {
+    const finalCategory = createAssetCategoryRepository(db).listProjectCategories(project.id)
+      .find((category) => category.directory_slug === 'final');
+    const selected = [source];
+    for (const relative of ['Final/Ünï €/页 2.JPEG', 'Final/.hidden.png', 'Final/a.b.c.webp', "Final/x 'q' & 1.png"]) {
+      const target = path.join(projectDir, ...relative.split('/'));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, 'x');
+      selected.push(assetRepository.upsert(project.id, relative, {
+        categoryId: finalCategory.id, nestedPath: path.posix.dirname(relative).slice('Final'.length).replace(/^\//, ''),
+        filename: path.posix.basename(relative), extension: path.posix.extname(relative).slice(1).toLowerCase(),
+        mimeType: 'image/png', sizeBytes: 1, modifiedAt: new Date().toISOString(),
+      }));
+    }
+    const owner = 'c'.repeat(64);
+    const shapes = [
+      { setName: 'One' },
+      { archives: [
+        { archiveFormat: 'cbz', imageFormat: 'jpeg', quality: 80, setName: 'Multi' },
+        { archiveFormat: '7z', imageFormat: 'webp', lossless: true, setName: 'Multi' },
+        { archiveFormat: 'zip', imageFormat: 'png', setName: 'Multi' },
+        { archiveFormat: 'zip', imageFormat: 'webp', quality: 70, lossless: false, setName: 'Multi' },
+      ] },
+    ];
+    const fixtures = [];
+    for (const [index, options] of shapes.entries()) {
+      const ids = (index === 0 ? [source] : selected).map((asset) => asset.id);
+      expect(() => service.archiveStagingPlan(project.id, ids, options, {})).toThrow(/ownership token/);
+      const compact = JSON.parse((await service.archiveStagingPlan(project.id, ids, options, { owner })({ project })).specification);
+      const expanded = JSON.parse((await service.archiveCreateJob(project.id, ids, options).plan({ project })).specification);
+      expect(compact.owner).toBe(owner);
+      expect(compact.sources.ids).toEqual(ids);
+      expect(compact.sources.paths).toEqual(expanded.archives[0].entries.map((entry) => entry.source));
+      expect(compact.archives.every((archive) => archive.entries === undefined)).toBe(true);
+      expect(compact.archives).toEqual(expanded.archives.map(({ entries, ...rest }) => rest));
+      expect(expanded.archives.every((archive) => archive.entries.map((entry) => entry.source).join('\n') === compact.sources.paths.join('\n')))
+        .toBe(true);
+      expect({ ...compact, sources: undefined, owner: undefined, archives: undefined })
+        .toEqual({ ...expanded, archives: undefined });
+      fixtures.push({
+        project: String(project.id),
+        specification: JSON.stringify(compact),
+        members: expanded.archives.map((archive) => archive.entries.map((entry) => entry.name)),
+      });
+    }
+    const directory = process.env.CC_COMPACT_FIXTURES;
+    if (directory) {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'compact-specifications.json'), JSON.stringify(fixtures));
+    }
+  });
+
+  it('refuses compact member names that collide in any plan, as the expanded planner does', async () => {
+    const finalCategory = createAssetCategoryRepository(db).listProjectCategories(project.id)
+      .find((category) => category.directory_slug === 'final');
+    const twin = assetRepository.upsert(project.id, 'Final/PAGE.jpg', {
+      categoryId: finalCategory.id, nestedPath: '', filename: 'PAGE.jpg', extension: 'jpg',
+      mimeType: 'image/jpeg', sizeBytes: 1, modifiedAt: new Date().toISOString(),
+    });
+    fs.writeFileSync(path.join(projectDir, 'Final', 'PAGE.jpg'), 'x');
+    const plan = service.archiveStagingPlan(project.id, [source.id, twin.id], { setName: 'Twin' }, { owner: 'd'.repeat(64) });
+    await expect(plan({ project })).rejects.toMatchObject({ code: 'ARCHIVE_ENTRY_COLLISION' });
+    await expect(service.archiveCreateJob(project.id, [source.id, twin.id], { setName: 'Twin' }).plan({ project }))
+      .rejects.toMatchObject({ code: 'ARCHIVE_ENTRY_COLLISION' });
+  });
 
   it('plans free destinations with their registration context and no replacement authority', async () => {
     const { job, specification, paths } = await planned({ setName: 'Native' });
     expect(job.kind).toBe('archive_create');
     expect(paths).toBe(specification.archives.length);
-    expect(specification.registration).toEqual({ operation: 'archives', version: 1 });
+    expect(specification.registration).toEqual({ operation: 'archives', version: 2 });
     expect(specification.scope).toEqual({ project_id: project.id, directory: project.project_dir, archived: false });
     for (const archive of specification.archives) {
       expect(archive.incumbent).toBeUndefined();
-      expect(archive.registration).toEqual({
-        relativePath: archive.path, kind: expect.any(String), artifact: null, comicSourceUpdate: null,
+      expect(archive.registration).toEqual({ relativePath: archive.path });
+      // A new artifact is inserted; a comic destination expects no indexed companion.
+      const comic = /.(cbz|cbr|cb7)$/i.test(archive.path);
+      expect(archive.authorization).toEqual({
+        archive: { kind: expect.any(String), artifact: null, ...(comic ? { comic: null } : {}) },
       });
       expect(archive.entries).toEqual([expect.objectContaining({ source: 'Final/page.png' })]);
     }
@@ -148,7 +224,7 @@ describe('native Archive planning and registration', () => {
     for (const archive of specification.archives) {
       const row = generatedArtifactRepository.findByProjectIdAndPath(project.id, archive.path);
       expect(archive.incumbent).toEqual({ sha256: row.sha256.toLowerCase() });
-      expect(archive.registration.artifact).toEqual({
+      expect(archive.authorization.archive.artifact).toEqual({
         id: row.id, sha256: row.sha256, output_provenance: row.output_provenance,
       });
     }
@@ -200,7 +276,7 @@ describe('native Archive planning and registration', () => {
     }
   });
 
-  it('registers published and replacing items from their recorded facts and presents the result', async () => {
+  it('presents the result of published items the worker registered', async () => {
     const { job, specification } = await planned({ setName: 'Native' });
     const items = specification.archives.map((archive, ordinal) => {
       const absPath = path.join(projectDir, archive.path);
@@ -208,30 +284,29 @@ describe('native Archive planning and registration', () => {
       fs.writeFileSync(absPath, `published ${ordinal}`);
       return {
         ordinal, effect: 'publish', path: archive.path, sourcePath: null,
-        context: publishedFacts(absPath, archive.registration),
+        context: publishedFacts(absPath, archive.registration, archive.authorization),
       };
     });
-    const reply = register(specification, items);
-    expect(reply.artifacts.map((artifact) => artifact.relativePath))
-      .toEqual(specification.archives.map((archive) => archive.path));
-    for (const [index, archive] of specification.archives.entries()) {
-      const row = generatedArtifactRepository.findByProjectIdAndPath(project.id, archive.path);
+    // The worker registered the round natively (its rows, as `persistence::generated` writes them).
+    registered(items);
+    const rows = specification.archives.map((archive) => generatedArtifactRepository.findByProjectIdAndPath(project.id, archive.path));
+    for (const [index, row] of rows.entries()) {
       const facts = JSON.parse(items[index].context);
       expect(row).toMatchObject({
-        id: reply.artifacts[index].id, sha256: facts.sha256, size_bytes: facts.size_bytes,
-        generated_by: 'archives', output_provenance: facts.provenance,
+        sha256: facts.sha256, size_bytes: facts.size_bytes, generated_by: 'archives', generated_mode: 'standalone',
+        generated_watermark_id: null, output_provenance: facts.provenance,
       });
     }
 
-    const archives = (states) => items.map((item, index) => {
+    const archives = (states, extra = () => ({})) => items.map((item, index) => {
       const facts = JSON.parse(item.context);
-      return { path: item.path, state: states[index], size_bytes: facts.size_bytes, sha256: facts.sha256 };
+      return { path: item.path, state: states[index], size_bytes: facts.size_bytes, sha256: facts.sha256, ...extra(index) };
     });
     const published = items.map(() => 'published');
     const result = job.present({ operation: 'archive_create', registered: true, archives: archives(published) });
     expect(result).toMatchObject({ status: 'completed', operation: 'archives', generatedCount: items.length });
-    expect(result.artifacts.map((artifact) => artifact.id)).toEqual(reply.artifacts.map((artifact) => artifact.id));
-    expect(result.artifacts.every((artifact) => artifact.status === 'written')).toBe(true);
+    expect(result.artifacts.map((artifact) => artifact.id)).toEqual(rows.map((row) => row.id));
+    expect(result.artifacts.every((artifact) => artifact.status === 'written' && artifact.reason === undefined)).toBe(true);
 
     // A job that failed or was stopped after it began presents what it established.
     const [first, ...rest] = items.map((item) => item.path);
@@ -251,44 +326,23 @@ describe('native Archive planning and registration', () => {
       .toEqual([['registration-pending', null], ...rest.map(() => ['uncertain', null])]);
     expect(job.present({ operation: 'archive_create', registered: null, archives: [] })).toBeNull();
 
-    // A replacement round: the capture registers nothing; the replacement updates the
-    // recorded artifact under its recorded expectations.
-    const { specification: again } = await planned({ setName: 'Native', replaceExistingArchives: true });
-    const archive = again.archives[0];
-    const absPath = path.join(projectDir, archive.path);
-    fs.rmSync(absPath);
-    fs.writeFileSync(absPath, 'replacement bytes');
-    const replaced = register(again, [
-      { ordinal: 0, effect: 'capture', path: archive.path, sourcePath: null, context: null },
-      { ordinal: 1, effect: 'replace', path: archive.path, sourcePath: null,
-        context: publishedFacts(absPath, archive.registration) },
-    ]);
-    expect(replaced.artifacts).toEqual([{ id: archive.registration.artifact.id, relativePath: archive.path }]);
-    expect(generatedArtifactRepository.findByProjectIdAndPath(project.id, archive.path).sha256)
-      .toBe(sha256(Buffer.from('replacement bytes')));
-  });
-
-  it('refuses a round it does not recognize and commits nothing', async () => {
-    const { specification } = await planned({ setName: 'Native' });
-    const archive = specification.archives[0];
-    const absPath = path.join(projectDir, archive.path);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, 'published');
-    const item = { ordinal: 0, effect: 'publish', path: archive.path, sourcePath: null,
-      context: publishedFacts(absPath, archive.registration) };
-    const cases = [
-      () => service.registerNativeArchives({
-        operation: { projectId: project.id, label: 'Watermark', context: JSON.stringify(specification.registration) },
-        items: [item],
-      }),
-      () => register(specification, [{ ...item, path: 'elsewhere.cbz' }]),
-      () => register(specification, [{ ...item, context: JSON.stringify({ ...JSON.parse(item.context), sha256: 'x' }) }]),
-      () => register(specification, [{ ...item, effect: 'replace' }]),
-      () => register(specification, [{ ...item, effect: 'move' }]),
-    ];
-    for (const attempt of cases) {
-      expect(attempt).toThrow(expect.objectContaining({ code: 'NATIVE_REGISTRATION_INVALID' }));
+    // An archive refused at its admission was never staged or published: its structured
+    // reason and bounded detail survive presentation, its digest stays null, and its
+    // independent sibling is written with its registered row.
+    const refused = job.present({
+      operation: 'archive_create', registered: true,
+      archives: archives(['published', ...rest.map(() => 'not_published')], (index) => (index === 0 ? {} : {
+        sha256: null, size_bytes: 0, reason: 'not_admitted', detail: 'not authorized: a generated artifact is now recorded at the destination',
+      })),
+    });
+    expect(refused).toMatchObject({ status: 'incomplete', generatedCount: 1, generatedPaths: [first] });
+    expect(refused.artifacts[0]).toMatchObject({ status: 'written', id: rows[0].id });
+    expect(refused.artifacts[0].reason).toBeUndefined();
+    for (const artifact of refused.artifacts.slice(1)) {
+      expect(artifact).toMatchObject({
+        status: 'not-written', id: null, sha256: null, reason: 'not_admitted',
+        detail: expect.stringContaining('not authorized'),
+      });
     }
-    expect(generatedArtifactRepository.findByProjectIdAndPath(project.id, archive.path)).toBeFalsy();
   });
 });

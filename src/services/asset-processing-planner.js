@@ -466,8 +466,8 @@ export function createAssetProcessingPlanner({
   renamePlanner,
   projectDirectoryOwnershipRepository,
   // Native Archive execution establishes replacement eligibility itself, verifying the
-  // incumbent's recorded digest once before rendering, so its planning reads no content
-  // and needs no historical filesystem identity.
+  // incumbent's recorded digest once where it captures it, after rendering, so its
+  // planning reads no content and needs no historical filesystem identity.
   nativeArchiveReplacement = false,
   // Native Watermark execution reads the managed Watermark as it is now and establishes
   // replacement eligibility itself; Preview plans for it and reports the workflows it does

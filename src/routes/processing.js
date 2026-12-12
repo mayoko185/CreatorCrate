@@ -16,6 +16,14 @@ import {
 } from '../services/processing-preset-creation-operations.js';
 import { separateCreationTransport } from '../middleware/creation-operation-transport.js';
 import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import {
+  REPORT_WRAPPER, createResponseLedger, jointRelease, jsonBound, releaseWhenEnded, responseGone,
+} from './processing-responses.js';
+
+export {
+  REPORT_PAGE_RESPONSE_BYTES, REPORT_READERS, RESPONSE_BYTES, RESPONSE_METADATA_BYTES, createResponseLedger,
+  jsonBound, statusResponseBytes,
+} from './processing-responses.js';
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const FORBIDDEN_PATH_KEYS = new Set(['watermarkPath', 'scaleMapPath', 'projectRoot']);
@@ -149,7 +157,15 @@ function isNativeProcessingError(error) {
   return error?.name === 'NativeProcessingError' || error?.name === 'NativeJobError';
 }
 
+// Native processing refused unadmitted work as temporarily busy: worth asking
+// again shortly. Provisional (RS-01).
+const NATIVE_BUSY_RETRY_AFTER_SECONDS = 1;
+
 function sendNativeProcessingError(res, error) {
+  if (error?.code === 'native_busy') {
+    res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
+    return sendError(res, 503, 'PROCESSING_BUSY', 'Processing is busy. Try again shortly.');
+  }
   return error?.code === 'native_unavailable'
     ? sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing is unavailable; restart the server to use it again.')
     : sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing could not accept the job. Try again.');
@@ -161,6 +177,79 @@ function handleError(error, res, next) {
   return sendError(res, errorStatus(error), error.code, error.message, error.field);
 }
 
+function sendReportError(error, res, next) {
+  if (error?.code === 'report_unavailable') {
+    return sendError(res, 404, 'PROCESSING_REPORT_NOT_FOUND', 'This processing job has no report.');
+  }
+  if (error?.code === 'report_expired') {
+    return sendError(res, 410, 'PROCESSING_REPORT_EXPIRED', 'This processing job\'s report is no longer available.');
+  }
+  if (error?.code === 'report_cursor') {
+    return sendError(res, 400, 'INVALID_REPORT_CURSOR', 'The report position is not one of that section.', 'position');
+  }
+  if (error?.code === 'native_busy') {
+    return sendError(res, 503, 'PROCESSING_REPORT_BUSY', 'Too many report pages are being read. Try again.');
+  }
+  return handleError(error, res, next);
+}
+
+const OUTGOING_TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
+
+// EA-10A: whether `job`'s status is its outgoing terminal result
+// presentation, which stays outside the permanent reporting allowance until
+// its replacement. Decided by the job's presentation contract, fixed when it
+// was submitted, and its state; never by the size of what it presents. A
+// permanent report-bearing job never is, whatever its report's publication
+// or expiry; any job's queued or running status is a bounded projection.
+function outgoingTerminal(job) {
+  return job.presentation !== 'report' && OUTGOING_TERMINAL_STATES.has(job.state);
+}
+
+// The most bytes of `{"ok":true,"job":{…}}` besides its fields' values: the
+// wrapper, field names and punctuation.
+const STATUS_FRAME_BYTES = 128;
+
+// Sends the bounded status projection of `job` (summary first, EA-15),
+// admitted to `responses` for an upper bound of its size computed from the
+// job's fields before the projection, its text or its bytes exist; answered
+// as temporarily busy when it cannot be charged, and not built for a client
+// already gone.
+function sendBoundedStatus(res, responses, job) {
+  const report = job.report ?? undefined;
+  const bound = STATUS_FRAME_BYTES + jsonBound(job.id) + jsonBound(job.state) + jsonBound(job.progress)
+    + jsonBound(job.error) + jsonBound(report);
+  const permit = responses.admitStatus(bound);
+  if (!permit) return sendError(res, 503, 'PROCESSING_STATUS_BUSY', 'Processing status is busy. Try again.');
+  releaseWhenEnded(res, permit.release);
+  if (responseGone(res)) return undefined;
+  const body = Buffer.from(JSON.stringify({ ok: true, job: boundedJobSnapshot(job) }));
+  return res.status(200).type('application/json').send(body);
+}
+
+const REPORT_SECTIONS = new Set(['sources', 'artifacts', 'members', 'identities', 'diagnostics']);
+
+function parseReportCount(value, field) {
+  if (typeof value !== 'string' || !/^(?:0|[1-9][0-9]{0,15})$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new AssetProcessingError(`${field} must be a non-negative integer.`, { code: 'INVALID_REPORT_CURSOR', field });
+  }
+  return Number(value);
+}
+
+// `section`, and the cursor `position` and `offset` given together or not at all.
+function parseReportRequest(query) {
+  const { section, position, offset } = query;
+  if (typeof section !== 'string' || !REPORT_SECTIONS.has(section)) {
+    throw new AssetProcessingError('section must be sources, artifacts, members, identities or diagnostics.', {
+      code: 'INVALID_REPORT_SECTION', field: 'section',
+    });
+  }
+  if (position === undefined && offset === undefined) return { section, cursor: null };
+  return {
+    section,
+    cursor: { position: parseReportCount(position, 'position'), offset: parseReportCount(offset ?? '0', 'offset') },
+  };
+}
+
 function clientJobSnapshot(job) {
   return {
     id: job.id,
@@ -168,6 +257,23 @@ function clientJobSnapshot(job) {
     progress: job.progress,
     result: job.result,
     error: job.error,
+    // Summary first (EA-15): present only where the job's report was
+    // published; a job without one is presented exactly as before.
+    ...(job.report ? { report: job.report } : {}),
+  };
+}
+
+// The bounded status projection: a permanent report-bearing job presents its
+// summary, never an outgoing result graph, and a queued or running job has no
+// result yet.
+function boundedJobSnapshot(job) {
+  return {
+    id: job.id,
+    state: job.state,
+    progress: job.progress,
+    result: null,
+    error: job.error,
+    ...(job.report ? { report: job.report } : {}),
   };
 }
 
@@ -473,6 +579,9 @@ export function createProcessingRouter({
   alreadyCoordinatedProcessingExecutor,
   applicationLogger = null,
   creationOperationOrchestrator = null,
+  // The combined status and detail response allowance; injected only to
+  // observe it in tests.
+  responseLedger = createResponseLedger(),
 } = {}) {
   if (!watermarkService || typeof watermarkService.listWatermarks !== 'function') throw new TypeError('watermarkService is required');
   if (!watermarkDefaultService || typeof watermarkDefaultService.getDefaultWatermarkId !== 'function'
@@ -585,15 +694,66 @@ export function createProcessingRouter({
   // Both may answer asynchronously.
   const jobs = nativeProcessingClient ?? processingJobService;
   if (jobs) {
+    const responses = responseLedger;
     router.get('/processing/jobs/:id', async (req, res, next) => {
       try {
         const job = await jobs.getJob(req.params.id);
         if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-        return res.json({ ok: true, job: clientJobSnapshot(job) });
+        if (outgoingTerminal(job)) return res.json({ ok: true, job: clientJobSnapshot(job) });
+        return sendBoundedStatus(res, responses, job);
       } catch (error) {
         return handleError(error, res, next);
       }
     });
+
+    if (typeof nativeProcessingClient?.getJobReport === 'function') {
+      router.get('/processing/jobs/:id/report', async (req, res, next) => {
+        let request;
+        try {
+          request = parseReportRequest(req.query);
+        } catch (error) {
+          return handleError(error, res, next);
+        }
+        // Admitted only within the shared allowance, before anything is
+        // read; refused at once otherwise, holding nothing (CAP-01). The
+        // reader and its bytes stay charged until both the native retrieval
+        // (and the page it produced) and the response have ended: a client
+        // that goes away first does not free them while the retrieval still
+        // owns its exchange or its page.
+        const permit = responses.admitDetail();
+        if (!permit) return sendError(res, 503, 'PROCESSING_REPORT_BUSY', 'Too many report pages are being read. Try again.');
+        const end = jointRelease(permit, ['retrieval', 'response']);
+        releaseWhenEnded(res, () => end('response'));
+        let page;
+        try {
+          page = await nativeProcessingClient.getJobReport(req.params.id, request);
+        } catch (error) {
+          end('retrieval');
+          if (responseGone(res)) return undefined;
+          return sendReportError(error, res, next);
+        }
+        try {
+          if (responseGone(res)) return undefined;
+          if (!page) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+          // The report object as copied once from the worker's frame,
+          // written as it is inside the response's wrapper, never parsed
+          // into a tree or serialized again here; from here the response
+          // owns the page until it ends.
+          res.status(200)
+            .set('Cache-Control', 'no-store')
+            .type('application/json')
+            .set('Content-Length', String(REPORT_WRAPPER.length + page.body.length + 1));
+          res.write(REPORT_WRAPPER);
+          res.write(page.body);
+          return res.end('}');
+        } catch (error) {
+          if (responseGone(res)) return undefined;
+          return handleError(error, res, next);
+        } finally {
+          end('retrieval');
+        }
+      });
+    }
 
     router.post('/processing/jobs/:id/cancel', async (req, res, next) => {
       try {

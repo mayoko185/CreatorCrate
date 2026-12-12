@@ -61,6 +61,7 @@ import {
   ARCHIVE_SOURCE_IMAGE_EXTENSIONS,
   ARCHIVES_GENERATED_BY,
   ArchiveProcessingError,
+  replaceExtension,
   deriveArchivePlans,
   normalizeArchiveOptions,
   writeArchiveFile,
@@ -192,9 +193,12 @@ function normalizeWatermarkServiceOptions(options, scaleMap) {
   }
 }
 
-// The registration context versions of native Archive and Watermark operations.
-const NATIVE_ARCHIVES_VERSION = 1;
-const NATIVE_WATERMARK_VERSION = 1;
+// The registration context version of the native Archive and Watermark operations this
+// application plans. The native worker registers their rounds itself, version 2 under the
+// authorization it admitted (native `generated::Authorization`) and supported historical
+// version 1 rounds under their recorded expectations (native `persistence::generated`).
+const NATIVE_ARCHIVES_VERSION = 2;
+const NATIVE_WATERMARK_VERSION = 2;
 // How a native Watermark output that was not published ended, as its result presents it.
 const NATIVE_UNPUBLISHED_STATUS = Object.freeze({
   uncertain: 'uncertain',
@@ -1250,7 +1254,8 @@ export function createAssetProcessingService({
       }
       throw err;
     }
-    return plans.some((plan) => plan.entries.length === 0) ? [] : plans;
+    // A compact plan lists no members (`entries: null`); every plan holds every source.
+    return plans.some((plan) => plan.entries !== null && plan.entries.length === 0) ? [] : plans;
   }
 
   function preflightArchivePlans(project, projectId, projectDir, sources, options, provenance = {}) {
@@ -1266,8 +1271,8 @@ export function createAssetProcessingService({
     }
 
     const generatedBy = provenance.generatedBy || WATERMARK_GENERATED_BY;
-    // A native operation verifies an incumbent's recorded bytes itself, once, when it establishes
-    // its eligibility at execution; it requires no recorded filesystem identity.
+    // A native operation verifies an incumbent's recorded bytes itself, once, where it captures it
+    // at execution; it requires no recorded filesystem identity.
     const nativeReplacement = provenance.nativeReplacement === true;
     const expectedWatermarkId = provenance.watermarkId;
     const requireNullWatermarkId = provenance.requireNullWatermarkId === true;
@@ -5654,8 +5659,10 @@ export function createAssetProcessingService({
   // The Watermark result. `outputStatus(item)` is how a planned output ended, `written` once
   // public and registered; a skipped output keeps its planning status. Only written outputs
   // are generated, and a result with a planned output not written is incomplete.
+  // `outputOutcome(item)` may add a native output's stable `reason` and bounded `detail`.
   function watermarkResult({
     assetIds, options, sources, generatedAssets, deletedAssets = [], artifacts = [], outputStatus,
+    outputOutcome = () => null,
   }) {
     const planned = sources.flatMap((source) => source.outputs.filter((output) => output.item));
     const written = planned.filter((output) => outputStatus(output.item) === 'written');
@@ -5687,6 +5694,7 @@ export function createAssetProcessingService({
             format: output.outputFormat,
             relativePath: output.outputRelativePath,
             status: output.item ? outputStatus(output.item) : output.status,
+            ...(output.item ? outputOutcome(output.item) ?? {} : {}),
           })),
         })),
         sourceAction: source.deleteEligible ? 'delete' : 'keep',
@@ -5979,6 +5987,8 @@ export function createAssetProcessingService({
         sizeBytes: artifact.size_bytes,
         sha256: artifact.sha256,
         status: artifact.status ?? 'written',
+        // A native outcome's stable classification and bounded explanation, when it has one.
+        ...(artifact.reason !== undefined ? { reason: artifact.reason, detail: artifact.detail ?? null } : {}),
       })),
       sources: sources.map((source) => ({
         assetId: source.asset.id,
@@ -6060,15 +6070,89 @@ export function createAssetProcessingService({
     }
   }
 
-  function archiveStagingPlan(projectId, assetIds, rawOptions) {
+  // Archive plans without their member lists: every plan holds every selected
+  // source, named by the plan's extension, so the member names are checked
+  // for collisions once per distinct extension, as each plan's would be, and
+  // never listed per plan (the native decoder derives them).
+  function deriveCompactArchivePlans({ sources, options, projectSlug }) {
+    const plans = deriveArchivePlans({ sources: [], options, projectSlug });
+    const checked = new Set();
+    for (const plan of plans) {
+      const extension = plan.imageFormat === 'jpeg' ? 'jpg' : plan.imageFormat;
+      if (checked.has(extension)) continue;
+      checked.add(extension);
+      const names = new Map();
+      for (const source of sources) {
+        const name = replaceExtension(source.sourceRelativePath, extension);
+        const key = name.toLowerCase();
+        if (names.has(key)) {
+          throw new ArchiveProcessingError(
+            `Archive ${path.posix.basename(plan.relativePath)} has conflicting entry names: "${names.get(key)}" and "${name}".`,
+            { code: 'ARCHIVE_ENTRY_COLLISION' },
+          );
+        }
+        names.set(key, name);
+      }
+    }
+    return sources.length === 0 ? [] : plans.map((plan) => ({ ...plan, entries: null }));
+  }
+
+  /**
+   * The dormant compact Archive specification of the native staging
+   * (`StageArchives`, EA-P2A, EA-16R): the plan seam of a native job of
+   * `projectId`, its selection and options checked now. `owner` is the
+   * project directory ownership token the operation is submitted under (64
+   * lowercase hexadecimal digits), as the submitting caller read it from the
+   * project's bound ownership; the worker compares it with the current
+   * binding before it reads any source. The returned function, called inside
+   * the project's coordination once the worker selected the job, plans with
+   * the existing destination checks and resolves with the specification:
+   * the scope and registration context, the selected sources once (`sources`:
+   * their asset ids and project-relative paths, in selection order), the
+   * owner, and per planned archive its format, settings, destination,
+   * incumbent and registration authority, with no member list. Not used by
+   * any deployed caller: the synchronous `archive_create` path keeps the
+   * expanded form (`archiveCreateJob`).
+   */
+  function archiveStagingPlan(projectId, assetIds, rawOptions, { owner } = {}) {
+    if (typeof owner !== 'string' || !/^[0-9a-f]{64}$/.test(owner)) {
+      throw new AssetProcessingError('The project ownership token is required.', { code: 'PROJECT_OWNERSHIP_REQUIRED' });
+    }
     const options = archiveRequestOptions(projectId, assetIds, rawOptions);
     return async ({ project }) => {
       requireProjectDirectory(project);
+      const projectDir = resolveProjectAbsPath(project);
       const sources = selectArchiveSources(projectId, assetIds, (source) => pathKey(source.sourceRelativePath));
-      const plans = deriveArchivePlanSet(project, sources, options, deriveArchivePlans);
+      const plans = preflightArchivePlans(project, projectId, projectDir, sources, options, {
+        derivePlans: deriveCompactArchivePlans,
+        generatedBy: ARCHIVES_GENERATED_BY,
+        requireNullWatermarkId: true,
+        archiveLabel: 'standalone archive',
+        nativeReplacement: true,
+      });
+      const ids = new Array(sources.length);
+      const paths = new Array(sources.length);
+      sources.forEach((source, index) => {
+        ids[index] = source.asset.id;
+        paths[index] = source.sourceRelativePath;
+      });
       const specification = {
         scope: { project_id: projectId, directory: project.project_dir, archived: isProjectArchived(project) },
-        archives: plans.map(archiveSpecificationEntry),
+        registration: { operation: 'archives', version: NATIVE_ARCHIVES_VERSION },
+        sources: { ids, paths },
+        owner,
+        archives: plans.map((archive) => ({
+          format: archive.format,
+          image_format: archive.imageFormat,
+          ...(archive.imageFormat === 'png' ? {} : { quality: archive.quality }),
+          ...(archive.imageFormat === 'webp' ? { lossless: archive.lossless } : {}),
+          path: archive.relativePath,
+          ...(archive.ownership === 'creatorcrate-owned-replace' ? {
+            incumbent: { sha256: archive.artifact.sha256.toLowerCase() },
+          } : {}),
+          registration: { relativePath: archive.relativePath },
+          authorization: nativeArchiveAuthorization(archive),
+        })),
       };
       return { specification: JSON.stringify(specification), paths: plans.length };
     };
@@ -6089,7 +6173,7 @@ export function createAssetProcessingService({
    * needs, including its destination row's state as planned, which the registration expects.
    * Paths an unsettled native operation still protects refuse the plan. `present` maps the
    * job's retained result to the existing Watermark result; every output skipped leaves no
-   * operation and no retained result. Rounds are registered by `registerNativeWatermark`.
+   * operation and no retained result. Rounds are registered by the native worker.
    */
   function watermarkCreateJob(projectId, assetIds, rawOptions) {
     checkWatermarkSelection(projectId, assetIds);
@@ -6165,16 +6249,10 @@ export function createAssetProcessingService({
           ...(item.incumbentSha256 ? { incumbent: { sha256: item.incumbentSha256 } } : {}),
           registration: {
             relativePath: item.outputRelativePath,
-            sourceAssetId: item.asset.id,
-            sourceRelativePath: item.sourceRelativePath,
-            variant: item.variant,
             filename: item.outputFilename,
             extension: item.outputExtension,
-            categoryId: item.outputCategoryId,
-            nestedPath: item.outputNestedPath,
-            destination: item.destinationAsset
-              ? nativeWatermarkDestination(item.destinationAsset, item.destinationProvenance) : null,
           },
+          authorization: nativeWatermarkAuthorization(item, options, watermark.identity),
         })),
       };
       return { specification: JSON.stringify(specification), paths: items.length };
@@ -6207,7 +6285,11 @@ export function createAssetProcessingService({
           ? assetRepository.findByProjectIdAndPath(projectId, item.outputRelativePath) : null;
         return [item, {
           status,
-          asset: row && String(row.generated_output_sha256).toLowerCase() === native.sha256 ? row : null,
+          asset: row && native.sha256 !== null
+            && String(row.generated_output_sha256).toLowerCase() === native.sha256 ? row : null,
+          // An unapplied output keeps the worker's stable classification (`not_admitted`,
+          // `occupied`, `changed`, ...; null for a failed rendering) beside its bounded detail.
+          outcome: applied ? null : { reason: native.reason ?? null, detail: native.detail ?? null },
         }];
       }));
       return watermarkResult({
@@ -6216,29 +6298,40 @@ export function createAssetProcessingService({
         sources: planned.sources,
         generatedAssets: [...outcomes.values()].map((outcome) => outcome.asset).filter(Boolean),
         outputStatus: (item) => outcomes.get(item).status,
+        outputOutcome: (item) => outcomes.get(item).outcome,
       });
     };
     return { kind: 'watermark_create', plan, present };
   }
 
-  // The destination row's state as Watermark planning read it: what the registration of its
-  // replacement expects, never read again (`buildWatermarkChanges`).
-  function nativeWatermarkDestination(asset, provenance) {
+  // The business authorization of one planned Watermark output (native
+  // `generated::Authorization`, the one field contract between the worker's admission and
+  // its native registration): the managed Watermark's original identity, the requested
+  // source, mode, variant and category binding, and the owned destination row's generated
+  // facts as planning read them (null: a new row is inserted). Descriptive metadata (size,
+  // modification time, presence, animation, source generation) is deliberately absent: it
+  // authorizes nothing (WP3-D2).
+  function nativeWatermarkAuthorization(item, options, identity) {
+    const destination = item.destinationAsset;
     return {
-      id: asset.id,
-      generated_source_asset_id: asset.generated_source_asset_id,
-      generated_source_relative_path: asset.generated_source_relative_path,
-      generated_mode: asset.generated_mode,
-      generated_variant: asset.generated_variant,
-      generated_output_sha256: asset.generated_output_sha256,
-      generated_watermark_id: asset.generated_watermark_id,
-      extension: asset.extension,
-      size_bytes: asset.size_bytes,
-      modified_at: asset.modified_at,
-      is_present: asset.is_present,
-      source_animated: asset.source_animated,
-      source_generation: asset.source_generation,
-      provenance: provenance ?? null,
+      watermark: {
+        watermark: { id: identity.id, storage_key: identity.storageKey },
+        mode: options.mode,
+        variant: item.variant ?? null,
+        source: { id: item.asset.id, path: item.sourceRelativePath },
+        category: item.outputCategoryId ?? null,
+        nested_path: item.outputNestedPath ?? '',
+        destination: destination ? {
+          id: destination.id,
+          generated_source_asset_id: destination.generated_source_asset_id,
+          generated_source_relative_path: destination.generated_source_relative_path,
+          generated_mode: destination.generated_mode,
+          generated_variant: destination.generated_variant ?? null,
+          generated_output_sha256: destination.generated_output_sha256,
+          generated_watermark_id: destination.generated_watermark_id,
+          generated_output_provenance: item.destinationProvenance ?? null,
+        } : null,
+      },
     };
   }
 
@@ -6248,12 +6341,12 @@ export function createAssetProcessingService({
    * the existing destination checks (`preflightArchivePlans`, reading no content): a free
    * destination, or the generated archive CreatorCrate recorded there, offered for
    * replacement only when the user enabled it, with its recorded digest. The native operation
-   * hashes that incumbent once, when it establishes the batch's eligibility before any
-   * rendering. Paths an unsettled native operation still protects refuse the plan. Each plan
+   * hashes that incumbent once, where it captures it for replacement, after rendering. Paths
+   * an unsettled native operation still protects refuse the plan. Each plan
    * carries what its registration needs; `present` maps the job's retained result, once it
    * settled, to the existing Archive result, including the partial outcome of a job that
-   * failed or was stopped after it began. Rounds are registered by
-   * `registerNativeArchives`.
+   * failed or was stopped after it began. Rounds are registered by the native
+   * worker.
    */
   function archiveCreateJob(projectId, assetIds, rawOptions) {
     const options = archiveRequestOptions(projectId, assetIds, rawOptions);
@@ -6282,16 +6375,8 @@ export function createAssetProcessingService({
           ...(archive.ownership === 'creatorcrate-owned-replace' ? {
             incumbent: { sha256: archive.artifact.sha256.toLowerCase() },
           } : {}),
-          registration: {
-            relativePath: archive.relativePath,
-            kind: archive.kind,
-            artifact: archive.artifact ? {
-              id: archive.artifact.id,
-              sha256: archive.artifact.sha256,
-              output_provenance: archive.artifact.output_provenance ?? null,
-            } : null,
-            comicSourceUpdate: archive.comicSourceUpdate ?? null,
-          },
+          registration: { relativePath: archive.relativePath },
+          authorization: nativeArchiveAuthorization(archive),
         })),
       };
       return { specification: JSON.stringify(specification), paths: plans.length };
@@ -6321,12 +6406,14 @@ export function createAssetProcessingService({
           : null;
         const known = status !== 'not-written';
         return {
-          id: row?.sha256 === native.sha256 ? row.id : null,
+          id: row && native.sha256 !== null && row.sha256 === native.sha256 ? row.id : null,
           kind: archive.kind,
           relative_path: archive.relativePath,
           size_bytes: known ? native.size_bytes : null,
           sha256: known ? native.sha256 : null,
           status,
+          // An unapplied archive keeps the worker's stable classification and bounded detail.
+          ...(applied ? {} : { reason: native.reason ?? null, detail: native.detail ?? null }),
         };
       });
       return archivesResult(assetIds, planned.sources, planned.plans, artifacts);
@@ -6334,153 +6421,25 @@ export function createAssetProcessingService({
     return { kind: 'archive_create', plan, present };
   }
 
-  // A native modification time, rounded to milliseconds as revalidateArchivePublications
-  // rounds a published archive's for scanner reconciliation.
-  function nativeModifiedAt(modified) {
-    const { seconds, nanoseconds } = modified ?? {};
-    if (!Number.isSafeInteger(seconds) || !Number.isSafeInteger(nanoseconds)
-      || nanoseconds < 0 || nanoseconds >= 1e9) {
-      return null;
-    }
-    return new Date(Math.round(seconds * 1000 + nanoseconds / 1e6)).toISOString();
-  }
-
-  function parseNativeContext(text) {
-    try {
-      const value = typeof text === 'string' ? JSON.parse(text) : null;
-      return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * The domain registration of one round of a native Archive operation, run synchronously
-   * inside its receipt transaction (src/native/registration-receipts.js `registerOnce`):
-   * every published or replacing item is registered from the facts the operation recorded
-   * with it, as the existing Archive commits its archives (`buildArchiveArtifactChanges`,
-   * under the same artifact and comic-source expectations). A captured incumbent registers
-   * nothing of its own. Throws, committing nothing, for a round it does not recognize.
-   */
-  function registerNativeArchives({ operation, items }) {
-    const invalid = (message) => new AssetProcessingError(message, { code: 'NATIVE_REGISTRATION_INVALID' });
-    const context = parseNativeContext(operation?.context);
-    if (operation?.label !== 'Archive' || context?.operation !== 'archives'
-      || context.version !== NATIVE_ARCHIVES_VERSION || !isPositiveSafeInteger(operation.projectId)) {
-      throw invalid('The registration round is not a native Archive operation.');
-    }
-    const plans = [];
-    for (const item of items) {
-      if (item.effect === 'capture') continue;
-      const facts = parseNativeContext(item.context);
-      const planned = facts?.plan;
-      const modifiedAt = nativeModifiedAt(facts?.modified);
-      if (!['publish', 'replace'].includes(item.effect) || !planned || planned.relativePath !== item.path
-        || !isSha256(facts.sha256) || !isPositiveSafeInteger(facts.size_bytes) || modifiedAt === null
-        || (item.effect === 'replace' && !planned.artifact)) {
-        throw invalid(`The registration round's item ${item.ordinal} is not a native Archive publication.`);
-      }
-      plans.push({
-        relativePath: planned.relativePath,
-        kind: planned.kind,
-        artifact: planned.artifact,
-        sha256: facts.sha256,
-        outputProvenance: parseGeneratedOutputProvenance(facts.provenance) ? facts.provenance : null,
-        publishedSource: { sizeBytes: facts.size_bytes, modifiedAt },
-        comicSourceUpdate: planned.comicSourceUpdate,
-      });
-    }
-    const updated = assetRepository.applyAssetWatermarks(operation.projectId, buildArchiveArtifactChanges(plans));
-    if (!updated
-      || !Array.isArray(updated.artifactReplaced)
-      || !Array.isArray(updated.artifactOutputs)
-      || updated.artifactReplaced.length + updated.artifactOutputs.length !== plans.length) {
-      throw new Error('Generated artifact repository returned an unexpected result.');
-    }
-    let replaced = 0;
-    let output = 0;
+  // The business authorization of one planned standalone archive (native
+  // `generated::Authorization`, the one field contract between the worker's admission and
+  // its native registration): its kind, the owned artifact row to update as planning read it
+  // (null: a new row is inserted), and for a comic destination the indexed companion asset
+  // row the publication updates (null: none indexed). The companion's descriptive source
+  // facts are not part of it (WP3-D2).
+  function nativeArchiveAuthorization(archive) {
+    const comic = ['cbz', 'cbr', 'cb7'].includes(deriveExtensionFromFilename(archive.relativePath));
     return {
-      artifacts: plans.map((plan) => {
-        const row = plan.artifact ? updated.artifactReplaced[replaced++] : updated.artifactOutputs[output++];
-        return { id: row.id, relativePath: row.relative_path };
-      }),
+      archive: {
+        kind: archive.kind,
+        artifact: archive.artifact ? {
+          id: archive.artifact.id,
+          sha256: archive.artifact.sha256,
+          output_provenance: archive.artifact.output_provenance ?? null,
+        } : null,
+        ...(comic ? { comic: archive.comicSourceUpdate?.assetId ?? null } : {}),
+      },
     };
-  }
-
-  /**
-   * The domain registration of one round of a native Watermark operation, run synchronously
-   * inside its receipt transaction (src/native/registration-receipts.js `registerOnce`): every
-   * published or replacing item is registered from the facts the operation recorded with it,
-   * as the existing Watermark commits its outputs (`buildWatermarkChanges`). An output whose
-   * destination row the plan read updates that row under the state it read, including one
-   * whose recorded file was absent; any other is inserted. A captured incumbent registers
-   * nothing of its own. Throws, committing nothing, for a round it does not recognize.
-   */
-  function registerNativeWatermark({ operation, items }) {
-    const invalid = (message) => new AssetProcessingError(message, { code: 'NATIVE_REGISTRATION_INVALID' });
-    const context = parseNativeContext(operation?.context);
-    if (operation?.label !== 'Watermark' || context?.operation !== 'watermark'
-      || context.version !== NATIVE_WATERMARK_VERSION || !isPositiveSafeInteger(context.watermarkId)
-      || typeof context.mode !== 'string' || !isPositiveSafeInteger(operation.projectId)) {
-      throw invalid('The registration round is not a native Watermark operation.');
-    }
-    const outputs = [];
-    for (const item of items) {
-      if (item.effect === 'capture') continue;
-      const facts = parseNativeContext(item.context);
-      const planned = facts?.plan;
-      const destination = planned?.destination ?? null;
-      const modifiedAt = nativeModifiedAt(facts?.modified);
-      if (!['publish', 'replace'].includes(item.effect) || !planned || planned.relativePath !== item.path
-        || !isPositiveSafeInteger(planned.sourceAssetId) || typeof planned.sourceRelativePath !== 'string'
-        || typeof planned.filename !== 'string' || typeof planned.extension !== 'string'
-        || !isSha256(facts.sha256) || !isPositiveSafeInteger(facts.size_bytes) || modifiedAt === null
-        || (destination !== null && !isPositiveSafeInteger(destination?.id))
-        || (item.effect === 'replace' && !destination)) {
-        throw invalid(`The registration round's item ${item.ordinal} is not a native Watermark publication.`);
-      }
-      outputs.push({
-        asset: { id: planned.sourceAssetId },
-        sourceRelativePath: planned.sourceRelativePath,
-        variant: planned.variant,
-        outputRelativePath: item.path,
-        outputFilename: planned.filename,
-        outputExtension: planned.extension,
-        outputCategoryId: planned.categoryId ?? null,
-        outputNestedPath: planned.nestedPath ?? '',
-        outputStats: { size: facts.size_bytes, mtime: new Date(modifiedAt) },
-        // The renderer writes still images, which the scanner's own inspector classifies as
-        // not animated for WebP and does not classify for other formats.
-        outputAnimated: planned.extension === 'webp' ? false : null,
-        outputSha256: facts.sha256,
-        outputProvenance: parseGeneratedOutputProvenance(facts.provenance) ? facts.provenance : null,
-        destinationAsset: destination,
-        destinationProvenance: destination?.provenance ?? null,
-      });
-    }
-    const updated = assetRepository.applyAssetWatermarks(
-      operation.projectId,
-      buildWatermarkChanges(outputs, { mode: context.mode }, context.watermarkId),
-    );
-    if (!updated
-      || !Array.isArray(updated.replaced)
-      || !Array.isArray(updated.outputs)
-      || updated.replaced.length + updated.outputs.length !== outputs.length) {
-      throw new Error('Asset watermark repository returned an unexpected result.');
-    }
-    let replaced = 0;
-    let inserted = 0;
-    return {
-      assets: outputs.map((output) => {
-        const row = output.destinationAsset ? updated.replaced[replaced++] : updated.outputs[inserted++];
-        return { id: row.id, relativePath: row.relative_path };
-      }),
-    };
-  }
-
-  // The domain registration of a native operation's round, by the operation its label names.
-  function registerNativeProcessing(round) {
-    return round?.operation?.label === 'Watermark' ? registerNativeWatermark(round) : registerNativeArchives(round);
   }
 
   async function createArchives(projectId, assetIds, rawOptions, onProgress, coordinationToken) {
@@ -7848,9 +7807,6 @@ export function createAssetProcessingService({
     archiveStagingPlan,
     archiveCreateJob,
     watermarkCreateJob,
-    registerNativeArchives,
-    registerNativeWatermark,
-    registerNativeProcessing,
     editWorkflowPrompts,
     editSelectedWorkflowPrompts: editWorkflowPrompts,
     createAlreadyCoordinatedExecutor,

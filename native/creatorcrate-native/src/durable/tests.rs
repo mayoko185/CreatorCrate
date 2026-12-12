@@ -1,5 +1,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
@@ -9,6 +11,7 @@ use super::*;
 use crate::filesystem::movement::{Disposal, DisposalMode, Restoration};
 use crate::filesystem::removal::Outcome;
 use crate::filesystem::workspace::tests::Scratch;
+use crate::persistence::records::NewOperation;
 use crate::persistence::tests::{GENERATION, database};
 
 const EFFECTS_SQL: &str = include_str!("../../schema/effects.sql");
@@ -132,6 +135,20 @@ fn occupy_new_slot(operation_dir: &Path, name: &str) {
     std::fs::write(slot.join(name), "occupant").unwrap();
 }
 
+/// Links the stage of the copy about to be published, the only copy stage
+/// of `operation_dir` that still has a single name, at `target`: what a
+/// replayed link whose first attempt succeeded leaves, so the copy's own
+/// link then fails with `EEXIST` and settles as uncertain.
+fn link_copy_stage(operation_dir: &Path, target: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let stage = std::fs::read_dir(operation_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(publish::COPY_STAGE))
+        .find(|stage| stage.metadata().is_ok_and(|meta| meta.nlink() == 1))
+        .expect("the stage of the copy in flight");
+    std::fs::hard_link(stage, target).unwrap();
+}
+
 fn refused<T>(result: Result<T, DurableError>) -> bool {
     matches!(result, Err(DurableError::Refused(_)))
 }
@@ -156,7 +173,7 @@ fn preparation_precedes_the_directory_and_intent_precedes_mutation() {
     // record stays `preparing` without establishing anything about it.
     std::fs::create_dir(fx.operation_dir(1)).unwrap();
     std::fs::write(fx.operation_dir(1).join("foreign"), "kept").unwrap();
-    let Err(DurableError::Filesystem(error)) = prepare(&mut store, &scope, spec(1), BYTES) else {
+    let Err(DurableError::Filesystem(error)) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES) else {
         panic!("an existing directory is not adopted");
     };
     assert_eq!(error.kind, FsErrorKind::Occupied);
@@ -177,7 +194,7 @@ fn preparation_precedes_the_directory_and_intent_precedes_mutation() {
 
     // A prepared operation owns a retained directory: dropping its
     // workspace does not remove the private data staged there.
-    let (prepared, dir) = prepare(&mut store, &scope, spec(2), BYTES).unwrap();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(2), BYTES).unwrap();
     assert!(fx.operation_dir(2).is_dir());
     let stage = staged(dir.workspace(), "out.png", "rendered");
 
@@ -202,7 +219,7 @@ fn preparation_precedes_the_directory_and_intent_precedes_mutation() {
 
     // An uncommitted record creates no directory.
     assert!(matches!(
-        prepare(&mut store, &scope, spec(3), BYTES),
+        prepare_unsupervised(&mut store, &scope, spec(3), BYTES),
         Err(DurableError::Persistence(
             PersistenceError::GenerationMismatch
         ))
@@ -227,7 +244,7 @@ fn a_not_prepared_operation_never_reopens_a_directory_of_its_name() {
     .unwrap();
     drop(displaced);
     let fenced = Scope::grant(Some(7), "projects".to_owned(), fx.root(), fenced);
-    let Err(DurableError::Filesystem(error)) = prepare(&mut store, &fenced, spec(1), BYTES) else {
+    let Err(DurableError::Filesystem(error)) = prepare_unsupervised(&mut store, &fenced, spec(1), BYTES) else {
         panic!("an area holding residue creates nothing");
     };
     assert_eq!(error.kind, FsErrorKind::Residue);
@@ -262,11 +279,11 @@ fn binds_private_data_to_its_operation_and_keeps_candidates_on_refusal() {
     fx.file("v/x.png", "old x");
     let scope = fx.scope();
     let (mut store_a, mut store_b, reader) = (fx.store(), fx.store(), fx.store());
-    let (prepared, a) = prepare(&mut store_a, &scope, spec(1), BYTES).unwrap();
+    let (prepared, a) = prepare_unsupervised(&mut store_a, &scope, spec(1), BYTES).unwrap();
     let _a = prepared
         .begin(vec![intent(Effect::Publish, "out/a.png", None)])
         .unwrap();
-    let (prepared, b) = prepare(&mut store_b, &scope, spec(2), BYTES).unwrap();
+    let (prepared, b) = prepare_unsupervised(&mut store_b, &scope, spec(2), BYTES).unwrap();
     let mut operation = prepared
         .begin(vec![
             intent(Effect::Publish, "out/b.png", None),
@@ -324,7 +341,7 @@ fn binds_private_data_to_its_operation_and_keeps_candidates_on_refusal() {
     let candidate_name = candidate.name().to_owned();
     let sibling = staged(&candidate, "sibling.png", "sibling");
     let stage = staged(&candidate, "x.png", "new x");
-    let authorized = |_: &rustix::fs::Stat| true;
+    let authorized = |_: &crate::filesystem::replacement::Occupant<'_>| Ok::<_, crate::filesystem::workspace::FsError>(());
 
     // An early refusal that the caller only tests and drops, error and
     // candidate together, removes nothing from the candidate workspace.
@@ -369,14 +386,17 @@ fn binds_private_data_to_its_operation_and_keeps_candidates_on_refusal() {
         panic!("the next item is a copy, not a replacement");
     };
 
-    // Two uncertain copies: a name taken after each lookup makes its link
-    // fail with EEXIST. Each item records its own retained candidate.
+    // Two uncertain copies: a name taken by the copy's own stage after each
+    // lookup makes its link fail with EEXIST. Each item records its own
+    // retained candidate.
+    let operation_dir = fx.operation_dir(2);
     let occupy = |path: &str| {
         let (target, mut calls) = (fx.root_path.join(path), 0);
+        let operation_dir = operation_dir.clone();
         move |_: u64| {
             calls += 1;
             if calls == 2 {
-                std::fs::write(&target, "occupant").unwrap();
+                link_copy_stage(&operation_dir, &target);
             }
             Flow::Continue
         }
@@ -541,7 +561,7 @@ fn records_executes_and_reopens_only_under_its_granted_scope() {
     // The record names the scope the operation was prepared under, and its
     // effects land beneath that scope's root only: no other root can be
     // supplied once it is prepared.
-    let (prepared, dir) = prepare(&mut store, &project_a, spec(1), BYTES).unwrap();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &project_a, spec(1), BYTES).unwrap();
     let mut operation = prepared
         .begin(vec![
             intent(Effect::Publish, "out/a.png", None),
@@ -612,7 +632,7 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
     let scope = fx.scope();
     let mut store = fx.store();
 
-    let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
     let mut operation = prepared
         .begin(vec![
             intent(Effect::Publish, "out/a.png", None),
@@ -640,7 +660,7 @@ fn records_typed_outcomes_and_registers_only_complete_effects() {
     let copied = operation.copy(&dir, |_| Flow::Continue).unwrap();
     assert!(matches!(copied.outcome, Ok(Some(_))));
 
-    let authorized = |_: &rustix::fs::Stat| true;
+    let authorized = |_: &crate::filesystem::replacement::Occupant<'_>| Ok::<_, crate::filesystem::workspace::FsError>(());
     let candidate = dir.area().create().unwrap();
     let stage = staged(&candidate, "x.png", "new x");
     let replaced = operation
@@ -792,11 +812,11 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
     let mut store = fx.store();
     use Status::{NotAttempted as Unstarted, PossiblyIssued as Maybe};
 
-    // Interrupted after the first item: the movement hops after it may all
-    // have been issued by one in-flight plan; the publication after them was
-    // never attempted.
+    // Interrupted after the first item, once the movement plan after it was
+    // admitted: its hops may all have been issued by one in-flight plan; the
+    // publication after them was never admitted, so never attempted.
     {
-        let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
+        let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
         let mut operation = prepared
             .begin(vec![
                 intent(Effect::Publish, "out/1.png", None),
@@ -813,31 +833,49 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
                 .recorded
                 .is_ok()
         );
+        operation.admit_next(2);
     }
     let items = store.items(&id(1)).unwrap();
     assert_eq!(
         statuses(Phase::Executing, &items),
         [Status::Applied, Maybe, Maybe, Unstarted]
     );
-    // Interrupted before any call: a capture and its replacement are one
-    // call; later items were never attempted.
+    // Interrupted before any call was admitted: the recorded plan alone is
+    // never taken as issued.
     {
-        let (prepared, _dir) = prepare(&mut store, &scope, spec(2), BYTES).unwrap();
+        let (prepared, _dir) = prepare_unsupervised(&mut store, &scope, spec(2), BYTES).unwrap();
         prepared
             .begin(vec![
-                intent(Effect::Capture, "u/p.png", None),
-                intent(Effect::Replace, "u/p.png", None),
+                intent(Effect::Capture, "w/p.png", None),
+                intent(Effect::Replace, "w/p.png", None),
                 intent(Effect::Publish, "out/3.png", None),
             ])
             .unwrap();
     }
+    let items = store.items(&id(2)).unwrap();
+    assert!(items.iter().all(|item| !item.pending), "a plan protects nothing");
+    assert_eq!(
+        statuses(Phase::Executing, &items),
+        [Unstarted, Unstarted, Unstarted]
+    );
+    // A record written before admission existed has every planned item
+    // pending, and keeps its conservative classification by execution
+    // order: a capture and its replacement are one call that may have been
+    // issued; later items were never attempted.
+    Connection::open(&fx.db)
+        .unwrap()
+        .execute(
+            "UPDATE native_operation_items SET pending = 1 WHERE operation_id = ?1",
+            [id(2).as_str()],
+        )
+        .unwrap();
     let items = store.items(&id(2)).unwrap();
     assert_eq!(
         statuses(Phase::Executing, &items),
         [Maybe, Maybe, Unstarted]
     );
 
-    let (prepared, dir) = prepare(&mut store, &scope, spec(3), BYTES).unwrap();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(3), BYTES).unwrap();
     let mut operation = prepared
         .begin(vec![
             intent(Effect::Capture, "u/p.png", None),
@@ -848,15 +886,17 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
         ])
         .unwrap();
 
-    // A name taken after publication's lookup makes the issued link fail
-    // with EEXIST: uncertain, with the captured incumbent still applied, the
-    // occupant untouched and the candidate kept.
+    // The name taken by the candidate's own stage after publication's
+    // lookup, as a replayed link whose first attempt succeeded leaves it,
+    // makes the issued link fail with EEXIST: uncertain, with the captured
+    // incumbent still applied and the candidate kept.
     let candidate = dir.area().create().unwrap();
     let candidate_name = candidate.name().to_owned();
     let stage = staged(&candidate, "p.png", "new p");
+    let staged_at = candidate.location().join(stage.name());
     let decisions = Cell::new(0);
     let occupant = fx.root_path.join("u/p.png");
-    let authorized = |_: &rustix::fs::Stat| true;
+    let authorized = |_: &crate::filesystem::replacement::Occupant<'_>| Ok::<_, crate::filesystem::workspace::FsError>(());
     let replaced = operation
         .replace(
             &dir,
@@ -866,7 +906,7 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
             || {
                 decisions.set(decisions.get() + 1);
                 if decisions.get() == 2 {
-                    std::fs::write(&occupant, "foreign").unwrap();
+                    std::fs::hard_link(&staged_at, &occupant).unwrap();
                 }
                 Flow::Continue
             },
@@ -894,12 +934,17 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
     };
     assert!(!retained.settled());
 
-    // A database replaced between calls: the publication is issued, its
-    // record fails, and nothing is compensated or issued afterwards.
-    fx.rotate_generation();
+    // A database replaced after the publication's admission: the
+    // publication is issued, its record fails, and nothing is compensated or
+    // issued afterwards.
     let stage = staged(dir.workspace(), "r.png", "r");
-    let unrecorded = operation.publish(&dir, dir.workspace(), stage).unwrap();
-    assert!(unrecorded.outcome.is_ok());
+    let unrecorded = operation
+        .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+            fx.rotate_generation();
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(matches!(unrecorded.outcome, Ok(Publication::Published(_))));
     assert!(matches!(
         unrecorded.recorded,
         Err(PersistenceError::GenerationMismatch)
@@ -934,7 +979,7 @@ fn preserves_uncertain_outcomes_and_interruption_boundaries() {
     );
     assert!(items[1].detail.as_deref().unwrap().contains("unknown"));
     assert!(items[2].retained_slot.is_some() && items[2].pending);
-    assert_eq!(fx.read("u/p.png").as_deref(), Some("foreign"));
+    assert_eq!(fx.read("u/p.png").as_deref(), Some("new p"));
     assert_eq!(fx.read("u/q.png").as_deref(), Some("old q"));
     assert_eq!(fx.read("u/r.png").as_deref(), Some("r"), "not compensated");
     assert!(
@@ -957,7 +1002,7 @@ fn reattaches_only_recorded_retained_capabilities_after_restart() {
     {
         let scope = fx.scope();
         let mut store = fx.store();
-        let (prepared, dir) = prepare(&mut store, &scope, spec(1), BYTES).unwrap();
+        let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
         let mut operation = prepared
             .begin(vec![
                 intent(Effect::Capture, "r/keep.txt", None),
@@ -1083,4 +1128,1358 @@ fn reattaches_only_recorded_retained_capabilities_after_restart() {
     );
     assert!(fx.operation_dir(1).is_dir());
     drop(dir);
+}
+
+fn not_admitted(error: &FsError) -> bool {
+    error.kind == FsErrorKind::NotAdmitted
+}
+
+/// A recorded plan protects nothing; each call's items are protected only
+/// once admitted. An entry another operation holds captured, or an ancestor
+/// of it, is refused precisely while its sibling and independent effects of
+/// the same batch go on; the capture's replacement group protects its path
+/// across the window in which it is physically free.
+#[test]
+fn admission_protects_only_imminent_effects_and_refuses_only_incompatible_ones() {
+    let fx = Fixture::new();
+    fx.file("art/p.png", "old p");
+    fx.file("art/keep.txt", "keep");
+    let scope = fx.scope();
+    let (mut first, mut second) = (fx.store(), fx.store());
+    let reader = fx.store();
+    let pending = || reader.pending(Some(7), "projects").unwrap();
+
+    let (prepared, dir_b) = prepare_unsupervised(&mut second, &scope, spec(2), BYTES).unwrap();
+    let mut other = prepared
+        .begin(vec![
+            intent(Effect::Publish, "art/p.png", None),
+            intent(Effect::Publish, "art/2.png", None),
+            intent(Effect::Capture, "art", None),
+            intent(Effect::Publish, "art/3.png", None),
+        ])
+        .unwrap();
+    assert!(pending().is_empty(), "a recorded plan reserves nothing");
+
+    // While the replacement's capture has moved the incumbent away and its
+    // publication is not yet issued, the path is free on storage but held by
+    // the admitted group: another operation's publication there is refused
+    // with nothing attempted and its stage handed back.
+    let (prepared, dir_a) = prepare_unsupervised(&mut first, &scope, spec(1), BYTES).unwrap();
+    let mut replacing = prepared
+        .begin(vec![
+            intent(Effect::Capture, "art/p.png", None),
+            intent(Effect::Replace, "art/p.png", None),
+        ])
+        .unwrap();
+    let candidate = dir_a.area().create().unwrap();
+    let stage = staged(&candidate, "p.png", "new p");
+    let decisions = Cell::new(0);
+    let authorized = |_: &crate::filesystem::replacement::Occupant<'_>| Ok::<_, crate::filesystem::workspace::FsError>(());
+    let replaced = replacing
+        .replace(
+            &dir_a,
+            candidate,
+            stage,
+            Authority::IncumbentRequired(&authorized),
+            || {
+                decisions.set(decisions.get() + 1);
+                if decisions.get() == 2 {
+                    assert!(fx.read("art/p.png").is_none(), "captured, not yet published");
+                    let stage = staged(dir_b.workspace(), "p.png", "foreign p");
+                    let executed = other.publish(&dir_b, dir_b.workspace(), stage).unwrap();
+                    executed.recorded.unwrap();
+                    let Err(Unpublished { error, stage: Some(stage) }) = executed.outcome else {
+                        panic!("refused before anything was attempted");
+                    };
+                    assert!(not_admitted(&error), "{error}");
+                    assert!(error.to_string().contains(id(1).as_str()), "{error}");
+                    dir_b.workspace().discard(stage).unwrap();
+                }
+                Flow::Continue
+            },
+        )
+        .unwrap();
+    let Executed { outcome: replaced, recorded } = replaced;
+    recorded.unwrap();
+    assert!(matches!(replaced, Replacement::Published { .. }));
+    assert_eq!(fx.read("art/p.png").as_deref(), Some("new p"));
+
+    // An independent sibling of the same batch goes on and is published.
+    let stage = staged(dir_b.workspace(), "2.png", "two");
+    let executed = other.publish(&dir_b, dir_b.workspace(), stage).unwrap();
+    executed.recorded.unwrap();
+    assert!(executed.outcome.is_ok());
+    // Capturing an ancestor of entries another operation still needs is
+    // refused, and the batch goes on after it.
+    let executed = other
+        .capture(&dir_b, EntryKind::Directory, || Flow::Continue)
+        .unwrap();
+    let Executed { outcome, recorded } = executed;
+    recorded.unwrap();
+    let Capture::Refused { error, .. } = &outcome else {
+        panic!("the ancestor capture is not admitted");
+    };
+    assert!(not_admitted(error), "{error}");
+    drop(outcome);
+    let stage = staged(dir_b.workspace(), "3.png", "three");
+    assert!(
+        other
+            .publish(&dir_b, dir_b.workspace(), stage)
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+    drop(replaced);
+    other.finish().unwrap();
+    replacing.finish().unwrap();
+    use ItemState::{Applied as A, NotApplied as N};
+    assert_eq!(states(&reader, 2), [N, A, N, A]);
+    assert_eq!(states(&reader, 1), [A, A]);
+    assert_eq!(
+        (fx.read("art/2.png").as_deref(), fx.read("art/keep.txt").as_deref()),
+        (Some("two"), Some("keep"))
+    );
+    // Only effects with outstanding obligations are protected: the
+    // replacement group awaiting registration and the published siblings;
+    // never the refused items.
+    let mut held: Vec<(String, u32)> = pending()
+        .into_iter()
+        .map(|p| (p.operation_id.as_str().to_owned(), p.ordinal))
+        .collect();
+    held.sort();
+    let (a, b) = (id(1).as_str().to_owned(), id(2).as_str().to_owned());
+    assert_eq!(held, [(a.clone(), 0), (a, 1), (b.clone(), 1), (b, 3)]);
+}
+
+/// Another connection to the database that takes its writer once asked
+/// ([`Writer::take`]), runs `during` in that transaction after `hold`, and
+/// commits: the contention, or the change, a delayed recording meets.
+struct Writer {
+    take: mpsc::Sender<()>,
+    taken: mpsc::Receiver<()>,
+    asked: Cell<bool>,
+}
+
+impl Writer {
+    fn new(
+        db: &Path,
+        hold: Duration,
+        during: impl FnOnce(&Connection) + Send + 'static,
+    ) -> Writer {
+        let (take, asked) = mpsc::channel();
+        let (took, taken) = mpsc::channel();
+        let db = db.to_owned();
+        std::thread::spawn(move || {
+            let conn = Connection::open(db).unwrap();
+            if asked.recv().is_err() {
+                return;
+            }
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            took.send(()).unwrap();
+            std::thread::sleep(hold);
+            during(&conn);
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        Writer {
+            take,
+            taken,
+            asked: Cell::new(false),
+        }
+    }
+
+    /// Has the writer taken, once, and returns when it holds it.
+    fn take(&self) {
+        if !self.asked.replace(true) {
+            self.take.send(()).unwrap();
+            self.taken.recv().unwrap();
+        }
+    }
+}
+
+/// `(state, pending)` of item `ordinal` of operation `n`, read by `conn`.
+fn item_state(conn: &Connection, n: u8, ordinal: u32) -> (String, bool) {
+    conn.query_row(
+        "SELECT state, pending FROM native_operation_items
+         WHERE operation_id = ?1 AND ordinal = ?2",
+        rusqlite::params![id(n).as_str(), ordinal],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn contention_delays_a_published_outcome_until_it_is_recorded_once() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    store.set_busy_timeout(Duration::from_millis(20));
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Publish, "out/b.png", None),
+        ])
+        .unwrap();
+    // Another writer takes the database once the publication is admitted,
+    // right before its link, and keeps it well past the busy timeout. While
+    // it waits, the item is still admitted and protected, not recorded.
+    let (seen_tx, seen) = mpsc::channel();
+    let hold = Duration::from_millis(600);
+    let writer = Writer::new(&fx.db, hold, move |conn| {
+        seen_tx.send(item_state(conn, 1, 0)).unwrap();
+    });
+    let started = Instant::now();
+    let stage = staged(dir.workspace(), "a.png", "new a");
+    let published = operation
+        .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+            writer.take();
+            Flow::Continue
+        })
+        .unwrap();
+    // One call issued the link once; only its recording was attempted again.
+    assert!(started.elapsed() >= hold, "the recording waited for the writer");
+    assert!(matches!(published.outcome, Ok(publish::Publication::Published(_))));
+    assert!(published.recorded.is_ok(), "{:?}", published.recorded);
+    assert_eq!(seen.recv().unwrap(), ("planned".to_owned(), true));
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("new a"));
+
+    // The operation goes on as if nothing had waited.
+    let next = operation
+        .publish(&dir, dir.workspace(), staged(dir.workspace(), "b.png", "new b"))
+        .unwrap();
+    assert!(next.outcome.is_ok() && next.recorded.is_ok());
+    let finished = operation.finish().unwrap();
+    assert_eq!(finished.phase, Phase::Registering);
+    assert_eq!(finished.registration.unwrap().round, 1);
+    let items = store.items(&id(1)).unwrap();
+    assert!(items.iter().all(|item| item.state == ItemState::Applied && item.pending));
+    assert!(items.iter().all(|item| item.registered_round == Some(1)));
+}
+
+#[test]
+fn delayed_settlements_leave_every_execution_slot_to_unrelated_work() {
+    use crate::jobs::{Engine, Limits, Work};
+    use std::sync::{Arc, Mutex};
+
+    let fx = Arc::new(Fixture::new());
+    let engine = Engine::new(Limits {
+        execution_threads: 2,
+        waiting_jobs: 16,
+        retained_terminal: 100,
+        terminal_retention: Duration::from_secs(300),
+        codec_slots: 1,
+        specification_bytes: 0,
+        affected_paths: 0,
+        result_slots: 0,
+    })
+    .unwrap();
+    // The first publication takes the database's writer for a while,
+    // longer than any job here needs otherwise.
+    let (released_tx, released) = mpsc::channel();
+    let writer = Arc::new(Mutex::new(Writer::new(&fx.db, Duration::from_millis(1500), move |_| {
+        released_tx.send(Instant::now()).unwrap();
+    })));
+    // Two durable jobs of different projects, one per execution slot: each
+    // publishes one output once both are admitted, then meets the held
+    // writer in its recording and waits for it.
+    let (done_tx, done) = mpsc::channel();
+    let admitted = Arc::new(std::sync::Barrier::new(2));
+    for n in 1..=2u8 {
+        let (fx, writer, done_tx) = (Arc::clone(&fx), Arc::clone(&writer), done_tx.clone());
+        let admitted = Arc::clone(&admitted);
+        let body = move |execution: &crate::jobs::Execution| {
+            let scope = fx.scope();
+            let mut store = fx.store();
+            let owned = execution.own(store.generation(), id(n).as_str()).unwrap();
+            let (prepared, dir) = prepare(&mut store, &scope, spec(n), BYTES, &owned).unwrap();
+            let path = format!("out/{n}.png");
+            let mut operation =
+                prepared.begin(vec![intent(Effect::Publish, &path, None)]).unwrap();
+            // Only the held writer, not the other job's brief writes, should
+            // outlast the busy timeout.
+            operation.store().set_busy_timeout(Duration::from_millis(100));
+            let stage = staged(dir.workspace(), "s.png", "new");
+            let waited = Cell::new(false);
+            let published = operation
+                .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+                    if !waited.replace(true) {
+                        admitted.wait();
+                        writer.lock().unwrap().take();
+                    }
+                    Flow::Continue
+                })
+                .unwrap();
+            let finished = operation.finish().map(|finished| finished.phase);
+            done_tx
+                .send((n, published.outcome.is_ok(), published.recorded.is_ok(), finished.ok()))
+                .unwrap();
+            Ok(())
+        };
+        engine
+            .submit(u64::from(n), &format!("project-{n}"), Work::Test(Box::new(body)))
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.parking().0 < 2 {
+        assert!(Instant::now() < deadline, "both durable jobs wait parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Under the previous behavior both slots were held by those waits. An
+    // unrelated job that needs no writer now runs to completion while the
+    // writer is still held.
+    let (ran_tx, ran) = mpsc::channel();
+    let unrelated = engine
+        .submit(
+            3,
+            "project-3",
+            Work::Test(Box::new(move |_| {
+                ran_tx.send(Instant::now()).unwrap();
+                Ok(())
+            })),
+        )
+        .unwrap()
+        .id;
+    let ran_at = ran.recv_timeout(Duration::from_secs(10)).unwrap();
+    let released_at = released.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(ran_at < released_at, "the unrelated job ran while the writer was held");
+
+    // Once the writer is released both settle by themselves, each effect
+    // issued once and recorded.
+    let mut results: Vec<_> = (0..2)
+        .map(|_| done.recv_timeout(Duration::from_secs(10)).unwrap())
+        .collect();
+    results.sort_by_key(|result| result.0);
+    assert_eq!(
+        results,
+        [(1, true, true, Some(Phase::Registering)), (2, true, true, Some(Phase::Registering))]
+    );
+    assert!(matches!(
+        engine.status(unrelated).unwrap().state,
+        crate::jobs::JobState::Succeeded
+    ));
+    assert!(engine.join().settled());
+    let store = fx.store();
+    for n in 1..=2u8 {
+        assert_eq!(states(&store, n), [ItemState::Applied]);
+        assert_eq!(fx.read(&format!("out/{n}.png")).as_deref(), Some("new"));
+    }
+}
+
+#[test]
+fn a_lost_confirmation_is_recognized_rather_than_repeated() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Publish, "out/b.png", None),
+        ])
+        .unwrap();
+
+    // The admission commits, its confirmation is lost: the replay finds the
+    // item admitted and the publication goes on, once.
+    operation.store().lose_confirmations(&[true]);
+    let first = operation
+        .publish(&dir, dir.workspace(), staged(dir.workspace(), "a.png", "new a"))
+        .unwrap();
+    assert!(matches!(first.outcome, Ok(_)), "admitted after the replay");
+    assert!(first.recorded.is_ok(), "{:?}", first.recorded);
+
+    // The outcome's recording commits, its confirmation is lost: the replay
+    // recognizes the recorded outcome and changes nothing.
+    operation.store().lose_confirmations(&[false, true]);
+    let second = operation
+        .publish(&dir, dir.workspace(), staged(dir.workspace(), "b.png", "new b"))
+        .unwrap();
+    assert!(second.outcome.is_ok());
+    assert!(second.recorded.is_ok(), "{:?}", second.recorded);
+
+    // The intent's completion commits, its confirmation is lost: the replay
+    // returns the round that transaction issued, not a second one.
+    operation.store().lose_confirmations(&[true]);
+    let finished = operation.finish().unwrap();
+    let request = finished.registration.unwrap();
+    let record = store.operation(&id(1)).unwrap().unwrap();
+    assert_eq!(record.phase, Phase::Registering);
+    assert_eq!((request.round, Some(request.permit_token)), (1, record.permit_token));
+    assert_eq!(states(&store, 1), [ItemState::Applied, ItemState::Applied]);
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("new a"));
+    assert_eq!(fx.read("out/b.png").as_deref(), Some("new b"));
+}
+
+#[test]
+fn a_delayed_outcome_never_crosses_a_generation_or_overwrites_an_outcome() {
+    // The database's generation rotates while the recording waits: the
+    // outcome is never recorded against it, and the job keeps it while its
+    // record stays admitted and protected for recovery.
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    store.set_busy_timeout(Duration::from_millis(20));
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![intent(Effect::Publish, "out/a.png", None)])
+        .unwrap();
+    let writer = Writer::new(&fx.db, Duration::from_millis(200), |conn| {
+        conn.execute(
+            "UPDATE app_meta SET value = ?1 WHERE key = 'creation_operation_generation'",
+            [ROTATED],
+        )
+        .unwrap();
+    });
+    let stage = staged(dir.workspace(), "a.png", "new a");
+    let published = operation
+        .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+            writer.take();
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(matches!(published.outcome, Ok(publish::Publication::Published(_))));
+    assert!(matches!(published.recorded, Err(PersistenceError::GenerationMismatch)));
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("new a"));
+    assert!(refused(operation.finish()), "a halted operation issues nothing further");
+    let conn = Connection::open(&fx.db).unwrap();
+    assert_eq!(item_state(&conn, 1, 0), ("planned".to_owned(), true));
+
+    // An outcome another authority established in the meantime is refused,
+    // never overwritten.
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    store.set_busy_timeout(Duration::from_millis(20));
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(2), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![intent(Effect::Publish, "out/a.png", None)])
+        .unwrap();
+    let writer = Writer::new(&fx.db, Duration::from_millis(200), |conn| {
+        conn.execute(
+            "UPDATE native_operation_items SET state = 'uncertain' WHERE operation_id = ?1",
+            [id(2).as_str()],
+        )
+        .unwrap();
+    });
+    let stage = staged(dir.workspace(), "a.png", "new a");
+    let published = operation
+        .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+            writer.take();
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(published.outcome.is_ok());
+    assert!(matches!(published.recorded, Err(PersistenceError::Conflict(_))));
+    assert_eq!(states(&store, 2), [ItemState::Uncertain]);
+}
+
+#[test]
+fn an_interrupted_outcome_is_recovered_from_what_the_records_establish() {
+    use crate::recovery::{Condition, recover};
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    store.set_busy_timeout(Duration::from_millis(20));
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Publish, "out/b.png", None),
+        ])
+        .unwrap();
+    // The first outcome waited for the database and was recorded.
+    let writer = Writer::new(&fx.db, Duration::from_millis(200), |_| {});
+    let stage = staged(dir.workspace(), "a.png", "new a");
+    let published = operation
+        .publish_unless_stopped(&dir, dir.workspace(), stage, || {
+            writer.take();
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(published.recorded.is_ok());
+    // The worker ends while the second publication's outcome is known only
+    // in memory: admitted, applied on storage, never recorded.
+    operation.admit_next(1);
+    fx.file("out/b.png", "new b");
+    drop(operation);
+    drop(dir);
+
+    fn no_disposal(_: &OperationRecord, _: &ItemRecord) -> Option<DisposalMode> {
+        None
+    }
+    let reports = recover(
+        &mut store,
+        &scope,
+        BYTES,
+        &no_disposal,
+        &mut || Flow::Continue,
+        &crate::jobs::Unsupervised,
+    )
+    .unwrap();
+    let conditions = &reports[0].conditions;
+    // What the records establish settles automatically: the recorded
+    // publication's registration is due without any decision.
+    assert!(
+        conditions.iter().any(|c| matches!(c, Condition::RegistrationDue(r) if r.round == 1)),
+        "{conditions:?}"
+    );
+    // What only memory knew stays genuinely uncertain: protected, its file
+    // kept, nothing guessed or replayed.
+    let items = store.items(&id(1)).unwrap();
+    assert_eq!((items[0].state, items[0].registered_round), (ItemState::Applied, Some(1)));
+    assert_eq!((items[1].state, items[1].pending), (ItemState::Uncertain, true));
+    assert_eq!(fx.read("out/a.png").as_deref(), Some("new a"));
+    assert_eq!(fx.read("out/b.png").as_deref(), Some("new b"));
+}
+
+/// An outcome as comparable values.
+type Facts = (ItemState, Option<String>, Option<u64>, Option<String>, Option<RetainedKind>, bool, Option<String>);
+
+fn facts_of(outcome: &ItemOutcome) -> Facts {
+    (
+        outcome.state,
+        outcome.stage_name.clone(),
+        outcome.stage_length,
+        outcome.retained_slot.clone(),
+        outcome.retained_kind,
+        outcome.pending,
+        outcome.detail.clone(),
+    )
+}
+
+/// WP2-R1 F5 / E1-R1: the outcome storage of a call is reserved before it
+/// is issued, and recording what the call returned writes only into it. The
+/// recorded facts are exactly those the unreserved recording makes
+/// (`checked_outcome`, `movement_outcomes`), and no text is reallocated: each
+/// text that stays is the very buffer reserved before the call, so nothing
+/// recording needs can fail to be allocated after the effect.
+#[test]
+fn reserved_outcome_storage_records_issued_calls_without_allocating() {
+    let scratch = Scratch::new();
+    let area_path = scratch.subdir("area");
+    let area = WorkspaceArea::new(
+        Dir::open_ambient_dir(&area_path, ambient_authority()).unwrap(),
+        area_path,
+        "slot",
+        u64::MAX,
+    );
+    let root = ContainedRoot::open_ambient(&scratch.subdir("root")).unwrap();
+    let present = scratch.path.join("root/present.bin");
+
+    let reserved_buffers = |reserved: &Reserved| -> Vec<(*const u8, *const u8)> {
+        reserved
+            .outcomes
+            .iter()
+            .map(|slot| {
+                (
+                    slot.retained_slot.as_ref().unwrap().as_ptr(),
+                    slot.detail.as_ref().unwrap().as_ptr(),
+                )
+            })
+            .collect()
+    };
+
+    // Captured, absent and refused captures.
+    let refuse = |_: &Stat| Err(FsError::new(FsErrorKind::Changed, "refused by the check"));
+    let allow = |_: &Stat| Ok(());
+    let checks: [(&str, &dyn Fn(&Stat) -> Result<(), FsError>); 3] =
+        [("present.bin", &allow), ("absent.bin", &allow), ("present.bin", &refuse)];
+    for (path, check) in checks {
+        if !present.exists() {
+            std::fs::write(&present, b"x").unwrap();
+        }
+        let checked = movement::capture_checked(&root, path, EntryKind::File, &area, check, || Flow::Continue);
+        let reserved = Reserved::new(1);
+        let before = reserved_buffers(&reserved);
+        let recorded = reserved.capture(&checked);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(facts_of(&recorded[0]), facts_of(&checked_outcome(&checked)), "{path}");
+        if let Some(slot) = &recorded[0].retained_slot {
+            assert_eq!(slot.as_ptr(), before[0].0, "the slot name was written in place");
+        }
+        if let Some(detail) = &recorded[0].detail {
+            assert_eq!(detail.as_ptr(), before[0].1, "the detail was written in place");
+        }
+    }
+
+    // A refused plan, a completed one and one that fails at its second hop.
+    std::fs::write(scratch.path.join("root/m1"), b"1").unwrap();
+    let hop = |source: &str, destination: &str| movement::Hop {
+        kind: EntryKind::File,
+        source: source.to_owned(),
+        destination: destination.to_owned(),
+    };
+    let plans = [
+        vec![hop("../escape", "x"), hop("m1", "y")],
+        vec![hop("m1", "m2")],
+        vec![hop("m2", "m3"), hop("missing", "m4"), hop("m3", "m5")],
+    ];
+    for hops in plans {
+        let moved = movement::move_ordered(&root, &hops, || Flow::Continue);
+        let reserved = Reserved::new(hops.len());
+        let before = reserved_buffers(&reserved);
+        let recorded = reserved.movement(&moved, hops.len());
+        let expected = movement_outcomes(&moved, hops.len());
+        assert_eq!(recorded.len(), expected.len());
+        for (index, (recorded, expected)) in recorded.iter().zip(&expected).enumerate() {
+            assert_eq!(facts_of(recorded), facts_of(expected), "hop {index}");
+            if let Some(detail) = &recorded.detail {
+                assert_eq!(detail.as_ptr(), before[index].1, "hop {index}'s detail was written in place");
+            }
+        }
+    }
+
+    // A detail longer than its column is cut within the reserved buffer, as
+    // `bounded` cuts it.
+    let long = FsError::new(FsErrorKind::Io, "x".repeat(4 * MAX_DETAIL_BYTES));
+    let checked = movement::Checked::Absent { error: long, cleanup: None };
+    let recorded = Reserved::new(1).capture(&checked);
+    let detail = recorded[0].detail.as_ref().unwrap();
+    assert!(detail.len() <= MAX_DETAIL_BYTES && detail.ends_with("..."), "{}", detail.len());
+    assert_eq!(facts_of(&recorded[0]), facts_of(&checked_outcome(&checked)));
+}
+
+/// What [`bounded`] makes of `text` at the limit `limit` instead of
+/// [`MAX_DETAIL_BYTES`].
+fn cut(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit.saturating_sub(3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// `fragments` written through [`Within`] into a buffer of `limit` bytes,
+/// which is never reallocated.
+fn within(limit: usize, fragments: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(limit);
+    let (buffer, capacity) = (text.as_ptr(), text.capacity());
+    let mut within = Within::new(&mut text, limit);
+    for fragment in fragments {
+        if within.write_str(fragment).is_err() {
+            break;
+        }
+    }
+    assert_eq!((text.as_ptr(), text.capacity()), (buffer, capacity), "never reallocated");
+    text
+}
+
+/// E2-R1 F7: a reserved detail cut at its limit always ends with the cut's
+/// marker, as `bounded` marks it, however its parts arrive: a part that ends
+/// exactly at or just short of the limit, followed by another, cuts back
+/// what was written to make room for the marker. Every split of texts with
+/// multibyte characters, at every limit, gives exactly what `bounded` makes
+/// of the whole: valid UTF-8 within the limit.
+#[test]
+fn a_reserved_detail_marks_every_cut_however_its_parts_arrive() {
+    assert_eq!(within(10, &["1234567890", "x"]), "1234567...");
+    assert_eq!(within(10, &["123456789", "ab"]), "1234567...");
+    assert_eq!(within(10, &["12345678", "9", "ab"]), "1234567...");
+    assert_eq!(within(10, &["12345", "67890"]), "1234567890");
+    assert_eq!(within(10, &["12345", "67890", ""]), "1234567890");
+    assert_eq!(within(10, &[]), "");
+    assert_eq!(within(10, &["", ""]), "");
+    for text in ["plain ascii detail", "déjà vu, ünïcödé ✓ 𝄞 end", "ééééé", "𝄞𝄞𝄞"] {
+        let boundaries: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
+        for limit in 3..=text.len() + 2 {
+            for &a in &boundaries {
+                for &b in boundaries.iter().filter(|&&b| b >= a) {
+                    let written = within(limit, &[&text[..a], &text[a..b], &text[b..]]);
+                    assert_eq!(written, cut(text, limit), "{text:?} split at {a} and {b}, limit {limit}");
+                    assert!(written.len() <= limit);
+                }
+            }
+        }
+    }
+    let long = "é".repeat(MAX_DETAIL_BYTES);
+    assert_eq!(within(MAX_DETAIL_BYTES, &[&long[..4], "", &long[4..]]), bounded(long.clone()));
+}
+
+/// E2C1 (AR-01, WP2-R1 F5): the outcomes a publication or a replacement
+/// records are written into storage reserved before the call, exactly as the
+/// unreserved recording makes them (`publication`, `replacement_outcomes`),
+/// each text that stays in its very reserved buffer: a publication, a stop,
+/// a refusal, an uncertain link, residue, a capture and its replacement, a
+/// refused or stopped capture, a captured incumbent whose replacement was
+/// stopped, a refused publication, uncertain captures and publications,
+/// several cleanup parts and an oversized multibyte detail; a captured
+/// incumbent whose publication an actual filesystem refusal ended, and
+/// uncertain captures and publications holding a retained entry.
+#[test]
+fn reserved_outcome_storage_records_publications_and_replacements_without_allocating() {
+    let scratch = Scratch::new();
+    let area = |name: &str, prefix: &'static str| {
+        let path = scratch.subdir(name);
+        WorkspaceArea::new(Dir::open_ambient_dir(&path, ambient_authority()).unwrap(), path, prefix, u64::MAX)
+    };
+    let (work, retention) = (area("work", "work"), area("retention", "slot"));
+    let root = ContainedRoot::open_ambient(&scratch.subdir("root")).unwrap();
+    let at = |name: &str| scratch.path.join("root").join(name);
+    let kept = || Kept::new("work-1-1/archive-0.cbz".to_owned(), 42).unwrap();
+    let error = |kind: FsErrorKind, text: &str| FsError::new(kind, text);
+    let oversized = "é".repeat(MAX_DETAIL_BYTES);
+    let buffers = |reserved: &Reserved| -> Vec<[*const u8; 3]> {
+        reserved
+            .outcomes
+            .iter()
+            .map(|slot| {
+                [
+                    slot.stage_name.as_ref().unwrap().as_ptr(),
+                    slot.retained_slot.as_ref().unwrap().as_ptr(),
+                    slot.detail.as_ref().unwrap().as_ptr(),
+                ]
+            })
+            .collect()
+    };
+    let check = |recorded: &[ItemOutcome], expected: &[ItemOutcome], before: &[[*const u8; 3]], what: &str| {
+        assert_eq!(recorded.len(), expected.len(), "{what}");
+        for (index, (recorded, expected)) in recorded.iter().zip(expected).enumerate() {
+            assert_eq!(facts_of(recorded), facts_of(expected), "{what}: item {index}");
+            let texts = [&recorded.stage_name, &recorded.retained_slot, &recorded.detail];
+            for (text, buffer) in texts.into_iter().zip(before[index]) {
+                if let Some(text) = text {
+                    assert_eq!(text.as_ptr(), buffer, "{what}: item {index}'s text was written in place");
+                }
+            }
+        }
+    };
+
+    let publications: Vec<(&str, Result<Publication, Unpublished>)> = {
+        let workspace = work.create().unwrap();
+        std::fs::write(at("occupied.bin"), b"x").unwrap();
+        vec![
+            ("published", workspace.publish_unless_stopped(staged(&workspace, "a", "a"), &root, "a.bin", || Flow::Continue)),
+            ("stopped", workspace.publish_unless_stopped(staged(&workspace, "b", "b"), &root, "b.bin", || Flow::Stop)),
+            ("occupied", workspace.publish_unless_stopped(staged(&workspace, "c", "c"), &root, "occupied.bin", || Flow::Continue)),
+            ("uncertain", Err(Unpublished { error: error(FsErrorKind::Uncertain, "the outcome is unknown"), stage: None })),
+            (
+                "residue",
+                Ok(Publication::Published(Published {
+                    name: "d.bin".to_owned(),
+                    len: 1,
+                    residue: Some(error(FsErrorKind::Io, "the private name stays")),
+                })),
+            ),
+            (
+                "oversized",
+                Err(Unpublished {
+                    error: error(FsErrorKind::Io, &oversized),
+                    stage: Some(staged(&workspace, "e", "e")),
+                }),
+            ),
+        ]
+    };
+    assert!(matches!(publications[0].1, Ok(Publication::Published(_))));
+    assert!(matches!(&publications[2].1, Err(Unpublished { error, stage: Some(_) }) if error.kind == FsErrorKind::Occupied));
+    for (what, published) in &publications {
+        let reserved = Reserved::new(1);
+        let before = buffers(&reserved);
+        let recorded = reserved.publication(published, &kept());
+        check(&recorded, &[publication(published, kept())], &before, what);
+    }
+
+    let allow = |_: &replacement::Occupant<'_>| Ok(());
+    let refuse = |_: &replacement::Occupant<'_>| Err(FsError::new(FsErrorKind::Changed, "not the recorded bytes"));
+    let candidate = |content: &str| {
+        let workspace = work.create().unwrap();
+        let stage = staged(&workspace, "candidate", content);
+        (workspace, stage)
+    };
+    let replace = |name: &str, authority: Authority<'_>, decide: &mut dyn FnMut() -> Flow| {
+        std::fs::write(at(name), b"incumbent").unwrap();
+        let (workspace, stage) = candidate("replacement");
+        replacement::replace(workspace, stage, &root, name, authority, &retention, decide)
+    };
+    let present = at("stopped-after-capture.bin");
+    // An occupant that takes the freed name once the incumbent is captured:
+    // the publication's own lookup refuses it, an actual filesystem error
+    // after the capture.
+    let taken = at("taken-after-capture.bin");
+    let captured = |name: &str| {
+        std::fs::write(at(name), b"incumbent").unwrap();
+        match movement::capture(&root, name, EntryKind::File, &retention, || Flow::Continue) {
+            movement::Capture::Captured(retained) => retained,
+            _ => panic!("{name} was not captured"),
+        }
+    };
+    let replacements: Vec<(&str, Replacement<'_>)> = vec![
+        ("replaced", replace("replaced.bin", Authority::IncumbentRequired(&allow), &mut || Flow::Continue)),
+        ("capture refused", replace("refused.bin", Authority::IncumbentRequired(&refuse), &mut || Flow::Continue)),
+        ("capture stopped", replace("stopped.bin", Authority::IncumbentRequired(&allow), &mut || Flow::Stop)),
+        (
+            "captured, then stopped",
+            replace("stopped-after-capture.bin", Authority::IncumbentRequired(&allow), &mut || {
+                if present.exists() { Flow::Continue } else { Flow::Stop }
+            }),
+        ),
+        ("publication refused", replace("occupied-free.bin", Authority::FreeOnly, &mut || Flow::Continue)),
+        (
+            "uncertain capture",
+            Replacement::Uncertain {
+                phase: replacement::Phase::Capture,
+                error: error(FsErrorKind::Uncertain, "the rename's outcome is unknown"),
+                incumbent: None,
+                candidate: PathBuf::from("work-1-1/archive-0.cbz"),
+            },
+        ),
+        (
+            "uncertain publication",
+            Replacement::Uncertain {
+                phase: replacement::Phase::Publication,
+                error: error(FsErrorKind::Uncertain, "the link's outcome is unknown"),
+                incumbent: None,
+                candidate: PathBuf::from("work-1-1/archive-0.cbz"),
+            },
+        ),
+        (
+            "residue and cleanup",
+            Replacement::Published {
+                published: Published {
+                    name: "f.bin".to_owned(),
+                    len: 1,
+                    residue: Some(error(FsErrorKind::Io, "the private name stays")),
+                },
+                incumbent: None,
+                cleanup: vec![error(FsErrorKind::Io, "first"), error(FsErrorKind::Io, "second")],
+            },
+        ),
+        (
+            "oversized with cleanup",
+            Replacement::Unchanged {
+                phase: replacement::Phase::Publication,
+                error: Some(error(FsErrorKind::Io, &oversized)),
+                cleanup: vec![error(FsErrorKind::Io, "first"), error(FsErrorKind::Io, "second")],
+            },
+        ),
+        (
+            "captured, then refused",
+            replace("taken-after-capture.bin", Authority::IncumbentRequired(&allow), &mut || {
+                if !taken.exists() {
+                    std::fs::write(&taken, b"another entry").unwrap();
+                }
+                Flow::Continue
+            }),
+        ),
+        (
+            "uncertain capture with its slot",
+            Replacement::Uncertain {
+                phase: replacement::Phase::Capture,
+                error: error(FsErrorKind::Uncertain, "the rename's outcome is unknown"),
+                incumbent: Some(captured("uncertain-capture.bin")),
+                candidate: PathBuf::from("work-1-1/archive-0.cbz"),
+            },
+        ),
+        (
+            "uncertain publication of a captured incumbent",
+            Replacement::Uncertain {
+                phase: replacement::Phase::Publication,
+                error: error(FsErrorKind::Uncertain, "the link's outcome is unknown"),
+                incumbent: Some(captured("uncertain-publication.bin")),
+                candidate: PathBuf::from("work-1-1/archive-0.cbz"),
+            },
+        ),
+    ];
+    assert!(
+        matches!(&replacements[9].1, Replacement::CapturedUnpublished { error: Some(error), .. } if error.kind == FsErrorKind::Occupied),
+        "the publication after the capture was refused by the occupant"
+    );
+    let shapes: Vec<&str> = replacements
+        .iter()
+        .map(|(_, replaced)| match replaced {
+            Replacement::Unchanged { .. } => "unchanged",
+            Replacement::Published { .. } => "published",
+            Replacement::CapturedUnpublished { .. } => "captured",
+            Replacement::Uncertain { .. } => "uncertain",
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            "published", "unchanged", "unchanged", "captured", "unchanged", "uncertain", "uncertain", "published",
+            "unchanged", "captured", "uncertain", "uncertain"
+        ]
+    );
+    for (what, replaced) in &replacements {
+        let reserved = Reserved::new(2);
+        let before = buffers(&reserved);
+        let recorded = reserved.replacement(replaced, &kept());
+        check(&recorded, &replacement_outcomes(replaced, kept()), &before, what);
+    }
+}
+
+/// The shared completion records only a plan never admitted as never
+/// attempted. While an item is admitted, and so possibly issued, with its
+/// outcome unrecorded, completing the execution is refused as a conflict and
+/// changes nothing: the item stays admitted and protected, the operation
+/// executing, for its recording or recovery.
+#[test]
+fn a_completion_is_refused_while_an_admitted_item_is_unrecorded() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec(1), BYTES).unwrap();
+    let mut operation = prepared
+        .begin(vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Publish, "out/b.png", None),
+        ])
+        .unwrap();
+    operation.admit_next(1);
+    let refused = operation.finish().err().expect("the completion is refused");
+    assert!(refused.to_string().contains("not recorded as never attempted"), "{refused}");
+    drop(dir);
+    let items: Vec<(ItemState, bool)> = store.items(&id(1)).unwrap().iter().map(|item| (item.state, item.pending)).collect();
+    assert_eq!(items, [(ItemState::Planned, true), (ItemState::Planned, false)]);
+    assert_eq!(store.operation(&id(1)).unwrap().unwrap().phase, Phase::Executing);
+}
+
+/// A registration context of exactly `bytes` bytes, two-byte characters
+/// included, distinct for each `seed`.
+fn context_of(seed: usize, bytes: usize) -> String {
+    let mut text = format!(r#"{{"seed":{seed},"text":""#);
+    while text.len() + 'é'.len_utf8() + 2 <= bytes {
+        text.push('é');
+    }
+    while text.len() + 2 < bytes {
+        text.push('x');
+    }
+    text.push_str("\"}");
+    assert_eq!(text.len(), bytes);
+    text
+}
+
+/// A generated operation's intent of `count` items: publications, captures
+/// each followed by the replacement of the same path, and copies, each
+/// output with a registration context of the largest supported size.
+fn large_intent(count: usize) -> Vec<ItemSpec> {
+    let output = |index: usize| Some(context_of(index, crate::generated::MAX_OUTPUT_CONTEXT_BYTES));
+    (0..count)
+        .map(|index| match index % 4 {
+            0 => ItemSpec {
+                effect: Effect::Publish,
+                path: format!("out/{index}.zip"),
+                source_path: None,
+                registration_context: output(index),
+            },
+            1 => ItemSpec {
+                effect: Effect::Capture,
+                path: format!("keep/{index}.zip"),
+                source_path: None,
+                registration_context: Some(crate::generated::SUPERSEDED.to_owned()),
+            },
+            2 => ItemSpec {
+                effect: Effect::Replace,
+                path: format!("keep/{}.zip", index - 1),
+                source_path: None,
+                registration_context: output(index),
+            },
+            _ => ItemSpec {
+                effect: Effect::Copy,
+                path: format!("copy/{index}.zip"),
+                source_path: Some(format!("source/{index}.zip")),
+                registration_context: output(index),
+            },
+        })
+        .collect()
+}
+
+fn copied(item: &ItemSpec) -> ItemSpec {
+    ItemSpec {
+        effect: item.effect,
+        path: item.path.clone(),
+        source_path: item.source_path.clone(),
+        registration_context: item.registration_context.clone(),
+    }
+}
+
+fn conflict<T: std::fmt::Debug>(result: Result<T, PersistenceError>) -> String {
+    match result {
+        Err(PersistenceError::Conflict(text)) => text,
+        other => panic!("expected a conflict, found {other:?}"),
+    }
+}
+
+/// D1: a preparation with the largest supported operation context and a
+/// large intent are each recorded whole, every field byte for byte, and
+/// recognized exactly when replayed after a lost confirmation. Any
+/// difference, the last byte of a context included, is another operation
+/// and refused, changing nothing; so is a record of another origin.
+#[test]
+fn a_large_preparation_and_intent_are_recorded_whole_and_replayed_exactly() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    let canonical = context_of(0, crate::generated::MAX_OPERATION_CONTEXT_BYTES);
+    let spec_with = |label: &str, context: Option<&str>| OperationSpec {
+        id: id(1),
+        label: label.to_owned(),
+        registration_context: context.map(str::to_owned),
+    };
+    let large = spec_with("Archive", Some(&canonical));
+    store.write(|w| record_preparation(w, &scope, &large)).unwrap();
+    store.write(|w| record_preparation(w, &scope, &large)).unwrap();
+    let prepared = store.operation(&id(1)).unwrap().unwrap();
+    assert_eq!(prepared.phase, Phase::Preparing);
+    assert_eq!(prepared.origin, Origin::Native);
+    assert_eq!(prepared.registration_context.as_deref(), Some(canonical.as_str()));
+    assert_eq!((prepared.project_id, prepared.root_label.as_str()), (Some(7), "projects"));
+    assert_eq!(prepared.private_dir, private_dir(&id(1)));
+
+    let mut last_byte = canonical.clone();
+    last_byte.pop();
+    last_byte.push(']');
+    let shorter = context_of(0, crate::generated::MAX_OPERATION_CONTEXT_BYTES - 1);
+    let other_scope = grant(Some(8), "projects", &fx.root_path, &fx.native_path);
+    let other_root = grant(Some(7), "exports", &fx.root_path, &fx.native_path);
+    let different = [
+        (spec_with("Archive", Some(&last_byte)), &scope),
+        (spec_with("Archive", Some(&shorter)), &scope),
+        (spec_with("Archive", None), &scope),
+        (spec_with("Watermark", Some(&canonical)), &scope),
+        (spec_with("Archive", Some(&canonical)), &other_scope),
+        (spec_with("Archive", Some(&canonical)), &other_root),
+    ];
+    for (spec, scope) in &different {
+        let refused = conflict(store.write(|w| record_preparation(w, scope, spec)));
+        assert!(refused.contains("as another preparation"), "{refused}");
+    }
+    assert_eq!(store.operation(&id(1)).unwrap().unwrap(), prepared);
+
+    // An adopted legacy record of the same identity and fields is not this
+    // native preparation.
+    store
+        .write(|w| {
+            w.adopt_legacy_operation(
+                &NewOperation {
+                    id: id(2),
+                    label: "Archive".to_owned(),
+                    project_id: Some(7),
+                    root_label: "projects".to_owned(),
+                    private_dir: private_dir(&id(2)),
+                    registration_context: None,
+                },
+                r#"{"legacy":true}"#,
+            )
+        })
+        .unwrap();
+    let legacy = OperationSpec {
+        id: id(2),
+        label: "Archive".to_owned(),
+        registration_context: None,
+    };
+    conflict(store.write(|w| record_preparation(w, &scope, &legacy)));
+    // Nor does it take a plan: only its adoption adds items.
+    let refused = conflict(store.write(|w| record_intent(w, &id(2), &[intent(Effect::Publish, "a", None)])));
+    assert!(refused.contains("adopted legacy record"), "{refused}");
+    assert!(store.items(&id(2)).unwrap().is_empty());
+
+    let items = large_intent(400);
+    store.write(|w| record_intent(w, &id(1), &items)).unwrap();
+    let recorded = store.items(&id(1)).unwrap();
+    assert_eq!(recorded.len(), items.len());
+    for (ordinal, (stored, item)) in (0u32..).zip(recorded.iter().zip(&items)) {
+        assert_eq!(stored.ordinal, ordinal);
+        assert_eq!(stored.effect, item.effect);
+        assert_eq!(stored.path, item.path);
+        assert_eq!(stored.source_path, item.source_path);
+        assert_eq!(stored.registration_context, item.registration_context);
+        assert_eq!((stored.state, stored.pending, stored.registered_round), (ItemState::Planned, false, None));
+    }
+    let executing = store.operation(&id(1)).unwrap().unwrap();
+    assert_eq!(executing.phase, Phase::Executing);
+    assert!(executing.updated_at >= executing.created_at);
+
+    store.write(|w| record_intent(w, &id(1), &items)).unwrap();
+    assert_eq!(store.items(&id(1)).unwrap(), recorded);
+
+    let changed = |change: &dyn Fn(&mut Vec<ItemSpec>)| {
+        let mut other: Vec<ItemSpec> = items.iter().map(copied).collect();
+        change(&mut other);
+        other
+    };
+    let last = items.len() - 1;
+    let others = [
+        changed(&|other| {
+            let context = other[last].registration_context.as_mut().unwrap();
+            context.pop();
+            context.push(']');
+        }),
+        changed(&|other| other[last].registration_context = None),
+        changed(&|other| other[3].source_path = Some("source/elsewhere.zip".to_owned())),
+        changed(&|other| other[3].source_path = None),
+        changed(&|other| other[0].effect = Effect::Remove),
+        changed(&|other| other[1].path.push('x')),
+        changed(&|other| other.swap(0, 4)),
+        changed(&|other| {
+            other.pop();
+        }),
+        changed(&|other| other.push(intent(Effect::Publish, "out/extra.zip", None))),
+    ];
+    for other in &others {
+        let refused = conflict(store.write(|w| record_intent(w, &id(1), other)));
+        assert!(refused.contains("is executing another intent"), "{refused}");
+    }
+    assert_eq!(store.items(&id(1)).unwrap(), recorded);
+    assert_eq!(store.operation(&id(1)).unwrap().unwrap(), executing);
+}
+
+/// D1: an intent's transaction commits every item and the phase together or
+/// nothing. A failure at any item, an error before the commit, or a panic
+/// unwinding through the transaction leaves the operation preparing without
+/// an item; a commit whose confirmation was lost is recognized by its replay
+/// rather than recorded again.
+#[test]
+fn an_interrupted_intent_leaves_no_item_and_a_lost_confirmation_is_recognized() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    store.write(|w| record_preparation(w, &scope, &spec(1))).unwrap();
+    let items = large_intent(400);
+    let untouched = store.operation(&id(1)).unwrap().unwrap();
+    let unchanged = |store: &Store| {
+        assert_eq!(store.operation(&id(1)).unwrap().unwrap(), untouched);
+        assert!(store.items(&id(1)).unwrap().is_empty());
+    };
+
+    // The 201st item's path exceeds its column: everything before it is
+    // rolled back with it.
+    let mut failing: Vec<ItemSpec> = items.iter().map(copied).collect();
+    failing[200].path = "x".repeat(4097);
+    assert!(store.write(|w| record_intent(w, &id(1), &failing)).is_err());
+    unchanged(&store);
+
+    let before_commit = store.write(|w| {
+        record_intent(w, &id(1), &items)?;
+        Err::<(), _>(PersistenceError::Conflict("interrupted before the commit".to_owned()))
+    });
+    assert!(before_commit.is_err());
+    unchanged(&store);
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.write(|w| -> Result<(), PersistenceError> {
+            record_intent(w, &id(1), &items)?;
+            panic!("interrupted inside the transaction")
+        })
+    }));
+    assert!(unwound.is_err());
+    unchanged(&store);
+
+    store.lose_confirmations(&[true]);
+    assert!(store.write(|w| record_intent(w, &id(1), &items)).is_err());
+    let committed = store.items(&id(1)).unwrap();
+    assert_eq!(committed.len(), items.len());
+    assert_eq!(store.operation(&id(1)).unwrap().unwrap().phase, Phase::Executing);
+    store.write(|w| record_intent(w, &id(1), &items)).unwrap();
+    assert_eq!(store.items(&id(1)).unwrap(), committed);
+}
+
+/// An operation of `items` recorded executing, its first items admitted and
+/// recorded with `outcomes`.
+fn executed(store: &mut Store, scope: &Scope, n: u8, items: &[ItemSpec], outcomes: &[ItemOutcome]) {
+    store.write(|w| record_preparation(w, scope, &spec(n))).unwrap();
+    store.write(|w| record_intent(w, &id(n), items)).unwrap();
+    store
+        .write(|w| {
+            for (ordinal, outcome) in (0u32..).zip(outcomes) {
+                w.admit_item(&id(n), ordinal)?;
+                w.record_outcome(&id(n), ordinal, outcome)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn outcome(state: ItemState, pending: bool) -> ItemOutcome {
+    ItemOutcome {
+        state,
+        stage_name: None,
+        stage_length: None,
+        retained_slot: None,
+        retained_kind: None,
+        pending,
+        detail: (state == ItemState::NotApplied).then(|| "refused".to_owned()),
+    }
+}
+
+/// D1: the completion records exactly its unattempted tail as never
+/// attempted, keeps everything before it, and fixes the registration round of
+/// the eligible applied items in the same transaction; its replay after a
+/// lost confirmation returns the committed round's permit, never a second
+/// one. An interrupted completion changes nothing; one whose tail holds an
+/// admitted item, or a registration round member, is refused unchanged.
+#[test]
+fn a_completion_records_its_exact_tail_and_one_registration_round() {
+    let fx = Fixture::new();
+    let scope = fx.scope();
+    let mut store = fx.store();
+    let items = || {
+        vec![
+            intent(Effect::Publish, "out/a.png", None),
+            intent(Effect::Capture, "keep/b.png", None),
+            intent(Effect::Replace, "keep/b.png", None),
+            intent(Effect::Publish, "out/c.png", None),
+            intent(Effect::Publish, "out/d.png", None),
+            intent(Effect::Publish, "out/e.png", None),
+        ]
+    };
+    // A capture applied whose replacement was not: withheld, so `attention`.
+    let outcomes = [
+        outcome(ItemState::Applied, true),
+        outcome(ItemState::Applied, true),
+        outcome(ItemState::NotApplied, false),
+    ];
+    let facts = |items: &[ItemSpec]| {
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let state = outcomes.get(index).map_or(ItemState::NotApplied, |outcome| outcome.state);
+                (item.effect, item.path.clone(), state)
+            })
+            .collect::<Vec<_>>()
+    };
+    let intent = items();
+    let after = next_phase(facts(&intent).iter().map(|(effect, path, state)| (*effect, path.as_str(), *state)));
+    assert_eq!(after, Phase::Attention);
+
+    // An interrupted completion changes nothing.
+    executed(&mut store, &scope, 3, &intent, &outcomes);
+    let (operation, recorded) = (store.operation(&id(3)).unwrap().unwrap(), store.items(&id(3)).unwrap());
+    let interrupted = store.write(|w| {
+        record_completion(w, &id(3), after, [3..6])?;
+        Err::<(), _>(PersistenceError::Conflict("interrupted before the commit".to_owned()))
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(store.operation(&id(3)).unwrap().unwrap(), operation);
+    assert_eq!(store.items(&id(3)).unwrap(), recorded);
+
+    executed(&mut store, &scope, 1, &intent, &outcomes);
+    let before = store.items(&id(1)).unwrap();
+    let request = store
+        .write(|w| record_completion(w, &id(1), after, [3..6]))
+        .unwrap()
+        .expect("the applied publication is eligible");
+    let registering = store.operation(&id(1)).unwrap().unwrap();
+    assert_eq!(registering.phase, Phase::Registering);
+    assert_eq!(registering.registration_round, 1);
+    assert_eq!(registering.permit_token.as_deref(), Some(request.permit_token.as_str()));
+    assert_eq!((request.round, request.generation.as_str()), (1, GENERATION));
+    let completed = store.items(&id(1)).unwrap();
+    for (index, (item, earlier)) in completed.iter().zip(&before).enumerate() {
+        if index < 3 {
+            let round = (index == 0).then_some(1);
+            assert_eq!(item.registered_round, round, "item {index}");
+            assert_eq!((item.state, item.pending, &item.detail), (earlier.state, earlier.pending, &earlier.detail));
+        } else {
+            assert_eq!(item.state, ItemState::NotApplied, "item {index}");
+            assert_eq!(item.detail.as_deref(), Some(NOT_ATTEMPTED));
+            assert!(!item.pending && item.stage_name.is_none() && item.retained_slot.is_none());
+            assert_eq!(item.registered_round, None);
+        }
+    }
+    let replayed = store.write(|w| record_completion(w, &id(1), after, [3..6])).unwrap();
+    assert_eq!(replayed, Some(request));
+    assert_eq!(store.operation(&id(1)).unwrap().unwrap(), registering);
+    assert_eq!(store.items(&id(1)).unwrap(), completed);
+
+    // The members of a round that can still commit keep their state, and a
+    // range beyond the plan names its first missing item: each refused and
+    // rolled back whole.
+    let tail = not_applied(NOT_ATTEMPTED.to_owned());
+    let fixed = conflict(store.write(|w| w.record_items(&id(1), 0..6, &tail)));
+    assert!(fixed.starts_with("item 0 of "), "{fixed}");
+    let missing = conflict(store.write(|w| w.record_items(&id(1), 5..8, &tail)));
+    assert!(missing.starts_with("item 6 of "), "{missing}");
+    assert_eq!(store.items(&id(1)).unwrap(), completed);
+
+    // A lost confirmation: the replay finds the committed round and its
+    // permit, and issues no other.
+    executed(&mut store, &scope, 2, &intent, &outcomes);
+    store.lose_confirmations(&[true]);
+    assert!(store.write(|w| record_completion(w, &id(2), after, [3..6])).is_err());
+    let committed = store.operation(&id(2)).unwrap().unwrap();
+    assert_eq!((committed.phase, committed.registration_round), (Phase::Registering, 1));
+    let replayed = store
+        .write(|w| record_completion(w, &id(2), after, [3..6]))
+        .unwrap()
+        .expect("the committed round");
+    assert_eq!(Some(replayed.permit_token.as_str()), committed.permit_token.as_deref());
+    assert_eq!(store.operation(&id(2)).unwrap().unwrap(), committed);
+    let members = store.items(&id(2)).unwrap().iter().filter(|item| item.registered_round.is_some()).count();
+    assert_eq!(members, 1);
+
+    // Nothing eligible: the whole plan unattempted moves to `cleanup`.
+    store.write(|w| record_preparation(w, &scope, &spec(4))).unwrap();
+    store.write(|w| record_intent(w, &id(4), &items())).unwrap();
+    assert_eq!(store.write(|w| record_completion(w, &id(4), Phase::Cleanup, [0..6])).unwrap(), None);
+    assert_eq!(store.operation(&id(4)).unwrap().unwrap().phase, Phase::Cleanup);
+    assert!(store.items(&id(4)).unwrap().iter().all(|item| item.state == ItemState::NotApplied));
+
+    // An admitted item in the tail refuses the completion, unchanged.
+    store.write(|w| record_preparation(w, &scope, &spec(5))).unwrap();
+    store.write(|w| record_intent(w, &id(5), &items())).unwrap();
+    store.write(|w| w.admit_item(&id(5), 4)).unwrap();
+    let admitted = (store.operation(&id(5)).unwrap().unwrap(), store.items(&id(5)).unwrap());
+    let refused = conflict(store.write(|w| record_completion(w, &id(5), Phase::Cleanup, [0..6])));
+    assert!(refused.contains("item 4 is planned and pending"), "{refused}");
+    assert_eq!((store.operation(&id(5)).unwrap().unwrap(), store.items(&id(5)).unwrap()), admitted);
+}
+
+/// The completion phase as it was computed from collected facts, compared
+/// pairwise: the reference [`next_phase`]'s single pass must agree with.
+fn collected_next_phase(items: &[(Effect, &str, ItemState)]) -> Phase {
+    let withheld = items.windows(2).any(|pair| {
+        let [(capture, path, captured), (replace, replaced_path, replaced)] = pair else {
+            return false;
+        };
+        *capture == Effect::Capture
+            && *captured == ItemState::Applied
+            && *replace == Effect::Replace
+            && path == replaced_path
+            && *replaced != ItemState::Applied
+    });
+    let uncertain = items.iter().any(|(_, _, state)| *state == ItemState::Uncertain);
+    if withheld || uncertain {
+        Phase::Attention
+    } else {
+        Phase::Cleanup
+    }
+}
+
+/// D1: the completion phase computed in one pass equals the phase computed
+/// from collected facts for every sequence of up to four items over the
+/// effects, paths and states the decision distinguishes.
+#[test]
+fn the_completion_phase_needs_no_collected_facts() {
+    let mut facts = Vec::new();
+    for effect in [Effect::Capture, Effect::Replace, Effect::Publish] {
+        for path in ["a", "b"] {
+            for state in [ItemState::Planned, ItemState::Applied, ItemState::NotApplied, ItemState::Uncertain] {
+                facts.push((effect, path, state));
+            }
+        }
+    }
+    let mut sequence = Vec::new();
+    let mut compared = 0;
+    fn each<'f>(
+        facts: &[(Effect, &'f str, ItemState)],
+        sequence: &mut Vec<(Effect, &'f str, ItemState)>,
+        compared: &mut usize,
+    ) {
+        assert_eq!(next_phase(sequence.iter().copied()), collected_next_phase(sequence), "{sequence:?}");
+        *compared += 1;
+        if sequence.len() < 4 {
+            for fact in facts {
+                sequence.push(*fact);
+                each(facts, sequence, compared);
+                sequence.pop();
+            }
+        }
+    }
+    each(&facts, &mut sequence, &mut compared);
+    assert_eq!(compared, 1 + 24 + 24 * 24 + 24 * 24 * 24 + 24 * 24 * 24 * 24);
 }

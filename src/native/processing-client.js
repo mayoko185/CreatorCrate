@@ -35,7 +35,9 @@
  *
  * Only a session of the production composition, which gates every job, is
  * served. Once the worker session ends, every request is refused as
- * `native_unavailable` until the server restarts.
+ * `native_unavailable` until the server restarts. A submission or status
+ * request the delivery channel cannot take now is refused as `native_busy`:
+ * temporary, with nothing admitted.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -43,7 +45,7 @@ import {
 } from '../services/processing-job-service.js';
 import { isProjectArchived } from '../services/project-state.js';
 import {
-  NativeJobError, absent, contradicted, nativeJobChannel,
+  NativeJobError, absent, contradicted, nativeJobChannel, overloaded,
 } from './job-delivery.js';
 import { WorkerErrorResponse } from './worker-protocol.js';
 
@@ -78,6 +80,21 @@ function unavailable(cause) {
     'Native processing is unavailable; restart the server to use it again.',
     cause === undefined ? {} : { cause },
   );
+}
+
+// Temporary overload (CAP-01): nothing was admitted, and it may be asked again.
+function busy(cause) {
+  return new NativeProcessingError('native_busy', 'Native processing is busy; try again shortly.', { cause });
+}
+
+// A failure of a request that admitted nothing, in this client's terms.
+function refusal(err) {
+  if (overloaded(err)) return busy(err);
+  if (err instanceof WorkerErrorResponse) {
+    return new NativeProcessingError(err.code, `The native worker refused the job: ${err.message}`, { cause: err });
+  }
+  if (err instanceof NativeJobError && (err.code === 'coordination_held' || err.code === 'invalid_request')) return err;
+  return unavailable(err);
 }
 
 // Whether the worker reports a selected job that was never authorized: it
@@ -121,6 +138,17 @@ function presentedFailure(entry) {
   return outcome?.failed ? clientFailureFor(outcome.error) : PROCESSING_FAILURE;
 }
 
+// The public report state of a job (summary first, EA-15): null for a job
+// with no report published here (every job that bears none, and a report not
+// yet published); otherwise the authoritative summary its publication
+// returned, which outlives the detail, and whether the detail is still
+// available or expired. Availability is never inferred from completion.
+function publicReport(entry) {
+  const record = entry.report;
+  if (!record) return null;
+  return { state: 'published', summary: record.summary, detail: record.expired ? 'expired' : 'available' };
+}
+
 function snapshot(entry, reply) {
   const state = publicState(entry, reply);
   const { completed, total } = reply.progress;
@@ -131,6 +159,8 @@ function snapshot(entry, reply) {
     progress: state === QUEUED || (completed === 0 && total === 0) ? null : { completed, total },
     result: settledResult(entry, reply, state),
     error: state === FAILED ? { ...presentedFailure(entry) } : null,
+    report: publicReport(entry),
+    presentation: entry.presentation,
   };
 }
 
@@ -147,10 +177,11 @@ function snapshot(entry, reply) {
  *   application's receipts and its domain registration
  * @param {object} [deps.applicationLogger]
  * @param {number} [deps.pollMs] - interval between job status requests
+ * @param {object} [deps.channel] - the job channel over `worker`, made here by default
  */
 export function createNativeProcessingClient({
   worker, projects, projectOperationCoordinator, ownershipVerifier,
-  registration = null, applicationLogger = null, pollMs = 20, now = Date.now,
+  registration = null, applicationLogger = null, pollMs = 20, now = Date.now, channel: given = null,
 }) {
   if (!worker?.jobs || worker.gated !== true) {
     throw new Error('createNativeProcessingClient requires a production worker, which gates every job.');
@@ -158,10 +189,20 @@ export function createNativeProcessingClient({
   for (const [name, value] of Object.entries({ projects, projectOperationCoordinator, ownershipVerifier })) {
     if (!value) throw new Error(`createNativeProcessingClient requires ${name}.`);
   }
-  const channel = nativeJobChannel(worker);
+  // The job channel over `worker`; a given one (tests) must be over it.
+  const channel = given ?? nativeJobChannel(worker);
   const entries = new Map();
   // Finished jobs, oldest first.
   const finished = new Map();
+  // Each presented job keeps its own record of its report (summary, result
+  // identity, expiry) once its publication is confirmed, for as long as the
+  // job is presented: bounded by the presented jobs, and never lost to the
+  // channel's own bounded index.
+  channel.observeReports?.((record) => {
+    for (const entry of entries.values()) {
+      if (entry.jobId === record.jobId) entry.report = record;
+    }
+  });
   // Submission reservations neither released nor taken over by a submission,
   // each with the delivery reservation it accounts for.
   const issued = new WeakMap();
@@ -191,7 +232,7 @@ export function createNativeProcessingClient({
     try {
       return channel.reserve(projectId);
     } catch (err) {
-      throw unavailable(err);
+      throw overloaded(err) ? busy(err) : unavailable(err);
     }
   }
 
@@ -222,7 +263,9 @@ export function createNativeProcessingClient({
   async function drive(entry, reservation) {
     const { delivery, execute } = entry;
     try {
-      const reply = await channel.follow(delivery, {
+      // The terminal reply is consumed here, by its logging, while it is
+      // still charged to the connection's decoding allowance.
+      await channel.follow(delivery, {
         projectId: entry.projectId,
         jobId: entry.jobId,
         projectOperationCoordinator,
@@ -233,17 +276,19 @@ export function createNativeProcessingClient({
         })),
         registration,
         pollMs,
+        consume: (reply) => {
+          const state = publicState(entry, reply);
+          if (state === SUCCEEDED) {
+            log('info', 'processing.job.succeeded', entry, { result: presentedResult(entry, reply) });
+          } else if (state === FAILED) {
+            log('error', 'processing.job.failed', entry, {
+              error: delivery.refusal ?? delivery.outcome?.error ?? reply.failure ?? null,
+            });
+          } else {
+            log('info', 'processing.job.cancelled', entry);
+          }
+        },
       });
-      const state = publicState(entry, reply);
-      if (state === SUCCEEDED) {
-        log('info', 'processing.job.succeeded', entry, { result: presentedResult(entry, reply) });
-      } else if (state === FAILED) {
-        log('error', 'processing.job.failed', entry, {
-          error: delivery.refusal ?? delivery.outcome?.error ?? reply.failure ?? null,
-        });
-      } else {
-        log('info', 'processing.job.cancelled', entry);
-      }
     } catch (err) {
       if (err instanceof NativeJobError && err.code === 'not_executed') log('info', 'processing.job.cancelled', entry);
       else log('error', 'processing.job.failed', entry, { error: err });
@@ -258,7 +303,7 @@ export function createNativeProcessingClient({
   }
 
   async function admitEntry({
-    projectId, operation, assetCount, kind, fields, plan, present, execute, reservation,
+    projectId, operation, assetCount, kind, fields, plan, present, execute, reservation, presentation = 'result',
   }) {
     if (reservation !== undefined && (!issued.has(reservation) || reservation.projectId !== projectId)) {
       throw new TypeError('reservation must be an active submission reservation for projectId.');
@@ -276,11 +321,7 @@ export function createNativeProcessingClient({
       jobId = await channel.admit(projectId, { kind, project: String(projectId), ...fields });
     } catch (err) {
       held.release();
-      if (err instanceof WorkerErrorResponse) {
-        throw new NativeProcessingError(err.code, `The native worker refused the job: ${err.message}`, { cause: err });
-      }
-      if (err instanceof NativeJobError && (err.code === 'coordination_held' || err.code === 'invalid_request')) throw err;
-      throw unavailable(err);
+      throw refusal(err);
     }
     const started = () => log('info', 'processing.job.started', entry);
     const entry = {
@@ -292,6 +333,7 @@ export function createNativeProcessingClient({
       plan,
       present,
       execute,
+      presentation,
       legacy: execute !== null,
       done: false,
       cancelRejectedLogged: false,
@@ -342,9 +384,15 @@ export function createNativeProcessingClient({
      * }`: well-formed text and the most paths it may affect, which bounds
      * the delivery and is no evidence of the operation's actual footprint.
      * `present` maps the worker's retained result to the public result.
+     * `presentation` is the job's presentation contract (EA-10A), fixed
+     * here for its whole life: `result` (the default), its outgoing result
+     * presentation; or `report`, a permanent report-bearing job, presented
+     * by its bounded report summary and pages and never by an outgoing
+     * result graph, so it takes no `present`.
      */
     async submit({
       projectId, operation, assetCount, kind, fields = {}, plan, present = null, reservation,
+      presentation = 'result',
     }) {
       assertProjectId(projectId);
       if (typeof kind !== 'string' || kind === '') throw new TypeError('A native processing job requires a kind.');
@@ -360,8 +408,14 @@ export function createNativeProcessingClient({
       }
       if (typeof plan !== 'function') throw new TypeError('A native processing job requires its planning seam.');
       if (present !== null && typeof present !== 'function') throw new TypeError('present must be a function.');
+      if (presentation !== 'result' && presentation !== 'report') {
+        throw new TypeError('presentation must be "result" or "report".');
+      }
+      if (presentation === 'report' && present !== null) {
+        throw new TypeError('A report-bearing job is presented by its report, never by present.');
+      }
       return admitEntry({
-        projectId, operation, assetCount, kind, fields, plan, present, execute: null, reservation,
+        projectId, operation, assetCount, kind, fields, plan, present, execute: null, reservation, presentation,
       });
     },
 
@@ -393,24 +447,126 @@ export function createNativeProcessingClient({
       });
     },
 
+    /**
+     * Deletes the directory of category `categoryId` (directory `slug`) of
+     * project `projectId` natively and resolves with the worker's retained
+     * outcome (`category_deletion` of the job result) once the job settled,
+     * or null if it never ran. The job is submitted under the category's own
+     * grant and served without the project's coordination, so it waits
+     * neither for the project's processing nor for another category; its
+     * durable admission decides what conflicts. Its registration round, the
+     * category's deletion, is attempted through `registration` as any other.
+     * The project is validated again once the job is selected.
+     */
+    async deleteCategory({ projectId, categoryId, slug }) {
+      assertProjectId(projectId);
+      if (!Number.isSafeInteger(categoryId) || categoryId <= 0) {
+        throw new TypeError('A category deletion requires a positive integer category ID.');
+      }
+      if (typeof slug !== 'string' || slug === '') throw new TypeError('A category deletion requires its directory.');
+      const held = reserve(projectId);
+      const delivery = {
+        cancelRequested: false, authorizing: null, authorized: false, refusal: undefined, release: true,
+      };
+      try {
+        let jobId;
+        try {
+          jobId = await channel.admit(projectId, {
+            kind: 'category_delete', project: `category:${projectId}:${categoryId}`,
+          });
+        } catch (err) {
+          throw refusal(err);
+        }
+        const deletion = await channel.follow(delivery, {
+          projectId,
+          jobId,
+          projectOperationCoordinator: null,
+          consume: (reply) => reply.result?.category_deletion ?? null,
+          prepare: async () => {
+            const project = projects.findById(projectId);
+            if (!project) throw new NativeProcessingError('project_not_found', `Project ${projectId} does not exist.`);
+            if (isProjectArchived(project)) {
+              throw new NativeProcessingError('project_archived', 'Archived projects cannot be modified.');
+            }
+            try {
+              ownershipVerifier.verifyProject(project);
+            } catch (err) {
+              throw new NativeProcessingError('project_not_owned', err.message, { cause: err });
+            }
+            const text = JSON.stringify({
+              scope: { project_id: projectId, directory: project.project_dir, archived: false },
+              category: { id: categoryId, slug },
+            });
+            return { text, paths: 1 };
+          },
+          registration,
+          pollMs,
+        });
+        if (delivery.refusal !== undefined) throw delivery.refusal;
+        return deletion;
+      } finally {
+        held.release();
+      }
+    },
+
     /** The job as the worker reports it now, in the public contract; null once unknown. */
     async getJob(id) {
       prune();
       const entry = entries.get(id);
       if (!entry) return null;
       if (!channel.connected()) throw unavailable();
-      let reply;
       try {
-        reply = await channel.request('job_query', { job_id: entry.jobId });
+        // Shared with every caller asking now; each consumes the answer
+        // into its own presentation.
+        return await channel.query(entry.jobId, (reply) => snapshot(entry, reply));
       } catch (err) {
         if (absent(err)) {
           if (entry.done) entries.delete(id);
           return null;
         }
+        if (overloaded(err)) throw busy(err);
         endIfContradicted(err);
         throw unavailable(err);
       }
-      return snapshot(entry, reply);
+    },
+
+    /**
+     * One page of `section` of the job's native report from `cursor`, as
+     * `{ section, total, next, summary, body }`, where `body` is the page's
+     * report object as JSON bytes (its items never decoded here); null for a
+     * job this client does not know. A job whose report was never published
+     * here is refused as `report_unavailable`; one the worker no longer
+     * retains (evicted or expired once its result was acknowledged) as
+     * `report_expired`: this client remembers that it had one, the worker
+     * does not.
+     */
+    async getJobReport(id, { section, cursor = null }) {
+      prune();
+      const entry = entries.get(id);
+      if (!entry) return null;
+      const known = entry.report ?? channel.report(entry.jobId);
+      if (!known) throw new NativeProcessingError('report_unavailable', 'This job has no report.');
+      entry.report ??= known;
+      const expired = (cause) => new NativeProcessingError(
+        'report_expired', 'This job\'s report is no longer retained.', cause ? { cause } : undefined,
+      );
+      if (known.expired) throw expired();
+      if (!channel.connected()) throw unavailable();
+      try {
+        const page = await channel.readReport(entry.jobId, { section, cursor }, known);
+        return {
+          section: page.section, total: page.total, next: page.next, summary: page.summary, body: page.body,
+        };
+      } catch (err) {
+        if ((err instanceof WorkerErrorResponse && err.code === 'report_unknown')
+          || (err instanceof NativeJobError && err.code === 'report_expired')) throw expired(err);
+        if (err instanceof WorkerErrorResponse && err.code === 'report_cursor') {
+          throw new NativeProcessingError('report_cursor', 'The report position is not one of that section.', { cause: err });
+        }
+        if (overloaded(err)) throw busy(err);
+        endIfContradicted(err);
+        throw unavailable(err);
+      }
     },
 
     /**
@@ -438,16 +594,19 @@ export function createNativeProcessingClient({
       }
       if (entry.done) return false;
       if (!channel.connected()) throw unavailable();
-      let reply;
+      let stopped;
       try {
-        reply = await channel.request('job_cancel', { job_id: entry.jobId });
+        stopped = await channel.request(
+          'job_cancel',
+          { job_id: entry.jobId },
+          (reply) => reply.state === 'cancelled' || (atInitialGate(reply) && reply.stop_requested),
+        );
       } catch (err) {
         // Pruned once terminal: the job had already settled, so this stopped nothing.
         if (absent(err)) return false;
         endIfContradicted(err);
         throw unavailable(err);
       }
-      const stopped = reply.state === 'cancelled' || (atInitialGate(reply) && reply.stop_requested);
       return stopped && delivery.refusal === undefined;
     },
 
@@ -461,12 +620,14 @@ export function createNativeProcessingClient({
     },
 
     /**
-     * Connected shutdown of the worker session: queued jobs are cancelled,
-     * running ones stopped, registration rounds still serviced until every
-     * job settles; resolves with the worker's confirmed exit.
+     * Connected shutdown of the worker session within one budget
+     * (`budgetMs`): queued jobs are cancelled, running ones stopped,
+     * registration rounds still serviced until every job settles or the
+     * worker's deadline passes; resolves by the deadline with the channel's
+     * retirement report (job-delivery `shutdown`).
      */
-    shutdown() {
-      return channel.shutdown();
+    shutdown(options) {
+      return channel.shutdown(options);
     },
   };
 }

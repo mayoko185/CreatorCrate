@@ -19,7 +19,7 @@
 use std::os::fd::{AsFd, OwnedFd};
 
 use cap_std::fs::Dir;
-use rustix::fs::Mode;
+use rustix::fs::{Mode, Stat};
 use rustix::io::Errno;
 
 use super::read::{Component, open_component};
@@ -75,6 +75,34 @@ pub fn create_directories(
     }
     let dir = held.expect("a validated path has at least one component");
     Ok(Some(ContainedRoot::from_dir(Dir::from_std_file(dir.into()))))
+}
+
+/// Requires the directory at relative `path` beneath `root`, opened without
+/// following a link, to be the entry `found`, a no-follow lookup of that
+/// path, and to hold no entries; it reads only. An emptiness check is valid
+/// only where nothing else may add an entry until the directory is moved or
+/// removed, such as immediately before an admitted capture's rename, so
+/// `found` binds it to the entry that is then moved: another entry now at
+/// `path` (a different device or inode) is `Changed`, and a directory that
+/// holds anything is `NotEmpty`.
+pub fn require_empty(root: &ContainedRoot, path: &str, found: &Stat) -> Result<(), FsError> {
+    let opened = root.open_directory_nofollow(path)?;
+    let stat = rustix::fs::fstat(&opened.dir)
+        .map_err(|e| classify(format_args!("observe directory {path}"), e.into()))?;
+    if stat.st_dev != found.st_dev || stat.st_ino != found.st_ino {
+        return Err(FsError::new(
+            FsErrorKind::Changed,
+            format!("directory {path}: it is no longer the entry that was looked up"),
+        ));
+    }
+    match opened.entries()?.next() {
+        None => Ok(()),
+        Some(Ok(_)) => Err(FsError::new(
+            FsErrorKind::NotEmpty,
+            format!("directory {path} is not empty"),
+        )),
+        Some(Err(error)) => Err(error),
+    }
 }
 
 /// A name missing beneath a directory that is itself gone or unreachable says
@@ -158,6 +186,30 @@ mod tests {
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
         assert!(std::fs::read_dir(base.join("inside")).unwrap().next().is_none());
         assert_eq!(std::fs::read_to_string(base.join("file")).unwrap(), "file");
+    }
+
+    #[test]
+    fn only_the_looked_up_empty_directory_is_accepted_as_empty() {
+        let scratch = Scratch::new();
+        let root = root(&scratch);
+        let base = scratch.path.join("root");
+        std::fs::create_dir(base.join("empty")).unwrap();
+        std::fs::create_dir(base.join("full")).unwrap();
+        std::fs::write(base.join("full/page.png"), b"x").unwrap();
+        let lookup = |name: &str| {
+            rustix::fs::statat(&root.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
+        };
+
+        let empty = lookup("empty");
+        require_empty(&root, "empty", &empty).unwrap();
+        let full = lookup("full");
+        assert_eq!(require_empty(&root, "full", &full).unwrap_err().kind, FsErrorKind::NotEmpty);
+        // The name now holds another directory than the one looked up, which
+        // still exists elsewhere, so the two cannot share an inode.
+        std::fs::rename(base.join("empty"), base.join("moved")).unwrap();
+        std::fs::create_dir(base.join("empty")).unwrap();
+        assert_eq!(require_empty(&root, "empty", &empty).unwrap_err().kind, FsErrorKind::Changed);
+        assert!(base.join("full/page.png").exists());
     }
 
     #[test]

@@ -6584,9 +6584,24 @@ describe('watermark asset processing', () => {
       expect(paths).toBe(parsed.outputs.length);
       return parsed;
     };
-    const outputOf = (source, destination, format, max, extra = {}) => expect.objectContaining({
+    const storageKey = db.prepare('SELECT storage_key FROM watermarks WHERE id = ?').get(watermarkId).storage_key;
+    const wmCategory = assetCategoryService.listProjectCategories(project.id)
+      .find((category) => category.directory_slug === 'wm');
+    // Each output carries its registration's descriptive plan and its business authorization
+    // (the managed Watermark's original identity, source, mode, variant, category binding and
+    // the owned destination's generated facts), which the worker admits and registration relies on.
+    const outputOf = (source, destination, format, max, authorization = {}) => expect.objectContaining({
       source: `Final/${source}`, path: `wm/${destination}`, format, max_dimension: max,
-      registration: expect.objectContaining({ sourceRelativePath: `Final/${source}`, ...extra }),
+      registration: {
+        relativePath: `wm/${destination}`, filename: destination, extension: path.extname(destination).slice(1),
+      },
+      authorization: {
+        watermark: expect.objectContaining({
+          watermark: { id: watermarkId, storage_key: storageKey }, mode: 'custom',
+          source: expect.objectContaining({ path: `Final/${source}` }),
+          category: wmCategory.id, nested_path: '', ...authorization,
+        }),
+      },
     });
     // An unindexed file where a's resized output goes: skipped while overwrite is disabled.
     const foreign = path.join(projectDir, 'wm', 'a_lq_wm.webp');
@@ -6596,16 +6611,16 @@ describe('watermark asset processing', () => {
     const skipped = await specify(false);
     expect(skipped).toMatchObject({
       scope: { project_id: project.id, directory: project.project_dir, archived: false },
-      registration: { operation: 'watermark', version: 1, watermarkId, mode: 'custom' },
+      registration: { operation: 'watermark', version: 2, watermarkId, mode: 'custom' },
       watermark: 'brand/logo.png',
       options: options(false),
       scale_map: WATERMARK_SCALE_MAP,
     });
     expect(skipped.outputs).toEqual([
       outputOf('a.png', 'a_wm.png', 'png', null, {
-        relativePath: 'wm/a_wm.png', sourceAssetId: a.id, variant: 'unresized', destination: null,
+        source: { id: a.id, path: 'Final/a.png' }, variant: 'unresized', destination: null,
       }),
-      outputOf('b.tif', 'b_wm.png', 'png', null, { sourceAssetId: b.id }),
+      outputOf('b.tif', 'b_wm.png', 'png', null, { source: { id: b.id, path: 'Final/b.tif' } }),
       outputOf('b.tif', 'b_lq_wm.webp', 'webp', 50, { variant: 'resized' }),
     ]);
     expect(skipped.outputs.every((output) => !('incumbent' in output))).toBe(true);
@@ -6613,14 +6628,20 @@ describe('watermark asset processing', () => {
     // With overwrite enabled the foreign file refuses the whole operation.
     await expect(specify(true)).rejects.toMatchObject({ code: 'OUTPUT_DESTINATION_CONFLICT' });
 
-    // CreatorCrate's own indexed outputs are offered for replacement with their recorded digests.
+    // CreatorCrate's own indexed outputs are offered for replacement with their recorded digests,
+    // authorized by their generated facts only: descriptive metadata is not part of it.
     fs.rmSync(foreign);
     await service.watermarkAssets(project.id, [a.id], options(true));
     const owned = assetRepository.findByProjectIdAndPath(project.id, 'wm/a_wm.png');
     const replacing = await specify(true, [a.id]);
     expect(replacing.outputs).toEqual([
       outputOf('a.png', 'a_wm.png', 'png', null, {
-        destination: expect.objectContaining({ id: owned.id, source_generation: owned.source_generation }),
+        destination: {
+          id: owned.id, generated_source_asset_id: a.id, generated_source_relative_path: 'Final/a.png',
+          generated_mode: 'custom', generated_variant: owned.generated_variant,
+          generated_output_sha256: owned.generated_output_sha256, generated_watermark_id: watermarkId,
+          generated_output_provenance: assetRepository.findGeneratedOutputProvenance(project.id, owned.id) ?? null,
+        },
       }),
       outputOf('a.png', 'a_lq_wm.webp', 'webp', 50),
     ]);
@@ -6641,7 +6662,7 @@ describe('watermark asset processing', () => {
     }
   });
 
-  it('registers native Watermark rounds and presents complete, partial and skipped results', async () => {
+  it('presents complete, partial and skipped results of native Watermark rounds and replans their outputs', async () => {
     const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot });
     const logo = path.join(projectsRoot, 'watermarks', 'logo.png');
     fs.mkdirSync(path.dirname(logo), { recursive: true });
@@ -6659,7 +6680,8 @@ describe('watermark asset processing', () => {
       const { specification } = await job.plan({ project: projectRepository.findById(project.id) });
       return { job, specification: JSON.parse(specification) };
     };
-    // The facts the native operation records with a published output's item.
+    // The facts the native operation records with a published output's item, beside the
+    // authorization it admitted the output with.
     const facts = (output, bytes) => {
       const absPath = path.join(projectDir, output.path);
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -6668,19 +6690,31 @@ describe('watermark asset processing', () => {
       const stats = fs.statSync(absPath, { bigint: true });
       return JSON.stringify({
         plan: output.registration,
+        authorization: output.authorization,
         sha256: createHash('sha256').update(bytes).digest('hex'),
         size_bytes: bytes.length,
         modified: { seconds: Number(stats.mtimeNs / 1000000000n), nanoseconds: Number(stats.mtimeNs % 1000000000n) },
         provenance: `v1:${stats.dev}:${stats.ino}:${stats.birthtimeNs}`,
       });
     };
-    const register = (specification, items, label = 'Watermark') => db.transaction(() => service.registerNativeProcessing({
-      operation: {
-        operationId: 'b'.repeat(32), projectId: project.id, label, context: JSON.stringify(specification.registration),
-      },
-      round: 1,
-      items,
-    }))();
+    // The rows the worker's native registration inserts for a version 2 round's new outputs
+    // (native `persistence::generated`, verified there), so presentation and replanning read them.
+    const registered = (items) => {
+      const insert = db.prepare(`INSERT INTO assets (project_id, relative_path, category_id, nested_path, filename,
+          extension, mime_type, size_bytes, modified_at, source_animated, is_present, last_seen_at, missing_since,
+          generated_by, generated_source_asset_id, generated_source_relative_path, generated_mode, generated_variant,
+          generated_output_sha256, generated_watermark_id, generated_output_provenance)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), NULL, 'watermark', ?, ?, ?, ?, ?, ?, ?)`);
+      for (const item of items) {
+        const recorded = JSON.parse(item.context);
+        const { plan, authorization: { watermark } } = recorded;
+        const modifiedAt = new Date(Math.round(recorded.modified.seconds * 1000 + recorded.modified.nanoseconds / 1e6));
+        insert.run(project.id, item.path, watermark.category ?? null, watermark.nested_path, plan.filename, plan.extension,
+          plan.extension === 'webp' ? 'image/webp' : 'image/png', recorded.size_bytes, modifiedAt.toISOString(),
+          plan.extension === 'webp' ? 0 : null, watermark.source.id, watermark.source.path, watermark.mode,
+          watermark.variant ?? null, recorded.sha256, watermark.watermark.id, recorded.provenance);
+      }
+    };
     const images = (specification, states, items) => specification.outputs.map((output, index) => ({
       path: output.path,
       state: states[index],
@@ -6694,13 +6728,16 @@ describe('watermark asset processing', () => {
       ordinal, effect: 'publish', path: output.path, sourcePath: null,
       context: facts(output, Buffer.from(`published ${ordinal}`)),
     }));
-    const reply = register(specification, items);
-    expect(reply.assets.map((asset) => asset.relativePath)).toEqual(['wm/a_wm.png', 'wm/a_lq_wm.webp']);
+    // The worker registered the round natively (its rows, as `persistence::generated` writes them).
+    registered(items);
+    const rows = specification.outputs.map((output) => assetRepository.findByProjectIdAndPath(project.id, output.path));
+    expect(rows.map((row) => row.relative_path)).toEqual(['wm/a_wm.png', 'wm/a_lq_wm.webp']);
     for (const [index, output] of specification.outputs.entries()) {
       const recorded = JSON.parse(items[index].context);
-      expect(assetRepository.findByProjectIdAndPath(project.id, output.path)).toMatchObject({
-        id: reply.assets[index].id, generated_by: 'watermark', generated_source_asset_id: a.id,
-        generated_mode: 'custom', generated_variant: output.registration.variant,
+      expect(rows[index]).toMatchObject({
+        generated_by: 'watermark', generated_source_asset_id: a.id, generated_source_relative_path: 'Final/a.png',
+        category_id: output.authorization.watermark.category, nested_path: '',
+        generated_mode: 'custom', generated_variant: output.authorization.watermark.variant,
         generated_output_sha256: recorded.sha256, generated_watermark_id: watermarkId,
         size_bytes: recorded.size_bytes, extension: output.registration.extension,
       });
@@ -6711,7 +6748,7 @@ describe('watermark asset processing', () => {
     });
     expect(complete).toMatchObject({
       status: 'completed', operation: 'watermarkAssets', generatedCount: 2,
-      generatedAssetIds: reply.assets.map((asset) => asset.id), deleteSource: false,
+      generatedAssetIds: rows.map((row) => row.id), deleteSource: false,
     });
     const statuses = (result) => result.sourceResults[0].variants.flatMap((variant) => variant.outputs.map((output) => output.status));
     expect(statuses(complete)).toEqual(['written', 'written']);
@@ -6727,6 +6764,25 @@ describe('watermark asset processing', () => {
       expect(statuses(partial)).toEqual(expected);
       expect(partial.generatedCount).toBe(expected.filter((status) => status === 'written').length);
     }
+    // An output the worker did not admit keeps its stable reason and bounded detail, and has no digest.
+    const refused = job.present({
+      operation: 'watermark_create',
+      registered: true,
+      images: [
+        images(specification, ['published', 'published'], items)[0],
+        {
+          path: specification.outputs[1].path, state: 'not_published', size_bytes: null, sha256: null,
+          reason: 'not_admitted', detail: 'not authorized: the managed Watermark no longer exists',
+        },
+      ],
+    });
+    expect(refused).toMatchObject({ status: 'incomplete', generatedCount: 1, generatedAssetIds: [rows[0].id] });
+    expect(refused.sourceResults[0].variants.flatMap((variant) => variant.outputs)).toEqual([
+      expect.not.objectContaining({ reason: expect.anything() }),
+      expect.objectContaining({
+        status: 'failed', reason: 'not_admitted', detail: 'not authorized: the managed Watermark no longer exists',
+      }),
+    ]);
     expect(job.present({ operation: 'watermark_create', registered: null, images: [] })).toBeNull();
     expect(() => job.present({
       operation: 'watermark_create', registered: true, images: images(specification, ['published', 'published'], items).reverse(),
@@ -6739,48 +6795,13 @@ describe('watermark asset processing', () => {
     expect(allSkipped).toMatchObject({ status: 'completed', generatedCount: 0, generatedAssetIds: [] });
     expect(statuses(allSkipped)).toEqual(['skipped-existing', 'skipped-existing']);
 
-    // A replacement round: the authorized incumbent is replaced and an output whose recorded
-    // file was absent is published again, each updating its row under the state planning read.
+    // Replanning with overwrite offers the authorized incumbent for replacement and plans an
+    // output whose recorded file is absent (its row still indexed) to update its own row.
     fs.rmSync(path.join(projectDir, 'wm', 'a_lq_wm.webp'));
     const again = await planned(true);
     expect(again.specification.outputs.map((output) => Boolean(output.incumbent))).toEqual([true, false]);
-    const [primary, resized] = again.specification.outputs;
-    const replacing = [
-      { ordinal: 0, effect: 'capture', path: primary.path, sourcePath: null, context: '{"superseded":"dispose_file"}' },
-      { ordinal: 1, effect: 'replace', path: primary.path, sourcePath: null, context: facts(primary, Buffer.from('replacement')) },
-      { ordinal: 2, effect: 'publish', path: resized.path, sourcePath: null, context: facts(resized, Buffer.from('republished')) },
-    ];
-    const before = reply.assets.map((asset) => assetRepository.findById(asset.id));
-
-    // A row changed since planning is not this operation's to update: nothing commits.
-    db.prepare('UPDATE assets SET size_bytes = size_bytes + 1 WHERE id = ?').run(before[0].id);
-    expect(() => register(again.specification, replacing)).toThrow(expect.objectContaining({ code: 'STALE_STATE' }));
-    db.prepare('UPDATE assets SET size_bytes = size_bytes - 1 WHERE id = ?').run(before[0].id);
-    expect(assetRepository.findById(before[0].id)).toEqual(before[0]);
-
-    expect(register(again.specification, replacing).assets).toEqual(reply.assets);
-    for (const [index, row] of before.entries()) {
-      const recorded = JSON.parse(replacing[index + 1].context);
-      expect(assetRepository.findById(row.id)).toMatchObject({
-        generated_output_sha256: recorded.sha256, size_bytes: recorded.size_bytes,
-        source_generation: row.source_generation + 1,
-        // Still images: WebP is classified as not animated, other formats are not classified.
-        source_animated: index === 1 ? 0 : null,
-      });
-    }
-
-    // A round it does not recognize commits nothing.
-    const [item] = items;
-    for (const attempt of [
-      () => register(specification, [item], 'Archive'),
-      () => register({ registration: { ...specification.registration, version: 2 } }, [item]),
-      () => register(specification, [{ ...item, path: 'wm/elsewhere.png' }]),
-      () => register(specification, [{ ...item, context: JSON.stringify({ ...JSON.parse(item.context), sha256: 'x' }) }]),
-      () => register(specification, [{ ...item, effect: 'replace' }]),
-      () => register(specification, [{ ...item, effect: 'move' }]),
-    ]) {
-      expect(attempt).toThrow(expect.objectContaining({ code: 'NATIVE_REGISTRATION_INVALID' }));
-    }
+    expect(again.specification.outputs.map((output) => output.authorization.watermark.destination.id))
+      .toEqual(rows.map((row) => row.id));
   });
 
   it('uses global Watermark IDs for planning, cross-project apply, and archive provenance', async () => {

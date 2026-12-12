@@ -107,7 +107,9 @@ import { formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from './u
 import { createSocialPrepService } from './services/social-prep-service.js';
 import { createPreviewCategorySettingsService } from './services/preview-category-settings-service.js';
 import { createNsfwFilterSettingsService } from './services/nsfw-filter-settings-service.js';
-import { createProjectAssetCategoryService } from './services/project-asset-category-service.js';
+import {
+  createProjectAssetCategoryService,
+} from './services/project-asset-category-service.js';
 import { createAssetScanner } from './services/asset-scanner.js';
 import { createAssetActionService } from './services/asset-action-service.js';
 import { createAssetProcessingService } from './services/asset-processing-service.js';
@@ -660,6 +662,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectDirectoryOwnershipRepository,
       projectsRoot,
       applicationLogger,
+      // In the native composition a category's directory is deleted natively
+      // (WP3-D5); the client is constructed below with the other native clients.
+      ...(nativeProcessing ? {
+        nativeCategoryDeletion: { deleteCategory: (deletion) => nativeProcessingClient.deleteCategory(deletion) },
+        nativePendingPaths: nativeRecoveryComposition.pendingPaths,
+      } : {}),
     })
     : null);
   app.locals.projectAssetCategoryService = projectAssetCategoryService;
@@ -807,8 +815,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     : null);
   // The graph's one native recovery client and, where the composition offers
   // it, its one native processing client, over this graph's scanner,
-  // coordination and ownership. Both attempt a native operation's registration
-  // round with `register`, the domain registration of native Archive and Watermark.
+  // coordination and ownership. Both attempt a native category deletion's
+  // registration round with `register` until category deletion registers
+  // natively (L2). The worker registers native Archive and Watermark rounds
+  // itself and never presents them; the category registration refuses any
+  // other round as malformed.
   // Recovery Details presents native recovery instead of legacy evidence.
   const nativeCollaborators = nativeRecoveryComposition ? {
     db,
@@ -816,7 +827,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     projects: projectRepository,
     projectOperationCoordinator,
     projectDirectoryOwnershipRepository,
-    register: (round) => assetProcessingService.registerNativeProcessing(round),
+    register: (round) => projectAssetCategoryService.registerNativeDeletion(round),
     applicationLogger,
   } : null;
   const nativeRecovery = nativeRecoveryComposition

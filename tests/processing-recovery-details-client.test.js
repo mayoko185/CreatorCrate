@@ -1584,6 +1584,18 @@ describe('native Recovery Details', () => {
     ]);
   });
 
+  it('presents an operation a job still owns as in progress, offering no decision', () => {
+    const live = nativeEntry(OP_NATIVE, { origin: 'native', conditions: ['in_progress'], actions: [] });
+    const presented = presentNativeRecoveryEntry(live);
+    expect(presented).toMatchObject({ section: 'attention', statusLabel: 'In progress', statusTone: 'neutral', actions: [] });
+    expect(presentNativeRecoverySummary({ entries: [live, nativeEntry(OP_LEGACY)] }).paragraphs).toEqual([
+      '1 recovery record needs attention.',
+      '1 record is still in progress; CreatorCrate leaves it alone until it finishes.',
+    ]);
+    expect(nativeCheckMessage(settledJob({ status: 'checked', native_pass: 'ran', operations: 2, settled: 1, in_progress: 1 })))
+      .toBe('Check complete: 2 recovery records checked, 1 resolved. 1 record still in progress was left alone.');
+  });
+
   it('summarizes Check again, archived observation and paged entries as the worker reported them', () => {
     expect(nativeCheckMessage(settledJob({ status: 'checked', native_pass: 'withheld_archived', operations: 2, settled: 1, observed: 2 })))
       .toBe('Check complete: 2 recovery records checked, 1 resolved. This project is archived, so its files were only checked, not changed.');

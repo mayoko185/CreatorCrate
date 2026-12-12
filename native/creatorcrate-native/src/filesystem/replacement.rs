@@ -33,24 +33,36 @@ use super::publish::{Publication, Published, Unpublished};
 use super::read::{EntryKind, entry_kind};
 use super::workspace::{
     ContainedRoot, Flow, FsError, FsErrorKind, Stage, Workspace, WorkspaceArea, classify,
-    failure, plain_name, relative_path,
+    classify_after, failure, plain_name, relative_path,
 };
 
 const UNUSED: &str = "a replacement removes only its verified candidate stage, then the workspace if empty";
 const CANDIDATE: &str = "it holds the replacement candidate of a captured incumbent";
 
 /// What a replacement may do with the destination name. An authorization
-/// check receives the occupant's no-follow lookup, taken on the same parent
-/// and name that the capture then moves, and accepts it only if it is the
-/// incumbent the caller is authorized to replace.
+/// check receives the occupant ([`Occupant`]) once the capture's own
+/// preliminary steps have succeeded, immediately before its final stop
+/// decision and its rename, and accepts it only if it is the incumbent the
+/// caller is authorized to replace; its refusal is the capture's, with
+/// nothing moved. A stop observed during or after the check wins.
 pub enum Authority<'f> {
     /// Publish only to a free name; any occupant is refused.
     FreeOnly,
     /// Capture the occupant if the check authorizes it; a free name is
     /// published to directly.
-    IncumbentIfPresent(&'f dyn Fn(&Stat) -> bool),
+    IncumbentIfPresent(&'f dyn Fn(&Occupant<'_>) -> Result<(), FsError>),
     /// The authorized incumbent must be present; a free name is refused.
-    IncumbentRequired(&'f dyn Fn(&Stat) -> bool),
+    IncumbentRequired(&'f dyn Fn(&Occupant<'_>) -> Result<(), FsError>),
+}
+
+/// The occupant an authorization check decides on: its no-follow lookup,
+/// taken on the same parent directory and name that the capture then moves,
+/// where the check may also open it, without following a link, to read what
+/// it holds.
+pub struct Occupant<'o> {
+    pub directory: &'o ContainedRoot,
+    pub name: &'o str,
+    pub found: &'o Stat,
 }
 
 /// The step of a replacement an outcome belongs to.
@@ -152,24 +164,30 @@ pub fn replace<'a>(
         let error = (decide() == Flow::Continue).then_some(error);
         return unchanged(phase, error, candidate, stage, Vec::new());
     }
+    // Everything a published replacement reports is made before the
+    // capture, its first consequential effect (AR-01): where the candidate
+    // is kept, the published name, and room for the two cleanup reports a
+    // capture's slot and the emptied candidate can add.
     let kept_at = candidate.location().join(&stage.name);
-    let mut cleanup = Vec::new();
+    let published = name.to_owned();
+    let mut cleanup = Vec::with_capacity(2);
     let (authorizes, required) = match authority {
         Authority::FreeOnly => {
-            return publish(candidate, stage, destination, name, None, cleanup, decide);
+            let names = (kept_at, published);
+            return publish(candidate, stage, names, destination, name, None, cleanup, decide);
         }
         Authority::IncumbentIfPresent(check) => (check, false),
         Authority::IncumbentRequired(check) => (check, true),
     };
     candidate.retain(CANDIDATE);
+    // The capture looks the name up in `destination` itself, so the check
+    // sees the entry the rename then moves.
     let check = |found: &Stat| {
-        if authorizes(found) {
-            return Ok(());
-        }
-        Err(FsError::new(
-            FsErrorKind::Occupied,
-            format!("replace {name}: the occupant is not the authorized incumbent"),
-        ))
+        authorizes(&Occupant {
+            directory: destination,
+            name,
+            found,
+        })
     };
     let captured = movement::capture_checked(
         destination,
@@ -182,7 +200,8 @@ pub fn replace<'a>(
     let incumbent = match captured {
         Checked::Absent { cleanup: slot, .. } if !required => {
             cleanup.extend(slot);
-            return publish(candidate, stage, destination, name, None, cleanup, decide);
+            let names = (kept_at, published);
+            return publish(candidate, stage, names, destination, name, None, cleanup, decide);
         }
         Checked::Absent { error, cleanup: slot } => {
             cleanup.extend(slot);
@@ -193,8 +212,10 @@ pub fn replace<'a>(
     let incumbent = match incumbent {
         Capture::Captured(retained) => retained,
         Capture::Uncertain { mut error, retained } => {
-            let kept = format!("; the replacement candidate is kept at {}", kept_at.display());
-            error.append(&kept);
+            error.note(format_args!(
+                "; the replacement candidate is kept at {}",
+                kept_at.display()
+            ));
             return Replacement::Uncertain {
                 phase: Phase::Capture,
                 error,
@@ -211,7 +232,8 @@ pub fn replace<'a>(
             return unchanged(Phase::Capture, Some(error), candidate, stage, cleanup);
         }
     };
-    publish(candidate, stage, destination, name, Some(incumbent), cleanup, decide)
+    let names = (kept_at, published);
+    publish(candidate, stage, names, destination, name, Some(incumbent), cleanup, decide)
 }
 
 /// Retains a workspace handed over as a replacement candidate, so neither a
@@ -254,17 +276,21 @@ pub(crate) fn refuse<'a>(
     unchanged(phase, Some(error), candidate, stage, Vec::new())
 }
 
+/// Publishes the candidate `stage` under `name`, validated by the caller.
+/// `names` are where the stage is kept and the name a success reports, both
+/// made before the capture, so a published replacement allocates nothing
+/// between the capture and its result.
 fn publish<'a>(
     candidate: Workspace<'a>,
     stage: Stage,
+    (kept_at, published): (PathBuf, String),
     destination: &ContainedRoot,
     name: &str,
     incumbent: Option<Retained<'a>>,
     mut cleanup: Vec<FsError>,
     decide: impl FnOnce() -> Flow,
 ) -> Replacement<'a> {
-    let kept_at = candidate.location().join(&stage.name);
-    let (error, stage) = match candidate.publish_unless_stopped(stage, destination, name, decide) {
+    let (error, stage) = match candidate.publish_checked(stage, destination, name, published, decide) {
         Ok(Publication::Published(published)) => {
             cleanup.extend(candidate.remove_empty().err());
             return Replacement::Published {
@@ -310,13 +336,15 @@ fn unchanged<'a>(
     stage: Stage,
     mut cleanup: Vec<FsError>,
 ) -> Replacement<'a> {
-    let at = candidate.location().join(&stage.name);
+    // Reached after a link that was refused or stopped: what it reports is
+    // written as after an effect.
     let removed = candidate
         .dir()
         .remove_file(&stage.name)
         .map_err(|e| {
-            let mut error = classify(format_args!("remove candidate stage {}", at.display()), e);
-            error.append("; the workspace is kept with its contents");
+            let at = candidate.shown(Some(&stage.name));
+            let mut error = classify_after(format_args!("remove candidate stage {at}"), e);
+            error.note(format_args!("; the workspace is kept with its contents"));
             error
         })
         .and_then(|()| candidate.remove_empty());
@@ -438,6 +466,7 @@ mod tests {
     use crate::filesystem::workspace::tests::Scratch;
     use crate::staging::tests::pattern;
     use cap_std::fs::Dir;
+    use std::io::Read as _;
 
     fn go() -> Flow {
         Flow::Continue
@@ -510,7 +539,7 @@ mod tests {
         assert!(published.residue.is_none() && cleanup.is_empty(), "{cleanup:?}");
         assert_eq!(r.read_out("a.bin"), b"first");
 
-        let any = |_: &Stat| true;
+        let any = |_: &Occupant<'_>| Ok::<_, FsError>(());
         let (candidate, stage) = r.candidate(b"second");
         let authority = Authority::IncumbentIfPresent(&any);
         let outcome = replace(candidate, stage, &r.out, "b.bin", authority, &r.retention, go);
@@ -527,10 +556,24 @@ mod tests {
         assert!(r.scratch.names("work").is_empty() && r.scratch.names("retention").is_empty());
 
         // The caller's operation-time check accepts only the incumbent it
-        // knows; this one is identified by its length.
+        // knows; this one reads what the occupant holds where the capture
+        // finds it.
         let original = pattern(1 << 20);
         std::fs::write(r.out("asset.bin"), &original).unwrap();
-        let known = |found: &Stat| found.st_size as usize == original.len();
+        let known = |occupant: &Occupant<'_>| {
+            let mut held = Vec::new();
+            occupant
+                .directory
+                .open_regular_file_nofollow(occupant.name)?
+                .read_to_end(&mut held)
+                .unwrap();
+            assert_eq!(occupant.found.st_size as usize, held.len());
+            if held == original {
+                Ok(())
+            } else {
+                Err(FsError::new(FsErrorKind::Changed, "not the known incumbent"))
+            }
+        };
         let (candidate, stage) = r.candidate(b"replacement");
         let authority = Authority::IncumbentRequired(&known);
         let outcome = replace(candidate, stage, &r.out, "asset.bin", authority, &r.retention, go);
@@ -563,7 +606,13 @@ mod tests {
         let r = Roots::new();
         std::fs::write(r.out("taken"), b"foreign").unwrap();
         std::fs::create_dir(r.out("dir")).unwrap();
-        let (any, none) = (|_: &Stat| true, |_: &Stat| false);
+        let any = |_: &Occupant<'_>| Ok::<_, FsError>(());
+        let none = |occupant: &Occupant<'_>| {
+            Err(FsError::new(
+                FsErrorKind::Occupied,
+                format!("{} is not the authorized incumbent", occupant.name),
+            ))
+        };
         let cases = [
             (Authority::FreeOnly, "taken", Phase::Publication, FsErrorKind::Occupied),
             (Authority::IncumbentIfPresent(&none), "taken", Phase::Capture, FsErrorKind::Occupied),
@@ -696,7 +745,7 @@ mod tests {
     #[test]
     fn a_stopped_or_uncertain_publication_after_capture_keeps_incumbent_and_candidate() {
         let r = Roots::new();
-        let any = |_: &Stat| true;
+        let any = |_: &Occupant<'_>| Ok::<_, FsError>(());
         std::fs::write(r.out("asset.bin"), b"original").unwrap();
         let (candidate, stage) = r.candidate(b"candidate");
         let mut calls = 0;
@@ -733,10 +782,48 @@ mod tests {
         assert_eq!(std::fs::read(incumbent_at).unwrap(), b"original");
         assert_eq!(std::fs::read(candidate_at.join("s")).unwrap(), b"candidate");
 
-        // A name taken after the publication's lookup makes its link
-        // uncertain: nothing further is attempted and both are kept.
+        // A name another entry takes after the publication's lookup refuses
+        // its link definitely: the incumbent stays captured and the
+        // candidate is handed back, as after a stop.
+        std::fs::write(r.out("taken.bin"), b"original 3").unwrap();
+        let (candidate, stage) = r.candidate(b"candidate 3");
+        let mut calls = 0;
+        let outcome = replace(
+            candidate,
+            stage,
+            &r.out,
+            "taken.bin",
+            Authority::IncumbentRequired(&any),
+            &r.retention,
+            || {
+                calls += 1;
+                if calls == 2 {
+                    std::fs::write(r.out("taken.bin"), b"late occupant").unwrap();
+                }
+                Flow::Continue
+            },
+        );
+        let Replacement::CapturedUnpublished {
+            error: Some(error),
+            incumbent,
+            candidate,
+            stage,
+        } = outcome
+        else {
+            panic!("a publication refused after the capture did not keep both")
+        };
+        assert_eq!(error.kind, FsErrorKind::Occupied, "{error}");
+        assert_eq!(std::fs::read(incumbent.location()).unwrap(), b"original 3");
+        assert_eq!(std::fs::read(candidate.location().join(stage.name())).unwrap(), b"candidate 3");
+        assert_eq!(r.read_out("taken.bin"), b"late occupant");
+        drop((incumbent, candidate, stage));
+
+        // The name taken by the candidate's own stage, as after a replayed
+        // link whose first attempt succeeded, leaves the link uncertain:
+        // nothing further is attempted and both are kept.
         std::fs::write(r.out("other.bin"), b"original 2").unwrap();
         let (candidate, stage) = r.candidate(b"candidate 2");
+        let staged = candidate.location().join(stage.name());
         let mut calls = 0;
         let outcome = replace(
             candidate,
@@ -748,7 +835,7 @@ mod tests {
             || {
                 calls += 1;
                 if calls == 2 {
-                    std::fs::write(r.out("other.bin"), b"late occupant").unwrap();
+                    std::fs::hard_link(&staged, r.out("other.bin")).unwrap();
                 }
                 Flow::Continue
             },
@@ -765,7 +852,7 @@ mod tests {
         assert_eq!(error.kind, FsErrorKind::Uncertain, "{error}");
         assert_eq!(std::fs::read(candidate).unwrap(), b"candidate 2");
         assert_eq!(std::fs::read(incumbent.location()).unwrap(), b"original 2");
-        assert_eq!(r.read_out("other.bin"), b"late occupant");
+        assert_eq!(r.read_out("other.bin"), b"candidate 2");
         assert!(r.no_residue());
     }
 

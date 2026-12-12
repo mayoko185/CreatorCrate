@@ -698,11 +698,12 @@ describe('Recovery Details HTTP API', () => {
       const [recovery, native] = built;
       expect(recovery.scanner).toBe(instance.locals.assetScanner);
       expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator, register: recovery.register });
-      // Both register a round through the graph's own native registration.
-      const registerNativeProcessing = vi.spyOn(instance.locals.assetProcessingService, 'registerNativeProcessing')
-        .mockReturnValue({ artifacts: [] });
-      expect(native.register({ round: 1 })).toEqual({ artifacts: [] });
-      expect(registerNativeProcessing).toHaveBeenCalledWith({ round: 1 });
+      // Both register only a category deletion's round: the worker registers
+      // native Archive and Watermark rounds itself, so no generated registration
+      // remains in the application and such a round is refused as malformed.
+      expect(instance.locals.assetProcessingService.registerNativeProcessing).toBeUndefined();
+      expect(() => native.register({ operation: { label: 'Archive', projectId: projectA.id }, round: 1, items: [] }))
+        .toThrow(expect.objectContaining({ code: 'INVALID_ROUND' }));
       const polled = await request(instance).get('/processing/jobs/native-job').expect(200);
       expect(polled.body.job).toEqual({ id: 'native-job', state: 'queued', progress: null, result: null, error: null });
       expect(processing.getJob).toHaveBeenCalledWith('native-job');
@@ -790,6 +791,16 @@ describe('Recovery Details HTTP API', () => {
         const { instance } = nativeApp({ client: { checkAgain: failing(error) } });
         const response = await request(instance).post(url(projectA.id, 'check')).send({});
         expect([response.status, response.body.ok, response.body.error.code]).toEqual([status, false, code]);
+        expect(response.headers['retry-after']).toBeUndefined();
+      }
+      // Temporary overload admitted nothing: asked again shortly, whether a
+      // job's delivery or a read's channel refused it.
+      for (const name of ['NativeRecoveryError', 'NativeJobError']) {
+        const error = Object.assign(new Error('busy'), { name, code: 'native_busy' });
+        const { instance } = nativeApp({ client: { checkAgain: failing(error) } });
+        const response = await request(instance).post(url(projectA.id, 'check')).send({});
+        expect([response.status, response.body.ok, response.body.error.code]).toEqual([503, false, 'RECOVERY_BUSY']);
+        expect(response.headers['retry-after']).toBe('1');
       }
       const { instance } = nativeApp({
         client: { checkAgain: () => coordinator.runAsync(projectA.id, () => coordinator.runAsync(projectA.id, () => null)) },

@@ -9,7 +9,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WORKER_PROTOCOL, WorkerErrorResponse } from '../src/native/worker-protocol.js';
-import { CODEC_ADAPTER, NativeWorkerError, bundledWorkerPath, startNativeWorker } from '../src/native/worker-supervisor.js';
+import {
+  CODEC_ADAPTER, NativeWorkerError, bundledWorkerPath, nativeDatabaseReleased, startNativeWorker,
+} from '../src/native/worker-supervisor.js';
 
 const FIXTURE = fileURLToPath(new URL('./helpers/native-worker-fixture.js', import.meta.url));
 const QUALIFY = fileURLToPath(new URL('../src/native/qualify-worker.js', import.meta.url));
@@ -300,15 +302,21 @@ describe('native worker supervisor', () => {
     expect(await worker.close()).toMatchObject({ code: 0, escalation: 'none' });
   });
 
-  it('allows one outstanding ping and rejects an invalid one without ending the connection', async () => {
+  it('serves requests made while one is outstanding in order, and rejects an invalid one unsent without ending the connection', async () => {
+    // A worker granting no correlated exchanges is served one exchange at a
+    // time: later requests wait here, then follow in call order.
     const worker = await startFixture('normal');
     const first = worker.ping('first');
-    expectWorkerError(await rejectionOf(worker.ping('second')), 'request_in_progress');
-    expect((await first).payload).toBe('first');
-    expectWorkerError(await rejectionOf(worker.ping('\uD800')), 'invalid_request');
+    const second = worker.ping('second');
+    expect(await first).toMatchObject({ id: 1, payload: 'first' });
+    expect(await second).toMatchObject({ id: 2, payload: 'second' });
+    const invalid = await rejectionOf(worker.ping('\uD800'));
+    expectWorkerError(invalid, 'invalid_request');
+    expect(invalid.sent).toBe(false);
     expectWorkerError(await rejectionOf(worker.ping('x', { timeoutMs: 0 })), 'invalid_request');
     expect(worker.state).toBe('ready');
-    expect(await worker.ping('still')).toMatchObject({ id: 2, payload: 'still' });
+    expect(await worker.ping('still')).toMatchObject({ id: 3, payload: 'still' });
+    expect(worker.communication()).toMatchObject({ correlated: false, outstanding: 0, peaks: { ordinary: 1 } });
     await worker.close();
   });
 
@@ -335,6 +343,79 @@ describe('native worker supervisor', () => {
     expect(exit.escalation).toBe(POSIX ? 'SIGKILL' : 'SIGTERM');
     if (POSIX) expect(exit.signal).toBe('SIGKILL');
     expect(pidGone(exit.pid)).toBe(true);
+  });
+
+  it('ends its graceful wait early enough that a close deadline bounds the escalation', async () => {
+    const worker = await startFixture('ignore-eof', { gracefulExitTimeoutMs: 5000 });
+    expect(worker.terminationReserveMs).toBe(FAST.terminateTimeoutMs + FAST.killTimeoutMs);
+    const began = performance.now();
+    const deadline = began + worker.terminationReserveMs + 600;
+    expect(await rejectionOf(worker.close({ deadline: Number.NaN }))).toBeInstanceOf(TypeError);
+    const exit = await worker.close({ deadline });
+    const elapsed = performance.now() - began;
+    expect(exit.escalation).toBe('SIGTERM');
+    expect(elapsed).toBeGreaterThanOrEqual(550);
+    expect(elapsed).toBeLessThan(deadline - began);
+    expect(pidGone(exit.pid)).toBe(true);
+  });
+
+  it('fences a database against another session until the exit of the one using it is confirmed', async () => {
+    const database = path.join(scratch, 'fenced.db');
+    const options = {
+      qualifyJobs: {
+        inputRoot: path.join(scratch, 'in'),
+        workspaceRoot: path.join(scratch, 'work'),
+        database: { path: database, generation: '0123456789abcdef0123456789abcdef' },
+        recovery: { projectsRoot: path.join(scratch, 'projects'), nativeRoot: path.join(scratch, 'native'), rootLabel: 'project' },
+      },
+    };
+    const first = await startFixture('jobs-recovery', options);
+    let released = false;
+    nativeDatabaseReleased(database).then(() => { released = true; });
+    expectWorkerError(await rejectionOf(startFixture('jobs-recovery', options)), 'database_unreleased');
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    expect(released).toBe(false);
+    await first.close();
+    await nativeDatabaseReleased(database);
+    expect(released).toBe(true);
+    const second = await startFixture('jobs-recovery', options);
+    expect(second.state).toBe('ready');
+    await second.close();
+  });
+
+  // Controlled exit confirmation (the child's kill() disabled), the real
+  // process and lifecycle otherwise: an unconfirmed termination releases no
+  // database authority; only the process's observed exit does.
+  it('releases no database authority while the exit of the worker using it is unconfirmed', async () => {
+    const database = path.join(scratch, 'unconfirmed.db');
+    const options = {
+      qualifyJobs: {
+        inputRoot: path.join(scratch, 'in'),
+        workspaceRoot: path.join(scratch, 'work'),
+        database: { path: database, generation: '0123456789abcdef0123456789abcdef' },
+        recovery: { projectsRoot: path.join(scratch, 'projects'), nativeRoot: path.join(scratch, 'native'), rootLabel: 'project' },
+      },
+      hooks: { spawned: (c) => { c.kill = () => true; } },
+      gracefulExitTimeoutMs: 100,
+      terminateTimeoutMs: 100,
+      killTimeoutMs: 100,
+    };
+    const worker = await startFixture('jobs-recovery-silent', options);
+    const pid = worker.pid;
+    let released = false;
+    nativeDatabaseReleased(database).then(() => { released = true; });
+    expectWorkerError(await rejectionOf(worker.close()), 'termination_unconfirmed');
+    expect(worker.exit).toBeNull();
+    expect(pidGone(pid)).toBe(false);
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(released).toBe(false);
+    const { hooks: _, ...unhooked } = options;
+    expectWorkerError(await rejectionOf(startFixture('jobs-recovery', unhooked)), 'database_unreleased');
+    process.kill(pid, 'SIGKILL');
+    await worker.exited;
+    await nativeDatabaseReleased(database);
+    expect(released).toBe(true);
+    expect((await worker.close()).lateExit).toBe(true);
   });
 
   // Disabling the child's kill() makes every termination request a no-op, so
@@ -615,12 +696,17 @@ describe('native worker supervisor job requests', () => {
     expectWorkerError(await rejectionOf(worker.jobRequest('engine_query')), 'closed');
   });
 
-  it('keeps one outstanding request across pings and job requests', async () => {
+  it('keeps one exchange outstanding across pings and job requests when correlated exchanges are not granted', async () => {
     const worker = await startFixture('jobs', { qualifyJobs: roots });
-    const first = worker.jobRequest('engine_query');
-    expectWorkerError(await rejectionOf(worker.ping('second')), 'request_in_progress');
-    expectWorkerError(await rejectionOf(worker.jobRequest('engine_query')), 'request_in_progress');
-    expect((await first).admission).toBe('open');
+    // Asked for, but this stand-in grants only `jobs`.
+    expect(worker.identity.capabilities).toEqual(['jobs']);
+    expect(worker.correlated).toBe(false);
+    const answers = [worker.jobRequest('engine_query'), worker.ping('second'), worker.jobRequest('engine_query')];
+    const [first, ping, third] = await Promise.all(answers);
+    expect(first.admission).toBe('open');
+    expect(ping).toMatchObject({ id: 2, payload: 'second' });
+    expect(third.admission).toBe('open');
+    expect(worker.communication().peaks).toMatchObject({ ordinary: 1, bulk: 0, control: 0, retirement: 0 });
     await worker.close();
   });
 
@@ -694,9 +780,12 @@ describe('native worker supervisor job requests', () => {
     ]);
     expect(worker.recovery).toBe(true);
     expect(worker.identity.capabilities).toEqual(['jobs', 'recovery']);
-    const page = '{"type":"recovery_view","id":$ID,"page":{"processing_restricted":false,"entries":[],"next":null}}';
-    expect(await worker.jobRequest('recovery_view', { scope: {}, reply: page }))
-      .toEqual({ page: { processing_restricted: false, entries: [], next: null } });
+    // A records-only read is accepted, then retrieved by its number.
+    const accepted = '{"type":"read","id":$ID,"read_id":1,"state":"pending"}';
+    expect(await worker.jobRequest('recovery_view', { scope: {}, reply: accepted })).toEqual({ read_id: 1, state: 'pending' });
+    const page = '{"type":"read","id":$ID,"read_id":1,"state":"completed","result":{"type":"recovery_view","page":{"processing_restricted":false,"entries":[],"next":null}}}';
+    expect((await worker.jobRequest('read_query', { read_id: 1, reply: page })).result)
+      .toEqual({ type: 'recovery_view', page: { processing_restricted: false, entries: [], next: null } });
     await worker.close();
 
     // A job session without the recovery composition never sends recovery requests.
@@ -749,10 +838,14 @@ describe('native worker supervisor job requests', () => {
     const cases = [
       ['recovery_view', {}, '{"type":"recovery_view","id":$ID,"page":{"entries":[]}}'],
       ['recovery_view', {}, '{"type":"job","id":$ID}'],
+      // Protocol 3 never answers a records-only read at once.
       ['recovery_obligations', { operation_id: 'x', decision: 'keep' },
-        `{"type":"recovery_obligations","id":$ID,"operation_id":"x","decision":"keep","digest":"${digest}","total":2,"offset":0,"obligations":[1],"next":null}`],
+        `{"type":"recovery_obligations","id":$ID,"operation_id":"x","decision":"keep","digest":"${digest}","total":0,"offset":0,"obligations":[],"next":null}`],
       ['recovery_obligations', { operation_id: 'x', decision: 'keep' },
-        `{"type":"recovery_obligations","id":$ID,"operation_id":"y","decision":"keep","digest":"${digest}","total":0,"offset":0,"obligations":[],"next":null}`],
+        '{"type":"read","id":$ID,"read_id":1,"state":"completed","result":{}}'],
+      ['read_query', { read_id: 1 }, '{"type":"read","id":$ID,"read_id":2,"state":"pending"}'],
+      ['read_query', { read_id: 1 }, '{"type":"read","id":$ID,"read_id":1,"state":"failed"}'],
+      ['read_release', { read_id: 1 }, '{"type":"read","id":$ID,"read_id":1,"state":"pending"}'],
       ['recovery_result', { job_id: 2 },
         '{"type":"recovery_result","id":$ID,"job_id":3,"request":{"items":0,"accepted":0},"offset":0,"items":[],"accepted":[],"next":null}'],
       ['job_query', { job_id: 1 }, `{"type":"job","id":$ID,"job_id":1,"state":"running",${jobFields},"result":{"status":"checked"}}`],

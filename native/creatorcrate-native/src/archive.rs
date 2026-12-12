@@ -17,12 +17,13 @@
 //! body that stages an archive; [`check_listing`] validates a ZIP container.
 //!
 //! Three bodies use them:
-//! - production Archive staging ([`run_staging`], the gated `archive_staging`
-//!   job): the plans of its execution-time specification are validated, and
-//!   each member is a contained source image rendered by the existing Archive
-//!   renderer (`archive_render`), one codec run per member, appended to the
-//!   container input. Every planned archive is staged before the body ends.
-//!   It removes its stages and publishes, replaces and registers nothing;
+//! - production Archive staging ([`resumable::StagePrivately`], the gated
+//!   `archive_staging` job, executed as continuation steps): the plans of its
+//!   execution-time specification are validated, and each member is a
+//!   contained source image rendered by the existing Archive renderer
+//!   (`archive_render`), one codec run per member, appended to the container
+//!   input. Every planned archive is staged before the job ends. It removes
+//!   its stages and publishes, replaces and registers nothing;
 //! - durable production Archive ([`run_create`], the gated `archive_create`
 //!   job): the same staging inside a durable native operation, then
 //!   publication or authorized replacement of every staged archive and the
@@ -31,8 +32,10 @@
 //!   inputs themselves, spooled once in the execution lane before codec
 //!   admission, and its requests keep the qualification bounds.
 //!
-//! A codec grant is requested only around codec runs, after their input is
-//! prepared, so a slow or blocked source never holds the codec. Ordinary
+//! A codec unit is requested only around codec runs, after their input is
+//! prepared, so a slow or blocked source never holds the codec: the
+//! continuation steps wait for it holding no worker, while the synchronous
+//! bodies still wait keeping theirs ([`Execution::codec_grant`]). Ordinary
 //! completion requires a successful codec exit for every member and for the
 //! container, the full output in a finished stage and, for ZIP and CBZ, an
 //! archive whose directory lists exactly the members, in order, with their
@@ -41,7 +44,7 @@
 //! entry, compares its CRC-32 with one Rust computed from the input, and
 //! checks the entry metadata the existing Archive writer sets.
 
-use std::collections::HashMap;
+use std::hash::Hasher as _;
 use std::io::Write as _;
 
 use serde_json::{Value, json};
@@ -49,14 +52,18 @@ use sha2::{Digest, Sha256};
 
 use crate::codec::{Codec, Operation, Ran, Report};
 use crate::durable::{self, OperationDir};
-use crate::filesystem::directory::create_directories;
 use crate::filesystem::workspace::{
-    self, CHUNK_BYTES, ContainedRoot, Flow, FsError, Stage, StageWriter, Workspace,
+    self, CHUNK_BYTES, ContainedRoot, Flow, FsError, HeldStageWriter, Stage, StageWriter,
+    Workspace,
 };
 use crate::generated::{self, hex};
 use crate::jobs::Execution;
 use crate::recovery::job::{Composition, Project};
+use crate::specification;
+use crate::specification::json::{self, Node};
 use crate::staging::Staging;
+
+pub mod resumable;
 
 /// Entries of one qualification `archive` request. The protocol frame limit
 /// bounds a request to fewer in practice. Production plans are bounded only
@@ -125,7 +132,7 @@ impl Container {
             "cbz" => Ok(Container::Cbz),
             "7z" => Ok(Container::SevenZip),
             "cb7" => Ok(Container::Cb7),
-            other => Err(format!("unsupported archive format {other:?}")),
+            other => Err(format!("unsupported archive format {:?}", specification::shown(other))),
         }
     }
 
@@ -172,6 +179,122 @@ pub struct ArchiveEntry {
     pub name: String,
 }
 
+/// The selected sources of a compact specification (EA-16R), in selection
+/// order, held once for every plan: each source's full-width asset id and
+/// its project-relative path. The paths are concatenated in one string, so a
+/// selection of short paths holds little more than its text. The
+/// selection's submitted ownership token travels with it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sources {
+    pub ids: Vec<i64>,
+    paths: String,
+    ends: Vec<u32>,
+    owner: String,
+}
+
+impl Sources {
+    /// The project directory ownership token the operation was submitted
+    /// under (EA-16R, `"owner"`: 64 lowercase hexadecimal digits), which its
+    /// execution requires still bound before it reads anything of the
+    /// project.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Source `index`'s path.
+    pub fn path(&self, index: usize) -> &str {
+        let start = if index == 0 { 0 } else { self.ends[index - 1] as usize };
+        &self.paths[start..self.ends[index] as usize]
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        specification::vec(&self.ids)
+            + specification::string(&self.paths)
+            + specification::vec(&self.ends)
+            + specification::string(&self.owner)
+    }
+}
+
+/// How a compact plan's members are formed: every selected source, in
+/// selection order, named by its path with its extension replaced by the
+/// plan's member extension ([`member_name`]), as the existing planner names
+/// them (`addPlan`, src/services/archive-processing.js).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derived {
+    pub sources: std::sync::Arc<Sources>,
+    pub extension: &'static str,
+}
+
+/// One member of a plan as its staging reads it: the source's path and the
+/// member's name, derived for a compact plan.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EntryView<'a> {
+    pub input: &'a str,
+    pub name: std::borrow::Cow<'a, str>,
+}
+
+/// The name the existing planner gives the member of `source` in an archive
+/// whose members are `extension` images: `replaceExtension`
+/// (src/services/archive-processing.js), the source path with backslashes
+/// read as separators and its POSIX `extname` replaced. `extname` is the last
+/// component's text from its last dot, where that dot is not the
+/// component's first character; a component of only `..` has none. The rest
+/// of Node.js's `extname` (trailing separators) concerns paths the shared
+/// relative-path rules refuse.
+pub(crate) fn member_name(source: &str, extension: &str) -> String {
+    let normalized = source.replace('\\', "/");
+    let start = normalized.rfind('/').map_or(0, |at| at + 1);
+    let base = &normalized[start..];
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 && base != ".." => start + dot,
+        _ => normalized.len(),
+    };
+    let mut name = String::with_capacity(stem + 1 + extension.len());
+    name.push_str(&normalized[..stem]);
+    name.push('.');
+    name.push_str(extension);
+    name
+}
+
+/// The members of a plan as validation reads them.
+trait Entries {
+    fn count(&self) -> usize;
+    fn input(&self, index: usize) -> &str;
+    fn name(&self, index: usize) -> std::borrow::Cow<'_, str>;
+}
+
+impl Entries for [ArchiveEntry] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn input(&self, index: usize) -> &str {
+        &self[index].input
+    }
+
+    fn name(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self[index].name)
+    }
+}
+
+impl Entries for Derived {
+    fn count(&self) -> usize {
+        self.sources.len()
+    }
+
+    fn input(&self, index: usize) -> &str {
+        self.sources.path(index)
+    }
+
+    fn name(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(member_name(self.sources.path(index), self.extension))
+    }
+}
+
 /// Syntax checks of entries, shared by every body. An input is a path of
 /// this filesystem and follows the relative-path rules the shared reader
 /// applies when it opens one. An entry name is an archive member name, not a
@@ -183,31 +306,163 @@ pub struct ArchiveEntry {
 /// nor name a file that is also another entry's directory. Names are not
 /// Unicode-normalized here, for want of normalization tables; the
 /// completed-stage validation refuses ZIP names that are equal under NFC.
-fn check_entries(entries: &[ArchiveEntry], container: Container) -> Result<(), String> {
-    let mut names = HashMap::new();
-    for entry in entries {
-        workspace::relative_path(&entry.input).map_err(|e| format!("input: {e}"))?;
-        check_member_name(&entry.name, container)?;
-        if let Some(other) = names.insert(entry.name.to_lowercase(), &entry.name) {
+///
+/// Names are compared as `str::to_lowercase` folds them. The folded names
+/// are indexed by a keyed hash of their characters ([`Positions`]); a hash
+/// only selects candidates, and a name equals or contains another only when
+/// their folded characters are compared and found equal. Folding is done
+/// character by character without storing it, except for a name with a
+/// capital sigma, whose folding depends on its neighbours and is taken from
+/// `to_lowercase` itself. `false` once a stop was observed.
+fn check_entries<E: Entries + ?Sized>(entries: &E, container: Container, stopped: &dyn Fn() -> bool) -> Result<bool, String> {
+    let mut names = Positions::with_capacity(entries.count())?;
+    for index in 0..entries.count() {
+        if index % STOP_INTERVAL == 0 && stopped() {
+            return Ok(false);
+        }
+        let name = entries.name(index);
+        workspace::relative_path(entries.input(index)).map_err(|e| format!("input: {e}"))?;
+        check_member_name(&name, container)?;
+        let hash = folded(&name, |name| names.hash(name));
+        let same = |other: usize| folded(&entries.name(other), |a| folded(&name, |b| a.eq(b)));
+        if let Some(other) = names.find(hash, same) {
             return Err(format!(
-                "entry names {other:?} and {:?} collide ignoring case",
-                entry.name
+                "entry names {:?} and {:?} collide ignoring case",
+                specification::shown(&entries.name(other)),
+                specification::shown(&name)
+            ));
+        }
+        names.insert(hash, index);
+    }
+    // Every name is known by now, so entry order cannot hide a conflict.
+    for index in 0..entries.count() {
+        if index % STOP_INTERVAL == 0 && stopped() {
+            return Ok(false);
+        }
+        let entry = entries.name(index);
+        // Each folded prefix before a `/` of the folded name, looked up by
+        // its hash as it is reached, holding nothing per prefix.
+        let conflict = folded(&entry, |name| {
+            let mut hasher = names.hasher();
+            for (length, character) in name.enumerate() {
+                if character == '/' {
+                    let directory = |other: usize| {
+                        folded(&entries.name(other), |file| folded(&entry, |name| file.eq(name.take(length))))
+                    };
+                    if let Some(file) = names.find(hasher.clone().finish(), directory) {
+                        return Some(file);
+                    }
+                }
+                hasher.write_u32(character as u32);
+            }
+            None
+        });
+        if let Some(file) = conflict {
+            return Err(format!(
+                "entry name {:?} is also a directory of {:?}, ignoring case",
+                specification::shown(&entries.name(file)),
+                specification::shown(&entry)
             ));
         }
     }
-    // Every name is known by now, so entry order cannot hide a conflict.
-    for entry in entries {
-        let folded = entry.name.to_lowercase();
-        for (end, _) in folded.match_indices('/') {
-            if let Some(file) = names.get(&folded[..end]) {
-                return Err(format!(
-                    "entry name {file:?} is also a directory of {:?}, ignoring case",
-                    entry.name
-                ));
+    Ok(true)
+}
+
+/// How many entries or plans validation handles between two looks at a
+/// stop.
+const STOP_INTERVAL: usize = 4096;
+
+/// Calls `with` with the characters of `name` as `str::to_lowercase`
+/// folds it, without storing them unless the name holds a capital sigma.
+fn folded<R>(name: &str, with: impl FnOnce(&mut dyn Iterator<Item = char>) -> R) -> R {
+    if name.contains('Σ') {
+        let lower = name.to_lowercase();
+        with(&mut lower.chars())
+    } else {
+        with(&mut name.chars().flat_map(char::to_lowercase))
+    }
+}
+
+/// An open-addressed index of positions in a sequence, at most half full:
+/// two 4-byte slots per position of its capacity and a 4-byte tag per
+/// position stored (32 bits of its key's hash), allocated once. It stores no
+/// keys: a caller hashes a key with [`Positions::hash`] (keyed per index, so
+/// the slots it selects cannot be predicted from the text), and decides
+/// whether the item at a candidate position is the one it looks for by
+/// comparing the items themselves. The tag only spares comparisons that
+/// cannot succeed, such as of a name with its own prefixes; equal tags or
+/// hashes never make two items equal.
+struct Positions {
+    slots: Vec<u32>,
+    tags: Vec<u32>,
+    state: std::hash::RandomState,
+}
+
+impl Positions {
+    fn with_capacity(capacity: usize) -> Result<Positions, String> {
+        let length = capacity.checked_mul(2).filter(|_| u32::try_from(capacity).is_ok());
+        let Some(length) = length else {
+            return Err(format!("an index of {capacity} positions cannot be built"));
+        };
+        let unallocated = |_| format!("an index of {capacity} positions could not be allocated");
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(length).map_err(unallocated)?;
+        slots.resize(length, 0);
+        let mut tags = Vec::new();
+        tags.try_reserve_exact(capacity).map_err(unallocated)?;
+        Ok(Positions {
+            slots,
+            tags,
+            state: std::hash::RandomState::new(),
+        })
+    }
+
+    fn hasher(&self) -> std::hash::DefaultHasher {
+        use std::hash::BuildHasher as _;
+        self.state.build_hasher()
+    }
+
+    /// The hash of a key given as its characters.
+    fn hash(&self, characters: &mut dyn Iterator<Item = char>) -> u64 {
+        let mut hasher = self.hasher();
+        for character in characters {
+            hasher.write_u32(character as u32);
+        }
+        hasher.finish()
+    }
+
+    /// The first position stored under `hash` for which `matches` holds;
+    /// `matches` is asked only of a position stored with the same tag.
+    fn find(&self, hash: u64, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut slot = (hash % self.slots.len() as u64) as usize;
+        loop {
+            match self.slots[slot] {
+                0 => return None,
+                stored => {
+                    let position = stored as usize - 1;
+                    if self.tags[position] == hash as u32 && matches(position) {
+                        return Some(position);
+                    }
+                }
             }
+            slot = (slot + 1) % self.slots.len();
         }
     }
-    Ok(())
+
+    /// Stores the next position, `position`, under `hash`; at most the
+    /// capacity's positions, in order from 0.
+    fn insert(&mut self, hash: u64, position: usize) {
+        debug_assert_eq!(position, self.tags.len(), "positions are stored in order");
+        let mut slot = (hash % self.slots.len() as u64) as usize;
+        while self.slots[slot] != 0 {
+            slot = (slot + 1) % self.slots.len();
+        }
+        self.slots[slot] = position as u32 + 1;
+        self.tags.push(hash as u32);
+    }
 }
 
 /// An archive member name as the existing Archive writer admits one: not
@@ -235,7 +490,7 @@ fn check_member_name(name: &str, container: Container) -> Result<(), String> {
             ));
         }
     }
-    let invalid = |reason: &str| Err(format!("entry name {name:?} is invalid: {reason}"));
+    let invalid = |reason: &str| Err(format!("entry name {:?} is invalid: {reason}", specification::shown(name)));
     if name.is_empty() {
         return invalid("it is empty");
     }
@@ -271,6 +526,16 @@ pub struct ContainerInput<'w> {
     writer: StageWriter<'w>,
     members: Vec<Member>,
     /// Bytes of the member being written.
+    pending: u64,
+}
+
+/// A container input held between the steps of a resumable job, beyond the
+/// borrow of its workspace ([`ContainerInput::hold`]): its partly written
+/// stage stays open and owned, and continues only in the workspace that
+/// created it ([`HeldContainerInput::attach`]).
+pub struct HeldContainerInput {
+    writer: HeldStageWriter,
+    members: Vec<Member>,
     pending: u64,
 }
 
@@ -311,6 +576,17 @@ impl<'w> ContainerInput<'w> {
         });
     }
 
+    /// Holds the input beyond the borrow of its workspace, between members.
+    /// Fails only if the workspace cannot be observed; the incomplete stage
+    /// is then left to the workspace.
+    pub(crate) fn hold(self) -> Result<HeldContainerInput, FsError> {
+        Ok(HeldContainerInput {
+            writer: self.writer.hold()?,
+            members: self.members,
+            pending: self.pending,
+        })
+    }
+
     /// Appends the manifest and its length and completes the stage.
     pub fn finish(mut self) -> Result<PreparedInput, String> {
         let manifest = json!({
@@ -334,6 +610,34 @@ impl<'w> ContainerInput<'w> {
             payload,
             manifest_bytes: length,
         })
+    }
+}
+
+impl HeldContainerInput {
+    /// The input again, written in `workspace`, which must be the workspace
+    /// it was held from (`HeldStageWriter::attach`); otherwise it is handed
+    /// back unchanged.
+    pub(crate) fn attach<'w>(
+        self,
+        workspace: &'w Workspace<'w>,
+    ) -> Result<ContainerInput<'w>, HeldContainerInput> {
+        let HeldContainerInput {
+            writer,
+            members,
+            pending,
+        } = self;
+        match writer.attach(workspace) {
+            Ok(writer) => Ok(ContainerInput {
+                writer,
+                members,
+                pending,
+            }),
+            Err(writer) => Err(HeldContainerInput {
+                writer,
+                members,
+                pending,
+            }),
+        }
     }
 }
 
@@ -528,8 +832,44 @@ pub struct ArchivePlan {
     pub container: Container,
     pub member: MemberFormat,
     pub path: String,
-    /// Each `input` is a source's path beneath the project directory.
+    /// Each `input` is a source's path beneath the project directory. Empty
+    /// for a compact plan, whose members are `derived`.
     pub entries: Vec<ArchiveEntry>,
+    /// A compact plan's members, derived from the specification's selected
+    /// sources ([`Derived`]); `None` for a plan that lists its entries.
+    pub derived: Option<Derived>,
+}
+
+impl ArchivePlan {
+    /// How many members it has.
+    pub fn members(&self) -> usize {
+        self.derived.as_ref().map_or(self.entries.len(), Entries::count)
+    }
+
+    /// Member `index`: its source's path and its name, derived for a compact
+    /// plan as it is needed, never stored.
+    pub fn entry(&self, index: usize) -> EntryView<'_> {
+        match &self.derived {
+            Some(derived) => EntryView {
+                input: derived.input(index),
+                name: derived.name(index),
+            },
+            None => EntryView {
+                input: &self.entries[index].input,
+                name: std::borrow::Cow::Borrowed(&self.entries[index].name),
+            },
+        }
+    }
+}
+
+/// The extension a member rendered as `member` is named with, as the existing
+/// planner names it (`deriveArchivePlans`: `jpeg` is written `jpg`).
+fn member_extension(member: MemberFormat) -> &'static str {
+    match member {
+        MemberFormat::Jpeg { .. } => "jpg",
+        MemberFormat::Webp { .. } => "webp",
+        MemberFormat::Png => "png",
+    }
 }
 
 /// The validated execution-time specification of an `archive_staging` job:
@@ -545,14 +885,115 @@ pub struct StagingRequest {
     pub plans: Vec<ArchivePlan>,
 }
 
+/// Fewer bytes of text than the smallest valid plan of a specification,
+/// `{"format":"7z","image_format":"png","path":".7z","entries":[{"source":"x.png","name":"y"}]}`
+/// (91 bytes): a format, an image format without settings, a path of a
+/// container extension and one entry of a source image. Escaped keys,
+/// whitespace and other members only add bytes, so a plan vector allocated
+/// for its text's length divided by this holds every plan the text can
+/// hold.
+const MIN_PLAN_BYTES: usize = 90;
+/// The fewest bytes of text an entry is decoded from, before it is
+/// validated: `{"source":"","name":""}`.
+const MIN_ENTRY_BYTES: usize = 23;
+
+/// Checks `bytes` as JSON ([`json::validate`]) and returns their one value;
+/// `None` once a stop was observed.
+fn accepted<'a>(bytes: &'a [u8], stopped: &dyn Fn() -> bool) -> Result<Option<Node<'a>>, String> {
+    match json::validate(bytes, stopped) {
+        Ok(()) => Ok(Some(Node::root(bytes))),
+        Err(json::Invalid::Stopped) => Ok(None),
+        Err(json::Invalid::Syntax(e)) => Err(format!("the specification is not JSON: {e}")),
+        Err(json::Invalid::TooLong) => Err("the specification is too long to decode".to_owned()),
+    }
+}
+
+/// The value of a decoding that observed no stop, which one that is never
+/// stopped always is.
+fn unstopped<T>(decoded: Result<Option<T>, String>) -> Result<T, String> {
+    decoded?.ok_or_else(|| "the decoding was stopped".to_owned())
+}
+
+/// The number of elements of `array`, and whether a stop was observed
+/// while counting them.
+fn count(array: Node<'_>, stopped: &dyn Fn() -> bool) -> Option<usize> {
+    let mut count = 0;
+    for _ in array.elements() {
+        if count % STOP_INTERVAL == 0 && stopped() {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+/// A vector for the elements of `array`, of which each item kept decodes
+/// from at least `min_bytes` of its text: allocated once, for the elements
+/// or for as many as its text can hold, whichever is fewer.
+fn vector_for<T>(array: Node<'_>, elements: usize, min_bytes: usize) -> Result<Vec<T>, String> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(elements.min(array.len() / min_bytes))
+        .map_err(|_| format!("a vector of {elements} elements could not be allocated"))?;
+    Ok(items)
+}
+
 impl StagingRequest {
-    /// Parses `bytes` for the job of project grant `grant`.
+    /// Parses `bytes` for the job of project grant `grant`, observing no
+    /// stop.
+    #[cfg(test)]
     pub fn parse(bytes: &[u8], grant: &str) -> Result<StagingRequest, String> {
-        StagingRequest::from_value(&json_value(bytes)?, grant)
+        unstopped(StagingRequest::decode(bytes, grant, &|| false))
     }
 
-    fn from_value(value: &Value, grant: &str) -> Result<StagingRequest, String> {
-        let project = Project::parse(value.get("scope"))?;
+    /// [`StagingRequest::parse`], consulting `stopped` at bounded intervals:
+    /// `None` once a stop was observed.
+    pub(crate) fn decode(
+        bytes: &[u8],
+        grant: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<StagingRequest>, String> {
+        let Some(root) = accepted(bytes, stopped)? else {
+            return Ok(None);
+        };
+        StagingRequest::from_node(root, grant, stopped, false)
+    }
+
+    /// The request a specification's accepted text holds, built from the
+    /// spans of the text ([`json::Node`]) without a tree of it. With
+    /// `compact`, a specification may name its selected sources once
+    /// (`"sources": { "ids", "paths" }`), and its plans then derive their
+    /// members from them instead of listing `"entries"`.
+    fn from_node(
+        root: Node<'_>,
+        grant: &str,
+        stopped: &dyn Fn() -> bool,
+        compact: bool,
+    ) -> Result<Option<StagingRequest>, String> {
+        let [scope, archives, sources, owner] = root.fields(["scope", "archives", "sources", "owner"]);
+        let sources = match (sources, owner) {
+            (None, None) => None,
+            (Some(_), _) if !compact => {
+                return Err("this specification lists its entries; \"sources\" is not accepted".to_owned());
+            }
+            // A staging request lists its entries and carries no owner;
+            // its own validation never read the member.
+            (None, Some(_)) if !compact => None,
+            (None, Some(_)) => return Err("\"owner\" is carried only with \"sources\"".to_owned()),
+            (Some(_), None) => return Err("a specification that names its sources requires its \"owner\"".to_owned()),
+            (Some(sources), Some(owner)) => {
+                let owner = owner
+                    .string()
+                    .filter(|owner| owner.len() == 64 && owner.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+                    .ok_or("\"owner\" must be 64 lowercase hexadecimal digits")?;
+                match decode_sources(sources, String::from(owner), stopped)? {
+                    Some(sources) => Some(std::sync::Arc::new(sources)),
+                    None => return Ok(None),
+                }
+            }
+        };
+        let scope = scope.map(|scope| scope.pruned(&Project::SHAPE));
+        let project = Project::parse(scope.as_ref())?;
         if project.grant() != grant {
             return Err(format!(
                 "the specification is for project {}, not the job's project {grant:?}",
@@ -562,27 +1003,54 @@ impl StagingRequest {
         if project.archived {
             return Err("archived projects cannot be processed".to_owned());
         }
-        let archives = value
-            .get("archives")
-            .and_then(Value::as_array)
+        let archives = archives
+            .filter(Node::is_array)
             .ok_or("the specification requires an \"archives\" array")?;
-        let mut plans = Vec::with_capacity(archives.len());
+        let Some(elements) = count(archives, stopped) else {
+            return Ok(None);
+        };
+        let mut plans: Vec<ArchivePlan> = vector_for(archives, elements, MIN_PLAN_BYTES)?;
         // Exact, as the existing planner compares destinations on the Linux
         // hosts the worker runs on: names that differ only by case are
         // distinct there. Whether storage folds them together is for
         // publication to establish at the destination itself.
-        let mut destinations = HashMap::new();
-        for (index, archive) in archives.iter().enumerate() {
-            let plan = parse_plan(archive).map_err(|e| format!("archives[{index}]: {e}"))?;
-            if let Some(other) = destinations.insert(plan.path.clone(), index) {
+        let mut destinations = Positions::with_capacity(plans.capacity())?;
+        for (index, archive) in archives.elements().enumerate() {
+            if index % STOP_INTERVAL == 0 && stopped() {
+                return Ok(None);
+            }
+            let Some(plan) =
+                decode_plan(archive, stopped, sources.as_ref()).map_err(|e| format!("archives[{index}]: {e}"))?
+            else {
+                return Ok(None);
+            };
+            let hash = destinations.hash(&mut plan.path.chars());
+            if let Some(other) = destinations.find(hash, |other| plans[other].path == plan.path) {
                 return Err(format!(
                     "archives[{index}]: destination {:?} duplicates archives[{other}]",
                     plan.path
                 ));
             }
+            if plans.len() == plans.capacity() {
+                // `MIN_PLAN_BYTES` bounds the plans a text holds.
+                return Err("the specification holds more plans than its size allows".to_owned());
+            }
+            destinations.insert(hash, plans.len());
             plans.push(plan);
         }
-        Ok(StagingRequest { project, plans })
+        if sources.is_some() && plans.is_empty() {
+            return Err("a specification that names its sources requires at least one archive".to_owned());
+        }
+        Ok(Some(StagingRequest { project, plans }))
+    }
+
+    /// The selected sources of a compact specification, which every plan
+    /// shares (a specification has at least one plan); `None` for one whose
+    /// plans list their entries. They are held by the plans rather than
+    /// beside them, so the request's own value, which the approved
+    /// structure capacity counts inline, keeps its width.
+    pub fn sources(&self) -> Option<&std::sync::Arc<Sources>> {
+        self.plans.first()?.derived.as_ref().map(|derived| &derived.sources)
     }
 
     /// The paths the request may affect: its destinations. Sources are only
@@ -590,79 +1058,212 @@ impl StagingRequest {
     pub fn affected_paths(&self) -> usize {
         self.plans.len()
     }
+
+    /// What the validated request holds, by the allocation model of
+    /// `crate::specification`: its own value and its heap.
+    pub fn retained_bytes(&self) -> u64 {
+        std::mem::size_of::<StagingRequest>() as u64 + self.heap_bytes()
+    }
+
+    /// The heap the validated request holds, by the allocation model of
+    /// `crate::specification`.
+    pub fn heap_bytes(&self) -> u64 {
+        let plans = self.plans.iter().map(|plan| {
+            specification::string(&plan.path)
+                + specification::vec(&plan.entries)
+                + plan
+                    .entries
+                    .iter()
+                    .map(|entry| specification::string(&entry.input) + specification::string(&entry.name))
+                    .sum::<u64>()
+        });
+        // Shared by every compact plan: counted once, with its shared
+        // allocation's two counts.
+        let sources = self.sources().map_or(0, |sources| {
+            specification::allocation((2 * std::mem::size_of::<usize>() + std::mem::size_of::<Sources>()) as u64)
+                + sources.heap_bytes()
+        });
+        specification::string(&self.project.directory)
+            + specification::vec(&self.plans)
+            + plans.sum::<u64>()
+            + sources
+    }
 }
 
-fn json_value(bytes: &[u8]) -> Result<Value, String> {
-    serde_json::from_slice(bytes).map_err(|e| format!("the specification is not JSON: {e}"))
+/// The fewest bytes of text one selected source of a compact specification
+/// is decoded from: its id's one digit and separator, and its quoted path
+/// of at least five bytes (`a.png`) and separator.
+const MIN_SOURCE_BYTES: usize = 10;
+
+/// The selected sources of a compact specification, `{ "ids": [...],
+/// "paths": [...] }`: as many positive integer ids, each named once, as
+/// relative paths of supported source images; `None` once a stop was
+/// observed. Storage is allocated once, from the text's size.
+fn decode_sources(sources: Node<'_>, owner: String, stopped: &dyn Fn() -> bool) -> Result<Option<Sources>, String> {
+    let [ids, paths] = sources.fields(["ids", "paths"]);
+    let (Some(ids), Some(paths)) = (ids.filter(Node::is_array), paths.filter(Node::is_array)) else {
+        return Err("\"sources\" requires \"ids\" and \"paths\" arrays".to_owned());
+    };
+    let (Some(count), Some(paths_count)) = (count(ids, stopped), count(paths, stopped)) else {
+        return Ok(None);
+    };
+    if count != paths_count {
+        return Err(format!("\"sources\" has {count} ids and {paths_count} paths"));
+    }
+    if count == 0 {
+        return Err("an archive needs at least one source".to_owned());
+    }
+    let bound = count.min(sources.len() / MIN_SOURCE_BYTES + 1);
+    let mut kept_ids: Vec<i64> = Vec::new();
+    let mut ends: Vec<u32> = Vec::new();
+    kept_ids
+        .try_reserve_exact(bound)
+        .and_then(|()| ends.try_reserve_exact(bound))
+        .map_err(|_| format!("the {count} sources could not be allocated"))?;
+    let mut text = String::new();
+    text.try_reserve_exact(paths.len())
+        .map_err(|_| "the source paths could not be allocated".to_owned())?;
+    let mut seen = Positions::with_capacity(bound)?;
+    for (index, (id, path)) in ids.elements().zip(paths.elements()).enumerate() {
+        if index % STOP_INTERVAL == 0 && stopped() {
+            return Ok(None);
+        }
+        let id = id
+            .value()
+            .as_i64()
+            .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+            .ok_or_else(|| format!("sources.ids[{index}] must be an asset id from 1 to 2^53-1"))?;
+        let path = path.string().ok_or_else(|| format!("sources.paths[{index}] must be a string"))?;
+        workspace::relative_path(&path).map_err(|e| format!("sources.paths[{index}]: {e}"))?;
+        source_extension(&path)?;
+        if kept_ids.len() == kept_ids.capacity() || text.len() + path.len() > text.capacity() {
+            return Err("the specification holds more sources than its size allows".to_owned());
+        }
+        let hash = seen.hash(&mut id.to_string().chars());
+        if seen.find(hash, |other| kept_ids[other] == id).is_some() {
+            return Err(format!("sources.ids[{index}]: asset {id} is selected twice"));
+        }
+        seen.insert(hash, kept_ids.len());
+        text.push_str(&path);
+        let end = u32::try_from(text.len()).map_err(|_| "the source paths are too long".to_owned())?;
+        kept_ids.push(id);
+        ends.push(end);
+    }
+    drop(seen);
+    Ok(Some(Sources {
+        ids: kept_ids,
+        paths: text,
+        ends,
+        owner,
+    }))
 }
 
-fn parse_plan(plan: &Value) -> Result<ArchivePlan, String> {
-    let text = |name: &str| {
-        plan.get(name)
-            .and_then(Value::as_str)
+/// One plan of accepted specification text, decoded and validated exactly as
+/// its members are read from a parsed tree; `None` once a stop was
+/// observed.
+fn decode_plan(
+    plan: Node<'_>,
+    stopped: &dyn Fn() -> bool,
+    sources: Option<&std::sync::Arc<Sources>>,
+) -> Result<Option<ArchivePlan>, String> {
+    let [format, image_format, quality, lossless, path, entries] =
+        plan.fields(["format", "image_format", "quality", "lossless", "path", "entries"]);
+    let text = |field: Option<Node<'_>>, name: &str| {
+        field
+            .and_then(|field| field.string())
             .ok_or_else(|| format!("requires a string {name:?}"))
     };
-    let container = Container::parse(text("format")?)?;
-    let quality = || {
-        plan.get("quality")
-            .and_then(Value::as_u64)
+    let container = Container::parse(&text(format, "format")?)?;
+    let setting = || {
+        quality
+            .and_then(|quality| quality.value().as_u64())
             .filter(|quality| (1..=100).contains(quality))
             .map(|quality| quality as u8)
             .ok_or("requires an integer \"quality\" from 1 to 100")
     };
-    let lossless = plan.get("lossless");
-    let member = match text("image_format")? {
+    let member = match text(image_format, "image_format")?.as_str() {
         "jpeg" if lossless.is_none() => MemberFormat::Jpeg {
-            quality: quality()?,
+            quality: setting()?,
         },
         "webp" => MemberFormat::Webp {
-            quality: quality()?,
+            quality: setting()?,
             lossless: lossless
-                .and_then(Value::as_bool)
+                .and_then(|lossless| lossless.value().as_bool())
                 .ok_or("a WebP plan requires a boolean \"lossless\"")?,
         },
-        "png" if plan.get("quality").is_none() && lossless.is_none() => MemberFormat::Png,
+        "png" if quality.is_none() && lossless.is_none() => MemberFormat::Png,
         "jpeg" | "png" => {
             return Err("has settings its image format does not take".to_owned());
         }
-        other => return Err(format!("unsupported image format {other:?}")),
+        other => return Err(format!("unsupported image format {:?}", specification::shown(other))),
     };
-    let path = text("path")?;
+    let path = text(path, "path")?;
     // A destination is a path of the project that publication creates and
     // recovery records, so the shared relative-path rules apply to it.
-    workspace::relative_path(path).map_err(|e| format!("destination: {e}"))?;
+    workspace::relative_path(&path).map_err(|e| format!("destination: {e}"))?;
     if path.rsplit_once('.').map(|(_, extension)| extension) != Some(container.extension()) {
         return Err(format!(
             "destination {path:?} does not end in .{}",
             container.extension()
         ));
     }
-    let Some(Value::Array(entries)) = plan.get("entries") else {
+    if let Some(sources) = sources {
+        if entries.is_some() {
+            return Err("a plan of a specification that names its sources lists no \"entries\"".to_owned());
+        }
+        let derived = Derived {
+            sources: std::sync::Arc::clone(sources),
+            extension: member_extension(member),
+        };
+        if !check_entries(&derived, container, stopped)? {
+            return Ok(None);
+        }
+        return Ok(Some(ArchivePlan {
+            container,
+            member,
+            path,
+            entries: Vec::new(),
+            derived: Some(derived),
+        }));
+    }
+    let Some(entries) = entries.filter(Node::is_array) else {
         return Err("requires an \"entries\" array".to_owned());
     };
-    if entries.is_empty() {
+    let Some(elements) = count(entries, stopped) else {
+        return Ok(None);
+    };
+    if elements == 0 {
         return Err("an archive needs at least one entry".to_owned());
     }
-    let entries = entries
-        .iter()
-        .map(|entry| {
-            let field = |name| entry.get(name).and_then(Value::as_str).map(str::to_owned);
-            match (field("source"), field("name")) {
-                (Some(input), Some(name)) => Ok(ArchiveEntry { input, name }),
-                _ => Err("each entry requires a string \"source\" and \"name\"".to_owned()),
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    check_entries(&entries, container)?;
-    for entry in &entries {
+    let mut decoded: Vec<ArchiveEntry> = vector_for(entries, elements, MIN_ENTRY_BYTES)?;
+    for (index, entry) in entries.elements().enumerate() {
+        if index % STOP_INTERVAL == 0 && stopped() {
+            return Ok(None);
+        }
+        let [input, name] = entry.fields(["source", "name"]);
+        let (Some(input), Some(name)) = (input.and_then(|input| input.string()), name.and_then(|name| name.string()))
+        else {
+            return Err("each entry requires a string \"source\" and \"name\"".to_owned());
+        };
+        if decoded.len() == decoded.capacity() {
+            // `MIN_ENTRY_BYTES` bounds the entries a text holds.
+            return Err("the plan holds more entries than its size allows".to_owned());
+        }
+        decoded.push(ArchiveEntry { input, name });
+    }
+    if !check_entries(decoded.as_slice(), container, stopped)? {
+        return Ok(None);
+    }
+    for entry in &decoded {
         source_extension(&entry.input)?;
     }
-    Ok(ArchivePlan {
+    Ok(Some(ArchivePlan {
         container,
         member,
-        path: path.to_owned(),
-        entries,
-    })
+        path,
+        entries: decoded,
+        derived: None,
+    }))
 }
 
 /// The lower-case extension of a source's file name, which selects the
@@ -684,87 +1285,15 @@ fn source_extension(path: &str) -> Result<String, String> {
 #[derive(Debug)]
 pub struct StagedArchive {
     pub path: String,
-    pub container: Container,
-    pub entries: usize,
     pub stage: Stage,
     /// The SHA-256 of the stage's bytes, computed while they were written.
     pub sha256: [u8; 32],
 }
 
-/// Runs an `archive_staging` job of project grant `grant`: validates the
-/// specification delivered at its gate against the paths it declared, takes
-/// the composition's scope grant of the project it names, stages every plan
-/// in its own private workspace of the native area ([`stage_archives`]), and
-/// removes those workspaces. A stop is observed between chunks, before each
-/// member and codec run, while waiting for the codec, and by the codec
-/// supervision. A cleanup
-/// failure is returned as an error, which settles the job as failed even
-/// after a stop.
-pub fn run_staging(
-    composition: &Composition,
-    codec: &Codec,
-    grant: &str,
-    execution: &Execution,
-) -> Result<(), String> {
-    let specification = execution
-        .specification()
-        .ok_or("the job received no specification")?;
-    let request = StagingRequest::parse(&specification.bytes, grant)?;
-    let affected = request.affected_paths();
-    if affected > specification.declared.paths {
-        return Err(format!(
-            "the specification affects {affected} paths, more than the {} it declared",
-            specification.declared.paths
-        ));
-    }
-    drop(specification);
-    let scope = composition.project_scope(&request.project, STAGING_WORKSPACE_BYTES)?;
-    let workspaces = request
-        .plans
-        .iter()
-        .map(|_| scope.native().create())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(fs)?;
-    let outcome = stage_archives(scope.root(), &workspaces, codec, &request.plans, execution);
-    let used: u64 = workspaces.iter().map(Workspace::used).sum();
-    let cleanup = workspaces
-        .into_iter()
-        .map(Workspace::remove)
-        .find_map(Result::err);
-    let staged = match (outcome, cleanup) {
-        (Ok(staged), None) => staged,
-        (Err(e), None) => return Err(e),
-        (Ok(_), Some(cleanup)) => {
-            return Err(format!(
-                "archive staging ended, but cleanup failed: {cleanup}"
-            ));
-        }
-        (Err(e), Some(cleanup)) => return Err(format!("{e}; cleanup failed: {cleanup}")),
-    };
-    let mut log = std::io::stderr();
-    for archive in staged.iter().flatten() {
-        let _ = writeln!(
-            log,
-            "creatorcrate-native-worker: archive_staging: staged {:?} ({}, {} members): {} bytes, sha256 {}",
-            archive.path,
-            archive.container.extension(),
-            archive.entries,
-            archive.stage.len(),
-            hex(&archive.sha256),
-        );
-    }
-    let _ = writeln!(
-        log,
-        "creatorcrate-native-worker: archive_staging: {used} workspace bytes written; {}; workspaces removed, nothing published",
-        if staged.is_some() {
-            "every planned archive staged"
-        } else {
-            "stopped"
-        },
-    );
-    Ok(())
-}
-
+/// The synchronous staging loop of the outgoing `archive_create` body
+/// ([`Stager`]), kept for the tests as the reference the continuation
+/// stagings are compared with.
+///
 /// Stages every plan, in order, each in its own workspace of `workspaces`,
 /// which holds one per plan, so that each staged archive can be published
 /// or replace an incumbent on its own. Each member's source is
@@ -778,6 +1307,7 @@ pub fn run_staging(
 /// already under way finishes first. Otherwise every planned
 /// archive is staged when this returns, so nothing can follow for only part
 /// of a batch. Sources are only read.
+#[cfg(test)]
 pub fn stage_archives(
     sources: &ContainedRoot,
     workspaces: &[Workspace<'_>],
@@ -792,69 +1322,138 @@ pub fn stage_archives(
             plans.len()
         ));
     }
-    let stopped = || execution.stop_requested();
-    // One unit per member and one per container.
-    let total = plans.iter().map(|plan| plan.entries.len() as u64 + 1).sum();
-    let mut done = 0u64;
+    let mut progress = Progress::of(plans.iter());
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut staged = Vec::with_capacity(plans.len());
     for (index, (plan, workspace)) in plans.iter().zip(workspaces).enumerate() {
+        let stager = Stager {
+            sources,
+            codec,
+            execution,
+        };
+        let Some(archive) = stager.stage(index, plan, workspace, &mut buffer, &mut progress)? else {
+            return Ok(None);
+        };
+        staged.push(archive);
+    }
+    Ok(Some(staged))
+}
+
+/// The staging progress of a batch: one unit per member and one per
+/// container of the plans being staged.
+struct Progress {
+    done: u64,
+    total: u64,
+}
+
+impl Progress {
+    fn of<'p>(plans: impl Iterator<Item = &'p ArchivePlan>) -> Progress {
+        Progress {
+            done: 0,
+            total: plans.map(|plan| plan.members() as u64 + 1).sum(),
+        }
+    }
+
+    fn advance(&mut self, execution: &Execution) {
+        self.done += 1;
+        execution.progress(self.done, self.total);
+    }
+}
+
+/// Where a batch's plans are staged from: their sources, the codec and the
+/// job.
+struct Stager<'a, 'e> {
+    sources: &'a ContainedRoot,
+    codec: &'a Codec,
+    execution: &'a Execution<'e>,
+}
+
+impl Stager<'_, '_> {
+    /// Stages the plan numbered `index` in `workspace`, which holds nothing
+    /// of another plan, as [`stage_archives`] describes. `None` once a stop
+    /// was observed. On a failure, what the plan wrote stays in `workspace`.
+    fn stage(
+        &self,
+        index: usize,
+        plan: &ArchivePlan,
+        workspace: &Workspace<'_>,
+        buffer: &mut [u8],
+        progress: &mut Progress,
+    ) -> Result<Option<StagedArchive>, String> {
+        let (codec, execution) = (self.codec, self.execution);
+        let stopped = || execution.stop_requested();
         let mut input = ContainerInput::create(workspace, &format!("input-{index}"))?;
-        for (n, entry) in plan.entries.iter().enumerate() {
+        for n in 0..plan.members() {
             if execution.stop_requested() {
                 return Ok(None);
             }
+            let entry = plan.entry(n);
             let render = Render {
-                sources,
+                sources: self.sources,
                 workspace,
                 codec,
                 member: plan.member,
                 stage: format!("render-{index}-{n}"),
             };
-            if render.member(entry, &mut input, &mut buffer, execution)?.is_none() {
+            if render.member(entry.input, &mut input, buffer, execution)?.is_none() {
                 return Ok(None);
             }
             input.end_member(&entry.name);
-            done += 1;
-            execution.progress(done, total);
+            progress.advance(execution);
         }
         let prepared = input.finish()?;
-        let name = format!("archive-{index}.{}", plan.container.extension());
         // Held until both codec runs have been reaped.
         let Some(_grant) = execution.codec_grant() else {
             return Ok(None);
         };
         let Some(encoded) =
-            encode(workspace, codec, plan.container, &prepared, &name, &stopped, |_| {})?
+            encode_plan(workspace, codec, plan.container, &prepared, index, &stopped)?
         else {
             return Ok(None);
         };
-        if plan.container.listed() {
-            let listed = check_listing(
-                workspace,
-                codec,
-                &encoded.stage,
-                &prepared.members,
-                None,
-                &stopped,
-            )?;
-            if listed.is_none() {
-                return Ok(None);
-            }
-        }
         // Nonessential: whatever stays goes with the workspace.
         let _ = workspace.discard(prepared.stage);
-        done += 1;
-        execution.progress(done, total);
-        staged.push(StagedArchive {
+        progress.advance(execution);
+        Ok(Some(StagedArchive {
             path: plan.path.clone(),
-            container: plan.container,
-            entries: plan.entries.len(),
             stage: encoded.stage,
             sha256: encoded.sha256,
-        });
+        }))
     }
-    Ok(Some(staged))
+}
+
+/// Encodes the completed container input `prepared` of the plan numbered
+/// `index` as `container` into its stage `archive-<index>.<extension>` of
+/// `workspace` and, for ZIP and CBZ, lists and checks it, as one codec unit's
+/// work: the caller holds the unit until this returns. `None` if a stop was
+/// observed before a codec run started or ended one.
+fn encode_plan(
+    workspace: &Workspace<'_>,
+    codec: &Codec,
+    container: Container,
+    prepared: &PreparedInput,
+    index: usize,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Encoded>, String> {
+    let name = format!("archive-{index}.{}", container.extension());
+    let Some(encoded) = encode(workspace, codec, container, prepared, &name, stopped, |_| {})?
+    else {
+        return Ok(None);
+    };
+    if container.listed() {
+        let listed = check_listing(
+            workspace,
+            codec,
+            &encoded.stage,
+            &prepared.members,
+            None,
+            stopped,
+        )?;
+        if listed.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(encoded))
 }
 
 /// How one member of a plan is rendered: where its source is read from, the
@@ -876,29 +1475,48 @@ impl Render<'_, '_> {
     /// observed.
     fn member(
         &self,
-        entry: &ArchiveEntry,
+        source: &str,
         input: &mut ContainerInput<'_>,
         buffer: &mut [u8],
         execution: &Execution,
     ) -> Result<Option<u64>, String> {
+        let Some(framed) = self.frame(source, buffer, execution)? else {
+            return Ok(None);
+        };
+        let Some(_grant) = execution.codec_grant() else {
+            return Ok(None);
+        };
+        self.render(source, framed, input, execution)
+    }
+
+    /// The filesystem half of [`Render::member`]: streams the source of
+    /// `entry` through `buffer` into the render input stage, framed as
+    /// `archive_render` takes it. No codec is involved. `None` once a stop
+    /// was observed.
+    fn frame(
+        &self,
+        input: &str,
+        buffer: &mut [u8],
+        execution: &Execution,
+    ) -> Result<Option<Stage>, String> {
         let workspace = self.workspace;
         // As the existing Archive reads its sources: a symbolic link at any
         // component is refused, even one that stays inside the project.
         let mut source = self
             .sources
-            .open_regular_file_nofollow(&entry.input)
+            .open_regular_file_nofollow(input)
             .map_err(fs)?;
         let len = source.len();
         let header = json!({
             "parts": [len],
-            "sourceExtension": source_extension(&entry.input)?,
+            "sourceExtension": source_extension(input)?,
             "options": self.member.options(),
         })
         .to_string();
         let mut writer = workspace
             .create_stage(&self.stage, len + header.len() as u64 + 4)
             .map_err(fs)?;
-        let streamed = workspace::stream(&mut source, &entry.input, len, buffer, |chunk| {
+        let streamed = workspace::stream(&mut source, input, len, buffer, |chunk| {
             writer.write(chunk)?;
             Ok(if execution.stop_requested() {
                 Flow::Stop
@@ -912,8 +1530,8 @@ impl Render<'_, '_> {
         }
         if streamed.bytes != len {
             return Err(format!(
-                "input {} ended after {} of the {len} bytes it had when opened",
-                entry.input, streamed.bytes
+                "input {input} ended after {} of the {len} bytes it had when opened",
+                streamed.bytes
             ));
         }
         drop(source);
@@ -921,11 +1539,23 @@ impl Render<'_, '_> {
         writer
             .write(&(header.len() as u32).to_be_bytes())
             .map_err(fs)?;
-        let framed = writer.finish().map_err(fs)?;
+        writer.finish().map(Some).map_err(fs)
+    }
+
+    /// The codec half of [`Render::member`]: renders the framed source
+    /// `framed` of `entry` into the member being written to `input`, under a
+    /// codec unit the caller holds until this returns, and discards the
+    /// framed source. Returns the member's size, or `None` once a stop was
+    /// observed.
+    fn render(
+        &self,
+        source: &str,
+        framed: Stage,
+        input: &mut ContainerInput<'_>,
+        execution: &Execution,
+    ) -> Result<Option<u64>, String> {
+        let workspace = self.workspace;
         let stopped = || execution.stop_requested();
-        let Some(_grant) = execution.codec_grant() else {
-            return Ok(None);
-        };
         let file = workspace.open_stage(&framed).map_err(fs)?.into_std();
         if stopped() {
             return Ok(None);
@@ -943,10 +1573,7 @@ impl Render<'_, '_> {
         };
         // As production refuses an empty member before it stages the archive.
         if report.output_bytes == 0 {
-            return Err(format!(
-                "the Archive renderer returned no bytes for {}",
-                entry.input
-            ));
+            return Err(format!("the Archive renderer returned no bytes for {source}"));
         }
         // Nonessential: whatever stays goes with the workspace.
         let _ = workspace.discard(framed);
@@ -954,9 +1581,31 @@ impl Render<'_, '_> {
     }
 }
 
+/// The publication of plan `index` of an `archive_create` specification,
+/// which must authorize an Archive; `None` once a stop was observed.
+fn archive_publication(
+    index: usize,
+    archive: Node<'_>,
+    plan: &ArchivePlan,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<generated::Publication>, String> {
+    if index % STOP_INTERVAL == 0 && stopped() {
+        return Ok(None);
+    }
+    let Some(publication) = generated::Publication::decode(archive, &plan.path, stopped)
+        .map_err(|e| format!("archives[{index}]: {e}"))?
+    else {
+        return Ok(None);
+    };
+    match &publication.authorization {
+        generated::Authorization::Archive(_) => Ok(Some(publication)),
+        generated::Authorization::Watermark(_) => Err(format!("archives[{index}]: \"authorization\" is not an Archive's")),
+    }
+}
+
 /// What a durable Archive operation is called where it is recorded and
 /// reported.
-const CREATE: generated::Kind = generated::Kind {
+pub(crate) const CREATE: generated::Kind = generated::Kind {
     label: "Archive",
     operation: "archive_create",
     output: "archive",
@@ -971,7 +1620,7 @@ const CREATE: generated::Kind = generated::Kind {
 #[derive(Debug, PartialEq, Eq)]
 pub struct CreateRequest {
     pub staging: StagingRequest,
-    pub registration: Value,
+    pub registration: generated::Context,
     /// One per plan, in plan order.
     pub publications: Vec<generated::Publication>,
 }
@@ -979,28 +1628,75 @@ pub struct CreateRequest {
 impl CreateRequest {
     /// Parses `bytes` for the job of project grant `grant`.
     pub fn parse(bytes: &[u8], grant: &str) -> Result<CreateRequest, String> {
-        let value = json_value(bytes)?;
-        let staging = StagingRequest::from_value(&value, grant)?;
-        let registration = generated::registration_context(
-            value.get("registration"),
-            generated::MAX_OPERATION_CONTEXT_BYTES,
-        )
-        .map_err(|e| format!("\"registration\" {e}"))?;
-        let archives = value.get("archives").and_then(Value::as_array);
-        let publications = archives
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, archive)| {
-                generated::Publication::parse(archive)
-                    .map_err(|e| format!("archives[{index}]: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(CreateRequest {
+        unstopped(CreateRequest::decode(bytes, grant, &|| false))
+    }
+
+    /// [`CreateRequest::parse`], consulting `stopped` at bounded intervals:
+    /// `None` once a stop was observed. The whole staging request is
+    /// validated first, then the operation's context, then every plan's
+    /// publication, so the first error found is the one a tree's validation
+    /// reports. The publications are validated once before their vector is
+    /// allocated and decoded again into it, so it is allocated only for
+    /// plans that each hold a valid publication.
+    pub(crate) fn decode(
+        bytes: &[u8],
+        grant: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<CreateRequest>, String> {
+        let Some(root) = accepted(bytes, stopped)? else {
+            return Ok(None);
+        };
+        let Some(staging) = StagingRequest::from_node(root, grant, stopped, true)? else {
+            return Ok(None);
+        };
+        let [registration, archives] = root.fields(["registration", "archives"]);
+        let Some(registration) =
+            generated::Context::decode(registration, generated::MAX_OPERATION_CONTEXT_BYTES, stopped)
+                .map_err(|e| format!("\"registration\" {e}"))?
+        else {
+            return Ok(None);
+        };
+        let Some(archives) = archives else {
+            return Err("the specification requires an \"archives\" array".to_owned());
+        };
+        for (index, (archive, plan)) in archives.elements().zip(&staging.plans).enumerate() {
+            if archive_publication(index, archive, plan, stopped)?.is_none() {
+                return Ok(None);
+            }
+        }
+        let mut publications = Vec::new();
+        publications
+            .try_reserve_exact(staging.plans.len())
+            .map_err(|_| "the publications could not be allocated".to_owned())?;
+        for (index, (archive, plan)) in archives.elements().zip(&staging.plans).enumerate() {
+            let Some(decoded) = archive_publication(index, archive, plan, stopped)? else {
+                return Ok(None);
+            };
+            publications.push(decoded);
+        }
+        Ok(Some(CreateRequest {
             staging,
             registration,
             publications,
-        })
+        }))
+    }
+
+    /// The project directory ownership token the operation was submitted
+    /// under (EA-16R), carried with a compact specification's selected
+    /// sources ([`Sources::owner`]); `None` for one that lists its entries.
+    pub fn owner(&self) -> Option<&str> {
+        self.staging.sources().map(|sources| sources.owner())
+    }
+
+    /// What the validated request holds, by the allocation model of
+    /// `crate::specification`: its own value and its heap.
+    pub fn retained_bytes(&self) -> u64 {
+        let publications = self.publications.iter().map(|publication| publication.heap_bytes());
+        std::mem::size_of::<CreateRequest>() as u64
+            + self.staging.heap_bytes()
+            + self.registration.heap_bytes()
+            + specification::vec(&self.publications)
+            + publications.sum::<u64>()
     }
 }
 
@@ -1009,18 +1705,21 @@ impl CreateRequest {
 ///
 /// The specification delivered at the gate is validated against the paths it
 /// declared, and the composition's scope grant of its project taken. Inside
-/// the operation's private directory, the batch's eligibility is established
-/// before anything is rendered ([`generated::eligible`]): every source opens
-/// as a regular file reached without following a link, and every destination
-/// is free or holds the generated archive the application authorized
-/// replacing, hashed once. Any refusal refuses the whole job before codec
-/// work or public change. Every plan is then staged in its own workspace of
-/// that directory ([`stage_archives`]): sources are only read, and each
-/// archive's SHA-256 is computed while its stage is written. Each
-/// destination's missing directories are then created
-/// ([`create_directories`]; empty directories are not durable effects), and
-/// every archive published or replaced, registered and cleaned up as
-/// [`generated::create`] describes.
+/// the operation's private directory, the batch's inexpensive validation
+/// runs before anything is rendered ([`generated::eligible`]): a destination
+/// that is neither free nor a regular file the application authorized
+/// replacing refuses only its own archive, which is not rendered. Every
+/// other plan is then staged in its own workspace of that directory
+/// ([`stage_for_publication`]): sources are only read, through the no-follow
+/// open of the member that needs them, so a missing, linked or unreadable
+/// member fails only the archive it belongs to, and each archive's
+/// SHA-256 is computed while its stage is written, and a plan whose staging
+/// fails is that archive's failure alone. Every staged archive is then
+/// published or replaced, registered and cleaned up as
+/// [`generated::create`] describes: a destination's missing directories are
+/// created only once its publication is admitted, and an incumbent is
+/// replaced only if it holds the recorded bytes when it is captured, read
+/// once there.
 ///
 /// The job retains a [`generated::CreateOutcome`] once staging completed,
 /// whatever it settles as, an error after the intent was recorded included.
@@ -1043,6 +1742,11 @@ pub fn run_create(
         .specification()
         .ok_or("the job received no specification")?;
     let request = CreateRequest::parse(&specification.bytes, grant)?;
+    // Only the resumable staging revalidates a compact specification's
+    // original authorization at execution (EA-16R); this body never does.
+    if request.staging.sources().is_some() {
+        return Err("a specification that names its sources is executed only by the resumable staging".to_owned());
+    }
     let affected = request.staging.affected_paths();
     if affected > specification.declared.paths {
         return Err(format!(
@@ -1054,43 +1758,36 @@ pub fn run_create(
     let scope =
         composition.project_scope(&request.staging.project, STAGING_WORKSPACE_BYTES)?;
     let mut store = composition.store()?;
-    let contexts: Vec<&Value> = request
-        .publications
-        .iter()
-        .map(|publication| &publication.registration)
-        .collect();
+    let publications: Vec<&generated::Publication> = request.publications.iter().collect();
     let result = generated::create(
         &mut store,
         &scope,
         &CREATE,
         &request.registration,
-        &contexts,
+        &publications,
         execution,
-        |dir, decide| stage_for_publication(&scope, dir, codec, &request, execution, decide),
+        |dir| stage_for_publication(&scope, dir, codec, &request, execution),
     );
     generated::settle(execution, store, result)
 }
 
-/// Establishes the batch's eligibility ([`generated::eligible`]), then
-/// stages every plan in its own workspace of the area of `dir` and creates
-/// each destination's missing directories. `None` once a stop was observed.
-/// Nothing public changes but the creation of empty directories.
+/// Runs the batch's inexpensive validation ([`generated::eligible`]), then
+/// stages every plan whose destination it did not refuse, each in its own
+/// workspace of the area of `dir`. A plan whose staging fails is that
+/// archive's failure alone ([`generated::Unstaged`]): its workspace is
+/// removed with what it wrote, and the other plans go on. `None` once a stop
+/// was observed. Nothing public changes.
 fn stage_for_publication<'d>(
     scope: &durable::Scope,
     dir: &'d OperationDir<'_>,
     codec: &Codec,
     request: &CreateRequest,
     execution: &Execution,
-    decide: &mut dyn FnMut() -> Flow,
-) -> Result<Option<Vec<generated::Output<'d>>>, String> {
+) -> Result<Option<Vec<Result<generated::Output<'d>, generated::Unstaged>>>, String> {
     let plans = &request.staging.plans;
     let Some(destinations) = generated::eligible(
         scope.root(),
         &CREATE,
-        plans
-            .iter()
-            .flat_map(|plan| &plan.entries)
-            .map(|entry| entry.input.as_str()),
         plans
             .iter()
             .zip(&request.publications)
@@ -1100,35 +1797,73 @@ fn stage_for_publication<'d>(
     else {
         return Ok(None);
     };
-    let workspaces = plans
-        .iter()
-        .map(|_| dir.area().create())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(fs)?;
-    let Some(staged) = stage_archives(scope.root(), &workspaces, codec, plans, execution)? else {
-        return Ok(None);
+    let mut progress = Progress::of(
+        plans
+            .iter()
+            .zip(&destinations)
+            .filter(|(_, destination)| destination.is_ok())
+            .map(|(plan, _)| plan),
+    );
+    let stager = Stager {
+        sources: scope.root(),
+        codec,
+        execution,
     };
-    for plan in plans {
-        if let Some((parent, _)) = plan.path.rsplit_once('/')
-            && create_directories(scope.root(), parent, &mut *decide)
-                .map_err(|e| format!("archive {:?}: {e}", plan.path))?
-                .is_none()
-        {
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let mut outputs = Vec::with_capacity(plans.len());
+    for (index, (plan, destination)) in plans.iter().zip(destinations).enumerate() {
+        let destination = match destination {
+            Ok(destination) => destination,
+            Err(refused) => {
+                outputs.push(Err(refused));
+                continue;
+            }
+        };
+        if execution.stop_requested() {
             return Ok(None);
         }
+        let workspace = match dir.area().create() {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                outputs.push(Err(generated::Unstaged::failed(&plan.path, error.to_string())));
+                continue;
+            }
+        };
+        match stager.stage(index, plan, &workspace, &mut buffer, &mut progress) {
+            Ok(Some(archive)) => outputs.push(Ok(generated::Output {
+                path: archive.path,
+                stage: archive.stage,
+                sha256: archive.sha256,
+                destination,
+                workspace: Some(workspace),
+            })),
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                // The plan's own workspace holds only what it wrote, inside
+                // the operation directory its marker binds to the operation:
+                // if it cannot be removed, it stays there as harmless
+                // private residue, which keeps the directory and settles the
+                // operation `resolved_with_residue`, so it protects no public
+                // path and does not fail the archives independent of it.
+                // A workspace that moved away or whose location is unknown
+                // is not accounted for: the area refuses new workspaces, and
+                // the batch fails as before.
+                let error = match workspace.remove() {
+                    Ok(()) => error,
+                    Err(cleanup) if dir.area().residue().is_none() => {
+                        format!("{error}; its private staging is left as residue: {cleanup}")
+                    }
+                    Err(cleanup) => {
+                        return Err(format!(
+                            "archive {:?}: {error}; its private staging could not be accounted for: {cleanup}",
+                            plan.path
+                        ));
+                    }
+                };
+                outputs.push(Err(generated::Unstaged::failed(&plan.path, error)));
+            }
+        }
     }
-    let outputs = staged
-        .into_iter()
-        .zip(workspaces)
-        .zip(destinations)
-        .map(|((archive, workspace), destination)| generated::Output {
-            path: archive.path,
-            stage: archive.stage,
-            sha256: archive.sha256,
-            destination,
-            workspace: Some(workspace),
-        })
-        .collect();
     Ok((!execution.stop_requested()).then_some(outputs))
 }
 
@@ -1158,7 +1893,7 @@ impl ArchiveJob {
         if entries.is_empty() || entries.len() > MAX_ENTRIES {
             return Err(format!("an archive needs 1 to {MAX_ENTRIES} entries"));
         }
-        check_entries(&entries, container)?;
+        check_entries(entries.as_slice(), container, &|| false)?;
         Ok(ArchiveJob {
             container,
             entries,
@@ -1380,6 +2115,9 @@ impl Crc32 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod decoding;
+    mod resumable;
+
     use super::*;
     use crate::filesystem::movement::DisposalMode;
     use crate::generated::{
@@ -1391,9 +2129,9 @@ pub(crate) mod tests {
     use crate::codec::tests::script;
     use crate::filesystem::workspace::tests::Scratch;
     use crate::jobs::{Declared, Engine, GateView, JobState, Limits as EngineLimits, Snapshot, Work};
-    use crate::jobs::Attempt;
+    use crate::jobs::{Completion, Continuation, Identity, Next};
     use crate::persistence::records::OperationId;
-    use crate::persistence::tests::{GENERATION, database};
+    use crate::persistence::tests::{GENERATION, application_database};
     use crate::staging::tests::{Roots, pattern};
     use std::io::Read as _;
     use std::path::{Path, PathBuf};
@@ -1856,6 +2594,9 @@ pub(crate) mod tests {
 
     // Production Archive staging.
 
+    /// The ownership token project 7's directory is bound with.
+    pub(crate) const OWNER_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     /// Project 7 (`7-p`) beneath a projects root, a separate native
     /// workspace area, and the stand-in codec's call log beside them.
     struct Staging7 {
@@ -1870,7 +2611,28 @@ pub(crate) mod tests {
             std::fs::create_dir(projects.join("7-p")).unwrap();
             let native = scratch.subdir("native");
             // Only the durable body opens it.
-            let database = database(&scratch, "app.db", Some(EFFECTS_SQL));
+            let database = application_database(&scratch, "app.db", Some(EFFECTS_SQL));
+            // The project the native registration writes catalogue rows for,
+            // with the directory its specifications are authorized for.
+            let conn = rusqlite::Connection::open(&database).unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES (7, 'p', '7-p', 'tbd', 'images', '7-p')",
+                [],
+            )
+            .unwrap();
+            // Its directory bound to it as the application binds one: the
+            // bound ownership row and the marker inside the directory.
+            conn.execute(
+                "INSERT INTO project_directory_ownership (project_id, token, state) VALUES (7, ?1, 'bound')",
+                [OWNER_TOKEN],
+            )
+            .unwrap();
+            drop(conn);
+            std::fs::write(
+                projects.join("7-p/.creatorcrate-owner"),
+                format!("creatorcrate-owner/1 {OWNER_TOKEN}\n"),
+            )
+            .unwrap();
             let composition =
                 Composition::open(&database, GENERATION, &projects, &native, "projects").unwrap();
             Staging7 {
@@ -1916,12 +2678,40 @@ pub(crate) mod tests {
             ))
         }
 
+        /// The private staging of `project`, as the production composition
+        /// submits an `archive_staging` job.
         fn work(&self, codec: &Arc<Codec>, project: &str) -> Work {
-            Work::ArchiveStaging {
-                composition: Arc::clone(&self.composition),
-                codec: Arc::clone(codec),
-                project: project.to_owned(),
-            }
+            Work::Continuation(Box::new(self.staging(codec, project)))
+        }
+
+        fn staging(&self, codec: &Arc<Codec>, project: &str) -> crate::archive::resumable::StagePrivately {
+            crate::archive::resumable::StagePrivately::new(
+                Arc::clone(&self.composition),
+                Arc::clone(codec),
+                project.to_owned(),
+            )
+        }
+
+        /// A synchronous body staging `specification` privately with
+        /// [`stage_archives`], as the outgoing synchronous bodies stage: it
+        /// keeps its worker while it waits for each codec unit.
+        fn synchronous(&self, codec: &Arc<Codec>, specification: Vec<u8>, grant: &'static str) -> Work {
+            let composition = Arc::clone(&self.composition);
+            let codec = Arc::clone(codec);
+            Work::Test(Box::new(move |execution| {
+                let request = StagingRequest::parse(&specification, grant)?;
+                let scope = composition.project_scope(&request.project, STAGING_WORKSPACE_BYTES)?;
+                let workspaces = request
+                    .plans
+                    .iter()
+                    .map(|_| scope.native().create())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(fs)?;
+                let staged = stage_archives(scope.root(), &workspaces, &codec, &request.plans, execution);
+                let removed = workspaces.into_iter().map(Workspace::remove).collect::<Result<(), _>>();
+                staged?;
+                removed.map_err(fs)
+            }))
         }
     }
 
@@ -2115,7 +2905,7 @@ pub(crate) mod tests {
                 .map(|(path, _)| path.rsplit('/').next().unwrap().to_owned())
                 .collect();
             out.1.sort();
-            for (archive, workspace) in staged.iter().zip(&workspaces) {
+            for ((archive, workspace), plan) in staged.iter().zip(&workspaces).zip(&request.plans) {
                 let mut bytes = Vec::new();
                 workspace
                     .open_stage(&archive.stage)
@@ -2125,8 +2915,8 @@ pub(crate) mod tests {
                     .map_err(|e| e.to_string())?;
                 out.0.push(Captured {
                     path: archive.path.clone(),
-                    container: archive.container,
-                    entries: archive.entries,
+                    container: plan.container,
+                    entries: plan.entries.len(),
                     len: archive.stage.len(),
                     sha256: archive.sha256,
                     bytes,
@@ -2372,10 +3162,43 @@ pub(crate) mod tests {
         assert_eq!(listings, 1, "only the mismatched listing was started");
     }
 
-    /// A stop the staging body accepts after its gate and workspace, before
-    /// its first member: the member's source is never opened (opening this
-    /// missing one would fail the job rather than cancel it), no codec runs,
-    /// and the workspace is removed.
+    /// Delegates to `inner`, but first cancels its own job when its first
+    /// step is authorized, so the step begins with the stop accepted.
+    struct CancelledAtStart {
+        inner: Option<Box<dyn Continuation>>,
+        engine: Arc<Engine>,
+        id: std::sync::mpsc::Receiver<u64>,
+    }
+
+    impl Continuation for CancelledAtStart {
+        fn kind(&self) -> &'static str {
+            self.inner.as_ref().map_or("cancelled", |inner| inner.kind())
+        }
+
+        fn identity(&self) -> Identity {
+            self.inner.as_ref().map(|inner| inner.identity()).unwrap_or_default()
+        }
+
+        fn specification_claim(&self, declared: Declared) -> u64 {
+            self.inner.as_ref().map_or(0, |inner| inner.specification_claim(declared))
+        }
+
+        fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+            if matches!(completion, Completion::Authorized(_)) {
+                let id = self.id.recv_timeout(WAIT).unwrap();
+                assert!(self.engine.cancel(id).unwrap().stop_requested);
+            }
+            match self.inner.take() {
+                Some(inner) => inner.resume(execution, completion),
+                None => Next::Done(Err("nothing to resume".to_owned())),
+            }
+        }
+    }
+
+    /// A stop the staging accepts once its gate authorized it, before its
+    /// first step's work: the specification is not decoded, the member's
+    /// source is never opened (opening this missing one would fail the job
+    /// rather than cancel it), no workspace is left and no codec runs.
     #[test]
     fn a_stop_accepted_before_a_member_opens_no_source_and_runs_no_codec() {
         let fx = Staging7::new();
@@ -2387,13 +3210,11 @@ pub(crate) mod tests {
         let spec = specification(7, "7-p", false, plans);
         let engine = gated_engine();
         let (id_sender, id) = std::sync::mpsc::channel();
-        let own = Arc::clone(&engine);
-        let composition = Arc::clone(&fx.composition);
-        let body_codec = Arc::clone(&codec);
-        let body = test_work(move |execution| {
-            assert!(own.cancel(id.recv().unwrap()).unwrap().stop_requested);
-            run_staging(&composition, &body_codec, "7", execution)
-        });
+        let body = Work::Continuation(Box::new(CancelledAtStart {
+            inner: Some(Box::new(fx.staging(&codec, "7"))),
+            engine: Arc::clone(&engine),
+            id,
+        }));
         let job = engine.submit_gated(1, "7", body).unwrap().id;
         id_sender.send(job).unwrap();
         let declared = Declared {
@@ -2604,8 +3425,27 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        fn commit(&self, registration: &crate::jobs::Registration) {
-            commit(&self.scratch.path.join("app.db"), registration);
+        /// The one native operation recorded.
+        fn operation(&self) -> OperationId {
+            let id: String = rusqlite::Connection::open(self.scratch.path.join("app.db"))
+                .unwrap()
+                .query_row("SELECT operation_id FROM native_operations", [], |row| row.get(0))
+                .unwrap();
+            OperationId::parse(&id).unwrap()
+        }
+
+        /// Runs `during` on a connection of the database once the job's
+        /// operation is recorded and while the rendering waits for `release`,
+        /// then lets the rendering go on.
+        fn while_rendering(&self, release: &Path, during: impl FnOnce(&rusqlite::Connection, &OperationId)) {
+            let deadline = Instant::now() + WAIT;
+            while operations(&self.scratch.path.join("app.db")).is_empty() {
+                assert!(Instant::now() < deadline, "no operation was recorded");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let conn = rusqlite::Connection::open(self.scratch.path.join("app.db")).unwrap();
+            during(&conn, &self.operation());
+            std::fs::write(release, b"").unwrap();
         }
     }
 
@@ -2621,20 +3461,6 @@ pub(crate) mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
-    }
-
-    /// Writes the round's receipt to the database at `path` as the Node.js
-    /// registration transaction does.
-    pub(crate) fn commit(path: &Path, registration: &crate::jobs::Registration) {
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .execute(
-                "INSERT INTO native_registration_receipts
-                    (operation_id, registration_round, permit_token, reply, committed_at)
-                 VALUES (?1, ?2, ?3, '{}', 1)",
-                rusqlite::params![registration.operation_id, registration.round, registration.permit_token],
-            )
-            .unwrap();
     }
 
     fn sha256(bytes: &[u8]) -> String {
@@ -2656,20 +3482,202 @@ pub(crate) mod tests {
         json!(format!("v1:{}:{}:{}", metadata.dev(), metadata.ino(), birth.as_nanos()))
     }
 
-    /// An `archive_create` specification of `plans`, each given its index
-    /// as its registration context.
+    /// An `archive_create` specification of `plans` (registration context
+    /// version 2), each given its path as its registration context and, unless it has one, the business
+    /// authorization the application would plan: a new artifact, or the
+    /// owned artifact `ARTIFACT_IDS + index` recording the incumbent's digest
+    /// ([`catalogue`] records it).
+    /// Members are named as the existing planner names them (`replaceExtension`,
+    /// POSIX `extname`): the last component's last dot, never its first
+    /// character, with backslashes read as separators; Unicode kept.
+    #[test]
+    fn member_names_follow_the_planners_extension_rule() {
+        for (source, extension, expected) in [
+            ("a/x.png", "jpg", "a/x.jpg"),
+            ("x.tar.png", "webp", "x.tar.webp"),
+            (".hidden.png", "png", ".hidden.png"),
+            (".png", "jpg", ".png.jpg"),
+            ("dir.d/x", "jpg", "dir.d/x.jpg"),
+            ("x.", "jpg", "x.jpg"),
+            ("...", "jpg", "...jpg"),
+            ("..x", "jpg", "..jpg"),
+            ("a\\b.PNG", "jpg", "a/b.jpg"),
+            ("ß/É.JPEG", "webp", "ß/É.webp"),
+            ("😀/\u{1}x.gif", "png", "😀/\u{1}x.png"),
+        ] {
+            assert_eq!(member_name(source, extension), expected, "{source:?}");
+        }
+    }
+
+    /// EA-16R, G2: a compact `archive_create` specification names its
+    /// selection once (full-width asset ids and paths, in selection order)
+    /// with its submitted ownership token; each plan's members are derived
+    /// from it exactly as the listed form names them, never stored; its text
+    /// is smaller than the listed form's for any real selection; and every
+    /// malformed selection is refused. The private staging's request never
+    /// Connected: the compact specifications the Node staging
+    /// builder emits (`tests/native-archive-create.test.js`, written where
+    /// `CC_COMPACT_FIXTURES` names) decode with this decoder into exactly the
+    /// selection they name, the submitted owner and, per plan, the members
+    /// the expanded planner lists for the same selection, in order.
+    #[test]
+    #[ignore = "reads the Node builder's specifications named by CC_COMPACT_FIXTURES"]
+    fn node_compact_specifications_decode_to_their_expanded_members() {
+        let path = std::env::var("CC_COMPACT_FIXTURES").expect("CC_COMPACT_FIXTURES names the fixture file");
+        let fixtures: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!fixtures.is_empty());
+        for fixture in &fixtures {
+            let text = fixture["specification"].as_str().unwrap();
+            let submitted: Value = serde_json::from_str(text).unwrap();
+            let request = CreateRequest::parse(text.as_bytes(), fixture["project"].as_str().unwrap()).unwrap();
+            assert_eq!(request.owner(), submitted["owner"].as_str());
+            let selection = request.staging.sources().map(|sources| &**sources).unwrap();
+            let ids: Vec<i64> = submitted["sources"]["ids"].as_array().unwrap().iter().map(|id| id.as_i64().unwrap()).collect();
+            assert_eq!(selection.ids, ids);
+            for (index, path) in submitted["sources"]["paths"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(selection.path(index), path.as_str().unwrap());
+            }
+            let expected = fixture["members"].as_array().unwrap();
+            assert_eq!(request.staging.plans.len(), expected.len());
+            for (plan, members) in request.staging.plans.iter().zip(expected) {
+                let derived: Vec<String> = (0..plan.members()).map(|m| plan.entry(m).name.into_owned()).collect();
+                let listed: Vec<String> = members.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect();
+                assert_eq!(derived, listed, "plan {}", plan.path);
+                assert!(plan.entries.is_empty());
+            }
+            println!("decoded {} sources, {} plans, {} bytes", ids.len(), expected.len(), text.len());
+        }
+    }
+
+    /// takes the compact form.
+    #[test]
+    fn compact_specifications_derive_members_and_keep_the_selection() {
+        let compact = |sources: &Value, plans: &Value, owner: Option<&str>| {
+            let mut spec: Value = serde_json::from_slice(&create_specification(plans.clone())).unwrap();
+            spec["sources"] = sources.clone();
+            if let Some(owner) = owner {
+                spec["owner"] = owner.into();
+            }
+            spec.to_string().into_bytes()
+        };
+        let plans = json!([
+            { "format": "cbz", "image_format": "jpeg", "quality": 80, "path": "out/set_jpg_q80.cbz" },
+            { "format": "7z", "image_format": "webp", "quality": 90, "lossless": false, "path": "set_webp_q90.7z" },
+        ]);
+        let owner = "a".repeat(64);
+        let sources = json!({ "ids": [11, 9_007_199_254_740_991i64], "paths": ["pages/b.png", "ß/É.BMP"] });
+        let request = CreateRequest::parse(&compact(&sources, &plans, Some(&owner)), "7").unwrap();
+        assert_eq!(request.owner(), Some(owner.as_str()));
+        let selection = request.staging.sources().map(|sources| &**sources).unwrap();
+        assert_eq!(selection.ids, [11, 9_007_199_254_740_991]);
+        assert_eq!((selection.path(0), selection.path(1)), ("pages/b.png", "ß/É.BMP"));
+        let names = |plan: &ArchivePlan| (0..plan.members()).map(|m| plan.entry(m).name.into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&request.staging.plans[0]), ["pages/b.jpg", "ß/É.jpg"]);
+        assert_eq!(names(&request.staging.plans[1]), ["pages/b.webp", "ß/É.webp"]);
+        assert!(request.staging.plans.iter().all(|plan| plan.entries.is_empty()));
+
+        // A real selection: the same members as its listed form, in less text.
+        let paths: Vec<String> = (0..300).map(|n| format!("chapter 1/page_{n:03}.png")).collect();
+        let many = json!({ "ids": (1..=300).collect::<Vec<i64>>(), "paths": paths });
+        let compact_text = compact(&many, &plans, Some(&owner));
+        let derived = CreateRequest::parse(&compact_text, "7").unwrap();
+        let mut listed_plans = plans.clone();
+        for (plan, extension) in listed_plans.as_array_mut().unwrap().iter_mut().zip(["jpg", "webp"]) {
+            plan["entries"] = paths
+                .iter()
+                .map(|path| json!({ "source": path, "name": member_name(path, extension) }))
+                .collect();
+        }
+        let listed_text = create_specification(listed_plans);
+        let listed = CreateRequest::parse(&listed_text, "7").unwrap();
+        for (derived, listed) in derived.staging.plans.iter().zip(&listed.staging.plans) {
+            assert_eq!(derived.members(), listed.members());
+            for member in 0..derived.members() {
+                assert_eq!(derived.entry(member), listed.entry(member));
+            }
+        }
+        assert!(compact_text.len() < listed_text.len(), "{} >= {}", compact_text.len(), listed_text.len());
+        assert!(derived.retained_bytes() < listed.retained_bytes());
+
+        for (sources, owner, expected) in [
+            (json!({ "ids": [1, 1], "paths": ["a.png", "b.png"] }), Some(owner.clone()), "selected twice"),
+            (json!({ "ids": [1], "paths": ["a.png", "b.png"] }), Some(owner.clone()), "1 ids and 2 paths"),
+            (json!({ "ids": [0], "paths": ["a.png"] }), Some(owner.clone()), "asset id from 1"),
+            (json!({ "ids": [1], "paths": ["a.txt"] }), Some(owner.clone()), "not a supported"),
+            (json!({ "ids": [1], "paths": ["../a.png"] }), Some(owner.clone()), "sources.paths[0]"),
+            (json!({ "ids": [1, 2], "paths": ["a.png", "A.jpg"] }), Some(owner.clone()), "collide ignoring case"),
+            (json!({ "ids": [], "paths": [] }), Some(owner.clone()), "at least one source"),
+            (sources.clone(), None, "requires its \"owner\""),
+            (sources.clone(), Some("A".repeat(64)), "64 lowercase"),
+        ] {
+            let error = CreateRequest::parse(&compact(&sources, &plans, owner.as_deref()), "7").unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        let mut with_entries = plans.clone();
+        with_entries[0]["entries"] = json!([{ "source": "a.png", "name": "a.jpg" }]);
+        let error = CreateRequest::parse(&compact(&sources, &with_entries, Some(&owner)), "7").unwrap_err();
+        assert!(error.contains("lists no \"entries\""), "{error}");
+        let error = StagingRequest::parse(&compact(&sources, &plans, None), "7").unwrap_err();
+        assert!(error.contains("\"sources\" is not accepted"), "{error}");
+    }
+
     fn create_specification(mut plans: Value) -> Vec<u8> {
         for (index, plan) in plans.as_array_mut().unwrap().iter_mut().enumerate() {
-            plan["registration"] = json!({ "plan": index });
+            plan["registration"] = json!({ "relativePath": plan["path"] });
+            if plan.get("authorization").is_none() {
+                let artifact = plan.get("incumbent").map(|incumbent| {
+                    json!({ "id": ARTIFACT_IDS + index as i64, "sha256": incumbent["sha256"], "output_provenance": null })
+                });
+                let path = plan["path"].as_str().unwrap().to_ascii_lowercase();
+                let mut archive = json!({ "kind": plan["format"], "artifact": artifact });
+                if ["cbz", "cbr", "cb7"].iter().any(|comic| path.ends_with(&format!(".{comic}"))) {
+                    archive["comic"] = Value::Null;
+                }
+                plan["authorization"] = json!({ "archive": archive });
+            }
         }
         let mut specification: Value =
             serde_json::from_slice(&specification(7, "7-p", false, plans)).unwrap();
-        specification["registration"] = json!({ "operation": "archives", "version": 1 });
+        specification["registration"] = json!({ "operation": "archives", "version": 2 });
         specification.to_string().into_bytes()
     }
 
+    /// The first artifact identifier [`create_specification`] plans.
+    const ARTIFACT_IDS: i64 = 100;
+
+    /// Records in the catalogue of project 7 the owned artifact each plan of
+    /// `specification` expects to update, as the application recorded it.
+    fn catalogue(fx: &Staging7, specification: &[u8]) {
+        let specification: Value = serde_json::from_slice(specification).unwrap();
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        // Catalogue rows only: the fixture has no projects row to reference.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for plan in specification["archives"].as_array().into_iter().flatten() {
+            let Some(archive) = plan.get("authorization").and_then(|a| a.get("archive")) else {
+                continue;
+            };
+            let Some(artifact) = archive.get("artifact").filter(|a| !a.is_null()) else {
+                continue;
+            };
+            conn.execute(
+                "INSERT OR IGNORE INTO generated_artifacts
+                    (id, project_id, relative_path, kind, generated_by, generated_mode, sha256, size_bytes,
+                     output_provenance)
+                 VALUES (?1, 7, ?2, ?3, 'archives', 'standalone', ?4, 0, ?5)",
+                rusqlite::params![
+                    artifact["id"].as_i64().unwrap(),
+                    plan["path"].as_str().unwrap(),
+                    archive["kind"].as_str().unwrap(),
+                    artifact["sha256"].as_str().unwrap(),
+                    artifact["output_provenance"].as_str(),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
     /// Submits an `archive_create` job and authorizes `specification` at
-    /// its gate.
+    /// its gate, its expected catalogue rows recorded first ([`catalogue`]).
     fn submit_create(
         engine: &Engine,
         fx: &Staging7,
@@ -2678,6 +3686,7 @@ pub(crate) mod tests {
         specification: &[u8],
         paths: usize,
     ) -> u64 {
+        catalogue(fx, specification);
         let id = engine.submit_gated(submission, "7", fx.create(codec)).unwrap().id;
         let token = waiting_token(engine, id);
         let declared = Declared {
@@ -2730,8 +3739,10 @@ pub(crate) mod tests {
         let engine = gated_engine();
         let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
 
-        let (token, registration) = presented(&engine, id);
-        let operation = OperationId::parse(&registration.operation_id).unwrap();
+        // The round is registered natively: nothing is presented to the client.
+        let done = settled(&engine, id);
+        assert!(!matches!(done.gate, Some(GateView::Registration { .. })), "{done:?}");
+        let operation = fx.operation();
         let items = fx.store().items(&operation).unwrap();
         let kinds: Vec<_> = items.iter().map(|item| (item.effect, item.path.as_str())).collect();
         assert_eq!(
@@ -2751,20 +3762,40 @@ pub(crate) mod tests {
             .collect();
         for (context, (index, members)) in contexts.iter().zip(members.iter().enumerate()) {
             let bytes = container(members);
-            assert_eq!(context["plan"], json!({ "plan": index }));
+            assert_eq!(context["plan"], json!({ "relativePath": (["out/set_jpg_q80.cbz", "set_webp_q90.7z"])[index] }));
             assert_eq!(context["sha256"], json!(sha256(&bytes)));
             assert_eq!(context["size_bytes"], json!(bytes.len()));
             assert!(context["modified"]["seconds"].is_i64());
         }
         assert_eq!(contexts.len(), 2);
-        fx.commit(&registration);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-            .unwrap();
 
-        let done = settled(&engine, id);
         assert_eq!(done.state, JobState::Succeeded, "{done:?}");
         assert_eq!(done.kind, "archive_create");
+        // The new artifact was inserted and the owned one updated, with the
+        // round's receipt, in one transaction.
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let artifacts: Vec<(String, String, i64)> = conn
+            .prepare("SELECT relative_path, sha256, size_bytes FROM generated_artifacts ORDER BY relative_path")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let artifact = |members: &[(&str, Vec<u8>)]| {
+            let bytes = container(members);
+            (sha256(&bytes), bytes.len() as i64)
+        };
+        assert_eq!(
+            artifacts,
+            [
+                ("out/set_jpg_q80.cbz".to_owned(), artifact(&members[0]).0, artifact(&members[0]).1),
+                ("set_webp_q90.7z".to_owned(), artifact(&members[1]).0, artifact(&members[1]).1),
+            ]
+        );
+        let receipt: String = conn
+            .query_row("SELECT reply FROM native_registration_receipts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(receipt, crate::persistence::generated::committed_reply(2, 2));
         let outcome = result(&done);
         assert_eq!(outcome["phase"], "settled");
         assert_eq!(outcome["registered"], true);
@@ -2799,14 +3830,12 @@ pub(crate) mod tests {
         assert_eq!(engine.summary().codec, 0);
     }
 
-    /// A stop accepted while the job waits for its registration report
-    /// interrupts nothing: every archive is already public, so once the round
-    /// commits the job succeeds. Its stopped cleanup pass leaves the captured
-    /// incumbent retained, and recovery after a restart, with the
-    /// composition's disposal authority, disposes of it as the job's own pass
-    /// would have.
+    /// A stop accepted once every archive is public and registered changes
+    /// nothing of the job's outcome, and only the capture the operation
+    /// recorded as superseded was disposable: the job's own cleanup pass
+    /// disposed of it once the replacement's registration committed.
     #[test]
-    fn a_stop_after_completion_settles_succeeded_and_recovery_disposes_the_capture() {
+    fn a_stop_after_completion_settles_succeeded_and_only_the_superseded_capture_is_disposable() {
         let fx = Staging7::new();
         let sources = sources(&fx);
         let members = two_plan_members(&sources);
@@ -2817,24 +3846,16 @@ pub(crate) mod tests {
         let engine = gated_engine();
         let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
 
-        let (token, registration) = presented(&engine, id);
-        assert!(engine.cancel(id).unwrap().stop_requested);
-        fx.commit(&registration);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-            .unwrap();
         let done = settled(&engine, id);
-        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        assert!(!engine.cancel(id).unwrap().stop_requested);
+        assert_eq!(engine.status(id).unwrap().state, JobState::Succeeded);
         let outcome = result(&done);
         assert_eq!(outcome["registered"], true);
-        assert_eq!(outcome["phase"], "cleanup");
-        assert_eq!(fx.operations(), [("cleanup".to_owned(), None)]);
-        assert_eq!(fx.native().len(), 1, "the captured incumbent is retained");
-        let retained = fx.store().pending(Some(7), "projects").unwrap();
-        assert!(!retained.is_empty());
+        assert_eq!(outcome["phase"], "settled");
+        assert!(fx.native().is_empty(), "the captured incumbent was disposed of");
+        assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
 
-        // Only the capture the operation recorded as superseded is disposable.
-        let operation = OperationId::parse(&registration.operation_id).unwrap();
+        let operation = fx.operation();
         let store = fx.store();
         let record = store.operation(&operation).unwrap().unwrap();
         let mut items = store.items(&operation).unwrap();
@@ -2844,32 +3865,6 @@ pub(crate) mod tests {
         let mut unrecorded = items.swap_remove(1);
         unrecorded.registration_context = None;
         assert_eq!(disposition(&record, &unrecorded), None);
-
-        let composition = Composition::open(
-            &fx.scratch.path.join("app.db"),
-            GENERATION,
-            &fx.scratch.path.join("projects"),
-            &fx.scratch.path.join("native"),
-            "projects",
-        )
-        .unwrap()
-        .with_dispositions(disposition);
-        let check = json!({
-            "kind": "recovery",
-            "project": "7",
-            "scope": { "project_id": 7, "directory": "7-p", "archived": false },
-            "action": "check",
-        });
-        let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
-        let work = Work::Recovery {
-            composition: Arc::new(composition),
-            request,
-        };
-        let check = engine.submit(2, "7", work).unwrap().id;
-        assert_eq!(settled(&engine, check).state, JobState::Succeeded);
-        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
-        assert!(fx.native().is_empty());
-        assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
         assert_eq!(
             std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(),
             container(&members[1])
@@ -2878,32 +3873,40 @@ pub(crate) mod tests {
 
     /// A persistence error once archives are public fails the job with that
     /// error, and its retained result still states what was published, with
-    /// the round's receipt status unknown rather than committed.
+    /// the round's receipt status unknown rather than committed or refused.
     #[test]
     fn an_error_after_publication_fails_the_job_and_retains_what_was_published() {
         let fx = Staging7::new();
         let sources = sources(&fx);
         let members = two_plan_members(&sources);
-        let codec = fx.codec("cat", "cat", &listing(&members[0]));
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
         fx.write("set_webp_q90.7z", b"the archive CreatorCrate published");
         let mut plans = two_plans();
         plans[1]["incumbent"] = incumbent(&fx, "set_webp_q90.7z");
         let engine = gated_engine();
         let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
 
-        let (token, registration) = presented(&engine, id);
-        // A receipt for another permit is a corrupted record the round
-        // cannot settle from.
-        let mut corrupted = registration.clone();
-        corrupted.permit_token = "0".repeat(32);
-        fx.commit(&corrupted);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
+        // A receipt of the first round under another permit is contradictory
+        // evidence the round cannot be registered or settled from.
+        fx.while_rendering(&release, |conn, operation| {
+            conn.execute(
+                "INSERT INTO native_registration_receipts
+                    (operation_id, registration_round, permit_token, reply, committed_at)
+                 VALUES (?1, 1, ?2, '{}', 1)",
+                rusqlite::params![operation.as_str(), "0".repeat(32)],
+            )
             .unwrap();
+        });
 
         let done = settled(&engine, id);
         let failure = failure(done.clone());
-        assert!(failure.contains("does not match its permit"), "{failure}");
+        assert!(failure.contains("committed under another permit"), "{failure}");
+        assert_eq!(fx.operations(), [("registering".to_owned(), None)]);
         let outcome = result(&done);
         assert_eq!(outcome["registered"], Value::Null);
         assert_eq!(outcome["phase"], Value::Null);
@@ -2921,39 +3924,113 @@ pub(crate) mod tests {
         assert!(!fx.store().pending(Some(7), "projects").unwrap().is_empty());
     }
 
-    /// A committed receipt is the registration even when the operation then
-    /// cannot move on: every archive is public and registered, so the job
-    /// succeeds and reports them registered; the operation stays
-    /// `registering`, protected, for recovery to settle from that receipt.
+    impl Staging7 {
+        /// Publishes `bytes` at `path` of project 7 in a durable operation
+        /// whose publication stays pending (awaiting its registration) and
+        /// that no job owns once this returns; returns its identifier.
+        fn pending_publication(&self, path: &str, bytes: &[u8]) -> OperationId {
+            use crate::durable::{ItemSpec, OperationSpec, prepare_unsupervised};
+            let request = StagingRequest::parse(&specification(7, "7-p", false, json!([])), "7").unwrap();
+            let scope = self.composition.project_scope(&request.project, 1 << 24).unwrap();
+            std::fs::create_dir_all(self.project().join(path).parent().unwrap()).unwrap();
+            let id = OperationId::parse(&"e".repeat(32)).unwrap();
+            let mut store = self.store();
+            let spec = OperationSpec {
+                id: id.clone(),
+                label: "Watermark".to_owned(),
+                registration_context: Some("{}".to_owned()),
+            };
+            let (prepared, dir) = prepare_unsupervised(&mut store, &scope, spec, 1 << 24).unwrap();
+            let mut executing = prepared
+                .begin(vec![ItemSpec {
+                    effect: Effect::Publish,
+                    path: path.to_owned(),
+                    source_path: None,
+                    registration_context: Some("{}".to_owned()),
+                }])
+                .unwrap();
+            let mut writer = dir.workspace().create_stage("published", bytes.len() as u64).unwrap();
+            writer.write(bytes).unwrap();
+            let stage = writer.finish().unwrap();
+            let executed = executing.publish(&dir, dir.workspace(), stage).unwrap();
+            executed.recorded.unwrap();
+            assert!(executed.outcome.is_ok());
+            executing.finish().unwrap();
+            drop(dir);
+            store.close().unwrap();
+            id
+        }
+    }
+
+    /// The business rows, the receipt and the round's settlement commit
+    /// together: a round whose operation cannot move on commits none of them,
+    /// which is an error and never a refusal. The job fails with every
+    /// archive public and its registration unknown; the operation stays
+    /// `registering`, protected, and a later recovery check registers the
+    /// same round exactly once.
     #[test]
-    fn a_committed_round_whose_operation_cannot_move_on_completes_the_job() {
+    fn a_round_whose_operation_cannot_move_on_commits_nothing_and_stays_due() {
         let fx = Staging7::new();
         let sources = sources(&fx);
         let members = two_plan_members(&sources);
-        let codec = fx.codec("cat", "cat", &listing(&members[0]));
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
         let engine = gated_engine();
         let id = submit_create(&engine, &fx, &codec, 1, &create_specification(two_plans()), 2);
-
-        let (token, registration) = presented(&engine, id);
-        rusqlite::Connection::open(fx.scratch.path.join("app.db"))
-            .unwrap()
-            .execute_batch(
+        fx.while_rendering(&release, |conn, _| {
+            conn.execute_batch(
                 "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+                 WHEN OLD.phase = 'registering'
                  BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
             )
             .unwrap();
-        fx.commit(&registration);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-            .unwrap();
+        });
         let done = settled(&engine, id);
-        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        let failure = failure(done.clone());
+        assert!(failure.contains("advance refused"), "{failure}");
         let outcome = result(&done);
-        assert_eq!(outcome["registered"], true);
+        assert_eq!(outcome["registered"], Value::Null);
         assert_eq!(outcome["phase"], Value::Null);
         assert_eq!(fx.operations(), [("registering".to_owned(), None)]);
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let rows = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!((rows("generated_artifacts"), rows("native_registration_receipts")), (0, 0));
+
+        // Recovery registers the same round from the records, once.
         fx.drop_trigger("refuse_advance");
         assert!(!fx.store().pending(Some(7), "projects").unwrap().is_empty());
+        let check = json!({
+            "kind": "recovery",
+            "project": "7",
+            "scope": { "project_id": 7, "directory": "7-p", "archived": false },
+            "action": "check",
+        });
+        let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
+        let composition = Composition::open(
+            &fx.scratch.path.join("app.db"),
+            GENERATION,
+            &fx.scratch.path.join("projects"),
+            &fx.scratch.path.join("native"),
+            "projects",
+        )
+        .unwrap()
+        .with_dispositions(disposition);
+        crate::recovery::generated::writing(&engine, &fx.scratch.path.join("app.db"));
+        let work = Work::Recovery {
+            composition: Arc::new(composition),
+            request,
+        };
+        let check = engine.submit(2, "7", work).unwrap().id;
+        assert_eq!(settled(&engine, check).state, JobState::Succeeded);
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        assert_eq!((rows("generated_artifacts"), rows("native_registration_receipts")), (2, 1));
+        assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
     }
 
     /// An archive whose publication outcome cannot be recorded keeps the
@@ -2980,6 +4057,7 @@ pub(crate) mod tests {
             .unwrap()
             .execute_batch(
                 "CREATE TRIGGER refuse_outcome BEFORE UPDATE ON native_operation_items
+                 WHEN NEW.state <> 'planned'
                  BEGIN SELECT RAISE(ABORT, 'outcome refused'); END;",
             )
             .unwrap();
@@ -3028,14 +4106,16 @@ pub(crate) mod tests {
                     path: "a.cbz".to_owned(),
                     state,
                     size_bytes: 0,
-                    sha256: [0; 32],
+                    sha256: Some([0; 32]),
+                    reason: None,
                     detail: None,
                 })
                 .collect(),
             registered,
-            withheld: false,
+            refusal: None,
             phase: Some(Phase::Cleanup),
             failure: None,
+            unrecorded: None,
         };
         use OutputState::{NotAttempted, NotPublished, Published, Replaced, Stopped, Uncertain};
         let complete = outcome(&[Published, Replaced], Some(true));
@@ -3049,13 +4129,13 @@ pub(crate) mod tests {
             let (completed, failure) = settlement(&outcome(&[Published, state], Some(true)), true);
             assert!(!completed && failure.unwrap().contains(state.name()));
         }
-        // An uncommitted round is a failure unless a stop withheld it: a
-        // retirement, or a stop once it was presented, is not a withholding.
+        // An uncommitted round is a failure, a stop or not; a refused one
+        // names its refusal.
         let (completed, failure) = settlement(&outcome(&[Published, Replaced], Some(false)), true);
         assert!(!completed && failure.unwrap().contains("did not commit"));
-        let mut withheld = outcome(&[Published, Replaced], Some(false));
-        withheld.withheld = true;
-        assert_eq!(settlement(&withheld, true), (false, None));
+        let mut refused = outcome(&[Published, Replaced], Some(false));
+        refused.refusal = Some("stale".to_owned());
+        assert!(settlement(&refused, true).1.unwrap().contains("was refused: stale"));
         // An error after a complete batch, of its cleanup, bookkeeping or
         // connection, leaves the work complete; before completion it is the
         // job's failure, even beside a stop.
@@ -3072,18 +4152,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// An occupant of the later plan's destination that the application did
-    /// not authorize replacing, or that is not a regular file reached without
-    /// following a link, and a missing source or a destination beneath a file
-    /// refuse the whole batch at its eligibility: no codec runs, nothing
-    /// public changes, the staging is removed and the preparation settles as
-    /// abandoned.
+    /// The settled job `id`, whose round, if any, it registered natively.
+    fn commit_and_settle(engine: &Engine, _: &Staging7, id: u64) -> Snapshot {
+        settled(engine, id)
+    }
+
+    /// The validation before rendering refuses only the archive whose
+    /// destination is occupied by something the application did not
+    /// authorize replacing, is not a regular file reached without following
+    /// a link, or lies beneath a file: that archive is not rendered and is
+    /// reported not published with its classification, while the other is
+    /// rendered, published and registered, and the job fails. A missing
+    /// member source fails only the archive it belongs to, at its own
+    /// no-follow open, so the independent archive still publishes.
     #[test]
-    fn a_create_job_refuses_an_ineligible_batch_before_codec_work_or_public_change() {
+    fn an_ineligible_destination_or_a_missing_member_refuses_only_its_own_archive() {
         let fx = Staging7::new();
         let sources = sources(&fx);
         let members = two_plan_members(&sources);
-        let codec = fx.codec("cat", "cat", &listing(&members[0]));
         let engine = gated_engine();
         let authorized = {
             let mut plans = two_plans();
@@ -3091,103 +4177,335 @@ pub(crate) mod tests {
             plans
         };
         let target = fx.project().join("set_webp_q90.7z");
-        let missing = {
-            let mut plans = two_plans();
-            plans[1]["entries"][0]["source"] = json!("art/missing.png");
-            plans
-        };
-        let cases: [(&dyn Fn(), Value, &str); 6] = [
+        let out = fx.project().join("out");
+        let cases: [(&dyn Fn(), Value, usize, &str, &str); 4] = [
             (
                 &|| std::fs::write(&target, "a file the application never published").unwrap(),
                 two_plans(),
+                1,
+                "occupied",
                 "the destination already exists and replacing it is not authorized",
-            ),
-            (
-                &|| std::fs::write(&target, "other bytes than the recorded archive").unwrap(),
-                authorized.clone(),
-                "no longer holds the generated output CreatorCrate recorded there",
             ),
             (
                 &|| std::fs::create_dir(&target).unwrap(),
                 authorized.clone(),
+                1,
+                "wrong_type",
                 "occupied by something CreatorCrate may not replace",
             ),
             (
                 &|| std::os::unix::fs::symlink("c.gif", &target).unwrap(),
                 authorized,
+                1,
+                "link",
                 "occupied by something CreatorCrate may not replace",
             ),
             (
-                &|| std::fs::write(fx.project().join("out"), "a file named like the directory").unwrap(),
+                &|| std::fs::write(&out, "a file named like the directory").unwrap(),
                 two_plans(),
+                0,
+                "wrong_type",
                 "archive \"out/set_jpg_q80.cbz\"",
             ),
-            (&|| (), missing, "art/missing.png"),
         ];
-        for (n, (occupy, plans, expected)) in cases.into_iter().enumerate() {
+        for (n, (occupy, plans, refused, reason, expected)) in cases.into_iter().enumerate() {
+            let published = 1 - refused;
+            let codec = fx.codec("cat", "cat", &listing(&members[0]));
+            let _ = std::fs::remove_file(fx.scratch.path.join("calls"));
             occupy();
-            let before = files(&fx.project());
             let id = submit_create(&engine, &fx, &codec, n as u64 + 1, &create_specification(plans), 2);
-            let done = settled(&engine, id);
+            let done = commit_and_settle(&engine, &fx, id);
+            let outcome = result(&done);
             let message = failure(done);
-            assert!(message.contains(expected), "{message}");
-            assert_eq!(files(&fx.project()), before);
+            assert!(message.contains("was not published"), "{message}");
+            let archives = outcome["archives"].as_array().unwrap();
+            assert_eq!(archives[published]["state"], "published");
+            assert_eq!(archives[refused]["state"], "not_published");
+            assert_eq!(archives[refused]["reason"], reason);
+            assert_eq!(archives[refused]["sha256"], Value::Null);
+            let detail = archives[refused]["detail"].as_str().unwrap();
+            assert!(detail.contains(expected), "{detail}");
+            assert_eq!(outcome["registered"], true);
+            // Only the published archive's members were rendered.
+            let renders = fx.calls().iter().filter(|call| call.starts_with("archive_render")).count();
+            assert_eq!(renders, 2, "{:?}", fx.calls());
+            let path = if published == 0 { "out/set_jpg_q80.cbz" } else { "set_webp_q90.7z" };
+            assert_eq!(
+                std::fs::read(fx.project().join(path)).unwrap(),
+                container(&members[published])
+            );
             assert!(fx.native().is_empty());
-            let _ = std::fs::remove_dir(&target);
-            let _ = std::fs::remove_file(&target);
-            let _ = std::fs::remove_file(fx.project().join("out"));
-            let _ = std::fs::remove_dir(fx.project().join("out"));
+            assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+            // Each case plans against its own catalogue: an owned row another
+            // case recorded would correctly refuse a new artifact here.
+            rusqlite::Connection::open(fx.scratch.path.join("app.db"))
+                .unwrap()
+                .execute("DELETE FROM generated_artifacts", [])
+                .unwrap();
+            for path in [&target, &out] {
+                let _ = std::fs::remove_dir_all(path);
+                let _ = std::fs::remove_file(path);
+            }
         }
-        let abandoned = ("settled".to_owned(), Some(crate::durable::ABANDONED.to_owned()));
-        assert_eq!(fx.operations(), vec![abandoned; 6]);
+        assert_eq!(fx.operations(), vec![("settled".to_owned(), Some("resolved".to_owned())); 4]);
+
+        let codec = fx.codec("cat", "cat", &listing(&members[0]));
+        let _ = std::fs::remove_file(fx.scratch.path.join("calls"));
+        let mut missing = two_plans();
+        missing[1]["entries"][0]["source"] = json!("art/missing.png");
+        let id = submit_create(&engine, &fx, &codec, 5, &create_specification(missing), 2);
+        let done = commit_and_settle(&engine, &fx, id);
+        let outcome = result(&done);
+        let message = failure(done);
+        assert!(message.contains("art/missing.png"), "{message}");
+        let archives = outcome["archives"].as_array().unwrap();
+        assert_eq!(archives[0]["state"], "published");
+        assert_eq!(outcome["registered"], true);
+        assert_eq!(archives[1]["state"], "not_published");
+        assert_eq!(archives[1]["sha256"], Value::Null);
+        assert!(archives[1]["detail"].as_str().unwrap().contains("art/missing.png"));
+        assert_eq!(
+            std::fs::read(fx.project().join("out/set_jpg_q80.cbz")).unwrap(),
+            container(&members[0])
+        );
+        assert!(!fx.project().join("set_webp_q90.7z").exists());
+        assert!(fx.native().is_empty());
+        assert_eq!(fx.operations()[4], ("settled".to_owned(), Some("resolved".to_owned())));
         assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
-        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
-        assert_eq!(engine.summary().codec, 0);
+        let renders = fx.calls().iter().filter(|call| call.starts_with("archive_render")).count();
+        assert_eq!(renders, 2, "only the independent archive's members are rendered: {:?}", fx.calls());
     }
 
-    /// An authorized replacement is decided by the recorded bytes alone, read
-    /// once before any codec work: an incumbent edited since is refused with
-    /// nothing rendered, changed or registered, while a byte-identical copy
-    /// substituted for it between operations, another file, is replaced.
+    /// An authorized replacement is decided where the incumbent is captured,
+    /// by the recorded bytes alone, read once there: not before rendering.
+    /// Rendering protects no destination. An incumbent edited while the
+    /// batch renders, as by another operation that completed meanwhile, is
+    /// refused at the capture with nothing captured: it stays as it is, the
+    /// replacement settles not applied and protects nothing, and the
+    /// independent archive is published and registered. An incumbent that
+    /// held other bytes when the job began, and holds the recorded bytes in
+    /// another file by the time it is captured, is replaced: the earlier look
+    /// authorized nothing, and identity is not compared.
     #[test]
-    fn an_incumbent_is_replaced_only_while_it_holds_the_recorded_bytes() {
+    fn an_incumbent_is_replaced_only_while_it_holds_the_recorded_bytes_where_it_is_captured() {
         let fx = Staging7::new();
         let sources = sources(&fx);
         let members = two_plan_members(&sources);
-        let codec = fx.codec("cat", "cat", &listing(&members[1]));
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
         let engine = gated_engine();
-        let published = b"the archive CreatorCrate published";
+        let recorded = b"the archive CreatorCrate published";
         let destination = fx.project().join("set_webp_q90.7z");
-        let mut plans = json!([two_plans()[1]]);
-        plans[0]["incumbent"] = json!({ "sha256": sha256(published) });
+        let mut plans = two_plans();
+        plans[1]["incumbent"] = json!({ "sha256": sha256(recorded) });
         let specification = create_specification(plans);
+        let rendering = |id: u64| {
+            wait_until("the job renders", || engine.summary().codec == 1);
+            assert!(engine.status(id).unwrap().state == JobState::Running);
+            // Private rendering holds no destination: nothing is protected.
+            assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+        };
 
-        // Edited in place: the same file, other bytes.
-        fx.write("set_webp_q90.7z", published);
-        std::fs::write(&destination, b"edited by the user since").unwrap();
-        let before = files(&fx.project());
-        let done = settled(&engine, submit_create(&engine, &fx, &codec, 1, &specification, 1));
+        // Edited while the batch renders.
+        fx.write("set_webp_q90.7z", recorded);
+        let id = submit_create(&engine, &fx, &codec, 1, &specification, 2);
+        rendering(id);
+        std::fs::write(&destination, b"edited by another operation meanwhile").unwrap();
+        std::fs::write(&release, b"").unwrap();
+        let done = commit_and_settle(&engine, &fx, id);
+        let outcome = result(&done);
         let message = failure(done);
         assert!(message.contains("no longer holds the generated output"), "{message}");
-        assert_eq!(files(&fx.project()), before);
-        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert_eq!(outcome["archives"][0]["state"], "published");
+        assert_eq!(outcome["archives"][1]["state"], "not_published");
+        assert_eq!(outcome["archives"][1]["reason"], "changed");
+        assert_eq!(outcome["registered"], true);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"edited by another operation meanwhile");
+        assert_eq!(
+            std::fs::read(fx.project().join("out/set_jpg_q80.cbz")).unwrap(),
+            container(&members[0])
+        );
+        assert!(fx.native().is_empty());
+        assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        // Only the published archive joined the committed round; the refused
+        // replacement's items settled not applied, protecting nothing.
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let items: Vec<(String, String, i64, Option<i64>)> = conn
+            .prepare("SELECT effect, state, pending, registered_round FROM native_operation_items ORDER BY ordinal")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let item = |effect: &str, state: &str, round| (effect.to_owned(), state.to_owned(), 0, round);
+        assert_eq!(
+            items,
+            [
+                item("publish", "applied", Some(1)),
+                item("capture", "not_applied", None),
+                item("replace", "not_applied", None),
+            ]
+        );
+        drop(conn);
 
-        // Replaced by a copy: the same bytes, another file.
-        let copy = fx.project().join("copy");
-        std::fs::write(&copy, published).unwrap();
-        std::fs::rename(&copy, &destination).unwrap();
-        let id = submit_create(&engine, &fx, &codec, 2, &specification, 1);
-        let (token, registration) = presented(&engine, id);
-        fx.commit(&registration);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
+        // Other bytes at the start, the recorded bytes in another file by
+        // the capture.
+        std::fs::remove_dir_all(fx.project().join("out")).unwrap();
+        // The application forgets the archive it registered there with its file.
+        rusqlite::Connection::open(fx.scratch.path.join("app.db"))
+            .unwrap()
+            .execute("DELETE FROM generated_artifacts WHERE relative_path = 'out/set_jpg_q80.cbz'", [])
             .unwrap();
-        let done = settled(&engine, id);
+        std::fs::remove_file(&release).unwrap();
+        let id = submit_create(&engine, &fx, &codec, 2, &specification, 2);
+        rendering(id);
+        let copy = fx.project().join("copy");
+        std::fs::write(&copy, recorded).unwrap();
+        std::fs::rename(&copy, &destination).unwrap();
+        std::fs::write(&release, b"").unwrap();
+        let done = commit_and_settle(&engine, &fx, id);
         assert_eq!(done.state, JobState::Succeeded, "{done:?}");
-        assert_eq!(result(&done)["archives"][0]["state"], "replaced");
+        let outcome = result(&done);
+        assert_eq!(outcome["archives"][1]["state"], "replaced");
+        assert_eq!(outcome["archives"][1]["reason"], Value::Null);
         assert_eq!(std::fs::read(&destination).unwrap(), container(&members[1]));
         assert!(fx.native().is_empty());
         assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+    }
+
+    /// The business authorization of each archive is checked against the
+    /// catalogue in its admission transaction, not before rendering and not
+    /// after its physical effect (WP3-D1, WP3-D2). While the batch renders,
+    /// protecting nothing: (1) another operation registers an artifact where
+    /// the new CBZ was planned, and the replaced 7z's row gets a descriptive
+    /// refresh (size, update time). The CBZ is refused at admission, its
+    /// `out/` directory never created; the 7z is still replaced, and only
+    /// its items join the committed round. (2) The 7z's row changes owner
+    /// facts (its output provenance): the replacement is refused at
+    /// admission, before its incumbent is read or captured, and the
+    /// independent CBZ is published and registered. (3) The CBZ is planned
+    /// to update the comic indexed at its destination, which a refresh
+    /// leaves at a source generation the registration cannot advance: the
+    /// CBZ is refused at admission and the 7z replaced; one below that
+    /// limit, the CBZ is published (RC-02-WP3-C2A).
+    #[test]
+    fn business_authorization_is_checked_at_admission_and_survives_a_descriptive_refresh() {
+        let recorded = b"the archive CreatorCrate published";
+        let mut plans = two_plans();
+        plans[1]["incumbent"] = json!({ "sha256": sha256(recorded) });
+        let specification = create_specification(plans.clone());
+        plans[0]["authorization"] = json!({ "archive": { "kind": "cbz", "artifact": null, "comic": 300 } });
+        let companion = create_specification(plans);
+        let run_with = |specification: &[u8], during: &dyn Fn(&rusqlite::Connection)| {
+            let fx = Staging7::new();
+            let sources = sources(&fx);
+            let members = two_plan_members(&sources);
+            let release = fx.scratch.path.join("release");
+            let render = format!(
+                "while [ ! -e {} ]; do sleep 0.01; done; cat",
+                quote(&release.display().to_string())
+            );
+            let codec = fx.codec(&render, "cat", &listing(&members[0]));
+            let engine = gated_engine();
+            fx.write("set_webp_q90.7z", recorded);
+            let id = submit_create(&engine, &fx, &codec, 1, specification, 2);
+            wait_until("the job renders", || engine.summary().codec == 1);
+            assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+            let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            during(&conn);
+            std::fs::write(&release, b"").unwrap();
+            let done = commit_and_settle(&engine, &fx, id);
+            let items: Vec<(String, String, i64, Option<i64>, Option<String>)> = conn
+                .prepare("SELECT effect, state, pending, registered_round, detail FROM native_operation_items ORDER BY ordinal")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(fx.native().is_empty());
+            assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+            (fx, members, result(&done), done, items)
+        };
+        let run = |during: &dyn Fn(&rusqlite::Connection)| {
+            let (fx, members, outcome, done, items) = run_with(&specification, during);
+            (fx, members, outcome, failure(done), items)
+        };
+
+        let (fx, members, outcome, message, items) = run(&|conn| {
+            conn.execute_batch(
+                "INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, sha256, size_bytes)
+                     VALUES (7, 'out/set_jpg_q80.cbz', 'cbz', 'archives', 'ff', 1);
+                 UPDATE generated_artifacts SET size_bytes = 99, updated_at = datetime('now', '+1 day')
+                     WHERE id = 101;",
+            )
+            .unwrap();
+        });
+        assert!(message.contains("set_jpg_q80.cbz"), "{message}");
+        assert_eq!(outcome["archives"][0]["state"], "not_published");
+        assert_eq!(outcome["archives"][0]["reason"], "not_admitted");
+        let detail = outcome["archives"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("not authorized") && detail.contains("now recorded"), "{detail}");
+        assert!(!fx.project().join("out").exists(), "no public directory for a refused output");
+        assert_eq!(outcome["archives"][1]["state"], "replaced");
+        assert_eq!(outcome["registered"], true);
+        assert_eq!(std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(), container(&members[1]));
+        let states: Vec<_> = items.iter().map(|(e, s, p, r, _)| (e.as_str(), s.as_str(), *p, *r)).collect();
+        assert_eq!(
+            states,
+            [("publish", "not_applied", 0, None), ("capture", "applied", 0, Some(1)), ("replace", "applied", 0, Some(1))]
+        );
+        assert!(items[0].4.as_deref().unwrap().contains("not authorized"));
+
+        let (fx, members, outcome, message, items) = run(&|conn| {
+            conn.execute("UPDATE generated_artifacts SET output_provenance = 'v1:1:2:3' WHERE id = 101", [])
+                .unwrap();
+        });
+        assert!(message.contains("set_webp_q90.7z"), "{message}");
+        assert_eq!(outcome["archives"][0]["state"], "published");
+        assert_eq!(outcome["archives"][1]["state"], "not_published");
+        assert_eq!(outcome["archives"][1]["reason"], "not_admitted");
+        assert_eq!(outcome["registered"], true);
+        // Never captured: the incumbent is where it was, as it was.
+        assert_eq!(std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(), recorded);
+        assert_eq!(
+            std::fs::read(fx.project().join("out/set_jpg_q80.cbz")).unwrap(),
+            container(&members[0])
+        );
+        let states: Vec<_> = items.iter().map(|(e, s, p, r, _)| (e.as_str(), s.as_str(), *p, *r)).collect();
+        assert_eq!(
+            states,
+            [("publish", "applied", 0, Some(1)), ("capture", "not_applied", 0, None), ("replace", "not_applied", 0, None)]
+        );
+
+        for (generation, admitted) in [(9_007_199_254_740_991_i64, false), (9_007_199_254_740_990, true)] {
+            let (fx, _, outcome, done, items) = run_with(&companion, &|conn| {
+                conn.execute(
+                    "INSERT INTO assets (id, project_id, relative_path, filename, extension, source_generation)
+                     VALUES (300, 7, 'out/set_jpg_q80.cbz', 'set_jpg_q80.cbz', 'cbz', ?1)",
+                    [generation],
+                )
+                .unwrap();
+            });
+            assert_eq!(outcome["archives"][1]["state"], "replaced");
+            assert_eq!(outcome["registered"], true);
+            if admitted {
+                assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+                assert_eq!(outcome["archives"][0]["state"], "published");
+                continue;
+            }
+            assert!(failure(done).contains("set_jpg_q80.cbz"));
+            assert_eq!(outcome["archives"][0]["reason"], "not_admitted");
+            let detail = outcome["archives"][0]["detail"].as_str().unwrap();
+            assert!(detail.contains("source generation its registration cannot advance"), "{detail}");
+            assert!(!fx.project().join("out").exists(), "no public directory for a refused output");
+            assert_eq!((items[0].1.as_str(), items[0].2, items[0].3), ("not_applied", 0, None));
+        }
     }
 
     /// A stop accepted once the operation is prepared, before its first
@@ -3231,7 +4549,7 @@ pub(crate) mod tests {
     fn create_specifications_require_registration_and_well_formed_authority() {
         let parse = |plans: Value| CreateRequest::parse(&create_specification(plans), "7");
         let request = parse(two_plans()).unwrap();
-        assert_eq!(request.registration, json!({ "operation": "archives", "version": 1 }));
+        assert_eq!(request.registration.as_str(), json!({ "operation": "archives", "version": 2 }).to_string());
         assert_eq!(request.publications.len(), 2);
         assert!(request.publications.iter().all(|p| p.incumbent.is_none()));
         let mut plans = two_plans();
@@ -3431,11 +4749,6 @@ pub(crate) mod tests {
         plans[1]["incumbent"] = recorded;
         let engine = gated_engine();
         let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
-        let (token, registration) = presented(&engine, id);
-        fx.commit(&registration);
-        engine
-            .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-            .unwrap();
         let done = settled(&engine, id);
         assert_eq!(done.state, JobState::Succeeded, "{done:?}");
         let outcome = result(&done);
@@ -3461,5 +4774,1006 @@ pub(crate) mod tests {
         }
         assert!(fx.native().is_empty());
         assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+    }
+
+    /// Records, under the store's generation, an Archive operation of project
+    /// 7 whose one publication at `path` was applied and recorded with its
+    /// facts, its round issued: what a producer leaves `registering` when its
+    /// registration did not commit. Nothing of it is on storage.
+    fn registering_archive(store: &mut Store, n: u8, path: &str) -> crate::persistence::registration::RegistrationRequest {
+        let facts = json!({
+            "plan": { "relativePath": path },
+            "authorization": { "archive": { "kind": "zip", "artifact": null } },
+            "sha256": "a".repeat(64),
+            "size_bytes": 10,
+            "modified": { "seconds": 1_700_000_000, "nanoseconds": 0 },
+            "provenance": null,
+        });
+        registering_generated(store, n, path, json!({ "operation": "archives", "version": 2 }), facts)
+    }
+
+    /// As [`registering_archive`], with the operation's registration
+    /// `context` and the publication's recorded `facts`.
+    fn registering_generated(
+        store: &mut Store,
+        n: u8,
+        path: &str,
+        context: Value,
+        facts: Value,
+    ) -> crate::persistence::registration::RegistrationRequest {
+        use crate::persistence::records::{ItemOutcome, ItemState, NewItem, NewOperation};
+        let id = OperationId::parse(&format!("{n:032x}")).unwrap();
+        store
+            .write(|w| {
+                w.insert_operation(&NewOperation {
+                    id: id.clone(),
+                    label: CREATE.label.to_owned(),
+                    project_id: Some(7),
+                    root_label: "projects".to_owned(),
+                    private_dir: crate::durable::private_dir(&id),
+                    registration_context: Some(context.to_string()),
+                })?;
+                w.advance(&id, Phase::Preparing, Phase::Executing)?;
+                w.insert_item(
+                    &id,
+                    &NewItem {
+                        ordinal: 0,
+                        effect: Effect::Publish,
+                        path: path.to_owned(),
+                        source_path: None,
+                        registration_context: Some(facts.to_string()),
+                    },
+                )?;
+                w.admit_item(&id, 0)?;
+                w.record_item(
+                    &id,
+                    0,
+                    &ItemOutcome {
+                        state: ItemState::Applied,
+                        stage_name: None,
+                        stage_length: None,
+                        retained_slot: None,
+                        retained_kind: None,
+                        pending: true,
+                        detail: None,
+                    },
+                )?;
+                Ok(w.issue_registration(&id)?.expect("an eligible round"))
+            })
+            .unwrap()
+    }
+
+    /// E1-R1 F2 and REG-01: one operation's registration failure is its
+    /// own. The project's first operation's round has lost its members
+    /// (contradictory durable evidence): its registration attempt fails
+    /// persistently, which is no refusal, and the check reports it on that
+    /// operation, which stays `registering` and protected. The second meets
+    /// a receipt of its round under another permit already in the pass's
+    /// settlement of its round, reported on it as a database failure of its
+    /// own. The check still registers and settles the independent operation
+    /// after both, and the job succeeds: nothing unrelated is reported
+    /// failed.
+    #[test]
+    fn one_operations_registration_failure_never_withholds_another_operations_registration() {
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let blocked = registering_archive(&mut store, 1, "out/a.zip");
+        let contradicted = registering_archive(&mut store, 2, "out/c.zip");
+        let eligible = registering_archive(&mut store, 3, "out/b.zip");
+        store.close().unwrap();
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        conn.execute(
+            "UPDATE native_operation_items SET registered_round = NULL WHERE operation_id = ?1",
+            [blocked.operation_id.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native_registration_receipts
+                (operation_id, registration_round, permit_token, reply, committed_at)
+             VALUES (?1, ?2, ?3, '{}', 1)",
+            rusqlite::params![contradicted.operation_id.as_str(), contradicted.round, "f".repeat(32)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let engine = gated_engine();
+        let check = json!({
+            "kind": "recovery",
+            "project": "7",
+            "scope": { "project_id": 7, "directory": "7-p", "archived": false },
+            "action": "check",
+        });
+        let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
+        crate::recovery::generated::writing(&engine, &fx.scratch.path.join("app.db"));
+        let work = Work::Recovery {
+            composition: Arc::clone(&fx.composition),
+            request,
+        };
+        let id = engine.submit(1, "7", work).unwrap().id;
+        let done = settled(&engine, id);
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+
+        assert_eq!(
+            fx.operations(),
+            [
+                ("registering".to_owned(), None),
+                ("registering".to_owned(), None),
+                ("settled".to_owned(), Some("resolved".to_owned())),
+            ]
+        );
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let registered: Vec<String> = conn
+            .prepare("SELECT relative_path FROM generated_artifacts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(registered, ["out/b.zip"]);
+        // The blocked operation's published path stays protected; the
+        // settled one protects nothing.
+        let pending: Vec<String> = fx
+            .store()
+            .pending(Some(7), "projects")
+            .unwrap()
+            .into_iter()
+            .map(|pending| pending.path)
+            .collect();
+        assert_eq!(pending, ["out/a.zip", "out/c.zip"]);
+
+        use crate::recovery::Condition;
+        let retained = done.result.as_ref().unwrap();
+        let Some(crate::recovery::job::Outcome::Checked {
+            reports,
+            unfinished,
+            registrations,
+            ..
+        }) = retained.0.downcast_ref()
+        else {
+            panic!("a check outcome")
+        };
+        assert_eq!(*unfinished, None);
+        assert_eq!((registrations.delivered, registrations.committed), (2, 1));
+        let report = |id: &OperationId| reports.iter().find(|report| &report.operation_id == id).unwrap();
+        let conditions = &report(&blocked.operation_id).conditions;
+        assert!(
+            conditions.iter().any(|condition| matches!(
+                condition,
+                Condition::RegistrationUnresolved { failure: "conflict", recoverable: false, uncertain: false, .. }
+            )),
+            "{conditions:?}"
+        );
+        assert!(!conditions.iter().any(|condition| matches!(condition, Condition::RegistrationRefused { .. })));
+        let conditions = &report(&contradicted.operation_id).conditions;
+        assert!(
+            matches!(conditions.as_slice(), [Condition::DatabaseFailure { failure: "conflict", recoverable: false, .. }]),
+            "{conditions:?}"
+        );
+        assert_eq!(report(&eligible.operation_id).phase, Phase::Settled);
+    }
+
+    /// The recovery check a test runs for project 7, with the composition's
+    /// disposal authority.
+    fn recovery_check(fx: &Staging7, engine: &Engine, submission: u64) -> Snapshot {
+        recovery_job(fx, engine, submission, json!({ "action": "check" }))
+    }
+
+    /// The recovery job of project 7 whose action and its arguments are
+    /// `action`, as [`recovery_check`] runs it.
+    fn recovery_job(fx: &Staging7, engine: &Engine, submission: u64, action: Value) -> Snapshot {
+        let id = submit_recovery(fx, engine, submission, action);
+        settled(engine, id)
+    }
+
+    /// Submits the recovery job [`recovery_job`] runs, without waiting.
+    fn submit_recovery(fx: &Staging7, engine: &Engine, submission: u64, action: Value) -> u64 {
+        let mut job = json!({
+            "kind": "recovery",
+            "project": "7",
+            "scope": { "project_id": 7, "directory": "7-p", "archived": false },
+        });
+        job.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());
+        let request = crate::recovery::job::parse(job.as_object().unwrap(), "7", engine).unwrap();
+        let composition = Composition::open(
+            &fx.scratch.path.join("app.db"),
+            GENERATION,
+            &fx.scratch.path.join("projects"),
+            &fx.scratch.path.join("native"),
+            "projects",
+        )
+        .unwrap()
+        .with_dispositions(disposition);
+        crate::recovery::generated::writing(&engine, &fx.scratch.path.join("app.db"));
+        let work = Work::Recovery {
+            composition: Arc::new(composition),
+            request,
+        };
+        engine.submit(submission, "7", work).unwrap().id
+    }
+
+    /// E1-R1 F4 A: the producer ends between publication and registration
+    /// (its round cannot be settled, as when the worker ends there) with
+    /// the incumbent it replaced retained as superseded. Nothing of the
+    /// round committed and the capture is kept; the later recovery check
+    /// registers the round once and only then disposes of the superseded
+    /// capture, settling the operation with nothing private left.
+    #[test]
+    fn an_interrupted_registration_keeps_the_superseded_capture_until_recovery_registers_it() {
+        let fx = Staging7::new();
+        let sources = sources(&fx);
+        let members = two_plan_members(&sources);
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
+        fx.write("set_webp_q90.7z", b"the archive CreatorCrate published");
+        let mut plans = two_plans();
+        plans[1]["incumbent"] = incumbent(&fx, "set_webp_q90.7z");
+        let engine = gated_engine();
+        let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
+        fx.while_rendering(&release, |conn, _| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+                 WHEN OLD.phase = 'registering'
+                 BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
+            )
+            .unwrap();
+        });
+        let done = settled(&engine, id);
+        assert!(matches!(done.state, JobState::Failed(_)), "{done:?}");
+        let states: Vec<_> = result(&done)["archives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|archive| archive["state"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(states, ["published", "replaced"]);
+        assert_eq!(fx.operations(), [("registering".to_owned(), None)]);
+        // A store refuses to open on a database with a foreign trigger.
+        fx.drop_trigger("refuse_advance");
+        let operation = fx.operation();
+        let capture = &fx.store().items(&operation).unwrap()[1];
+        assert_eq!((capture.effect, capture.state), (Effect::Capture, crate::persistence::records::ItemState::Applied));
+        assert!(capture.retained_slot.is_some() && capture.retained_kind.is_some(), "the superseded original is kept");
+        assert!(!fx.native().is_empty());
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let rows = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(rows("SELECT count(*) FROM native_registration_receipts"), 0);
+
+        let check = recovery_check(&fx, &engine, 2);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        assert_eq!(rows("SELECT count(*) FROM native_registration_receipts"), 1);
+        let replaced: String = conn
+            .query_row(
+                "SELECT sha256 FROM generated_artifacts WHERE relative_path = 'set_webp_q90.7z'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(replaced, sha256(&container(&members[1])));
+        assert!(fx.native().is_empty(), "the superseded capture was disposed of after the commit");
+        assert!(fx.store().pending(Some(7), "projects").unwrap().is_empty());
+        assert_eq!(std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(), container(&members[1]));
+    }
+
+    /// A continuation that ends at once.
+    struct EndsAtOnce;
+
+    impl crate::jobs::Continuation for EndsAtOnce {
+        fn kind(&self) -> &'static str {
+            "ending"
+        }
+
+        fn identity(&self) -> crate::jobs::Identity {
+            crate::jobs::Identity::default()
+        }
+
+        fn resume(self: Box<Self>, _: &crate::jobs::Execution<'_>, _: crate::jobs::Completion) -> crate::jobs::Next {
+            crate::jobs::Next::Done(Ok(()))
+        }
+    }
+
+    /// D3-1-C1 B1 (D3-DEC06, D3-DEC07): result slots are no execution
+    /// resource. With every result slot held by a retained result, only new
+    /// result-bearing work is refused: an actual recovery check
+    /// (`Work::Recovery`) is selected, enters the round its producer left
+    /// `registering` as a protected child job, which registers it, and settles
+    /// the operation, exactly as with slots free; the result keeps its slot
+    /// until it is released, and nothing else stays held.
+    #[test]
+    fn an_actual_recovery_enters_and_settles_while_every_result_slot_is_held() {
+        let fx = Staging7::new();
+        let sources = sources(&fx);
+        let members = two_plan_members(&sources);
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
+        fx.write("set_webp_q90.7z", b"the archive CreatorCrate published");
+        let mut plans = two_plans();
+        plans[1]["incumbent"] = incumbent(&fx, "set_webp_q90.7z");
+        let engine = Arc::new(
+            Engine::new(EngineLimits {
+                specification_bytes: 1 << 20,
+                affected_paths: 100,
+                result_slots: 1,
+                ..EngineLimits::QUALIFICATION
+            })
+            .unwrap(),
+        );
+        let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
+        fx.while_rendering(&release, |conn, _| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+                 WHEN OLD.phase = 'registering'
+                 BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
+            )
+            .unwrap();
+        });
+        assert!(matches!(settled(&engine, id).state, JobState::Failed(_)));
+        assert_eq!(fx.operations(), [("registering".to_owned(), None)]);
+        fx.drop_trigger("refuse_advance");
+
+        // Every result slot held by an accepted, retained result.
+        let held = engine
+            .submit_result_bearing(3, "held", Work::Continuation(Box::new(EndsAtOnce)))
+            .unwrap()
+            .id;
+        engine.cancel(held).unwrap();
+        assert_eq!(settled(&engine, held).state, JobState::Cancelled);
+        assert_eq!(engine.result_slots_taken(), 1);
+        assert!(matches!(
+            engine.submit_result_bearing(4, "new", Work::Continuation(Box::new(EndsAtOnce))),
+            Err(crate::jobs::AdmissionError::CapacityReached)
+        ));
+
+        let check = recovery_check(&fx, &engine, 5);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let receipts: i64 = conn
+            .query_row("SELECT count(*) FROM native_registration_receipts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(receipts, 1, "registered once, by the protected entry");
+        assert!(fx.native().is_empty());
+        assert_eq!(std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(), container(&members[1]));
+        use crate::jobs::{Need, Resource};
+        for resource in [Resource::Continuations, Resource::DatabaseRequests, Resource::Outcomes, Resource::Structures] {
+            assert_eq!(engine.resources().in_use(resource), Need::default(), "{}", resource.name());
+        }
+        assert_eq!(engine.result_slots_taken(), 1, "the retained result keeps its slot");
+
+        let (result, _) = engine.result_status(held).unwrap().unwrap();
+        assert_eq!(
+            engine.release_result(held, result, crate::jobs::Released::Surrendered),
+            Ok(crate::jobs::Released::Surrendered)
+        );
+        assert_eq!(engine.result_slots_taken(), 0);
+        assert!(engine.join().settled());
+    }
+
+    /// E1-R1 F4 B: an actual live registration refusal, end to end. Once the
+    /// archives are admitted and published, another row comes to hold the
+    /// first archive's destination in the catalogue (a trigger inserts it in
+    /// the registration's own transaction, just before the registration's
+    /// insertion): the destination's uniqueness refuses the whole round, so
+    /// nothing of it is kept, neither rows nor receipt, and the operation
+    /// waits in `attention` with its archives public and protected. The job
+    /// fails with the refusal, which is no infrastructure failure, and the
+    /// round is offered for an explicit retry.
+    #[test]
+    fn a_live_registration_refusal_keeps_nothing_of_the_round_and_waits_for_a_decision() {
+        let fx = Staging7::new();
+        let sources = sources(&fx);
+        let members = two_plan_members(&sources);
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
+        let engine = gated_engine();
+        let id = submit_create(&engine, &fx, &codec, 1, &create_specification(two_plans()), 2);
+        fx.while_rendering(&release, |conn, _| {
+            conn.execute_batch(
+                "CREATE TRIGGER hold_destination BEFORE INSERT ON generated_artifacts
+                 WHEN NEW.relative_path = 'out/set_jpg_q80.cbz' AND NEW.size_bytes > 0
+                 BEGIN
+                     INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, sha256, size_bytes)
+                     VALUES (NEW.project_id, NEW.relative_path, 'cbz', 'other', NEW.sha256, 0);
+                 END;",
+            )
+            .unwrap();
+        });
+        let done = settled(&engine, id);
+        let failure = failure(done.clone());
+        assert!(failure.contains("was refused") && failure.contains("held by another row"), "{failure}");
+        let outcome = result(&done);
+        assert_eq!(outcome["registered"], false);
+        let states: Vec<_> = outcome["archives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|archive| archive["state"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(states, ["published", "published"]);
+        fx.drop_trigger("hold_destination");
+        assert_eq!(fx.operations(), [("attention".to_owned(), None)]);
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let rows = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!((rows("generated_artifacts"), rows("native_registration_receipts")), (0, 0));
+        assert_eq!(fx.store().pending(Some(7), "projects").unwrap().len(), 2, "both public archives stay protected");
+        assert_eq!(std::fs::read(fx.project().join("out/set_jpg_q80.cbz")).unwrap(), container(&members[0]));
+
+        // The refusal is presented as one, with its retry, never as a
+        // database failure.
+        let check = recovery_check(&fx, &engine, 2);
+        let Some(crate::recovery::job::Outcome::Checked { reports, .. }) =
+            check.result.as_ref().unwrap().0.downcast_ref()
+        else {
+            panic!("a check outcome")
+        };
+        let conditions = &reports[0].conditions;
+        assert!(
+            conditions.iter().any(|condition| matches!(condition, crate::recovery::Condition::RegistrationRefused { round: 1 })),
+            "{conditions:?}"
+        );
+        assert!(!conditions.iter().any(|condition| matches!(
+            condition,
+            crate::recovery::Condition::RegistrationUnresolved { .. } | crate::recovery::Condition::DatabaseFailure { .. }
+        )));
+    }
+
+    /// E1-R1 F4 D: a historical version 1 Archive round left `registering`
+    /// is registered through an actual recovery job, inserting its new
+    /// artifact under its recorded plan.
+    #[test]
+    fn a_historical_archive_round_is_registered_by_a_recovery_job() {
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let facts = json!({
+            "plan": { "relativePath": "out/old.cbz", "kind": "cbz" },
+            "sha256": "b".repeat(64),
+            "size_bytes": 21,
+            "modified": { "seconds": 1_700_000_000, "nanoseconds": 499_878 },
+            "provenance": null,
+        });
+        registering_generated(&mut store, 1, "out/old.cbz", json!({ "operation": "archives", "version": 1 }), facts);
+        store.close().unwrap();
+        let engine = gated_engine();
+        let check = recovery_check(&fx, &engine, 1);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let row: (String, String, i64) = conn
+            .query_row(
+                "SELECT kind, generated_by, size_bytes FROM generated_artifacts WHERE relative_path = 'out/old.cbz'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("cbz".to_owned(), "archives".to_owned(), 21));
+        let receipts: i64 = conn.query_row("SELECT count(*) FROM native_registration_receipts", [], |row| row.get(0)).unwrap();
+        assert_eq!(receipts, 1);
+    }
+
+    /// Runs `inspect` on the report of `operation` in a check's outcome.
+    fn with_report<R>(check: &Snapshot, operation: &OperationId, inspect: impl FnOnce(&crate::recovery::Report) -> R) -> R {
+        let Some(crate::recovery::job::Outcome::Checked { reports, .. }) = check.result.as_ref().unwrap().0.downcast_ref()
+        else {
+            panic!("a check outcome: {check:?}")
+        };
+        inspect(reports.iter().find(|report| &report.operation_id == operation).expect("a report of the operation"))
+    }
+
+    fn archive_operation(n: u8) -> crate::persistence::records::NewOperation {
+        let id = OperationId::parse(&format!("{n:032x}")).unwrap();
+        crate::persistence::records::NewOperation {
+            label: CREATE.label.to_owned(),
+            project_id: Some(7),
+            root_label: "projects".to_owned(),
+            private_dir: crate::durable::private_dir(&id),
+            registration_context: Some(json!({ "operation": "archives", "version": 2 }).to_string()),
+            id,
+        }
+    }
+
+    /// Records an Archive operation of project 7 interrupted while
+    /// `executing`: its one publication at `path` admitted, and recorded as
+    /// applied only where `applied`. No round is issued.
+    fn executing_archive(store: &mut Store, n: u8, path: &str, applied: bool) -> OperationId {
+        executing_archives(store, n, &[path], applied)
+    }
+
+    /// As [`executing_archive`], with one publication at each of `paths`.
+    fn executing_archives(store: &mut Store, n: u8, paths: &[&str], applied: bool) -> OperationId {
+        use crate::persistence::records::{ItemOutcome, ItemState, NewItem};
+        let operation = archive_operation(n);
+        let id = operation.id.clone();
+        store
+            .write(|w| {
+                w.insert_operation(&operation)?;
+                w.advance(&id, Phase::Preparing, Phase::Executing)?;
+                for (ordinal, path) in (0..).zip(paths) {
+                    let facts = json!({
+                        "plan": { "relativePath": path },
+                        "authorization": { "archive": { "kind": "zip", "artifact": null } },
+                        "sha256": "a".repeat(64),
+                        "size_bytes": 10,
+                        "modified": { "seconds": 1_700_000_000, "nanoseconds": 0 },
+                        "provenance": null,
+                    });
+                    w.insert_item(
+                        &id,
+                        &NewItem {
+                            ordinal,
+                            effect: Effect::Publish,
+                            path: (*path).to_owned(),
+                            source_path: None,
+                            registration_context: Some(facts.to_string()),
+                        },
+                    )?;
+                    w.admit_item(&id, ordinal)?;
+                    if applied {
+                        w.record_item(
+                            &id,
+                            ordinal,
+                            &ItemOutcome {
+                                state: ItemState::Applied,
+                                stage_name: None,
+                                stage_length: None,
+                                retained_slot: None,
+                                retained_kind: None,
+                                pending: true,
+                                detail: None,
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    /// E2D-B2-WP3-C1 (interrupted phases): the check's continuation clears a
+    /// recovered preparation of this generation. A private directory its
+    /// marker binds is removed with what it staged and the operation settles
+    /// abandoned, as does one whose directory is absent; a directory that
+    /// holds data and is not bound to it is left exactly as it is, reported
+    /// unadopted, and its operation is not settled.
+    #[test]
+    fn recovered_preparations_are_cleared_only_where_their_directory_is_bound() {
+        use crate::durable::{OPERATION_MARKER, marker_text, private_dir};
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let operations: Vec<OperationId> = (1..=3)
+            .map(|n| {
+                let operation = archive_operation(n);
+                store.write(|w| w.insert_operation(&operation)).unwrap();
+                operation.id
+            })
+            .collect();
+        store.close().unwrap();
+        let native = fx.scratch.path.join("native");
+        let bound = native.join(private_dir(&operations[0]));
+        std::fs::create_dir_all(bound.join("stage")).unwrap();
+        std::fs::write(bound.join(OPERATION_MARKER), marker_text(GENERATION, &operations[0])).unwrap();
+        std::fs::write(bound.join("stage/part"), b"staged").unwrap();
+        let unbound = native.join(private_dir(&operations[1]));
+        std::fs::create_dir(&unbound).unwrap();
+        std::fs::write(unbound.join("data"), b"not this operation's").unwrap();
+
+        let engine = gated_engine();
+        let check = recovery_check(&fx, &engine, 1);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        let phases = fx.operations();
+        assert_eq!(phases[0], ("settled".to_owned(), Some("abandoned".to_owned())));
+        assert_ne!(phases[1].0, "settled");
+        assert_eq!(phases[2], ("settled".to_owned(), Some("abandoned".to_owned())));
+        assert!(!bound.exists(), "the bound preparation is cleared");
+        assert_eq!(std::fs::read(unbound.join("data")).unwrap(), b"not this operation's");
+        with_report(&check, &operations[1], |report| {
+            assert!(report.conditions.contains(&crate::recovery::Condition::UnadoptedDirectory), "{report:?}");
+        });
+        assert!(engine.owned_operations(GENERATION).is_empty());
+    }
+
+    /// E2D-B2-WP3-C1 (interrupted phases): an execution interrupted with
+    /// its effect recorded as applied and no round issued is classified as
+    /// the synchronous pass does: its round is issued and registered by the
+    /// check's continuation, and it settles. One interrupted with its effect
+    /// possibly issued is left uncertain and protected, and its round is
+    /// never issued.
+    #[test]
+    fn an_interrupted_execution_is_classified_then_registered_or_left_protected() {
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let applied = executing_archive(&mut store, 1, "out/a.zip", true);
+        let uncertain = executing_archive(&mut store, 2, "out/b.zip", false);
+        store.close().unwrap();
+
+        let engine = gated_engine();
+        let check = recovery_check(&fx, &engine, 1);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        let phases = fx.operations();
+        assert_eq!(phases[0], ("settled".to_owned(), Some("resolved".to_owned())));
+        assert_ne!(phases[1].0, "settled");
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let registered: Vec<String> = conn
+            .prepare("SELECT relative_path FROM generated_artifacts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(registered, ["out/a.zip"]);
+        let store = fx.store();
+        assert_eq!(store.operation(&uncertain).unwrap().unwrap().registration_round, 0);
+        let pending: Vec<String> = store.pending(Some(7), "projects").unwrap().into_iter().map(|p| p.path).collect();
+        assert_eq!(pending, ["out/b.zip"]);
+        with_report(&check, &applied, |report| assert_eq!(report.phase, Phase::Settled));
+        with_report(&check, &uncertain, |report| {
+            assert!(
+                report.conditions.iter().any(|c| matches!(c, crate::recovery::Condition::Uncertain { ordinal: 0, .. })),
+                "{report:?}"
+            );
+        });
+    }
+
+    /// E2D-B2-WP3-C1 (Retry, J2): a round the catalogue refused waits for a
+    /// decision; "Retry registration" hands its job over to the recovered
+    /// registration and the shared cleanup, which commit it and settle the
+    /// operation. A retry of an operation whose registration evidence
+    /// contradicts itself is refused by the write itself, whatever was
+    /// offered: nothing is written and the operation keeps its protection.
+    #[test]
+    fn a_retry_registers_through_the_shared_cleanup_and_a_contradiction_withholds_it() {
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let retried = registering_archive(&mut store, 1, "out/a.zip");
+        let withheld = registering_archive(&mut store, 2, "out/c.zip");
+        store.close().unwrap();
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER hold_destination BEFORE INSERT ON generated_artifacts
+             WHEN NEW.size_bytes > 0
+             BEGIN
+                 INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, sha256, size_bytes)
+                 VALUES (NEW.project_id, NEW.relative_path, 'zip', 'other', NEW.sha256, 0);
+             END;",
+        )
+        .unwrap();
+        let engine = gated_engine();
+        let check = recovery_check(&fx, &engine, 1);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        for operation in [&retried.operation_id, &withheld.operation_id] {
+            with_report(&check, operation, |report| {
+                assert!(
+                    report.conditions.contains(&crate::recovery::Condition::RegistrationRefused { round: 1 }),
+                    "{report:?}"
+                );
+            });
+        }
+        fx.drop_trigger("hold_destination");
+        assert_eq!(fx.operations(), [("attention".to_owned(), None), ("attention".to_owned(), None)]);
+        conn.execute(
+            "INSERT INTO native_registration_receipts
+                (operation_id, registration_round, permit_token, reply, committed_at)
+             VALUES (?1, ?2, ?3, '{}', 1)",
+            rusqlite::params![withheld.operation_id.as_str(), withheld.round, "f".repeat(32)],
+        )
+        .unwrap();
+
+        let retry = |submission, operation: &OperationId| {
+            recovery_job(
+                &fx,
+                &engine,
+                submission,
+                json!({ "action": "retry_registration", "operation_id": operation.as_str() }),
+            )
+        };
+        let done = retry(2, &retried.operation_id);
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        let refused = failure(retry(3, &withheld.operation_id));
+        assert!(refused.contains("refused") && refused.contains("contradict"), "{refused}");
+        assert_eq!(
+            fx.operations(),
+            [("settled".to_owned(), Some("resolved".to_owned())), ("attention".to_owned(), None)]
+        );
+        let rows = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(rows("SELECT count(*) FROM generated_artifacts"), 1);
+        assert_eq!(rows("SELECT count(*) FROM generated_artifacts WHERE relative_path = 'out/a.zip'"), 1);
+        let pending: Vec<String> =
+            fx.store().pending(Some(7), "projects").unwrap().into_iter().map(|pending| pending.path).collect();
+        assert_eq!(pending, ["out/c.zip"]);
+        assert!(engine.owned_operations(GENERATION).is_empty());
+    }
+
+    /// E2D-B2-WP3-C1 REC-01, REC-03; E2D-B2-WP3-C2 K2: a check is bounded by
+    /// what the protected share has free, and by no count of its own. With
+    /// the provisional production continuations (200, 50 protected) and all
+    /// but ten protected units held elsewhere, a check over twelve
+    /// operations enters ten at once while another connection holds the
+    /// database's write lock (real SQLite contention), so each stays
+    /// outstanding with its unit; the other two are deferred holding
+    /// nothing. Ordinary work and protected settlement go on meanwhile. Once
+    /// the lock is released every round commits, each delivered result's
+    /// unit is released as the check takes it, and the deferred two enter
+    /// with the capacity so freed, with no new check: all twelve settle,
+    /// and nothing stays owned or reserved.
+    #[test]
+    fn a_check_enters_as_many_operations_as_the_protected_share_holds() {
+        use crate::jobs::{Class, Need, Resource};
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let count = 12;
+        for n in 1..=count {
+            registering_archive(&mut store, n, &format!("out/{n}.zip"));
+        }
+        store.close().unwrap();
+        let engine = Arc::new(
+            Engine::new(EngineLimits {
+                waiting_jobs: 100,
+                specification_bytes: 1 << 20,
+                affected_paths: 100,
+                ..EngineLimits::QUALIFICATION
+            })
+            .unwrap(),
+        );
+        let continuations = engine.resources().capacities().get(Resource::Continuations);
+        assert_eq!((continuations.total.count, continuations.protected.count), (200, 50));
+        let mut held = Vec::new();
+        while let Ok(unit) = engine.resources().reserve(Class::Entry, &[(Resource::Continuations, Need::count(1))]) {
+            held.push(unit);
+        }
+        assert_eq!(held.len(), 50);
+        held.truncate(40);
+
+        let holder = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let check = submit_recovery(&fx, &engine, 1, json!({ "action": "check" }));
+        let in_use = |resource| engine.resources().in_use(resource).count;
+        // The check's own unit, and one for each of the ten entered.
+        let deadline = Instant::now() + WAIT;
+        while in_use(Resource::Continuations) != 40 + 1 + 10 || engine.continuations().3 != 11 {
+            assert!(Instant::now() < deadline, "ten were never outstanding at once: {}", in_use(Resource::Continuations));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(in_use(Resource::DatabaseRequests), 10, "a request unit each");
+        assert_eq!(engine.status(check).unwrap().state, JobState::Running);
+        assert!(fx.operations().iter().all(|(phase, _)| phase == "registering"), "nothing committed under the lock");
+        assert_eq!(engine.owned_operations(GENERATION).len(), 10, "the deferred two are not owned");
+        let ordinary = engine.submit(2, "other", Work::Test(Box::new(|_| Ok(())))).unwrap().id;
+        while engine.status(ordinary).unwrap().state != JobState::Succeeded {
+            assert!(Instant::now() < deadline + WAIT, "ordinary work was held up");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let protected = engine.resources().reserve(Class::Protected, &[(Resource::Continuations, Need::count(1))]);
+        assert!(protected.is_ok(), "protected settlement is never kept out by entries");
+        drop(protected);
+
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        let done = settled(&engine, check);
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        let phases = fx.operations();
+        assert_eq!(phases.len(), usize::from(count));
+        assert!(phases.iter().all(|phase| phase == &("settled".to_owned(), Some("resolved".to_owned()))), "{phases:?}");
+        let Some(crate::recovery::job::Outcome::Checked { entries, registrations, .. }) =
+            done.result.as_ref().unwrap().0.downcast_ref()
+        else {
+            panic!("a check outcome")
+        };
+        assert_eq!((entries.entered, entries.settled, entries.deferred, entries.lost), (usize::from(count), usize::from(count), 0, 0));
+        assert_eq!((registrations.delivered, registrations.committed), (usize::from(count), usize::from(count)));
+        assert!(engine.owned_operations(GENERATION).is_empty());
+        assert_eq!(in_use(Resource::Continuations), 40, "only the units held here");
+        drop(held);
+        for resource in [Resource::Continuations, Resource::Outcomes, Resource::DatabaseRequests] {
+            assert_eq!(engine.resources().in_use(resource), Need::default(), "{resource:?}");
+        }
+    }
+
+    /// E2D-B2-WP3-C2 K1 (composed): a check is never terminal before the
+    /// operations it entered. Under real SQLite contention each entered
+    /// operation's job waits for its registration write; the session's
+    /// retirement then begins with a short deadline, so its drain ends
+    /// while they still wait. The write owner ends their held writes
+    /// unsettled at the drain, each job ends from that, and only then does
+    /// the check settle: whenever it is seen terminal, no job of the session
+    /// is still running. Nothing was registered, and every operation stays
+    /// as protected as the records left it.
+    #[test]
+    fn a_check_is_never_terminal_before_the_operations_it_entered() {
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        for n in 1..=3 {
+            registering_archive(&mut store, n, &format!("out/{n}.zip"));
+        }
+        store.close().unwrap();
+        let engine = gated_engine();
+        let holder = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let check = submit_recovery(&fx, &engine, 1, json!({ "action": "check" }));
+        let deadline = Instant::now() + WAIT;
+        while engine.summary().writing < 3 {
+            assert!(Instant::now() < deadline, "the entered operations never waited for their writes");
+            thread::sleep(Duration::from_millis(5));
+        }
+        engine.retire_by(Instant::now() + Duration::from_millis(300));
+        loop {
+            if engine.status(check).unwrap().state != JobState::Running {
+                assert_eq!(engine.summary().running, 0, "the check settled before an operation it entered");
+                break;
+            }
+            assert!(Instant::now() < deadline + WAIT, "the check never settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        assert!(fx.operations().iter().all(|(phase, _)| phase == "registering"), "{:?}", fx.operations());
+        let receipts: i64 = rusqlite::Connection::open(fx.scratch.path.join("app.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM native_registration_receipts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(receipts, 0);
+        assert!(engine.join_by(Instant::now() + WAIT).settled());
+    }
+
+    /// E2D-B2-WP3-C1 REC-01 (WP2-R1 F6): an obligation that does not fit the
+    /// free protected share now is deferred holding nothing, and never holds
+    /// up an independent later sibling that fits: with all but two units of
+    /// the entry share held elsewhere, an interrupted execution of three
+    /// publications (sized as three outcomes) is deferred while the later
+    /// one-outcome round is entered, registered and settled. The check stays
+    /// running meanwhile, waiting for the deferred one's capacity without
+    /// holding it partially, and once the share is free enters and settles it.
+    #[test]
+    fn a_deferred_obligation_never_holds_up_an_independent_sibling_that_fits() {
+        use crate::jobs::{Class, Need, Resource};
+        let fx = Staging7::new();
+        let mut store = fx.store();
+        let large = executing_archives(&mut store, 1, &["out/a.zip", "out/b.zip", "out/c.zip"], true);
+        let small = registering_archive(&mut store, 2, "out/d.zip");
+        store.close().unwrap();
+        let engine = gated_engine();
+        let mut held = Vec::new();
+        while let Ok(unit) = engine.resources().reserve(Class::Entry, &[(Resource::Outcomes, Need::count(1))]) {
+            held.push(unit);
+        }
+        assert!(held.len() >= 3, "the entry share holds a maximal operation");
+        held.truncate(held.len() - 2);
+
+        let check = submit_recovery(&fx, &engine, 1, json!({ "action": "check" }));
+        let phase = |operation: &OperationId| fx.store().operation(operation).unwrap().unwrap().phase;
+        let deadline = Instant::now() + WAIT;
+        while phase(&small.operation_id) != Phase::Settled {
+            assert!(Instant::now() < deadline, "the sibling that fits was held up");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(phase(&large), Phase::Executing, "the deferred one is untouched");
+        assert_eq!(engine.status(check).unwrap().state, JobState::Running);
+        assert!(!engine.owned_operations(GENERATION).contains(large.as_str()), "deferred holding nothing");
+
+        drop(held);
+        let done = settled(&engine, check);
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        assert_eq!(
+            fx.operations(),
+            [("settled".to_owned(), Some("resolved".to_owned())), ("settled".to_owned(), Some("resolved".to_owned()))]
+        );
+        let Some(crate::recovery::job::Outcome::Checked { entries, .. }) = done.result.as_ref().unwrap().0.downcast_ref()
+        else {
+            panic!("a check outcome")
+        };
+        assert_eq!((entries.entered, entries.settled, entries.lost), (2, 2, 0));
+    }
+
+    /// Makes every directory of `path`'s tree read-only (`writable` false)
+    /// or writable again, so that removing anything in it fails.
+    fn writable_tree(path: &Path, writable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if writable { 0o755 } else { 0o555 };
+        let mut directories = vec![path.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            if writable {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+            if !writable {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+    }
+
+    /// E2D-B2-WP3-C1 (Dispose): the explicit disposal of a retained
+    /// original runs through the shared cleanup restricted to that one item.
+    /// The check registers the round but cannot dispose of the superseded
+    /// capture while storage refuses its removal; a disposal of an item
+    /// that is no retained original, or in a mode its operation does not
+    /// authorize, or of no such item, is refused with nothing changed; once
+    /// storage allows it, the authorized disposal removes the capture and
+    /// settles the operation.
+    #[test]
+    fn a_disposal_runs_through_the_shared_cleanup_restricted_to_its_item() {
+        let fx = Staging7::new();
+        let sources = sources(&fx);
+        let members = two_plan_members(&sources);
+        let release = fx.scratch.path.join("release");
+        let render = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; cat",
+            quote(&release.display().to_string())
+        );
+        let codec = fx.codec(&render, "cat", &listing(&members[0]));
+        fx.write("set_webp_q90.7z", b"the archive CreatorCrate published");
+        let mut plans = two_plans();
+        plans[1]["incumbent"] = incumbent(&fx, "set_webp_q90.7z");
+        let engine = gated_engine();
+        let id = submit_create(&engine, &fx, &codec, 1, &create_specification(plans), 2);
+        fx.while_rendering(&release, |conn, _| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_advance BEFORE UPDATE OF phase ON native_operations
+                 WHEN OLD.phase = 'registering'
+                 BEGIN SELECT RAISE(ABORT, 'advance refused'); END;",
+            )
+            .unwrap();
+        });
+        assert!(matches!(settled(&engine, id).state, JobState::Failed(_)));
+        fx.drop_trigger("refuse_advance");
+        let operation = fx.operation();
+        let private = fx.scratch.path.join("native").join(crate::durable::private_dir(&operation));
+        writable_tree(&private, false);
+        let check = recovery_check(&fx, &engine, 2);
+        writable_tree(&private, true);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        let conn = rusqlite::Connection::open(fx.scratch.path.join("app.db")).unwrap();
+        let receipts: i64 = conn.query_row("SELECT count(*) FROM native_registration_receipts", [], |row| row.get(0)).unwrap();
+        assert_eq!(receipts, 1, "the round is registered");
+        assert_ne!(fx.operations()[0].0, "settled", "{check:?}");
+        assert!(!fx.native().is_empty(), "the capture is kept while its removal fails");
+
+        let dispose = |submission, ordinal: u32, mode: &str| {
+            recovery_job(
+                &fx,
+                &engine,
+                submission,
+                json!({ "action": "dispose", "operation_id": operation.as_str(), "ordinal": ordinal, "mode": mode }),
+            )
+        };
+        for (submission, ordinal, mode, why) in [
+            (3, 0, "file", "only a retained original whose registration committed"),
+            (4, 1, "tree", "authorizes only"),
+            (5, 9, "file", "no such item"),
+        ] {
+            let refused = failure(dispose(submission, ordinal, mode));
+            assert!(refused.contains(why), "{refused}");
+            assert!(!fx.native().is_empty());
+        }
+        let done = dispose(6, 1, "file");
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        // As the synchronous disposal does, it disposes of its one item and
+        // settles nothing: the next check settles what is left.
+        let capture = &fx.store().items(&operation).unwrap()[1];
+        assert_eq!(capture.retained_slot, None, "{capture:?}");
+        assert_eq!(fx.operations(), [("attention".to_owned(), None)]);
+        let check = recovery_check(&fx, &engine, 7);
+        assert_eq!(check.state, JobState::Succeeded, "{check:?}");
+        assert_eq!(fx.operations(), [("settled".to_owned(), Some("resolved".to_owned()))]);
+        assert!(fx.native().is_empty(), "the capture is disposed of");
+        assert_eq!(std::fs::read(fx.project().join("set_webp_q90.7z")).unwrap(), container(&members[1]));
+        assert!(engine.owned_operations(GENERATION).is_empty());
     }
 }

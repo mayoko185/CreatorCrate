@@ -21,6 +21,9 @@
  * worker's exit is confirmed: never on a timeout or a lost reply alone, and
  * never while the delivery's own Node.js work is still running. Every native
  * grant is taken before the Node.js coordination, so the two cannot deadlock.
+ * A category deletion takes no coordination at all: its durable admission
+ * alone keeps it apart from every conflicting effect, so it neither waits for
+ * nor holds up the project's processing.
  *
  * A transitional legacy body (Conversion or Workflow Prompt, until their
  * migration) is a gated job like any other, authorized with an empty
@@ -36,26 +39,204 @@
  * wait at: there the caller takes the coordination before submitting, as such
  * a job runs as soon as it is selected.
  *
- * The worker alone limits admission: reservations only account for the
+ * The worker alone limits admission; reservations account for the
  * deliveries outstanding, from before submission until they finish.
  *
+ * Exchanges. The connection carries many requests at once over correlated
+ * exchanges (src/native/worker-supervisor.js). Every admission and every
+ * accepted read issues an owner token, which this channel keeps and presents
+ * with every later request about that job or read; presenting it makes the
+ * request protected: its status, transitions, gate pages, reports, result
+ * retrieval and release travel in exchanges new work and status queries can
+ * never occupy. Only an admission or acceptance this channel received issues
+ * an owner; a caller naming a job or read number grants nothing. Every reply
+ * is handed to its caller's `consume` and stays charged to its decoding
+ * allowance until that has finished; replies a delivery keeps between polls
+ * are held the same way and released as they are replaced. A slow caller, a
+ * closed browser or a lost HTTP response cancels nothing: only an explicit
+ * cancellation does.
+ *
+ * Capacity (CAP-01). Control a delivery or read owns, for work already
+ * accepted, is never refused here: it waits for its protected exchange, and
+ * what bounds it is what admits that work. Deliveries are capped
+ * (`reserve`), and reads in flight are capped at the worker's read capacity.
+ * Every submission reserves one of the session's 256 active delivery owners
+ * before it is written, bound to the job its acceptance issues; the owner
+ * ends with the job record's release (`job_release`, which passes a borne
+ * result to its own retained-result owner) or once the worker no longer
+ * records the job, never because the job is terminal alone. A delivery that
+ * releases (`delivery.release`) does so whether its job settled served or
+ * while still queued; a caller that keeps the record held, as a
+ * reconciliation keeps its request, releases it itself. With every owner
+ * held, new work waits and is answered busy like the worker's
+ * `delivery_capacity`; releasing an owner is control of accepted work and
+ * needs no grant.
+ * A status query that no delivery owns (`query`) is shared by every caller
+ * asking for the same job while it waits to be written, up to 64 callers; at
+ * most 64 such queries exist at once, each from its creation until every one
+ * of its callers has finished consuming its answer (4 096 callers in all), so
+ * successive waves of callers never accumulate answers beyond that. New work
+ * waits in the connection's bounded queue, and a submission or read the
+ * worker refuses for capacity is asked again, briefly, within a bounded
+ * admission wait. Only unaccepted work and independent status are ever
+ * answered as temporarily busy (`native_busy`): beyond those bounds, before
+ * anything was sent, or once the wait ends; nothing was admitted, and the
+ * caller may try again. A busy answer never retires the session or presents
+ * a job as interrupted.
+ *
+ * Results. A job that bears an owned result reports it by compact
+ * `job_status` (`followResult`); its delivery owner passes ownership to the
+ * result with `job_release`, and the result is then held, unexpiring, until
+ * it is acknowledged or explicitly surrendered (`RetainedResult`). It is
+ * consumed page by page into an explicit server-owned destination
+ * (src/native/result-consumer.js), one page at a time; it is acknowledged
+ * only after a complete validated traversal, the destination's explicit
+ * successful finish and the confirmed publication of its report
+ * (`result_publish_report`: the worker's native report store, or its
+ * confirmed absence for a job that reserved none). A publication whose reply
+ * was lost leaves the report uncertain until asked again; nothing is
+ * acknowledged meanwhile. A published report is read a page at a time
+ * (`report_read`) and is the worker's to evict once its result is released;
+ * this channel only remembers which jobs had one. Neither a page's arrival, a resolved Promise, a
+ * delivery attempt, a disconnected browser nor retirement acknowledges or
+ * surrenders anything.
+ *
+ * Retirement (AP-10, AR-04, D3-2-R8). A connected shutdown has one budget,
+ * measured on this process's monotonic clock from the moment it begins;
+ * nothing extends it. Admission is fenced at once, before anything waits:
+ * new work not yet written is refused as never sent. The worker is given
+ * what remains less what this side keeps to end its process (`engine_shutdown`
+ * `budget_ms`, in the dedicated retirement exchange), but nothing waits for
+ * that request to be written or answered. Deliveries are awaited until the
+ * worker's deadline, then the connection is closed and the process's exit
+ * awaited, escalating to signals, by the shutdown's deadline. The shutdown
+ * reports what it established: whether the exit was confirmed, whether and
+ * how the worker answered its retirement, and every delivery still
+ * outstanding, which keeps its coordination until the exit is confirmed,
+ * however late.
+ *
  * Failure. A worker refusal of a submission admitted nothing, nor did a
- * request the supervisor refused before writing it. A job record the worker
- * no longer has was pruned once terminal, as its retention allows: that job
- * no longer runs, and only what this delivery authorized tells whether it
- * may have executed; its outcome is not invented. A worker denying that it
- * ever issued an admitted job contradicts itself, and like any other failure
- * once a submission was sent ends the worker session: the connection is closed and
- * its exit awaited without a deadline, and the job is reported as
- * interrupted with its outcome unknown. Nothing here restarts the worker,
- * retries a request or falls back to another execution path; once retired,
- * the connection refuses every further delivery.
+ * request refused before it was written (`sent: false`). A job record the
+ * worker no longer has was pruned once terminal, as its retention allows:
+ * that job no longer runs, and only what this delivery authorized tells
+ * whether it may have executed; its outcome is not invented. A worker denying
+ * that it ever issued an admitted job contradicts itself, and like any other
+ * failure once a submission was sent ends the worker session: the connection
+ * is closed and its exit awaited without a deadline, and the job is reported
+ * as interrupted with its outcome unknown. Nothing here restarts the worker,
+ * replays a request that may have been received or falls back to another
+ * execution path; once retired, the connection refuses every further
+ * delivery.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { WorkerErrorResponse } from './worker-protocol.js';
-import { NativeWorkerError } from './worker-supervisor.js';
+import { READ_REQUESTS, WorkerErrorResponse, readReadResult } from './worker-protocol.js';
+import { NODE_COMMUNICATION, NativeWorkerError } from './worker-supervisor.js';
+import { ResultConsumption, ResultConsumptionError } from './result-consumer.js';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
+// The most results the worker retains at once (jobs::PRODUCTION_RESULT_SLOTS),
+// and so the most published reports worth remembering here.
+const REPORT_INDEX = 256;
+
+// A report page's frame, as the worker writes it: its envelope, then
+// `"report":{"section":...,"total":...,"next":...,"summary":{...},"items":[...]}`
+// last, with `items` last in it. The envelope and the page's head are parsed
+// (both bounded, under REPORT_HEAD_BYTES); the items are never decoded here.
+const REPORT_MEMBER = Buffer.from(',"report":{"section":');
+const ITEMS_MEMBER = Buffer.from(',"items":[');
+const REPORT_HEAD_BYTES = 8192;
+
+function malformedPage(message) {
+  return new NativeWorkerError('protocol_error', `invalid report page: ${message}`);
+}
+
+function safeCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * The report object of one raw `report_page` frame `payload` (a Buffer),
+ * checked against the exchange it answers (`id`) and what was asked (`jobId`,
+ * `result`, `section`): `{ section, total, next, summary, body }`, where `body`
+ * is a new Buffer holding the report object's JSON exactly as the worker wrote
+ * it, items included, copied once. Anything else is a protocol error.
+ */
+export function reportPageOf(payload, { id, jobId, result, section }) {
+  const at = payload.indexOf(REPORT_MEMBER);
+  const itemsAt = at < 0 ? -1 : payload.indexOf(ITEMS_MEMBER, at);
+  const end = payload.length;
+  if (at < 0 || itemsAt < 0 || at > REPORT_HEAD_BYTES || itemsAt - at > REPORT_HEAD_BYTES) {
+    throw malformedPage('its envelope or head is missing or too large');
+  }
+  if (end < 3 || payload[end - 1] !== 0x7d || payload[end - 2] !== 0x7d || payload[end - 3] !== 0x5d) {
+    throw malformedPage('it does not end with its items');
+  }
+  let envelope;
+  let head;
+  try {
+    envelope = JSON.parse(`${payload.toString('utf8', 0, at)}}`);
+    head = JSON.parse(`${payload.toString('utf8', at + 10, itemsAt)}}`);
+  } catch (err) {
+    throw malformedPage(err.message);
+  }
+  if (envelope.type !== 'report_page' || envelope.id !== id || envelope.job_id !== jobId
+    || envelope.result?.session !== result?.session || envelope.result?.job !== result?.job) {
+    throw malformedPage('it does not answer this request');
+  }
+  const next = head.next;
+  if (head.section !== section || !safeCount(head.total)
+    || !(next === null || (next && safeCount(next.position) && safeCount(next.offset)))
+    || head.summary === null || typeof head.summary !== 'object' || Array.isArray(head.summary)) {
+    throw malformedPage('its head is not a page of the section asked for');
+  }
+  const body = Buffer.allocUnsafe(end - 1 - (at + 10));
+  payload.copy(body, 0, at + 10, end - 1);
+  return Object.freeze({ section: head.section, total: head.total, next, summary: head.summary, body });
+}
+// Provisional internal bounds (RS-01), not product limits. Deliveries a
+// channel serves at once: the worker's active delivery owners
+// (protocol/owners.rs ACTIVE_DELIVERY), so the worker, not this bound,
+// refuses jobs under ordinary load.
+const MAX_DELIVERIES = 256;
+// Active delivery owners this channel tracks at once, those reserved for a
+// submission that may yet be accepted included: the worker's active-delivery
+// descriptors (ACTIVE_DELIVERY), which D3-DEC21 accounts for (N4). A
+// submission is written only with one reserved, so the worker can never
+// accept a job whose owner this channel could not track.
+const ACTIVE_OWNERS = 256;
+// Reads in flight: the worker's read capacity (READS in jobs/resources.rs),
+// so the worker never refuses one for capacity; and reads waiting for a slot.
+const READS_IN_FLIGHT = 8;
+const MAX_READ_WAITERS = 64;
+// Status queries no delivery owns, held at once from their creation until
+// every caller sharing them has consumed the answer, and the callers sharing
+// each of them.
+const MAX_INDEPENDENT_QUERIES = 64;
+const MAX_QUERY_SHARERS = 64;
+const MAX_SUBSCRIBERS = MAX_INDEPENDENT_QUERIES * MAX_QUERY_SHARERS;
+// How long a submission or read the worker refuses for capacity is asked
+// again before it is answered as busy, and how often. Provisional (RS-01).
+const ADMISSION_WAIT_MS = 2000;
+const ADMISSION_RETRY_MS = 50;
+// The worker's refusals of new work for capacity: temporary, nothing admitted,
+// so new work refused so may be asked again within the admission wait.
+// `exchange_capacity` is not one: a client within its granted exchanges is
+// never refused for it, so such a refusal is answered, never asked again.
+const CAPACITY_REFUSALS = new Set(['capacity_reached', 'read_capacity', 'delivery_capacity']);
+// Independent status refused for want of room is answered busy, nothing done.
+const BUSY_REFUSALS = new Set([...CAPACITY_REFUSALS, 'exchange_capacity']);
+// How often a read whose result expired before it was retrieved is asked
+// again: a read establishes nothing, so asking again is safe.
+const READ_REACQUISITIONS = 2;
+// A connected shutdown's budget when its caller names none: within the
+// 10-second stop allowance Docker gives by default. Provisional (RS-01).
+export const RETIREMENT_BUDGET_MS = 9000;
+// What the worker keeps between its own retirement deadline and its exit:
+// its report, its store's close and the end of its process.
+const EXIT_MARGIN_MS = 500;
+// The worker's exit status when its retirement did not complete by its
+// deadline (main.rs).
+const INCOMPLETE_RETIREMENT = 3;
 // Page data, as JSON-encoded in the request, stays below the 64 KiB frame
 // limit with room for the request's other fields, the declaration included.
 const PAGE_DATA_BYTES = 60 * 1024;
@@ -65,6 +246,12 @@ const PAGE_REFUSALS = new Set([
   'specification_out_of_order', 'specification_too_large', 'specification_incomplete',
   'specification_unavailable',
 ]);
+// Requests about one job that its delivery owner presents its token with.
+const OWNED_JOB_REQUESTS = new Set([
+  'job_query', 'job_status', 'job_proceed', 'job_cancel', 'job_registration', 'job_report', 'job_release',
+  'recovery_result',
+]);
+const OWNED_READ_REQUESTS = new Set(['read_query', 'read_release']);
 
 export class NativeJobError extends Error {
   constructor(code, message, { cause, jobId } = {}) {
@@ -82,6 +269,16 @@ const held = new AsyncLocalStorage();
 const channels = new WeakMap();
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const identity = (reply) => reply;
+
+// True if `promise` settled within `ms`; never rejects.
+function settlesWithin(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise.then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, ms), false); }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 /** The worker no longer retains the job's record: it was pruned once terminal. */
 export function absent(err) {
@@ -128,8 +325,8 @@ function pageEnd(text, start) {
 
 /**
  * The delivery channel of `worker`, shared by every client of that
- * connection: the worker carries one request at a time and requires
- * increasing submission numbers across the session.
+ * connection: the worker requires increasing submission numbers across the
+ * session, and owner tokens are the session's.
  *
  * @param {object} worker - a connection from `startNativeWorker` granted the
  *   job capability
@@ -143,19 +340,359 @@ export function nativeJobChannel(worker) {
   return channel;
 }
 
+function busy(cause) {
+  return new NativeJobError(
+    'native_busy',
+    'Native processing is busy; try again shortly.',
+    cause === undefined ? {} : { cause },
+  );
+}
+
+/** A temporary refusal of unaccepted work: nothing was admitted, and it may be asked again. */
+export function overloaded(err) {
+  return err instanceof NativeJobError && err.code === 'native_busy';
+}
+
+/** A request refused before anything of it was written: the worker never saw it. */
+export function unsent(err) {
+  return err?.sent === false;
+}
+
 function createChannel(worker) {
-  let tail = Promise.resolve();
   let submission = 0;
   let retirement = null;
   let stopping = false;
+  let shutdownReport = null;
+  // The shutdown's deadline, on performance.now(), once one began.
+  let closeDeadline = null;
   const reservations = new Set();
   const idleWaiters = new Set();
+  // Admitted jobs followed by a delivery, by job ID, with their project.
+  const following = new Map();
+  let readsInFlight = 0;
+  const readWaiters = [];
+  // Owner tokens the worker issued to this channel: of admitted jobs (their
+  // delivery owner, until released or no longer recorded) and of accepted
+  // reads (until released or expired). With `owned`, `ownerReservations`
+  // counts the submissions written whose acceptance is not yet known: each
+  // may bind an owner, so together they never exceed
+  // ACTIVE_OWNERS. A reservation whose submission may have been accepted
+  // (its reply lost) stays counted: that session is retired.
+  const owned = new Map();
+  let ownerReservations = 0;
+  const readOwners = new Map();
+  // Results passed to this channel's ownership, by job ID, until acknowledged,
+  // surrendered or found no longer recorded.
+  const retained = new Map();
+  // Reports this channel confirmed published, by job ID (`published`).
+  const reports = new Map();
+  const reportObservers = new Set();
+  // Independent status queries: every one held from its creation until each
+  // of its callers has consumed its answer, and those still waiting to be
+  // written, which later callers of the same job share.
+  const liveQueries = new Set();
+  const joinable = new Map();
+  let subscribers = 0;
+  let consumers = 0;
+  const peaks = {
+    queries: 0, subscribers: 0, owned: 0, activeOwners: 0, readOwners: 0, retained: 0, consumers: 0,
+  };
+  const peak = (name, value) => { if (value > peaks[name]) peaks[name] = value; };
 
-  // Enqueued synchronously, so requests reach the worker in call order.
-  function request(type, fields) {
-    const sent = tail.then(() => worker.jobRequest(type, fields));
-    tail = sent.catch(() => {});
-    return sent;
+  function unavailable() {
+    return new NativeJobError('native_unavailable', 'Native processing is unavailable; restart the server to use it again.');
+  }
+
+  // A transport refusal of unsent work in this channel's terms.
+  function translated(err) {
+    if (err instanceof NativeWorkerError && err.sent === false) {
+      if (err.code === 'busy') return busy(err);
+      if (err.code === 'fenced') {
+        const refusal = unavailable();
+        refusal.sent = false;
+        return refusal;
+      }
+    }
+    return err;
+  }
+
+  // The owner token this channel holds for what the request names.
+  function ownerOf(type, fields) {
+    if (OWNED_JOB_REQUESTS.has(type)) return owned.get(fields?.job_id);
+    if (OWNED_READ_REQUESTS.has(type)) return readOwners.get(fields?.read_id);
+    return undefined;
+  }
+
+  // One active owner reserved for a submission about to be written, or null
+  // when every one is held. `bind` makes it the owner the acceptance issued;
+  // `release` ends it once the submission is known not accepted. Each acts
+  // once.
+  function reserveOwner() {
+    if (owned.size + ownerReservations >= ACTIVE_OWNERS) return null;
+    ownerReservations += 1;
+    peak('activeOwners', owned.size + ownerReservations);
+    let reserved = true;
+    const end = () => {
+      if (!reserved) return false;
+      reserved = false;
+      ownerReservations -= 1;
+      return true;
+    };
+    return {
+      bind(jobId, token) {
+        if (!end()) return;
+        owned.set(jobId, token);
+        peak('owned', owned.size);
+      },
+      release: end,
+    };
+  }
+
+  // Every active owner is held: nothing was written, and the submission may
+  // be asked again once one ends.
+  function ownersHeld() {
+    const refusal = new NativeJobError('delivery_capacity', 'Every active delivery owner of this session is held.');
+    refusal.sent = false;
+    return refusal;
+  }
+
+  // Keeps the owner tokens a reply issues, passes on or ends.
+  function observe(type, fields, reply, slot) {
+    if (type === 'job_submit' && reply.owner !== undefined) {
+      if (slot !== null) {
+        slot.bind(reply.job_id, reply.owner);
+      } else {
+        // Only a stand-in connection answers without writing, and so without
+        // consulting `beforeWrite`: the owner is still never lost.
+        owned.set(reply.job_id, reply.owner);
+        peak('owned', owned.size);
+      }
+    } else if (READ_REQUESTS.has(type) && reply.owner !== undefined) {
+      readOwners.set(reply.read_id, reply.owner);
+      peak('readOwners', readOwners.size);
+    } else if (type === 'read_release') {
+      readOwners.delete(fields.read_id);
+    } else if (type === 'job_release' && owned.has(fields.job_id)) {
+      // The release passed the delivery ownership on to the result the job
+      // bears, or ended it with a terminal record that bears none.
+      if (reply.owner !== undefined) {
+        owned.delete(fields.job_id);
+        adopt(fields.job_id, reply.owner);
+      } else if (TERMINAL.has(reply.state)) {
+        owned.delete(fields.job_id);
+      }
+    }
+  }
+
+  // A refusal that ended what an owner token named. A job record the worker
+  // no longer has, or denies having issued, leaves its owner nothing to
+  // deliver, whichever request about it learned so; the worker reclaims that
+  // descriptor as stale.
+  function forget(type, fields, err) {
+    if (!(err instanceof WorkerErrorResponse)) return;
+    if (OWNED_JOB_REQUESTS.has(type) && (err.code === 'job_expired' || err.code === 'unknown_job')) {
+      owned.delete(fields.job_id);
+    } else if (OWNED_READ_REQUESTS.has(type) && (err.code === 'read_expired' || err.code === 'unknown_read')) {
+      readOwners.delete(fields.read_id);
+    }
+  }
+
+  /**
+   * Sends one request and resolves with what `consume` returns for its
+   * reply, the reply charged until `consume` has finished. The owner token
+   * this channel holds for the job or read it names is presented with it.
+   */
+  function request(type, fields = {}, consume = identity) {
+    return send(type, fields, { owner: ownerOf(type, fields), consume });
+  }
+
+  // A submission reserves its owner as its frame is about to be written, so
+  // one still waiting to be written holds none, and is refused unsent when
+  // every owner is held. A refusal by the worker admitted nothing and ends
+  // the reservation; any other failure once written may follow an
+  // acceptance, so the reservation stays.
+  function send(type, fields, { owner, consume = identity, raw = false, onWrite } = {}) {
+    let slot = null;
+    const beforeWrite = type === 'job_submit'
+      ? () => {
+        slot = reserveOwner();
+        return slot === null ? ownersHeld() : null;
+      }
+      : undefined;
+    let sent;
+    try {
+      sent = worker.jobRequest(type, fields, {
+        owner,
+        raw,
+        onWrite,
+        beforeWrite,
+        consume: (reply, ...rest) => {
+          if (!raw) observe(type, fields, reply, slot);
+          return consume(reply, ...rest);
+        },
+      });
+    } catch (err) {
+      sent = Promise.reject(err);
+    }
+    return Promise.resolve(sent).then((value) => {
+      // Accepted without an owner (a session without correlated exchanges).
+      slot?.release();
+      return value;
+    }, (err) => {
+      if (slot !== null && (err instanceof WorkerErrorResponse || unsent(err))) slot.release();
+      forget(type, fields, err);
+      throw translated(err);
+    });
+  }
+
+  // A reply kept, charged to its decoding allowance, until `release()`.
+  function hold(type, fields) {
+    return new Promise((resolve, reject) => {
+      request(type, fields, (reply) => new Promise((release) => { resolve({ reply, release }); })).catch(reject);
+    });
+  }
+
+  /**
+   * The worker's snapshot of job `jobId` for a caller that owns no delivery
+   * of it (a status request), resolved with what `consume` returns for it.
+   * Callers while one query of the job still waits to be written share it,
+   * so its answer is never older than their call; the shared answer stays
+   * charged until every caller sharing it has consumed it. Beyond its
+   * callers' bound, the queries' bound or every caller's bound the query is
+   * answered as busy before anything is sent.
+   */
+  function query(jobId, consume = identity) {
+    let descriptor = joinable.get(jobId);
+    if (subscribers >= MAX_SUBSCRIBERS) return Promise.reject(busy());
+    if (descriptor && descriptor.waiters.length >= MAX_QUERY_SHARERS) return Promise.reject(busy());
+    if (!descriptor) {
+      if (liveQueries.size >= MAX_INDEPENDENT_QUERIES) return Promise.reject(busy());
+      descriptor = { jobId, waiters: [] };
+      liveQueries.add(descriptor);
+      peak('queries', liveQueries.size);
+      joinable.set(jobId, descriptor);
+      const leave = () => { if (joinable.get(jobId) === descriptor) joinable.delete(jobId); };
+      send('job_query', { job_id: jobId }, {
+        onWrite: leave,
+        consume: (reply) => answer(descriptor, { reply }),
+      }).catch((err) => {
+        leave();
+        // A refusal for capacity is temporary overload of independent
+        // status, answered as busy like any other.
+        const refused = err instanceof WorkerErrorResponse && BUSY_REFUSALS.has(err.code);
+        return answer(descriptor, { error: refused ? busy(err) : err });
+      });
+    }
+    subscribers += 1;
+    peak('subscribers', subscribers);
+    return new Promise((resolve, reject) => { descriptor.waiters.push({ consume, resolve, reject }); });
+  }
+
+  // Every caller of a query consumes its answer; the query and each of its
+  // callers stay counted until that caller has finished.
+  async function answer(descriptor, outcome) {
+    // Callers join only until the query is written; an answer or failure
+    // proves it was, so nobody joins it from here on.
+    if (joinable.get(descriptor.jobId) === descriptor) joinable.delete(descriptor.jobId);
+    const { waiters } = descriptor;
+    await Promise.all(waiters.map(async (waiter) => {
+      try {
+        if (outcome.error !== undefined) throw outcome.error;
+        waiter.resolve(await waiter.consume(outcome.reply));
+      } catch (err) {
+        waiter.reject(err);
+      } finally {
+        subscribers -= 1;
+      }
+    }));
+    liveQueries.delete(descriptor);
+  }
+
+  // A read slot, handed directly to the oldest waiter when released.
+  async function readSlot() {
+    if (readsInFlight < READS_IN_FLIGHT) {
+      readsInFlight += 1;
+      return;
+    }
+    if (readWaiters.length >= MAX_READ_WAITERS) throw busy();
+    await new Promise((resolve) => { readWaiters.push(resolve); });
+  }
+
+  function releaseReadSlot() {
+    const next = readWaiters.shift();
+    if (next) next();
+    else readsInFlight -= 1;
+  }
+
+  /**
+   * A records-only read (`recovery_view` or `recovery_obligations`): the
+   * worker accepts it at once, its result is asked for until complete, then
+   * released. Resolves with what `consume` returns for the result's fields,
+   * the result charged until it has finished; a read the worker answered
+   * with an error rejects with that WorkerErrorResponse, as a refusal of the
+   * request itself would. A read establishes nothing, so a failure to
+   * release it leaves only what the worker's retention expires.
+   */
+  async function read(type, fields, { pollMs = 20, consume = identity } = {}) {
+    await readSlot();
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        const readId = await accepted(() => request(type, fields, (reply) => reply.read_id));
+        let outcome;
+        try {
+          outcome = await completion(readId, pollMs, { ...fields, type }, consume);
+        } catch (err) {
+          // Its result was not retained until it was retrieved: ask again.
+          if (err instanceof WorkerErrorResponse && err.code === 'read_expired' && attempt < READ_REACQUISITIONS) continue;
+          throw err;
+        }
+        if (outcome.failed === undefined) return outcome.value;
+        throw new WorkerErrorResponse({ code: outcome.failed.code, message: outcome.failed.message, id: null });
+      }
+    } finally {
+      releaseReadSlot();
+    }
+  }
+
+  // The accepted read `readId`, once complete or failed, consumed, then released.
+  async function completion(readId, pollMs, request_, consume) {
+    try {
+      for (;;) {
+        const outcome = await request('read_query', { read_id: readId }, async (reply) => {
+          if (reply.state === 'pending') return null;
+          if (reply.state === 'completed') return { value: await consume(readReadResult(reply.result, request_)) };
+          return { failed: { code: reply.error.code, message: reply.error.message } };
+        });
+        if (outcome !== null) return outcome;
+        await sleep(pollMs);
+      }
+    } finally {
+      try {
+        await request('read_release', { read_id: readId }, () => undefined);
+      } catch {
+        // Expired, or the connection failed: nothing of it is retained here.
+      }
+    }
+  }
+
+  // Sends new work until the worker accepts it, within the admission wait. A
+  // refusal for capacity, the worker's or this channel's own when every
+  // active owner is held, admitted nothing, so `send` may ask again; once the
+  // wait ends, or the session stops admitting, the work is answered as busy
+  // or unavailable, never as lost.
+  async function accepted(sendWork) {
+    const until = performance.now() + ADMISSION_WAIT_MS;
+    for (;;) {
+      try {
+        return await sendWork();
+      } catch (err) {
+        const capacity = err instanceof WorkerErrorResponse || (err instanceof NativeJobError && unsent(err));
+        if (!(capacity && CAPACITY_REFUSALS.has(err.code))) throw err;
+        if (stopping || retirement !== null) throw unavailable();
+        if (performance.now() + ADMISSION_RETRY_MS >= until) throw busy(err);
+        await sleep(ADMISSION_RETRY_MS);
+      }
+    }
   }
 
   function connected() {
@@ -167,18 +704,15 @@ function createChannel(worker) {
     return connected() && !stopping;
   }
 
-  function unavailable() {
-    return new NativeJobError('native_unavailable', 'Native processing is unavailable; restart the server to use it again.');
-  }
-
   // Only the worker's exit proves that a job whose settlement can no longer
   // be observed is not still running. Termination is requested (or, after a
-  // connection failure, already under way) and its exit awaited without a
-  // deadline.
+  // connection failure, already under way), escalating by the shutdown's
+  // deadline if one began, and its exit awaited without a deadline: what
+  // waits on it keeps its coordination until then.
   function retire() {
     retirement ??= (async () => {
       try {
-        return await worker.close();
+        return await worker.close(closeDeadline === null ? undefined : { deadline: closeDeadline });
       } catch {
         return worker.exited;
       }
@@ -200,6 +734,7 @@ function createChannel(worker) {
   /** Accounts for one delivery from before its submission until it has finished. */
   function reserve(projectId) {
     if (!available()) throw unavailable();
+    if (reservations.size >= MAX_DELIVERIES) throw busy();
     const reservation = Object.freeze({
       projectId,
       release() {
@@ -213,9 +748,12 @@ function createChannel(worker) {
   }
 
   /**
-   * Submits `job` and resolves with its native job ID once admitted. A worker
-   * refusal rejects with its WorkerErrorResponse; a lost reply retires the
-   * session and rejects as `interrupted` once its exit is confirmed.
+   * Submits `job` and resolves with its native job ID once admitted, its
+   * delivery owner kept here. A refusal for capacity is asked again within
+   * the admission wait, then answered as `native_busy`, as is a submission
+   * that could not wait here; any other worker refusal rejects with its
+   * WorkerErrorResponse. A lost reply retires the session and rejects as
+   * `interrupted` once its exit is confirmed.
    */
   async function admit(projectId, job) {
     if (held.getStore()?.has(projectId)) {
@@ -225,15 +763,23 @@ function createChannel(worker) {
       );
     }
     if (!available()) throw unavailable();
-    submission += 1;
-    const number = submission;
+    let number;
     try {
-      return (await request('job_submit', { submission: number, job })).job_id;
+      return await accepted(() => {
+        if (!available()) throw unavailable();
+        submission += 1;
+        number = submission;
+        return request('job_submit', { submission: number, job }, (reply) => reply.job_id);
+      });
     } catch (err) {
+      // Refused before it was sent, or by the worker: nothing was admitted.
+      if (overloaded(err) || (err instanceof NativeJobError && err.code === 'native_unavailable')) throw err;
       if (err instanceof WorkerErrorResponse) throw err;
-      // Refused by the supervisor before it was written: the worker never saw it.
-      if (err instanceof NativeWorkerError && err.code === 'invalid_request') {
-        throw new NativeJobError('invalid_request', `Native job submission ${number} could not be sent: ${err.message}`, { cause: err });
+      if (unsent(err)) {
+        if (err.code === 'invalid_request') {
+          throw new NativeJobError('invalid_request', `Native job submission ${number} could not be sent: ${err.message}`, { cause: err });
+        }
+        throw unavailable();
       }
       await retire();
       throw new NativeJobError(
@@ -260,21 +806,32 @@ function createChannel(worker) {
     try {
       await request('job_registration', {
         job_id: jobId, token: gate.token, operation_id: gate.operation_id, round: gate.round, attempt,
-      });
+      }, () => undefined);
     } catch (err) {
       if (!(err instanceof WorkerErrorResponse && err.code === 'gate_unavailable')) throw err;
     }
   }
 
   // Follows the job until the worker reports it terminal, servicing every
-  // registration round it presents meanwhile.
-  async function settle(jobId, reply, { registration, pollMs }) {
-    let current = reply;
-    for (;;) {
-      if (TERMINAL.has(current.state)) return current;
-      if (current.gate?.state === 'registration') await register(jobId, current.gate, registration);
-      else await sleep(pollMs);
-      current = await request('job_query', { job_id: jobId });
+  // registration round it presents meanwhile. Takes and returns a held reply.
+  async function settle(jobId, current, { registration, pollMs }) {
+    let latest = current;
+    try {
+      for (;;) {
+        if (TERMINAL.has(latest.reply.state)) {
+          const terminal = latest;
+          latest = null;
+          return terminal;
+        }
+        const { gate } = latest.reply;
+        latest.release();
+        latest = null;
+        if (gate?.state === 'registration') await register(jobId, gate, registration);
+        else await sleep(pollMs);
+        latest = await hold('job_query', { job_id: jobId });
+      }
+    } finally {
+      latest?.release();
     }
   }
 
@@ -282,8 +839,8 @@ function createChannel(worker) {
   // declaring its size and `paths`, the last authorizing execution. An empty
   // specification affecting no paths is authorized undeclared, as it
   // declares itself. A stop observed before a page withholds it; the worker
-  // refuses a page once a stop was accepted. Returns the last reply, or the
-  // worker's refusal of a page or of the declaration.
+  // refuses a page once a stop was accepted. Returns the last reply held, or
+  // the worker's refusal of a page or of the declaration.
   async function deliver(delivery, jobId, token, { text, paths }) {
     const bytes = Buffer.byteLength(text, 'utf8');
     let index = 0;
@@ -297,7 +854,7 @@ function createChannel(worker) {
       if (index === 0 && (bytes > 0 || paths > 0)) fields.specification = { bytes, paths };
       if (data !== '') fields.data = data;
       if (last) fields.proceed = true;
-      const sent = request('job_proceed', fields);
+      const sent = last ? hold('job_proceed', fields) : request('job_proceed', fields, () => undefined);
       // Set with the request enqueued: a cancellation decided while it is in
       // flight follows the worker's answer, as the worker may still refuse it.
       if (last) delivery.authorizing = sent.then(() => true, () => false);
@@ -309,7 +866,7 @@ function createChannel(worker) {
         if (err instanceof WorkerErrorResponse && PAGE_REFUSALS.has(err.code)) return { refused: err };
         throw err;
       }
-      if (last) return { reply };
+      if (last) return { held: reply };
       offset += Buffer.byteLength(data, 'utf8');
       index = end;
     }
@@ -330,7 +887,7 @@ function createChannel(worker) {
         const progress = pending;
         pending = null;
         try {
-          await request('job_report', { job_id: jobId, token, progress });
+          await request('job_report', { job_id: jobId, token, progress }, () => undefined);
         } catch (err) {
           failure = err;
         }
@@ -356,74 +913,106 @@ function createChannel(worker) {
 
   // Runs the legacy body `execute` once the worker reports the authorized
   // job executing at its gate, and reports its outcome; returns the
-  // worker's last reply. A job the worker stopped before then settles without
-  // it. Once started, the body is awaited before anything else can fail.
+  // worker's last reply held. A job the worker stopped before then settles
+  // without it. Once started, the body is awaited before anything else can fail.
   async function runLegacyBody(delivery, jobId, execute, pollMs) {
-    let reply;
-    for (;;) {
-      reply = await request('job_query', { job_id: jobId });
-      if (TERMINAL.has(reply.state) || reply.gate?.state !== 'authorized') break;
-      await sleep(pollMs);
-    }
-    if (reply.state !== 'running' || reply.gate?.state !== 'executing') return reply;
-    const { token } = reply.gate;
-    const progress = progressReporter(jobId, token);
-    delivery.onStarted?.();
+    let current = null;
     try {
-      delivery.outcome = { failed: false, value: await execute(progress.update) };
-    } catch (error) {
-      delivery.outcome = { failed: true, error };
+      for (;;) {
+        current = await hold('job_query', { job_id: jobId });
+        if (TERMINAL.has(current.reply.state) || current.reply.gate?.state !== 'authorized') break;
+        current.release();
+        current = null;
+        await sleep(pollMs);
+      }
+      if (current.reply.state !== 'running' || current.reply.gate?.state !== 'executing') {
+        const last = current;
+        current = null;
+        return last;
+      }
+      const { token } = current.reply.gate;
+      current.release();
+      current = null;
+      const progress = progressReporter(jobId, token);
+      delivery.onStarted?.();
+      try {
+        delivery.outcome = { failed: false, value: await execute(progress.update) };
+      } catch (error) {
+        delivery.outcome = { failed: true, error };
+      }
+      await progress.flush();
+      return await hold('job_report', {
+        job_id: jobId, token, outcome: delivery.outcome.failed ? 'failed' : 'succeeded',
+      });
+    } finally {
+      current?.release();
     }
-    await progress.flush();
-    return request('job_report', {
-      job_id: jobId, token, outcome: delivery.outcome.failed ? 'failed' : 'succeeded',
-    });
+  }
+
+  // Ends the delivery's ownership of a terminal job's record; a result the
+  // job bears passes to this channel's retained ownership, never dropped.
+  async function releaseRecord(jobId) {
+    try {
+      await request('job_release', { job_id: jobId }, () => undefined);
+    } catch (err) {
+      if (!absent(err)) throw err;
+    }
   }
 
   // Inside the project's coordination: validates and delivers, or stops the
   // job, runs its legacy body if it has one, then follows it to its terminal
-  // state.
+  // state. Returns the terminal reply held.
   async function serveJob(delivery, jobId, { prepare, execute, registration, pollMs }) {
-    let reply = await request('job_query', { job_id: jobId });
-    const waiting = reply.state === 'running' && reply.gate?.state === 'waiting' && !reply.stop_requested;
-    if (waiting && !delivery.cancelRequested && !stopping) {
-      let specification;
-      let refusal;
-      try {
-        specification = await prepare();
-      } catch (err) {
-        refusal = err;
-      }
-      if (refusal === undefined && !delivery.cancelRequested && !stopping) {
-        const delivered = await deliver(delivery, jobId, reply.gate.token, specification);
-        if (delivered.refused) refusal = delivered.refused;
-        if (delivered.reply) {
-          delivery.authorized = true;
-          delivery.onAuthorized?.();
-          reply = delivered.reply;
-          if (execute) reply = await runLegacyBody(delivery, jobId, execute, pollMs);
+    let current = await hold('job_query', { job_id: jobId });
+    try {
+      const first = current.reply;
+      const waiting = first.state === 'running' && first.gate?.state === 'waiting' && !first.stop_requested;
+      if (waiting && !delivery.cancelRequested && !stopping) {
+        const { token } = first.gate;
+        let specification;
+        let refusal;
+        try {
+          specification = await prepare();
+        } catch (err) {
+          refusal = err;
         }
+        if (refusal === undefined && !delivery.cancelRequested && !stopping) {
+          const delivered = await deliver(delivery, jobId, token, specification);
+          if (delivered.refused) refusal = delivered.refused;
+          if (delivered.held) {
+            delivery.authorized = true;
+            delivery.onAuthorized?.();
+            current.release();
+            current = delivered.held;
+            if (execute) {
+              current.release();
+              current = null;
+              current = await runLegacyBody(delivery, jobId, execute, pollMs);
+            }
+          }
+        }
+        // A refusal is why the job did not run only if it came before any
+        // cancellation; once one was requested, the stop decides instead.
+        if (refusal !== undefined && !delivery.cancelRequested) delivery.refusal = refusal;
       }
-      // A refusal is why the job did not run only if it came before any
-      // cancellation; once one was requested, the stop decides instead.
-      if (refusal !== undefined && !delivery.cancelRequested) delivery.refusal = refusal;
-    }
-    if (!delivery.authorized && !TERMINAL.has(reply.state)) {
-      // Never authorized: the stop closes the gate and releases its grants.
-      reply = await request('job_cancel', { job_id: jobId });
-    }
-    reply = await settle(jobId, reply, { registration, pollMs });
-    if (delivery.release && reply.result !== undefined) {
-      // The result was consumed with this reply; a held record no longer
-      // needs its hold. A held record is never pruned, so one already gone
-      // held nothing.
-      try {
-        await request('job_release', { job_id: jobId });
-      } catch (err) {
-        if (!absent(err)) throw err;
+      if (!delivery.authorized && !TERMINAL.has(current.reply.state)) {
+        // Never authorized: the stop closes the gate and releases its grants.
+        const cancelled = await hold('job_cancel', { job_id: jobId });
+        current.release();
+        current = cancelled;
       }
+      const terminal = await settle(jobId, current, { registration, pollMs });
+      current = terminal;
+      // The record's hold ends once the result was consumed with this reply;
+      // a held record is never pruned, so one already gone held nothing. A
+      // delivery owner ends with it, or passes to the result the job bears.
+      if (delivery.release && (owned.has(jobId) || terminal.reply.result !== undefined)) await releaseRecord(jobId);
+      delivery.result = retained.get(jobId) ?? null;
+      current = null;
+      return terminal;
+    } finally {
+      current?.release();
     }
-    return reply;
   }
 
   // A record is pruned only once terminal. A gated job this delivery never
@@ -445,22 +1034,36 @@ function createChannel(worker) {
     );
   }
 
+  // Hands a held terminal reply to its consumer, then releases it.
+  async function consumeHeld(terminal, consume) {
+    try {
+      return await consume(terminal.reply);
+    } finally {
+      terminal.release();
+    }
+  }
+
   /**
    * Follows an admitted job of a gated session through selection, the
-   * project's coordination, delivery and settlement; resolves with its
-   * terminal reply. `delivery` carries the transient bookkeeping a client
-   * shares with it: `cancelRequested`, set by the client once a cancellation
-   * is requested, before it asks the worker to stop the job; `authorizing`
-   * (null until the authorizing page is enqueued, then resolving with
-   * whether the worker accepted it), `authorized` and `refusal`, set here;
-   * `outcome` of a legacy body, set here; `release`, `onAuthorized` and
-   * `onStarted`, read here.
+   * project's coordination, delivery and settlement; resolves with what
+   * `consume` returns for its terminal reply, which stays charged until
+   * `consume` has finished. `delivery` carries the transient bookkeeping a
+   * client shares with it: `cancelRequested`, set by the client once a
+   * cancellation is requested, before it asks the worker to stop the job;
+   * `authorizing` (null until the authorizing page is enqueued, then
+   * resolving with whether the worker accepted it), `authorized` and
+   * `refusal`, set here; `outcome` of a legacy body, set here; `result`, the
+   * RetainedResult the released job bore, or null, set here; `release`,
+   * `onAuthorized` and `onStarted`, read here.
    *
    * @param {object} delivery
    * @param {object} options
    * @param {number} options.projectId
    * @param {number} options.jobId
-   * @param {object} options.projectOperationCoordinator
+   * @param {object|null} options.projectOperationCoordinator - null for a job
+   *   that takes no project coordination: one whose every effect its durable
+   *   admission keeps apart, so it must neither wait for nor hold up the
+   *   project's other work (a category deletion)
    * @param {() => Promise<{ text: string, paths: number }>} options.prepare -
    *   runs inside the coordination: validates the project, builds the
    *   specification from the current state and returns it as well-formed
@@ -472,26 +1075,56 @@ function createChannel(worker) {
    *   is called as it starts
    * @param {Function|null} options.registration
    * @param {number} options.pollMs
+   * @param {(reply: object) => any} [options.consume] - takes what its caller
+   *   keeps of the terminal reply; the reply itself by default
    */
-  async function follow(delivery, {
+  async function follow(delivery, options) {
+    following.set(options.jobId, options.projectId);
+    try {
+      const terminal = await followSelected(delivery, options);
+      return await consumeHeld(terminal, options.consume ?? identity);
+    } finally {
+      following.delete(options.jobId);
+    }
+  }
+
+  async function followSelected(delivery, {
     projectId, jobId, projectOperationCoordinator, prepare, execute = null, registration, pollMs,
   }) {
-    let reply;
+    let queued = null;
     try {
       // Queued: no Node.js coordination is held.
-      do {
-        reply = await request('job_query', { job_id: jobId });
-        if (reply.state === 'queued') await sleep(pollMs);
-      } while (reply.state === 'queued');
+      for (;;) {
+        queued = await hold('job_query', { job_id: jobId });
+        if (queued.reply.state !== 'queued') break;
+        queued.release();
+        queued = null;
+        await sleep(pollMs);
+      }
     } catch (err) {
+      queued?.release();
       // Pruned once terminal before this delivery authorized it: it never ran.
       if (absent(err)) throw notExecuted(jobId, err);
       await retire();
       throw interrupted(jobId, err);
     }
-    if (TERMINAL.has(reply.state)) return reply;
-    const holding = new Set([...(held.getStore() ?? []), projectId]);
-    return projectOperationCoordinator.runAsync(projectId, () => held.run(holding, async () => {
+    if (TERMINAL.has(queued.reply.state)) {
+      // Settled before it was ever selected (stopped or failed while queued):
+      // it never ran, and its delivery owner ends here as for a served job.
+      if (delivery.release && owned.has(jobId)) {
+        try {
+          await releaseRecord(jobId);
+        } catch (err) {
+          queued.release();
+          await retire();
+          throw interrupted(jobId, err);
+        }
+      }
+      delivery.result = retained.get(jobId) ?? null;
+      return queued;
+    }
+    queued.release();
+    const serveSelected = async () => {
       try {
         return await serve(delivery, jobId, { prepare, execute, registration, pollMs });
       } catch (err) {
@@ -500,30 +1133,411 @@ function createChannel(worker) {
         await retire();
         throw interrupted(jobId, err);
       }
-    }));
+    };
+    if (projectOperationCoordinator === null) return serveSelected();
+    const holding = new Set([...(held.getStore() ?? []), projectId]);
+    return projectOperationCoordinator.runAsync(projectId, () => held.run(holding, serveSelected));
   }
 
   /**
    * Follows an admitted job of an ungated session, inside the coordination
-   * its caller took before submitting, until the worker reports it terminal.
+   * its caller took before submitting, until the worker reports it terminal;
+   * resolves with what `consume` returns for its terminal reply.
    */
-  async function followUngated(jobId, { registration, pollMs }) {
+  async function followUngated(jobId, { registration, pollMs, projectId = null, consume = identity }) {
+    following.set(jobId, projectId);
+    let terminal;
     try {
-      return await settle(jobId, await request('job_query', { job_id: jobId }), { registration, pollMs });
+      terminal = await settle(jobId, await hold('job_query', { job_id: jobId }), { registration, pollMs });
     } catch (err) {
       // A selected job runs at once here, so a pruned one may have run.
       if (absent(err)) throw outcomeUnavailable(jobId, err);
       await retire();
       throw interrupted(jobId, err);
+    } finally {
+      following.delete(jobId);
     }
+    return consumeHeld(terminal, consume);
+  }
+
+  /**
+   * Follows a result-bearing job by its compact status (`job_status`, never
+   * a result's payload) until it is terminal and any result it bears is
+   * sealed, then ends its delivery ownership with `job_release`, which
+   * passes a borne result to this channel's retained ownership. Resolves
+   * with `{ status, result }`: what `consume` returns for the last status,
+   * and the RetainedResult, or null for a job that bears none.
+   */
+  async function followResult(jobId, { pollMs = 20, consume = identity } = {}) {
+    if (!owned.has(jobId)) {
+      throw new NativeJobError('owner_unavailable', `This channel holds no delivery owner of native job ${jobId}.`, { jobId });
+    }
+    following.set(jobId, null);
+    try {
+      let current = await hold('job_status', { job_id: jobId });
+      try {
+        while (!TERMINAL.has(current.reply.state) || current.reply.result?.state === 'pending') {
+          current.release();
+          current = null;
+          await sleep(pollMs);
+          current = await hold('job_status', { job_id: jobId });
+        }
+        await releaseRecord(jobId);
+        const status = await consume(current.reply);
+        return Object.freeze({ status, result: retained.get(jobId) ?? null });
+      } finally {
+        current?.release();
+      }
+    } catch (err) {
+      if (err instanceof NativeJobError) throw err;
+      if (absent(err)) throw outcomeUnavailable(jobId, err);
+      if (err instanceof WorkerErrorResponse) throw err;
+      await retire();
+      throw interrupted(jobId, err);
+    } finally {
+      following.delete(jobId);
+    }
+  }
+
+  // The result a release passed to this channel, held until acknowledged or
+  // surrendered.
+  function adopt(jobId, token) {
+    const handle = retainedResult(jobId, token);
+    retained.set(jobId, handle);
+    peak('retained', retained.size);
+  }
+
+  function retainedResult(jobId, token) {
+    const result = Object.freeze({ session: worker.session, job: String(jobId) });
+    let disposition = 'retained';
+    let consumption = null;
+    let consuming = false;
+    // The traversal the sink finished: a restart needs a finish of its own.
+    let finished = null;
+    // What is established about the result's report: null until asked,
+    // `published` (with its summary) or `absent` once the worker confirmed
+    // it, `uncertain` once a publication may have been received unanswered,
+    // which only a later confirmation replaces.
+    let report = null;
+
+    // Publishes the result's report (`result_publish_report`) while the
+    // result is still owned. The worker publishes once; asked again it
+    // answers with the same summary, so a confirmation lost with its reply
+    // is confirmed by asking again.
+    async function publishReport() {
+      try {
+        const reply = await send('result_publish_report', { job_id: jobId, result }, { owner: owner() });
+        report = Object.freeze({ state: 'published', summary: reply.summary });
+        published(jobId, result, reply.summary);
+      } catch (err) {
+        if (err instanceof WorkerErrorResponse && err.code === 'report_absent') {
+          report = Object.freeze({ state: 'absent' });
+          return;
+        }
+        if (!(err instanceof WorkerErrorResponse) && !unsent(err)) report = Object.freeze({ state: 'uncertain' });
+        throw err;
+      }
+    }
+
+    function ended(how) {
+      disposition = how;
+      if (consumption !== null) {
+        consumption = null;
+        consumers -= 1;
+      }
+      retained.delete(jobId);
+    }
+
+    function owner() {
+      if (disposition !== 'retained') {
+        throw new NativeJobError('result_released', `The result of native job ${jobId} is ${disposition}.`, { jobId });
+      }
+      return token;
+    }
+
+    // The release of the result, and what the worker recorded. A reply lost
+    // with the connection leaves the release's outcome unknown: it is never
+    // sent again, and the result's ownership ends with the session.
+    async function release(how) {
+      let reply;
+      try {
+        reply = await send('result_release', { job_id: jobId, result, how }, { owner: owner() });
+      } catch (err) {
+        if (err instanceof WorkerErrorResponse) {
+          // No record of it remains: nothing about its consumption is established.
+          if (err.code === 'result_unknown') ended('unknown');
+          throw err;
+        }
+        if (!unsent(err)) ended('uncertain');
+        throw err;
+      }
+      ended(reply.how);
+      return Object.freeze({ how: reply.how, repeated: reply.repeated, result });
+    }
+
+    return Object.freeze({
+      jobId,
+      result,
+      /** `retained` until `acknowledged`, `surrendered`, `unknown` (no longer recorded) or `uncertain`. */
+      get disposition() { return disposition; },
+      /** Committed consumption: pages, facts and bytes, or null before any. */
+      get progress() { return consumption?.progress ?? null; },
+      /** The report's publication: null until asked, else `{ state, summary? }`. */
+      get report() { return report; },
+
+      /** The result's compact disposition as the worker observes it now. */
+      status(consume = identity) {
+        return send('job_status', { job_id: jobId }, { owner: owner(), consume });
+      },
+
+      /**
+       * Consumes the result into `sink`, page by page, then calls its
+       * explicit `finish` and, once that succeeded, acknowledges the result.
+       * Resumes where an earlier call stopped (the sink failed or the call
+       * was abandoned), never delivering a fact twice; with `restart` the
+       * traversal starts over, even after a complete one, and the sink must
+       * declare a replay-safe `restart`. A call without `restart` withdraws a
+       * restart never sent, or refused by the worker, and is refused with
+       * `restart_required` once one may have been sent, however later restart
+       * attempts end. Resolves with the recorded release.
+       */
+      async consume(sink, { restart = false } = {}) {
+        owner();
+        if (consuming) throw new NativeJobError('result_consuming', `The result of native job ${jobId} is being consumed.`, { jobId });
+        if (!sink || typeof sink.segment !== 'function' || typeof sink.page !== 'function' || typeof sink.finish !== 'function') {
+          throw new TypeError('A result sink takes segment, page and finish.');
+        }
+        if (restart && typeof sink.restart !== 'function') {
+          throw new ResultConsumptionError('restart_unsafe', 'the destination declares no replay-safe restart');
+        }
+        consuming = true;
+        try {
+          if (consumption === null) {
+            if (consumers >= NODE_COMMUNICATION.consumers) {
+              throw new NativeJobError('result_consumers', 'Every result consumer of the session is in use.', { jobId });
+            }
+            consumption = new ResultConsumption({ jobId, result });
+            consumers += 1;
+            peak('consumers', consumers);
+          }
+          if (restart) consumption.requestRestart();
+          else consumption.withdrawRestart();
+          while (consumption.needsPages) {
+            const next = consumption.nextRequest();
+            const current = consumption;
+            const token = owner();
+            const attempt = next.expect.restart && current.restartSent();
+            try {
+              await send('result_read', { job_id: jobId, result, ...next.fields }, {
+                owner: token,
+                raw: true,
+                consume: ({ payload, id }) => current.accept(payload, id, next, sink),
+              });
+            } catch (err) {
+              // Unwritten, or refused by the worker before its cursor moved:
+              // that undoes this attempt only, never an earlier unknown one.
+              if (attempt && (unsent(err) || err instanceof WorkerErrorResponse)) current.restartRefused(attempt);
+              throw err;
+            }
+          }
+          if (finished !== consumption.traversal) {
+            await sink.finish(consumption.progress);
+            finished = consumption.traversal;
+          }
+          // Acknowledged only once its report's publication is confirmed:
+          // acknowledgement releases what the report is built from.
+          if (report?.state !== 'published' && report?.state !== 'absent') await publishReport();
+          return await release('acknowledged');
+        } finally {
+          consuming = false;
+        }
+      },
+
+      /** Gives the result up unconsumed: explicit authority, never automatic. */
+      surrender() {
+        owner();
+        if (consuming) throw new NativeJobError('result_consuming', `The result of native job ${jobId} is being consumed.`, { jobId });
+        return release('surrendered');
+      },
+    });
+  }
+
+  // The reports this channel confirmed published, by job ID: what a report
+  // request may name. The worker owns the reports and evicts them under its
+  // own capacity; this index only remembers which results had one, and
+  // which of those the worker no longer retains (`expired`), so an expired
+  // report is told from one never published. It holds at most as many as
+  // the worker retains results, the oldest forgotten first.
+  function published(jobId, result, summary) {
+    const record = Object.freeze({ jobId, result, summary, expired: false });
+    reports.delete(jobId);
+    reports.set(jobId, record);
+    if (reports.size > REPORT_INDEX) reports.delete(reports.keys().next().value);
+    notifyReport(record);
+  }
+
+  function expire(jobId, known = reports.get(jobId)) {
+    if (!known || known.expired) return;
+    const record = Object.freeze({ ...known, expired: true });
+    if (reports.has(jobId)) reports.set(jobId, record);
+    notifyReport(record);
+  }
+
+  // Whoever presents a job's status keeps its own record of the job's
+  // report (`observeReports`), so a job it still presents never depends on
+  // this bounded index to say whether its report was published or expired.
+  function notifyReport(record) {
+    for (const observer of reportObservers) {
+      try {
+        observer(record);
+      } catch {
+        // An observer's failure is its own; the index stays as it is.
+      }
+    }
+  }
+
+  // A report request for `jobId`'s published report, as `known` records it.
+  async function reportRequest(type, jobId, fields, options = {}, known = reports.get(jobId)) {
+    if (!known) {
+      throw new NativeJobError('report_unknown', `No report of native job ${jobId} was published here.`, { jobId });
+    }
+    if (known.expired) {
+      throw new NativeJobError('report_expired', `The report of native job ${jobId} is no longer retained.`, { jobId });
+    }
+    try {
+      return await send(type, { job_id: jobId, result: known.result, ...fields }, options);
+    } catch (err) {
+      if (err instanceof WorkerErrorResponse && err.code === 'report_unknown') expire(jobId, known);
+      throw err;
+    }
+  }
+
+  // Every delivery still outstanding, as a shutdown reports it.
+  function outstanding() {
+    return Object.freeze({
+      deliveries: reservations.size,
+      jobs: Object.freeze([...following].map(([jobId, projectId]) => Object.freeze({ jobId, projectId }))),
+      results: Object.freeze([...retained.keys()]),
+    });
+  }
+
+  /**
+   * Connected shutdown within one budget (`budgetMs`, from now): admission
+   * closes, queued jobs are cancelled and running ones asked to stop, while
+   * every delivery keeps servicing the registration rounds its job presents
+   * until the job settles or the worker's deadline passes. Then the session
+   * is retired and its exit awaited, escalating, until the shutdown's
+   * deadline, which nothing extends; a later call returns the first one's
+   * report. Resolves, never later than the deadline, with what it
+   * established: `complete` only for a confirmed exit after a complete
+   * retirement with no delivery outstanding; `exit`, or null while
+   * `unconfirmed`; `incomplete` when the worker reported its retirement
+   * incomplete; `answered`, whether the worker answered the shutdown, and its
+   * `retirement` report if it did; what was still `outstanding` (results
+   * still owned included, which end unacknowledged with the session); and
+   * the worker's diagnostics whenever not complete.
+   */
+  function shutdown({ budgetMs = RETIREMENT_BUDGET_MS } = {}) {
+    if (!Number.isSafeInteger(budgetMs) || budgetMs < 0) {
+      return Promise.reject(new TypeError('budgetMs must be a non-negative integer number of milliseconds.'));
+    }
+    shutdownReport ??= retireWithin(budgetMs);
+    return shutdownReport;
+  }
+
+  async function retireWithin(budgetMs) {
+    // The deadline and the local fence come before anything is awaited.
+    const deadline = performance.now() + budgetMs;
+    closeDeadline = deadline;
+    stopping = true;
+    worker.fence?.();
+    // The worker's own deadline leaves this side the time to end its process.
+    const workerDeadline = deadline - (worker.terminationReserveMs ?? 0) - EXIT_MARGIN_MS;
+    let report = null;
+    let answered = false;
+    if (retirement === null) {
+      const budget = Math.max(0, Math.floor(workerDeadline - performance.now()));
+      // Not awaited: retirement never waits for this exchange to be written
+      // or answered. A failed connection is retired by the deliveries that
+      // observe it.
+      send('engine_shutdown', { budget_ms: budget }, {
+        consume: (reply) => {
+          answered = true;
+          report = reply.retirement ?? null;
+        },
+      }).catch(() => {});
+    }
+    await settlesWithin(idle(), workerDeadline - performance.now());
+    const remaining = outstanding();
+    const exiting = retire();
+    // `retire` never rejects; it resolves only with a confirmed exit.
+    const exit = await settlesWithin(exiting, deadline - performance.now()) ? await exiting : null;
+    const complete = exit !== null && exit.code === 0 && exit.signal === null && exit.lateExit !== true
+      && remaining.deliveries === 0;
+    return Object.freeze({
+      complete,
+      exit,
+      unconfirmed: exit === null,
+      incomplete: exit?.code === INCOMPLETE_RETIREMENT,
+      answered,
+      retirement: report,
+      outstanding: remaining,
+      diagnostics: complete ? null : (worker.diagnostics?.() ?? null),
+    });
   }
 
   return {
     request,
+    query,
+    read,
     reserve,
     admit,
     follow,
     followUngated,
+    followResult,
+    /** The result of `jobId` this channel holds, until acknowledged or surrendered; else null. */
+    retainedResult(jobId) {
+      return retained.get(jobId) ?? null;
+    },
+    /**
+     * The report this channel confirmed published for `jobId`
+     * (`{ jobId, result, summary, expired }`), else null.
+     */
+    report(jobId) {
+      return reports.get(jobId) ?? null;
+    },
+    /**
+     * One page of `section` of `jobId`'s published report from `cursor`
+     * (`{ position, offset }`, the section's start by default), as
+     * `reportPageOf` takes it from the worker's frame: the section, its total,
+     * the next cursor (null at its end), the summary, and `body`, the report
+     * object's JSON as the worker wrote it, its items never decoded. `known`,
+     * the caller's own record of the report, is used where this index no
+     * longer holds it.
+     */
+    readReport(jobId, { section, cursor = null }, known = undefined) {
+      const record = known ?? reports.get(jobId);
+      return reportRequest('report_read', jobId, { section, ...(cursor === null ? {} : { cursor }) }, {
+        raw: true,
+        consume: ({ payload, id }) => reportPageOf(payload, { id, jobId, result: record?.result, section }),
+      }, record);
+    },
+    /**
+     * Lets the worker evict `jobId`'s report now; it refuses unless the
+     * report's result was acknowledged and no page of it is being read.
+     */
+    async releaseReport(jobId, known = undefined) {
+      const record = known ?? reports.get(jobId);
+      const reply = await reportRequest('report_release', jobId, {}, {}, record);
+      expire(jobId, record);
+      return reply;
+    },
+    /** Calls `observer(record)` for every report published or found expired; returns its removal. */
+    observeReports(observer) {
+      if (typeof observer !== 'function') throw new TypeError('A report observer must be a function.');
+      reportObservers.add(observer);
+      return () => reportObservers.delete(observer);
+    },
     retire,
     connected,
     available,
@@ -532,23 +1546,24 @@ function createChannel(worker) {
       return reservations.size > 0;
     },
     idle,
-    /**
-     * Connected shutdown: admission closes, queued jobs are cancelled and
-     * running ones asked to stop, while every delivery keeps servicing the
-     * registration rounds its job presents until the job settles. Then the
-     * session is retired and its exit confirmed.
-     */
-    async shutdown() {
-      stopping = true;
-      if (retirement === null) {
-        try {
-          await request('engine_shutdown', {});
-        } catch {
-          // A failed connection is retired by the deliveries that observe it.
-        }
-      }
-      await idle();
-      return retire();
+    outstanding,
+    shutdown,
+    /** What the channel owns now and the most it owned at once, with its connection's. Observation only. */
+    communication() {
+      return Object.freeze({
+        transport: worker.communication?.() ?? null,
+        owned: owned.size,
+        ownerReservations,
+        readOwners: readOwners.size,
+        retained: retained.size,
+        consumers,
+        queries: liveQueries.size,
+        subscribers,
+        reservations: reservations.size,
+        readsInFlight,
+        readWaiters: readWaiters.length,
+        peaks: Object.freeze({ ...peaks }),
+      });
     },
   };
 }

@@ -27,7 +27,12 @@
  * authorized. A refusal there stops the job before it runs. In an ungated
  * session, where a selected job runs at once, the coordination is taken and
  * the project verified before submitting. Records-only requests and
- * acknowledgement open no project storage and are not verified. A
+ * acknowledgement open no project storage and are not verified. The
+ * records-only Recovery Details page and obligations are reads the worker
+ * accepts at once and answers later, off its request exchange
+ * (job-delivery's `read`); an acknowledgement is a recovery job whose
+ * decision the worker's database write owner attempts, reported as the
+ * worker settles it, including a write that did not commit (`unsettled`). A
  * reconciliation scan takes that coordination itself; between the native
  * request, the scan and the native settlement the requested paths stay
  * protected, and each step validates the request against the current records
@@ -42,6 +47,11 @@
  * exit, however long that takes, before reporting the job as interrupted
  * with its outcome unknown, never as settled. The durable records keep
  * whatever the interrupted job left protected. A failed scan settles nothing.
+ * Once its settlement is taken, a job's record is released, which ends its
+ * delivery owner; a reconciliation request's only after its scan and
+ * settlement, or once abandoned.
+ * A request the channel could not take now is refused as `native_busy`
+ * before anything was admitted, and may be asked again.
  *
  * Registration. A job that must have a registration round registered, a
  * "Check again" that found one due or a retry of a refused one, waits at its
@@ -111,7 +121,7 @@ export function createNativeRecovery({
     if (!value) throw new Error(`createNativeRecovery requires ${name}.`);
   }
   const channel = nativeJobChannel(worker);
-  const { request } = channel;
+  const { request, read } = channel;
   const gated = worker.gated === true;
   // Projects with a reconciliation between its request and its release.
   const reconciling = new Set();
@@ -155,16 +165,18 @@ export function createNativeRecovery({
 
   // Gated: submitted without coordination; once selected, the project is
   // validated inside it and the job authorized with its empty specification.
+  // Resolves once the job is terminal, its delivery owner still held.
   async function runSelected(projectId, fields, verified) {
     const submitted = scope(projectId);
     const jobId = await channel.admit(projectId, recoveryJob(projectId, submitted, fields));
     const delivery = { cancelRequested: false, authorizing: null, authorized: false, refusal: undefined, release: false };
-    const reply = await channel.follow(delivery, {
+    const outcome = await channel.follow(delivery, {
       projectId,
       jobId,
       projectOperationCoordinator,
       registration,
       pollMs,
+      consume: (reply) => settled(jobId, reply),
       prepare: () => {
         const current = scope(projectId, { verified });
         if (current.directory !== submitted.directory || current.archived !== submitted.archived) {
@@ -176,8 +188,7 @@ export function createNativeRecovery({
         return { text: '', paths: 0 };
       },
     });
-    if (delivery.refusal !== undefined) throw delivery.refusal;
-    return settled(jobId, reply);
+    return { outcome, refusal: delivery.refusal };
   }
 
   // Ungated: a selected job runs at once, so the coordination is taken and
@@ -185,17 +196,32 @@ export function createNativeRecovery({
   function runCoordinated(projectId, fields, verified) {
     return projectOperationCoordinator.runAsync(projectId, async () => {
       const jobId = await channel.admit(projectId, recoveryJob(projectId, scope(projectId, { verified }), fields));
-      return settled(jobId, await channel.followUngated(jobId, { registration, pollMs }));
+      const outcome = await channel.followUngated(jobId, {
+        registration, pollMs, projectId, consume: (reply) => settled(jobId, reply),
+      });
+      return { outcome, refusal: undefined };
     });
   }
 
   // `verified: false` only for actions that decide on the records alone and
-  // touch no storage, so unavailable storage never withholds them.
-  async function runJob(projectId, fields, { verified = true } = {}) {
+  // touch no storage, so unavailable storage never withholds them. Once the
+  // job is terminal and its settlement taken, its record holds nothing this
+  // client still needs, so its delivery owner is released, unless `holds`:
+  // a reconciliation request's record holds the request until its caller
+  // releases it. A job refused before it was authorized never ran, so never
+  // retained a request, and is released either way. A job that did not
+  // settle here (interrupted, or no longer recorded) has no owner left to
+  // release: its session was retired, or the record's owner ended with it.
+  async function runJob(projectId, fields, { verified = true, holds = false } = {}) {
     let reservation;
     try {
       reservation = channel.reserve(projectId);
-      return gated ? await runSelected(projectId, fields, verified) : await runCoordinated(projectId, fields, verified);
+      const { outcome, refusal } = gated
+        ? await runSelected(projectId, fields, verified)
+        : await runCoordinated(projectId, fields, verified);
+      if (!holds || refusal !== undefined) await releaseJob(outcome);
+      if (refusal !== undefined) throw refusal;
+      return outcome;
     } catch (err) {
       throw recoveryError(err);
     } finally {
@@ -210,11 +236,13 @@ export function createNativeRecovery({
     let header = null;
     let offset = 0;
     do {
-      const page = await request('recovery_result', { job_id: jobId, offset });
-      header ??= page.request;
-      items.push(...page.items);
-      accepted.push(...page.accepted);
-      offset = page.next;
+      // Each page is taken into the assembled request while it is charged.
+      offset = await request('recovery_result', { job_id: jobId, offset }, (page) => {
+        header ??= page.request;
+        items.push(...page.items);
+        accepted.push(...page.accepted);
+        return page.next;
+      });
     } while (offset !== null);
     if (items.length !== header.items || accepted.length !== header.accepted) {
       throw new NativeRecoveryError('protocol_error', `The request of job ${jobId} was not delivered whole.`);
@@ -253,20 +281,19 @@ export function createNativeRecovery({
     }
     reconciling.add(projectId);
     try {
-      const requested = await runJob(projectId, fields);
-      // A refusal is retained unheld; any other terminal request may hold a
-      // retained request (a stop accepted after it was retained cancels the
-      // job, a failure to close the store fails it), so it is released
-      // whenever it is not settled here. Releasing an unheld record changes
-      // nothing.
-      if (requested.refused) return Object.freeze({ request: requested, scan: null, settlement: null });
+      const requested = await runJob(projectId, fields, { holds: true });
+      // Any terminal request may hold a retained request (a stop accepted
+      // after it was retained cancels the job, a failure to close the store
+      // fails it), so it is released whenever it is not settled here. A
+      // refusal is retained unheld: its release changes nothing in the
+      // records and ends its delivery owner.
       try {
-        if (requested.state !== 'succeeded' || requested.result?.status !== 'reconciliation') {
+        if (requested.refused || requested.state !== 'succeeded' || requested.result?.status !== 'reconciliation') {
           return Object.freeze({ request: requested, scan: null, settlement: null });
         }
         return await scanAndSettle(projectId, requested);
       } finally {
-        await releaseRequest(requested);
+        await releaseJob(requested);
       }
     } finally {
       reconciling.delete(projectId);
@@ -274,20 +301,22 @@ export function createNativeRecovery({
     }
   }
 
-  // Only the worker's answer, or its confirmed exit, ends the hold on a
-  // retained request. A refused, unanswered or unsent release leaves it with
-  // the worker, so the session is retired and its exit awaited without a
-  // deadline before the reconciliation's reservation is released; the
-  // outcome already reported stands. A record already pruned held nothing,
-  // since a held record never is: the worker holds every reconciliation
-  // request it reports retained, whatever the job's terminal state, so only
-  // the record of a job that reported none may have expired. A worker denying
-  // that it issued the request, or reporting expired one it reported held,
-  // contradicts the outcome it reported, which is then not returned.
-  async function releaseRequest({ jobId, result }) {
+  // Releases a settled job's record: its delivery owner ends, and a
+  // reconciliation request's hold on the request it retained with it. Only
+  // the worker's answer, or its confirmed exit, ends either. A refused,
+  // unanswered or unsent release leaves them with the worker, so the session
+  // is retired and its exit awaited without a deadline before the job's
+  // reservation is released; the outcome already reported stands. A record
+  // already pruned held nothing, since a held record never is: the worker
+  // holds every reconciliation request it reports retained, whatever the
+  // job's terminal state, so only the record of a job that reported none may
+  // have expired. A worker denying that it issued the job, or reporting
+  // expired one it reported held, contradicts the outcome it reported, which
+  // is then not returned.
+  async function releaseJob({ jobId, result }) {
     const held = result?.status === 'reconciliation';
     try {
-      await request('job_release', { job_id: jobId });
+      await request('job_release', { job_id: jobId }, () => undefined);
     } catch (err) {
       if (absent(err) && !held) return;
       await channel.retire();
@@ -345,7 +374,7 @@ export function createNativeRecovery({
     async view(projectId, { after = null, reportsOf = null } = {}) {
       const fields = { scope: scope(projectId), after };
       if (reportsOf !== null) fields.reports = reportsOf;
-      return (await request('recovery_view', fields)).page;
+      return read('recovery_view', fields, { pollMs, consume: (result) => result.page });
     },
 
     /**
@@ -359,13 +388,17 @@ export function createNativeRecovery({
       let digest = null;
       let offset = 0;
       do {
-        const page = await request('recovery_obligations', { ...fields, offset });
-        if (digest !== null && page.digest !== digest) {
-          throw new NativeRecoveryError('obligations_changed', 'The obligations changed while they were read; read them again.');
-        }
-        digest = page.digest;
-        obligations.push(...page.obligations);
-        offset = page.next;
+        offset = await read('recovery_obligations', { ...fields, offset }, {
+          pollMs,
+          consume: (page) => {
+            if (digest !== null && page.digest !== digest) {
+              throw new NativeRecoveryError('obligations_changed', 'The obligations changed while they were read; read them again.');
+            }
+            digest = page.digest;
+            obligations.push(...page.obligations);
+            return page.next;
+          },
+        });
       } while (offset !== null);
       return Object.freeze({ digest, obligations: Object.freeze(obligations) });
     },

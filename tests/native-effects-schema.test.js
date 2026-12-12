@@ -9,7 +9,13 @@ import { readCreationGeneration } from '../src/data/creation-operation-repositor
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
-const NATIVE_TABLES = ['native_operation_items', 'native_operations', 'native_registration_receipts'];
+const NATIVE_TABLES = [
+  'native_operation_items',
+  'native_operations',
+  'native_registration_identities',
+  'native_registration_receipts',
+  'native_registration_refusals',
+];
 // The WAL-reset corruption bug is fixed in SQLite 3.51.3 and later
 // (https://sqlite.org/wal.html, "The WAL-Reset Bug").
 const WAL_RESET_FIX = [3, 51, 3];
@@ -47,7 +53,7 @@ describe('native effect candidate schema', () => {
       // can never cascade into native records.
       for (const table of NATIVE_TABLES) {
         const targets = db.prepare(`SELECT DISTINCT "table" FROM pragma_foreign_key_list('${table}')`).pluck().all();
-        expect(targets.every((target) => target === 'native_operations')).toBe(true);
+        expect(targets.every((target) => target === 'native_operations' || target === 'native_operation_items')).toBe(true);
       }
     } finally {
       closeDatabase(db);

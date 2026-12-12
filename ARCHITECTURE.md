@@ -14,7 +14,7 @@ and are deliberately not repeated here.
 
 The approved native Rust migration is documented separately under
 [docs/native/](docs/native/): the target
-[architecture](docs/native/NATIVE-ARCHITECTURE.md), the staged
+[architecture](docs/native/NATIVE-ARCHITECTURE.md), the foundation-first
 [roadmap](docs/native/NATIVE-MIGRATION-ROADMAP.md), the governing
 [decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md) and verified
 [progress](docs/native/NATIVE-MIGRATION-PROGRESS.md). Those documents describe a
@@ -53,15 +53,255 @@ planned target, not the running system. Three things are kept distinct:
   disposable project directories. Ordinary production operation never starts
   it; the production database, production projects and every production path
   remain outside the dormant native integration, and no production
-  activation has occurred. The uncommitted Stage 05 candidate adds a native
-  processing client and job delivery (`src/native/processing-client.js`,
-  `src/native/job-delivery.js`) and native Archive and Watermark execution;
+  activation has occurred. The former Stage 05 work, committed with the RC-01
+  checkpoint, adds a native processing client and job delivery (`src/native/processing-client.js`,
+  `src/native/job-delivery.js`) and native Archive and Watermark execution
+  (whose durable admission, since RC-02-WP3-C1A, also checks each output's
+  business authorization with fixed reads of the application catalogue);
   they are composed only by the isolated acceptance composition, and ordinary
-  production startup still does not start the worker.
-- **Approved direction.** Native ownership of execution, filesystem operations
-  and recovery follows the replacement roadmap (RC-01 to RC-13); no production
-  filesystem caller has been migrated, and nothing beyond the dormant
-  foundation has shipped.
+  production startup still does not start the worker. The worker source also
+  holds a resumable Archive staging on the permanent continuation engine,
+  with one ledger codec capacity shared by every codec consumer and
+  aggregate specification accounting (DBF-P1-E2B; since DBF-P1-E2D-C1-A
+  and its closure DBF-P1-E2D-C1-B, cumulatively accepted, an Archive
+  job is selected with its specification's
+  complete decoding claim and decodes the delivered text without a generic
+  JSON tree, keeping registration contexts as canonical compact text). Since
+  DBF-P1-E2D-C2 (component acceptance by the user 2026-12-08, PASS WITH
+  ASSIGNED RECEIVERS) the private Archive staging
+  (`archive_staging`) runs as continuation steps that wait for codec
+  capacity holding no worker, and permanent resumable Watermark staging
+  phases exist, composed by nothing yet; `archive_create` and
+  `watermark_create` are still synchronous bodies that keep their workers
+  while they wait for the codec, so the composition offering them beside
+  codec continuations is not one to accept or activate (CODEC-01). The
+  worker source also holds
+  the shared resumable
+  physical execution of generated outputs that consumes that staging's
+  result through publication, replacement and the durable completion to a
+  registration-ready boundary (DBF-P1-E2C1; what it needs from an issued
+  effect to the acceptance of its recording is made before the effect, and
+  its completion is refused while a call is unresolved, DBF-P1-E2C1-C1,
+  accepted within its verified scope; the recording of an issued call's
+  known outcome is attempted again automatically through recoverable
+  failures, and otherwise handed back at once as a typed unresolved result
+  carrying the actual outcome while the job's resources and grants are
+  released and the records keep the call protected for recovery; a lock
+  within the write owner's connection reopens that connection, and invalid
+  database authority is never written through again and closes physical
+  issue under it, DBF-P1-E2C1-C2 components accepted within their verified
+  scope, SET-01 and SET-02 in DBF-P1-E2C1-C3, accepted within its verified
+  scope), whose round
+  is then registered
+  by the session's native write owner through the shared registration
+  transaction (DBF-P1-E2C2), a business refusal being recorded in the
+  candidate native schema's refusal table under the round and permit
+  (DBF-P1-E2C2-C1, REG-02), and which also registers a recovered
+  operation's round from its durable records alone, under the job's
+  ownership, requesting an unconfirmed historical round again (DBF-P1-E2D-B1,
+  REG-03), which a recovery job can enter as an independent job of its own
+  under the operation's exact ownership, with protected capacity sized from
+  the records beforehand and no project grant, handing the complete
+  registration standing of every round on (DBF-P1-E2D-B2-WP1, accepted
+  within its verified scope), and after which one shared cleanup
+  continuation, for live and recovered registrations alike, restores,
+  removes, disposes of and settles what the records authorize, each action
+  under a permit for exactly that action and recorded as an exact
+  transition through the write owner (DBF-P1-E2D-B2-WP2, accepted within
+  its verified scope; its standing overlay and lost planning confirmation
+  corrected by DBF-P1-E2D-B2-WP3; E2D-B2 cumulatively accepted). The live
+  chain's settlement owns, from before its first command, at least one
+  cleanup outcome and one structural reservation of its outputs' results
+  and successors, moved through registration and cleanup to the cleanup's
+  result; a live cleanup carries its outputs and held directory across
+  further registration rounds within the same job and clears an execution
+  that staged nothing. The structural reservation is its own resource,
+  `Structures`, distinct from the specification reservation a producer
+  holds: ordinary for live operations, protected for recovered entries.
+  Cleanup planning reads a bounded window of item records, and a round's
+  registration keeps bounded registration standings and no member or
+  retained ordinals, so its structural claim does not grow with an
+  operation's members or rounds. The registration transaction reads a
+  round's members one at a time, validating them all in one reading before
+  its statements apply them in another, with each member's context decoded
+  only for what registration reads, so its working storage on the write
+  owner is bounded and counted in the round's claim; atomicity, savepoint,
+  receipt and refusal are unchanged (DBF-P1-E2D-D2, corrected by
+  DBF-P1-E2D-D2-C1, DBF-P1-E2D-D2-C2A, DBF-P1-E2D-D2-C2B and
+  DBF-P1-E2D-D2-C2B-C1; implemented, not activated; cumulative D2
+  accepted and closed by the user). A result-bearing generated job owns
+  one immutable result in its own job-table record from its admission,
+  bounded by one of 256 result slots taken at admission (D3-DEC06,
+  D3-DEC07; fixed metadata within 16 384 bytes per slot, 4 MiB in all,
+  D3-DEC10) rather than by execution capacity: it runs and settles as
+  any continuation job, and its result keeps only the part of the
+  ordinary `Structures` and `Outcomes` reservations its execution held
+  that its surviving storage measures, the rest released after the
+  storage it covered; it is sealed with the job's terminal state and
+  kept, exempt from pruning, until its delivery owner acknowledges or
+  surrenders it, never holding protected capacity (DBF-P1-E2D-D3-1,
+  failed review D3-1-R1, corrected by DBF-P1-E2D-D3-1-C1: implemented,
+  not activated; cumulative D3-1 accepted and closed). Delivery is
+  DBF-P1-E2D-D3-2: its permanent native correlated transport (D3-2-A:
+  one reader, fixed communication builders and one writer per session,
+  negotiated correlated exchanges, ownership-based protected service,
+  reader-side retirement entry and deadline-aware stdin/stdout) is
+  implemented and not activated; it failed review D3-2-A-R1 and its
+  bounded correction (DBF-P1-E2D-D3-2-A-C1: one retirement deadline
+  begun at any session end, no queued work started once nothing can be
+  delivered, typed handshake and ordinary decoding, protected recovery
+  paging) was accepted with A (D3-2-A-ACC). Compact job status and the
+  typed result cursor (DBF-P1-E2D-D3-2-B: exact result identity, bounded
+  repeatable pages, acknowledgement and surrender) are implemented and not
+  activated; they failed review D3-2-B-R1 and their bounded correction
+  (DBF-P1-E2D-D3-2-B-C1: a protocol invocation's stderr non-blocking
+  through its retirement, so no diagnostic holds up retirement or exit;
+  exact ended-owner identity) was accepted with B (D3-2-B-ACC). The Node
+  side (DBF-P1-E2D-D3-2-C, under the provisional allowance D3-DEC21) is
+  implemented and not activated: one correlated client per worker
+  connection (one reader, one writer, per-class exchange credit released
+  only on the answer, bounded waiting new work, decoded answers charged
+  until consumed), shared status queries counted through every
+  subscriber's consumption, and one shared incremental consumer that
+  delivers a retained result's typed facts to an explicit server-side
+  destination before it is acknowledged. Its connected verification
+  found a native exchange-release race (D3-2-C-F1); DBF-P1-E2D-D3-2-C-C1
+  corrected it in the transport (a reply's final byte and the release of
+  its exchange in one critical section, no lock held while waiting for
+  output) and completed the connected verification.
+  DBF-P1-E2D-D3-2-C-C2 bounded the client's delivery owners at the
+  session's 256, each reserved only as its submission is written and
+  ended only by its job record's release or the job's absence from the
+  worker, and made recovery release every settled job's record. The
+  independent cumulative D3 review (D3-R1) failed: a restart requested
+  after a complete traversal whose destination's finish failed read
+  nothing, so an unrestarted destination could be acknowledged.
+  DBF-P1-E2D-D3-2-C-C3 made a requested restart take precedence over a
+  completed traversal, with every restarted page read and that traversal
+  finished before acknowledgement. The focused independent cumulative
+  D3 re-review (D3-R2) passed with assigned receivers; cumulative C and
+  D3 are accepted and closed. EA-P1-WP1 (accepted and closed) received
+  the shared prerequisites of the permanent Archive composition: a
+  restart attempt's refusal undoes only that attempt, never an earlier
+  one of unknown outcome; the generated execution's check before any
+  effect also covers the bounded detail a staged output's result can
+  still be given. The composition itself (EA-P1-WP2) stopped at its
+  presentation-allocation gate (EA-01) and is suspended. The reporting
+  foundation (EA-P2A, implemented as EA-P2A-RESUME3, returned REVISE by
+  its independent review and corrected as EA-P2A-RESUME3-C1, whose
+  review C1-R1 returned REVISE at the HTTP delivery boundary, corrected
+  again as EA-P2A-RESUME3-C2, whose focused independent verification
+  C2-R1 passed with nonblocking findings; formally accepted and closed
+  by the user within its dormant component scope, gates G1 to G5
+  satisfied; not activated) adds a native report
+  store: a completed generated result's report (its original selection,
+  every output's outcome, derived members, the registered identities and
+  full diagnostics, conditions included) is published to session-local
+  native memory under an eighth ledger resource (`Reports`,
+  268 435 456 B, bytes only) reserved before any effect, and read a page
+  at a time (`GET /processing/jobs/:id/report`, the native page passed
+  through as received; its sections are sources, artifacts, members,
+  identities and diagnostics). One permanent HTTP reporting allowance of
+  2 097 152 B and at most eight detail readers (EA-10, clarified by EA-10A)
+  covers report detail and the status within its boundary: a permanent
+  report-bearing job's status in every state (a contract fixed when the
+  job is submitted, kept whatever becomes of its report) and any job's
+  queued or running status. Each is charged before any part of its body
+  exists (a status for an upper bound computed from the job's fields that
+  covers its serialization's copies alive at once), nothing is charged
+  less than it can own or admitted beyond the allowance, and a request
+  that does not fit is refused at once (CAP-01, no Retry-After). A detail
+  reader stays charged until both its native retrieval and its response
+  have ended, released once. An outgoing job's terminal result (legacy
+  processing, Convert, Workflow Prompt, Rename, and the deployed native
+  Archive and Watermark results) keeps its existing presentation outside
+  that allowance until its own replacement (remaining native migration
+  and legacy retirement; EA-P2B for Archive, EW for Watermark), never as a
+  fallback of a report-bearing job. Control, settlement, publication,
+  acknowledgement and release never depend on it. A report is
+  evicted only once its result was acknowledged by its consumer and no
+  reader holds it; a surrendered result's report stays until the session
+  ends. A result is acknowledged only after that publication is
+  confirmed. Native registration records the identities it returns
+  (`native_registration_identities`, REG-05) in its own transaction, the
+  receipt carrying their count, and a committed registration delivers
+  those same rows to its result's report; a database from before them is
+  upgraded only by its generation's writer. The compact Archive
+  specification names its selected sources once with their original
+  owner token (a dormant Node builder produces it), which the staging
+  revalidates at execution in one interruptible pass on the write owner
+  (EA-16R: same asset, same path, still present, token still bound), with
+  no content identity of the sources. EA-02-WP1 (accepted and closed) changed
+  the shared native reservation fairness (EA-09): an ordinary capacity
+  waiter is passed by at most one later reservation that takes what it
+  needs, after which its whole need is kept from later ordinary requests
+  until it is served. EA-02-WP2 was returned for revision (EA-02-WP2-R1
+  REVISE: its project-level shared/exclusive authority was not exact,
+  its authority waiters could deadlock or block other projects through
+  ageing, and its queued-project preference was rejected); its
+  correction EA-02-WP2-C1 was returned for revision in turn, and the
+  second correction EA-02-WP2-C2 (accepted and closed by the user;
+  dormant, no composition submits it) gives the native engine
+  exact operation authority (`jobs::authority`): a phased gated
+  continuation, today only the dormant permanent Archive staging, takes
+  no project grant, so it is selected, prepares and waits without holding
+  up or waiting for its project's other jobs, and acquires the read
+  claims of its footprint together with its execution capacity in one
+  transition; each planned write is claimed only at its own durable
+  admission, where another job holds a read of its entry (or beneath an
+  entry it vacates) or a whole-binding claim. Reads share, disjoint paths
+  are independent, write/write conflicts stay the durable admission's; a
+  waiter whose claims are not grantable takes no part in the capacity
+  rules. Temporary contention is never a business refusal: a publication
+  defers an output whose destination is read, publishes its independent
+  outputs, and waits for the claim without a worker, read or transaction
+  (`Wait::Claim`); the durable execution admits independent items out of
+  order at their own ordinals and records as never attempted only items
+  the records show never admitted. Before it accesses the project, the
+  staging verifies, under its granted reads, the catalogue project, its
+  bound directory ownership and contained marker, and that no pending
+  durable effect of another operation affects a source it reads; it waits
+  for an owned obligation's settlement holding nothing (`Wait::Settle`,
+  woken by the operation's committed writes or ownership end, then
+  verified again), and ends with an unresolved-recovery dependency where
+  no job owns the obligation. A recovered restoration claims the write of
+  the path it recreates before it is issued. Granted (unmigrated) jobs
+  still exclude every claim of their project both ways. The staging
+  revalidates its project and its ownership token in every admission
+  transaction. Production jobs all keep the project grant.
+  Recovery composes them
+  for this database generation's native generated operations
+  (DBF-P1-E2D-B2-WP3-C1, its components accepted within their verified
+  scope; closed by DBF-P1-E2D-B2-WP3-C2; E2D-B2 cumulatively accepted and
+  closed by the user after E2D-B2-WP3-C2-R1): "Check again" runs its synchronous pass over everything else,
+  then enters each such operation as a child job, bounded only by the
+  protected share left free (REC-01; no count of its own), and joins them
+  all. The engine keeps a job with a running child non-terminal, however
+  its own work ended (failure, panic, a retirement's drain), so Node's
+  project coordination, released only on a terminal job or a confirmed
+  worker exit, covers every entered operation (REC-02, REC-03); "Retry registration"
+  and an explicit disposal hand their job over to the same continuations,
+  the disposal restricted to its one item. Interrupted preparations and
+  executions are classified in the continuations, and what an action
+  establishes once issued is written into storage reserved before it. The
+  live composition is not activated, so Archive still runs as its
+  synchronous body; recovery of other operations still runs on its own
+  connection, deciding registration authority from the complete standing
+  of every round rather than from receipts alone, as the shared cleanup
+  does. Retirement beginning interrupts no write attempt; once its drain
+  has ended, a write attempt still under way stops, observing the drain's
+  end itself, whether the client stays connected or not, between the items
+  of its substantial loops and, through SQLite's progress handler, within
+  its statements, and is rolled back if it had not committed; the write
+  owner then opens no store again and reports a store that fails to close
+  (D1-INT, DBF-P1-E2D-D1-C1 and its correction DBF-P1-E2D-D1-C2; cumulative
+  DBF-P1-E2D-D1 accepted 2026-12-08).
+- **Approved direction.** Native ownership of application database access,
+  job orchestration, filesystem operations, recovery and scanning follows the
+  foundation-first roadmap, which superseded the RC-01 to RC-13 sequencing;
+  its first work is the shared database and persistence foundation. No
+  production filesystem caller or database responsibility has been migrated,
+  and nothing beyond the dormant foundation has shipped.
 
 This document is updated as each migrated responsibility actually ships.
 
@@ -119,6 +359,38 @@ ownership is not expanded, and the legacy Node.js backend is not being
 repaired or modernized: its remaining core responsibilities are replaced by
 the Rust core milestone by milestone. Each temporary legacy limitation is
 disclosed with its native retirement milestone.
+
+**Migration scope (approved, SC-01 and SC-02).** The objective is the
+finished Rust backend, not a perfected intermediate hybrid backend.
+Permanent Rust defects are corrected; legacy Node.js defects are ordinarily
+eliminated by native replacement; a temporary compatibility defect may be
+resolved by advancing its retirement rather than by repair. Node.js keeps only
+its necessary permanent web integration: typed native requests, responsive
+native protocol communication, authentication and authorization integration,
+result delivery, worker supervision, connection and application lifecycle
+integration, and retirement of superseded backend callers. No new temporary
+Node.js registration infrastructure is introduced. This allows no new
+ordinary-production regression, no loss of existing data protection or
+existing-install compatibility, and no waiver of a permanent correctness
+defect. The approved permanent execution, resource, persistence and
+retirement architecture (AP-01 to AP-11, AR-01 to AR-04) is described in
+[NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#permanent-execution-resources-and-retirement);
+it is not implemented, and ordinary production ownership is unchanged.
+
+**Database ownership (approved target, not implemented).** Rust becomes the
+sole owner of application database access, through complete typed repository
+and business operations that own their transactions; Node.js keeps its web
+responsibilities and obtains the persistence they need through typed native
+operations, never through arbitrary SQL over IPC or a transaction split
+across Node.js and Rust requests. SQLite and its one-writer-at-a-time
+constraint, the migration history and the database and backup formats are
+preserved. No application write transaction may span filesystem or SMB work,
+hashing, codecs, network delivery or IPC and job waits. The database
+lifecycle (startup, migrations, Backup, Restore and connection retirement)
+moves under one Rust authority. **Current state:** Node.js owns the database
+lifecycle (§8, §15) and nearly every business transaction; the dormant native
+store writes only its own effect tables. The rules and status are in
+[NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#database-ownership-and-transactions).
 
 **Filesystem operating contract.** Ordinary local and SMB storage are
 supported, including external browsing and reading and external changes
@@ -771,6 +1043,13 @@ media paths can never be shadowed by a future broadening of the viewer route.
   integrity.
 - `runMigrations(db, dir)` — the migration runner.
 - `closeDatabase(db)`.
+
+**Current transitional behavior.** Node.js is today the database lifecycle
+authority: this module, the startup migration runner and the Backup and
+Restore service (§15). The approved target transfers that lifecycle to one
+Rust authority while preserving this migration history, the database format
+and the backup format; it is not implemented and not active (see "Database
+ownership" under [Governing contracts](#governing-contracts)).
 
 **Migration model.** [`migrations/`](migrations/) holds forward-only SQL
 files named `NNN_description.sql`. The runner:
@@ -4505,7 +4784,33 @@ influence what the subsequent check-and-remove inspects. Deliberately
 absent: a "restore quarantined directory" operation. Node has no portable
 atomic rename-if-absent for directories, so
 `restoreQuarantinedCategoryDir` **reports** why it cannot restore and mutates
-nothing, rather than racing a concurrent creator.
+nothing, rather than racing a concurrent creator. Only in the isolated native
+acceptance composition (dormant in production), a category directory's
+deletion is instead the native category deletion, which captures the
+directory under durable admission, or establishes it absent under the same
+protection, and has Node delete the row as its registration; Node then
+performs no filesystem step for it. A registration that is definitively
+refused is closed and the directory restored by the worker, never over
+another entry. In that composition, creating a category directory (adding an
+enabled category, or enabling one whose directory is missing) runs its
+existing `mkdir` and catalogue write inside one transaction with the native
+pending-path check, so it is refused while a native deletion holds the path;
+catalogue-only category changes are not affected
+([NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation),
+"Category directory deletion").
+
+**Known defect: database writes blocked during category directory creation
+(current transitional behavior).** Holding a SQLite write transaction across
+the directory `mkdir` and `lstat` calls blocks every other database writer
+for as long as that filesystem work takes, which on SMB storage can be long.
+A retained two-connection probe shows this in the native acceptance
+composition above and, for adding an enabled category, in the ordinary
+production (legacy) composition. It is not corrected. The permanent
+correction is native category creation, with filesystem work outside
+database write transactions; no further Node.js transaction workaround is
+made, and the legacy path is disclosed rather than repaired
+([NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#outstanding-rc-02-findings-and-receiving-packages),
+Finding 1).
 
 **Legacy `project.json`.** SQLite is the sole runtime authority for project
 and project-category metadata (title, slug, description, notes, link, status,
@@ -4959,7 +5264,8 @@ a processing run can never begin between traversal and reconciliation.
 This whole-scan coordination is current transitional behavior, not a target
 invariant: under the concurrency contract (§1) a Scan neither refuses nor
 holds up other operations, and other operations do not refuse a Scan.
-Scanning moves to the Rust core under the replacement roadmap (RC-09).
+Scanning moves to the Rust core under the foundation-first roadmap
+(priority F; formerly RC-09).
 
 Inside the lock:
 

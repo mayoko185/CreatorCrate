@@ -6,7 +6,11 @@ import express from 'express';
 import Database from 'better-sqlite3';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
-import { createProcessingRouter } from '../src/routes/processing.js';
+import http from 'node:http';
+import {
+  REPORT_PAGE_RESPONSE_BYTES, REPORT_READERS, RESPONSE_BYTES, RESPONSE_METADATA_BYTES, createProcessingRouter,
+  createResponseLedger, jsonBound, statusResponseBytes,
+} from '../src/routes/processing.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import { AssetProcessingError } from '../src/services/asset-processing-service.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
@@ -1729,6 +1733,13 @@ describe('processing HTTP routes under native processing', () => {
     client.getJob.mockRejectedValue(new NativeProcessingError('native_unavailable', 'gone'));
     const unavailable = await request(app).get('/processing/jobs/done').expect(503);
     expect(unavailable.body.error.code).toBe('PROCESSING_UNAVAILABLE');
+    expect(unavailable.headers['retry-after']).toBeUndefined();
+
+    // Temporary overload: nothing was admitted, and the request may be asked again shortly.
+    client.getJob.mockRejectedValue(new NativeProcessingError('native_busy', 'busy'));
+    const busy = await request(app).get('/processing/jobs/done').expect(503);
+    expect(busy.body.error.code).toBe('PROCESSING_BUSY');
+    expect(busy.headers['retry-after']).toBe('1');
   });
 
   it('runs Conversion as a legacy-body job, offers no operation it cannot execute, and reports a refused submission', async () => {
@@ -1755,5 +1766,381 @@ describe('processing HTTP routes under native processing', () => {
     const failed = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(503);
     expect(failed.body.error.code).toBe('PROCESSING_UNAVAILABLE');
     expect(client.tickets.at(-1).release).toHaveBeenCalledOnce();
+
+    client.submit.mockRejectedValue(new NativeProcessingError('native_busy', 'busy'));
+    const busy = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(503);
+    expect([busy.body.error.code, busy.headers['retry-after']]).toEqual(['PROCESSING_BUSY', '1']);
+    expect(client.tickets.at(-1).release).toHaveBeenCalledOnce();
+  });
+
+  describe('native job reports', () => {
+    const PAGE = { section: 'sources', total: 1, next: null, summary: { outputs: 1 }, items: [{ ordinal: 0, asset_id: 9, path: 'a"é.png' }] };
+    // As the native client returns a page: its head, and the report object's
+    // JSON as the worker wrote it.
+    const served = () => ({
+      section: PAGE.section, total: PAGE.total, next: PAGE.next, summary: PAGE.summary, body: Buffer.from(JSON.stringify(PAGE)),
+    });
+
+    function reportHarness(getJobReport, getJob) {
+      const client = nativeClient();
+      client.getJobReport = vi.fn(getJobReport);
+      if (getJob) client.getJob = vi.fn(getJob);
+      const harness = createHarness({ nativeProcessingClient: client });
+      return { ...harness, client };
+    }
+
+    // A raw HTTP GET on `port` whose response is not read until `resume`
+    // (backpressure), or is aborted with `abort`.
+    function stalled(port, url) {
+      let response;
+      const req = http.get({ port, path: url, agent: false });
+      const started = new Promise((resolve) => {
+        req.on('response', (res) => { res.pause(); response = res; resolve(res.statusCode); });
+      });
+      req.on('error', () => {});
+      return {
+        started,
+        resume: () => new Promise((resolve) => { response.on('end', resolve); response.resume(); }),
+        abort: () => req.destroy(),
+      };
+    }
+
+    it('reads one page of a section from a cursor, writes it as the worker encoded it, and maps every refusal', async () => {
+      const { app, client } = reportHarness(async (id, { cursor }) => {
+        if (id === 'unknown') return null;
+        if (id === 'none') throw new NativeProcessingError('report_unavailable', 'none');
+        if (id === 'gone') throw new NativeProcessingError('report_expired', 'gone');
+        if (cursor?.position === 5) throw new NativeProcessingError('report_cursor', 'cursor');
+        return served();
+      });
+      const page = await request(app).get('/processing/jobs/job-1/report?section=sources&position=0&offset=0').expect(200);
+      expect(page.body).toEqual({ ok: true, report: PAGE });
+      expect(page.text).toBe(`{"ok":true,"report":${JSON.stringify(PAGE)}}`);
+      expect(Number(page.headers['content-length'])).toBe(Buffer.byteLength(page.text));
+      expect(page.headers['cache-control']).toBe('no-store');
+      expect(client.getJobReport).toHaveBeenCalledWith('job-1', { section: 'sources', cursor: { position: 0, offset: 0 } });
+      await request(app).get('/processing/jobs/job-1/report?section=members').expect(200);
+      expect(client.getJobReport).toHaveBeenLastCalledWith('job-1', { section: 'members', cursor: null });
+      const codes = async (url, status) => (await request(app).get(url).expect(status)).body.error.code;
+      expect(await codes('/processing/jobs/unknown/report?section=sources', 404)).toBe('PROCESSING_JOB_NOT_FOUND');
+      expect(await codes('/processing/jobs/none/report?section=sources', 404)).toBe('PROCESSING_REPORT_NOT_FOUND');
+      expect(await codes('/processing/jobs/gone/report?section=sources', 410)).toBe('PROCESSING_REPORT_EXPIRED');
+      expect(await codes('/processing/jobs/job-1/report?section=sources&position=5', 400)).toBe('INVALID_REPORT_CURSOR');
+      expect(await codes('/processing/jobs/job-1/report?section=everything', 400)).toBe('INVALID_REPORT_SECTION');
+      expect(await codes('/processing/jobs/job-1/report?section=sources&position=-1', 400)).toBe('INVALID_REPORT_CURSOR');
+      expect(await codes('/processing/jobs/job-1/report?section=sources&position=1.5', 400)).toBe('INVALID_REPORT_CURSOR');
+      expect(client.getJobReport).toHaveBeenCalledTimes(6);
+    });
+
+    it('serves eight detail readers at once while status and cancellation go on, refuses the ninth at once without Retry-After, and admits the next once a response ends', async () => {
+      const pending = [];
+      const { app, client } = reportHarness(() => new Promise((resolve) => { pending.push(resolve); }));
+      client.snapshots.set('j-status', { id: 'j-status', state: 'running', progress: null, result: null, error: null });
+      const server = app.listen(0);
+      try {
+        const agent = request(server);
+        const held = Array.from({ length: 8 }, (_, n) => agent.get(`/processing/jobs/j${n}/report?section=sources`).then((r) => r));
+        await vi.waitFor(() => expect(pending).toHaveLength(8));
+        // Status and accepted-work control never wait for detail readers.
+        const status = await agent.get('/processing/jobs/j-status').expect(200);
+        expect(status.body.job).toEqual({ id: 'j-status', state: 'running', progress: null, result: null, error: null });
+        await agent.post('/processing/jobs/j-status/cancel').expect(409);
+        expect(client.cancel).toHaveBeenCalledWith('j-status');
+        const refused = await agent.get('/processing/jobs/j8/report?section=sources').expect(503);
+        expect(refused.body.error.code).toBe('PROCESSING_REPORT_BUSY');
+        expect(refused.headers['retry-after']).toBeUndefined();
+        expect(client.getJobReport).toHaveBeenCalledTimes(8);
+        pending.shift()(served());
+        expect((await held[0]).status).toBe(200);
+        const admitted = agent.get('/processing/jobs/j9/report?section=sources').then((r) => r);
+        await vi.waitFor(() => expect(pending).toHaveLength(8));
+        for (const resolve of pending.splice(0)) resolve(served());
+        expect((await Promise.all([...held.slice(1), admitted])).map((r) => r.status)).toEqual(Array(8).fill(200));
+      } finally {
+        await new Promise((resolve) => { server.close(resolve); });
+      }
+    });
+
+    it('keeps an aborted reader and its bytes charged until its native retrieval settles, never writes to it, and releases each charge once', async () => {
+      // Retention under a non-draining Linux socket is checked over a real
+      // socket by the work package's transport check: on this host the
+      // loopback socket accepts any body at once, so a response finishes as
+      // soon as it is written.
+      const ledger = createResponseLedger();
+      const waiting = new Map();
+      const client = nativeClient();
+      client.getJobReport = vi.fn((id) => new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); }));
+      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
+      const { port } = listening.address();
+      const write = vi.spyOn(http.ServerResponse.prototype, 'write');
+      const idle = { readers: 0, bytes: 0, responses: 0 };
+      const full = { readers: 8, bytes: 8 * REPORT_PAGE_RESPONSE_BYTES, responses: 8 };
+      try {
+        const agent = request(listening);
+        const readers = Array.from({ length: 8 }, (_, n) => stalled(port, `/processing/jobs/d${n}/report?section=sources`));
+        await vi.waitFor(() => expect(waiting.size).toBe(8));
+        expect(ledger.usage).toEqual(full);
+        // Its client goes away before the worker answered: the retrieval
+        // still owns its exchange, so its reader and bytes stay charged.
+        readers[0].abort();
+        readers[1].abort();
+        await new Promise((resolve) => { setTimeout(resolve, 50); });
+        expect(ledger.usage).toEqual(full);
+        const ninth = await agent.get('/processing/jobs/d8/report?section=sources').expect(503);
+        expect(ninth.body.error.code).toBe('PROCESSING_REPORT_BUSY');
+        expect(waiting.has('d8')).toBe(false);
+        // The aborted retrieval settles with its page: dropped unwritten,
+        // then released once.
+        const writes = write.mock.calls.length;
+        waiting.get('d0').resolve(served());
+        await vi.waitFor(() => expect(ledger.usage.readers).toBe(7));
+        expect(write.mock.calls.length).toBe(writes);
+        expect(ledger.usage).toEqual({ readers: 7, bytes: 7 * REPORT_PAGE_RESPONSE_BYTES, responses: 7 });
+        // One that fails after its client went away is released once too.
+        waiting.get('d1').reject(new NativeProcessingError('native_unavailable', 'down'));
+        await vi.waitFor(() => expect(ledger.usage.readers).toBe(6));
+        expect(write.mock.calls.length).toBe(writes);
+        // Later readers are admitted again.
+        const later = agent.get('/processing/jobs/d9/report?section=sources').then((r) => r);
+        await vi.waitFor(() => expect(waiting.has('d9')).toBe(true));
+        expect(ledger.usage.readers).toBe(7);
+        waiting.get('d9').resolve(served());
+        expect((await later).status).toBe(200);
+        // The rest finish (finish and close both follow): released once each.
+        for (let n = 2; n < 8; n += 1) waiting.get(`d${n}`).resolve(served());
+        expect(await Promise.all(readers.slice(2).map((reader) => reader.started))).toEqual(Array(6).fill(200));
+        await Promise.all(readers.slice(2).map((reader) => reader.resume()));
+        await vi.waitFor(() => expect(ledger.usage).toEqual(idle));
+        await settle();
+        expect(ledger.usage).toEqual(idle);
+      } finally {
+        write.mockRestore();
+        await new Promise((resolve) => { listening.close(resolve); });
+      }
+    });
+
+    it('keeps a reader charged through its response once its page arrived, and through a refusal it answers', async () => {
+      const ledger = createResponseLedger();
+      const waiting = new Map();
+      const client = nativeClient();
+      client.getJobReport = vi.fn((id) => new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); }));
+      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
+      const { port } = listening.address();
+      try {
+        const refused = stalled(port, '/processing/jobs/r1/report?section=sources');
+        await vi.waitFor(() => expect(waiting.has('r1')).toBe(true));
+        waiting.get('r1').reject(new NativeProcessingError('report_expired', 'gone'));
+        expect(await refused.started).toBe(410);
+        await refused.resume();
+        await vi.waitFor(() => expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 }));
+        const page = stalled(port, '/processing/jobs/r2/report?section=sources');
+        await vi.waitFor(() => expect(waiting.has('r2')).toBe(true));
+        waiting.get('r2').resolve(served());
+        expect(await page.started).toBe(200);
+        // Its client goes away once the page is being delivered: released
+        // once its response has ended (finished or closed).
+        page.abort();
+        await vi.waitFor(() => expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 }));
+      } finally {
+        await new Promise((resolve) => { listening.close(resolve); });
+      }
+    });
+
+    it('classifies status by the job\'s presentation contract: report-bearing and queued or running status within the allowance, an outgoing terminal result outside it', async () => {
+      // An allowance already full: nothing within it can be admitted now.
+      const ledger = createResponseLedger({ bytes: 1 });
+      const client = nativeClient();
+      const summary = { outputs: 2, identities: { state: 'recorded', count: 2 } };
+      const published = { state: 'published', summary, detail: 'available' };
+      const large = { items: 'x'.repeat(4 * RESPONSE_BYTES) };
+      const jobs = {
+        // Permanent report-bearing in every state and publication.
+        'rb-queued': { state: 'queued', report: null },
+        'rb-running': { state: 'running', progress: { completed: 1, total: 2 }, report: null },
+        'rb-published': { state: 'succeeded', report: published },
+        'rb-expired': { state: 'succeeded', report: { ...published, detail: 'expired' } },
+        'rb-unpublished': { state: 'succeeded', report: null },
+        'rb-failed': { state: 'failed', report: null, error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } },
+        // Outgoing: bounded while queued or running.
+        'out-queued': { state: 'queued' },
+        'out-running': { state: 'running', progress: { completed: 0, total: 3 } },
+      };
+      for (const [id, fields] of Object.entries(jobs)) {
+        client.snapshots.set(id, {
+          id, progress: null, result: null, error: null, ...fields,
+          ...(id.startsWith('rb-') ? { presentation: 'report' } : { presentation: 'result' }),
+        });
+      }
+      for (const state of ['succeeded', 'failed', 'cancelled']) {
+        client.snapshots.set(`out-${state}`, {
+          id: `out-${state}`, state, progress: null, result: large, error: null, report: null, presentation: 'result',
+        });
+      }
+      // The legacy processing service's snapshot carries no contract: outgoing.
+      client.snapshots.set('legacy-done', { id: 'legacy-done', state: 'succeeded', progress: null, result: large, error: null });
+      const stringify = vi.spyOn(JSON, 'stringify');
+      try {
+        const { app } = createHarness({ nativeProcessingClient: client, responseLedger: ledger });
+        for (const id of Object.keys(jobs)) {
+          const busy = await request(app).get(`/processing/jobs/${id}`).expect(503);
+          expect(busy.body.error.code, id).toBe('PROCESSING_STATUS_BUSY');
+          expect(busy.headers['retry-after'], id).toBeUndefined();
+        }
+        // Refused before its projection or text existed: only the refusal
+        // itself was serialized.
+        expect(stringify.mock.calls.every(([value]) => value?.ok === false)).toBe(true);
+        for (const id of ['out-succeeded', 'out-failed', 'out-cancelled', 'legacy-done']) {
+          const served = await request(app).get(`/processing/jobs/${id}`).expect(200);
+          expect(served.body.job.result).toEqual(large);
+        }
+        expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 });
+      } finally {
+        stringify.mockRestore();
+      }
+      const { app } = createHarness({ nativeProcessingClient: client });
+      // Report-bearing status keeps its bounded summary-first form whatever
+      // its report's publication: never an outgoing result.
+      client.snapshots.set('rb-stray', {
+        id: 'rb-stray', state: 'succeeded', progress: null, result: large, error: null, report: published, presentation: 'report',
+      });
+      expect((await request(app).get('/processing/jobs/rb-stray').expect(200)).body.job).toEqual({
+        id: 'rb-stray', state: 'succeeded', progress: null, result: null, error: null, report: published,
+      });
+      expect((await request(app).get('/processing/jobs/rb-unpublished').expect(200)).body.job).toEqual({
+        id: 'rb-unpublished', state: 'succeeded', progress: null, result: null, error: null,
+      });
+      expect((await request(app).get('/processing/jobs/rb-running').expect(200)).body.job).toEqual({
+        id: 'rb-running', state: 'running', progress: { completed: 1, total: 2 }, result: null, error: null,
+      });
+    });
+
+    it('serves a previously valid large outgoing result while eight detail readers hold the allowance, charging nothing to it, and still admits bounded status', async () => {
+      const ledger = createResponseLedger();
+      const pending = [];
+      const client = nativeClient();
+      client.getJobReport = vi.fn(() => new Promise((resolve) => { pending.push(resolve); }));
+      const large = { result: { archives: Array.from({ length: 2000 }, (_, n) => ({ path: `out/${n}-${'é'.repeat(700)}.zip` })) } };
+      client.snapshots.set('archive-done', {
+        id: 'archive-done', state: 'succeeded', progress: null, result: large, error: null, report: null, presentation: 'result',
+      });
+      client.snapshots.set('running', { id: 'running', state: 'running', progress: null, result: null, error: null, presentation: 'result' });
+      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
+      try {
+        const agent = request(listening);
+        const held = Array.from({ length: 8 }, (_, n) => agent.get(`/processing/jobs/j${n}/report?section=sources`).then((r) => r));
+        await vi.waitFor(() => expect(pending).toHaveLength(8));
+        const occupied = { readers: 8, bytes: 8 * REPORT_PAGE_RESPONSE_BYTES, responses: 8 };
+        expect(ledger.usage).toEqual(occupied);
+        const outgoing = await agent.get('/processing/jobs/archive-done').expect(200);
+        expect(Buffer.byteLength(outgoing.text)).toBeGreaterThan(RESPONSE_BYTES);
+        expect(outgoing.body.job.result).toEqual(large);
+        expect(ledger.usage).toEqual(occupied);
+        const status = await agent.get('/processing/jobs/running').expect(200);
+        expect(status.body.job).toEqual({ id: 'running', state: 'running', progress: null, result: null, error: null });
+        for (const resolve of pending.splice(0)) resolve(served());
+        expect((await Promise.all(held)).map((r) => r.status)).toEqual(Array(8).fill(200));
+        await vi.waitFor(() => expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 }));
+      } finally {
+        await new Promise((resolve) => { listening.close(resolve); });
+      }
+    });
+
+    it('serves the identities section as the worker encoded it, full-width identities and roles byte for byte', async () => {
+      const identities = {
+        section: 'identities', total: 3, next: null, summary: { outputs: 2, identities: { state: 'recorded', count: 3 } },
+        items: [
+          { ordinal: 0, role: 'artifact', entity_id: 1 },
+          { ordinal: 0, role: 'asset', entity_id: 2 },
+          { ordinal: 2, role: 'artifact', entity_id: 3 },
+        ],
+      };
+      // Beyond 2^53: written as the worker wrote it, never parsed here.
+      const text = JSON.stringify(identities).replace('"entity_id":3', '"entity_id":9223372036854775807');
+      const { app, client } = reportHarness(async (id, { section }) => ({
+        section, total: 3, next: null, summary: identities.summary, body: Buffer.from(text),
+      }));
+      const page = await request(app).get('/processing/jobs/job-1/report?section=identities').expect(200);
+      expect(page.text).toBe(`{"ok":true,"report":${text}}`);
+      expect(page.text).toContain('"entity_id":9223372036854775807');
+      expect(client.getJobReport).toHaveBeenCalledWith('job-1', { section: 'identities', cursor: null });
+      await request(app).get('/processing/jobs/job-1/report?section=identities&position=1&offset=0').expect(200);
+      expect(client.getJobReport).toHaveBeenLastCalledWith('job-1', { section: 'identities', cursor: { position: 1, offset: 0 } });
+      for (const section of ['identity', 'Identities', '']) {
+        const refused = await request(app).get(`/processing/jobs/job-1/report?section=${section}`).expect(400);
+        expect(refused.body.error.code).toBe('INVALID_REPORT_SECTION');
+        expect(refused.body.error.message).toBe('section must be sources, artifacts, members, identities or diagnostics.');
+      }
+      for (const section of ['sources', 'artifacts', 'members', 'diagnostics']) {
+        await request(app).get(`/processing/jobs/job-1/report?section=${section}`).expect(200);
+      }
+      expect(client.getJobReport).toHaveBeenCalledTimes(6);
+    });
+
+    it('releases a detail charge when the worker refuses or is unavailable', async () => {
+      const { app, client } = reportHarness(async (id) => {
+        if (id === 'down') throw new NativeProcessingError('native_unavailable', 'down');
+        throw new NativeProcessingError('report_unavailable', 'none');
+      });
+      for (let n = 0; n < 3 * REPORT_READERS; n += 1) {
+        await request(app).get('/processing/jobs/none/report?section=sources').expect(404);
+        await request(app).get('/processing/jobs/down/report?section=sources').expect(503);
+      }
+      expect(client.getJobReport).toHaveBeenCalledTimes(6 * REPORT_READERS);
+    });
+
+    it('charges each response once within the combined allowance, never beyond it, and releases it exactly once', () => {
+      const ledger = createResponseLedger({ bytes: 3 * REPORT_PAGE_RESPONSE_BYTES, readers: 2 });
+      const permits = [ledger.admitDetail(), ledger.admitDetail()];
+      expect(permits.every(Boolean)).toBe(true);
+      expect(ledger.admitDetail()).toBeNull();
+      const status = ledger.admitStatus(1000);
+      expect(status.bytes).toBe(statusResponseBytes(1000));
+      expect(statusResponseBytes(1000)).toBe(4 * 1000 + RESPONSE_METADATA_BYTES);
+      expect(ledger.usage).toEqual({ readers: 2, bytes: 2 * REPORT_PAGE_RESPONSE_BYTES + statusResponseBytes(1000), responses: 3 });
+      expect(ledger.admitStatus(REPORT_PAGE_RESPONSE_BYTES)).toBeNull();
+      permits[0].release();
+      permits[0].release();
+      status.release();
+      status.release();
+      expect(ledger.usage).toEqual({ readers: 1, bytes: REPORT_PAGE_RESPONSE_BYTES, responses: 1 });
+      permits[1].release();
+      // Nothing is admitted beyond the allowance, even with nothing charged.
+      expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 });
+      expect(ledger.admitStatus(10 * REPORT_PAGE_RESPONSE_BYTES)).toBeNull();
+      expect(createResponseLedger().admitStatus(RESPONSE_BYTES)).toBeNull();
+      expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 });
+      expect(RESPONSE_BYTES).toBe(2 * 1024 * 1024);
+      expect(REPORT_READERS * REPORT_PAGE_RESPONSE_BYTES).toBeLessThanOrEqual(RESPONSE_BYTES);
+    });
+
+    it('bounds a status value\'s serialized bytes from above without serializing it, and bounds only plain JSON', () => {
+      const values = [
+        null, true, 0, -1.7976931348623157e308, 5e-324, Number.MAX_SAFE_INTEGER, '', 'plain', 'é✓𝄞', '\u0000\u001f"\\',
+        '\ud800 lone', { a: [1, { b: 'c' }], 'ké"y': null, skipped: undefined },
+        { state: 'published', summary: { outputs: 2, counts: { published: 1 }, identities: { state: 'recorded', count: 3 } }, detail: 'available' },
+      ];
+      for (const value of values) {
+        const actual = Buffer.byteLength(JSON.stringify(value) ?? '');
+        expect(jsonBound(value), JSON.stringify(value)).toBeGreaterThanOrEqual(actual);
+      }
+      expect(() => jsonBound(new Date(0))).toThrow(TypeError);
+      expect(() => jsonBound({ toJSON: () => 'x' })).toThrow(TypeError);
+      expect(() => jsonBound(new Map())).toThrow(TypeError);
+      expect(() => jsonBound(() => 1)).toThrow(TypeError);
+    });
+
+    it('presents a report summary only where one was published, and a job without one exactly as before', async () => {
+      const { app, client } = reportHarness(async () => served());
+      const summary = { outputs: 2, identities: { state: 'recorded', count: 2 } };
+      client.snapshots.set('plain', { id: 'plain', state: 'succeeded', progress: null, result: { a: 1 }, error: null, report: null });
+      client.snapshots.set('reported', {
+        id: 'reported', state: 'succeeded', progress: null, result: null, error: null,
+        report: { state: 'published', summary, detail: 'expired' },
+      });
+      expect((await request(app).get('/processing/jobs/plain').expect(200)).body.job)
+        .toEqual({ id: 'plain', state: 'succeeded', progress: null, result: { a: 1 }, error: null });
+      expect((await request(app).get('/processing/jobs/reported').expect(200)).body.job.report)
+        .toEqual({ state: 'published', summary, detail: 'expired' });
+    });
   });
 });

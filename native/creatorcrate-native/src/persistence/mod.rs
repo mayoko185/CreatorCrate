@@ -11,17 +11,43 @@
 //! replacement. A transaction must never be held across filesystem, SMB,
 //! codec or IPC work: [`Store::write`] takes a synchronous closure that may
 //! only issue the typed statements of [`Write`].
+//!
+//! **Interruption.** An attempt of the session's write owner
+//! ([`Store::attempt_interruptible`]) can be asked to stop while it runs
+//! ([`Interruption`]), which happens only once its retirement's drain has
+//! ended. The owner records the drain's end in the interruption when the
+//! retirement begins ([`Interruption::drain_ends`]), so the attempt itself
+//! observes that end, whether or not anyone is waiting for the owner, and
+//! the retirement's waiting client may also ask explicitly. The stop is
+//! observed in three ways, as none covers every moment alone: before the
+//! transaction begins, before its commit and between the items of the
+//! substantial loops of [`Write`] ([`Write::check_interrupted`]); by
+//! SQLite's progress handler, which the attempt installs on its connection
+//! and which stops a statement while it executes, between virtual machine
+//! instructions, only while the transaction is open before its commit; and
+//! by SQLite's own interruption ([`Store::interrupt_handle`]), which an
+//! explicit request also sends and which SQLite discards when it arrives
+//! while none of the connection's statements is running. Either way the
+//! attempt fails before its commit with [`Failure::Interrupted`] and its
+//! transaction is rolled back; an explicit request that reaches the commit
+//! itself leaves it classified as every failed commit is ([`Attempted`]).
+//! None of them stops operating-system or storage I/O already under way.
 
+pub mod catalogue;
+pub mod generated;
 pub mod legacy;
 pub mod records;
 pub mod registration;
 mod schema;
 
+use std::ffi::c_int;
 use std::fmt;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use records::{ItemRecord, OperationId, OperationRecord, Write};
 
@@ -76,43 +102,427 @@ impl fmt::Display for PersistenceError {
 
 impl std::error::Error for PersistenceError {}
 
+impl PersistenceError {
+    /// Whether the error is ordinary contention for the database (another
+    /// connection held the writer or a lock past the busy timeout), after
+    /// which the same transaction may simply be attempted again. Every other
+    /// error, such as an I/O, schema, configuration or generation failure or
+    /// a refused record, is not established to pass by retrying.
+    pub fn transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(error) if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            )
+        )
+    }
+
+    /// The infrastructure class of the error (AP-09), from the store's own
+    /// error and SQLite's primary and extended result codes. A positive
+    /// business refusal is never an error: the attempt returns it as its
+    /// typed decision.
+    pub fn class(&self) -> Failure {
+        use rusqlite::ErrorCode as Code;
+        let error = match self {
+            Self::Configuration(_) | Self::SchemaMissing | Self::SchemaIncompatible(_) => {
+                return Failure::Configuration;
+            }
+            // A generation marker that is missing or malformed is the whole
+            // database's authority, never one operation's.
+            Self::GenerationInvalid | Self::GenerationMismatch => return Failure::Generation,
+            Self::Conflict(_) => return Failure::Conflict,
+            Self::Sqlite(error) => error,
+        };
+        let extended = match error {
+            rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
+            _ => return Failure::Persistent,
+        };
+        match error.sqlite_error_code() {
+            Some(Code::DatabaseBusy) => Failure::Contention,
+            Some(Code::DatabaseLocked) => Failure::Locked,
+            Some(Code::SystemIoFailure) => match extended {
+                rusqlite::ffi::SQLITE_IOERR_NOMEM => Failure::Capacity,
+                rusqlite::ffi::SQLITE_IOERR_SHMOPEN
+                | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+                | rusqlite::ffi::SQLITE_IOERR_SHMLOCK
+                | rusqlite::ffi::SQLITE_IOERR_SHMMAP => Failure::Wal,
+                _ => Failure::Io,
+            },
+            Some(Code::FileLockingProtocolFailed) => Failure::Wal,
+            // A storage that cannot be opened now, such as an unanswered
+            // network share, may answer again.
+            Some(Code::CannotOpen) => Failure::Io,
+            Some(Code::DiskFull | Code::OutOfMemory) => Failure::Capacity,
+            Some(Code::OperationInterrupted) => Failure::Interrupted,
+            Some(Code::DatabaseCorrupt | Code::NotADatabase) => Failure::Corruption,
+            Some(Code::ReadOnly) => match extended {
+                // The write-ahead log must be recovered first, which a
+                // connection with write access does; it may pass.
+                rusqlite::ffi::SQLITE_READONLY_RECOVERY => Failure::Wal,
+                // The file the connection opened is no longer the database at
+                // its path, as after a replacement: nothing written through
+                // this connection could reach the application's database.
+                rusqlite::ffi::SQLITE_READONLY_DBMOVED => Failure::Generation,
+                // A read-only file, directory, mount or shared-memory file,
+                // or a hot journal that cannot be rolled back: configuration
+                // that attempting again does not change.
+                _ => Failure::ReadOnly,
+            },
+            _ => Failure::Persistent,
+        }
+    }
+}
+
+/// The infrastructure class of a failed database attempt (AP-09). Only the
+/// recoverable classes ([`Failure::recoverable`]) are attempted again, and
+/// only for database work that recognizes its own committed effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Another connection holds the database (`SQLITE_BUSY`).
+    Contention,
+    /// `SQLITE_LOCKED`: a lock within this connection, such as a statement
+    /// still active. It is the connection's, never the database's: the
+    /// session's write owner closes the connection and attempts the request
+    /// again on a reopened one, and the same failure met there is the
+    /// request's own (`crate::jobs::writer`).
+    Locked,
+    /// A storage I/O failure, or storage that cannot be opened now.
+    Io,
+    /// A failure of the write-ahead log's shared memory or locking protocol.
+    Wal,
+    /// The disk or memory was exhausted.
+    Capacity,
+    /// The attempt was interrupted.
+    Interrupted,
+    /// Other failures that persist, such as a constraint, and statements the
+    /// store itself misused: the request's own, not the store's.
+    Persistent,
+    /// The database's configuration or the native schema is not what native
+    /// writes require: no request can be written through the store.
+    Configuration,
+    /// The database cannot be written (`SQLITE_READONLY` and its extended
+    /// codes other than those classified apart): a persistent configuration
+    /// failure, never business refusal.
+    ReadOnly,
+    Corruption,
+    /// A typed write found a record in another state than it requires: an
+    /// established different outcome is never overwritten.
+    Conflict,
+    /// The database generation is not the store's, or its marker is missing
+    /// or malformed: the store's authority is retired or invalid.
+    Generation,
+    /// The attempt's own code panicked; its transaction was rolled back.
+    Panicked,
+}
+
+impl Failure {
+    /// Whether attempting again, after a pause and on a reopened connection
+    /// where the class calls for one, may succeed.
+    pub fn recoverable(self) -> bool {
+        matches!(
+            self,
+            Failure::Contention | Failure::Io | Failure::Wal | Failure::Capacity | Failure::Interrupted
+        )
+    }
+
+    /// Whether the connection should be closed and opened again before the
+    /// next attempt.
+    pub fn reopens(self) -> bool {
+        matches!(
+            self,
+            Failure::Io | Failure::Wal | Failure::Capacity | Failure::Interrupted
+        )
+    }
+
+    /// Whether the failure invalidates the connection's store, session or
+    /// generation rather than one operation's records, so that nothing
+    /// further may be decided or written through it: a retired or invalid
+    /// generation, corruption, a database that cannot be written, a
+    /// configuration or schema native writes cannot use, or a connection
+    /// whose own state is in the way. Every other class concerns the request
+    /// that met it.
+    pub fn invalidates_store(self) -> bool {
+        self.invalidates_authority() || self == Failure::Locked
+    }
+
+    /// Whether the failure invalidates the database authority itself, not
+    /// only the connection that met it: a retired or invalid generation,
+    /// corruption, a database that cannot be written, or a configuration or
+    /// schema native writes cannot use. Reopening does not change any of
+    /// them, so nothing is recorded under that authority any more and no
+    /// physical call is issued whose outcome would have to be recorded under
+    /// it. `SQLITE_LOCKED` invalidates only its connection.
+    pub fn invalidates_authority(self) -> bool {
+        matches!(
+            self,
+            Failure::Generation | Failure::Corruption | Failure::ReadOnly | Failure::Configuration
+        )
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Failure::Contention => "contention",
+            Failure::Locked => "locked",
+            Failure::Io => "io",
+            Failure::Wal => "wal",
+            Failure::Capacity => "capacity",
+            Failure::Interrupted => "interrupted",
+            Failure::Persistent => "persistent",
+            Failure::Configuration => "configuration",
+            Failure::ReadOnly => "read_only",
+            Failure::Corruption => "corruption",
+            Failure::Conflict => "conflict",
+            Failure::Generation => "generation",
+            Failure::Panicked => "panicked",
+        }
+    }
+}
+
+/// How one transaction attempt of [`Store::attempt`] ended.
+#[derive(Debug)]
+pub enum Attempted<T> {
+    Committed(T),
+    /// The transaction did not commit: it failed before its commit, or its
+    /// commit failed with the transaction still open (contention, or a
+    /// deferred constraint checked at the commit), and a rollback then
+    /// succeeded.
+    NotCommitted(PersistenceError),
+    /// The commit itself failed and nothing establishes that it did not take
+    /// effect: only the authoritative records establish whether it did.
+    Uncertain(PersistenceError),
+}
+
 impl From<rusqlite::Error> for PersistenceError {
     fn from(err: rusqlite::Error) -> Self {
         Self::Sqlite(err)
     }
 }
 
+/// Whether the write attempt under way is to stop (see "Interruption" in the
+/// module documentation): asked explicitly ([`Interruption::request`]), or
+/// because the retirement's drain, whose end its owner records once
+/// ([`Interruption::drain_ends`]), has ended. Its owner sets the explicit
+/// request for each attempt before the attempt begins and only while it may
+/// ask that attempt to stop, so a request never reaches another attempt; the
+/// drain's end applies to every attempt from then on, as the owner's own
+/// rule is.
+#[derive(Debug)]
+pub struct Interruption(Arc<Stopping>);
+
+#[derive(Debug)]
+struct Stopping {
+    requested: AtomicBool,
+    /// The drain's end as nanoseconds after `origin`, or [`NO_DRAIN`]. An
+    /// offset from one fixed instant represents the drain's own instant
+    /// exactly in an atomic, so neither the attempt nor SQLite's progress
+    /// handler takes a lock to observe it.
+    drain: AtomicU64,
+    origin: Instant,
+    /// Set while an attempt's transaction is open before its commit: only
+    /// then may the progress handler stop a statement, so a `COMMIT` or a
+    /// `ROLLBACK` is never stopped by it and a commit's outcome is
+    /// classified as before.
+    armed: AtomicBool,
+}
+
+const NO_DRAIN: u64 = u64::MAX;
+
+/// How many SQLite virtual machine instructions run between two checks of
+/// the progress handler ([`Store::attempt_interruptible`]): an internal
+/// observation granularity, not a limit or a deadline.
+const STATEMENT_CHECK_OPS: c_int = 1000;
+
+impl Default for Interruption {
+    fn default() -> Interruption {
+        Interruption::new()
+    }
+}
+
+impl Interruption {
+    pub fn new() -> Interruption {
+        Interruption(Arc::new(Stopping {
+            requested: AtomicBool::new(false),
+            drain: AtomicU64::new(NO_DRAIN),
+            origin: Instant::now(),
+            armed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Sets whether the next or current attempt is asked to stop.
+    pub fn set(&self, requested: bool) {
+        self.0.requested.store(requested, Ordering::Release);
+    }
+
+    pub fn request(&self) {
+        self.set(true);
+    }
+
+    /// Whether the attempt was asked to stop explicitly.
+    pub fn requested(&self) -> bool {
+        self.0.requested.load(Ordering::Acquire)
+    }
+
+    /// Records the end of the retirement's drain: from that instant on,
+    /// every attempt stops, whoever observes it. An earlier end already
+    /// recorded stays, as the owner's own drain does.
+    pub fn drain_ends(&self, drain: Instant) {
+        let offset = u64::try_from(drain.saturating_duration_since(self.0.origin).as_nanos()).unwrap_or(NO_DRAIN - 1);
+        self.0.drain.fetch_min(offset, Ordering::AcqRel);
+    }
+
+    /// Whether the attempt is to stop now: asked explicitly, or the drain
+    /// has ended.
+    pub fn stopping(&self) -> bool {
+        self.0.stopping()
+    }
+
+    /// Arms the progress handler for an open transaction until the guard
+    /// is dropped.
+    fn arm(&self) -> Armed<'_> {
+        self.0.armed.store(true, Ordering::Release);
+        Armed(&self.0)
+    }
+}
+
+impl Stopping {
+    fn stopping(&self) -> bool {
+        if self.requested.load(Ordering::Acquire) {
+            return true;
+        }
+        let drain = self.drain.load(Ordering::Acquire);
+        drain != NO_DRAIN && Instant::now().saturating_duration_since(self.origin) >= Duration::from_nanos(drain)
+    }
+
+    /// What SQLite's progress handler answers: stop a statement only of an
+    /// armed transaction that is to stop.
+    fn stops_statement(&self) -> bool {
+        self.armed.load(Ordering::Acquire) && self.stopping()
+    }
+}
+
+struct Armed<'a>(&'a Stopping);
+
+impl Drop for Armed<'_> {
+    fn drop(&mut self) {
+        self.0.armed.store(false, Ordering::Release);
+    }
+}
+
+/// The failure of an attempt that observed its [`Interruption`]: SQLite's
+/// own interruption code, so it is classified exactly as a statement SQLite
+/// interrupted is ([`Failure::Interrupted`]). It carries no text of its own,
+/// so stopping allocates nothing.
+pub(crate) fn interrupted() -> PersistenceError {
+    PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+        None,
+    ))
+}
+
 /// The worker's single connection to the application database.
 pub struct Store {
     conn: Connection,
     generation: String,
+    /// The interruption the connection's progress handler observes, once
+    /// installed by an interruptible attempt. The handler lives and ends
+    /// with this connection, so a reopened connection installs its own.
+    observing: Option<Arc<Stopping>>,
+    /// Whether each of the next writes loses its commit's confirmation, in
+    /// order (see [`Store::lose_confirmations`]).
+    #[cfg(test)]
+    lost_confirmations: std::collections::VecDeque<bool>,
 }
 
 impl Store {
     /// Opens an existing database, applies the native connection settings and
-    /// validates the configuration, candidate schema and generation.
+    /// validates the configuration, candidate schema and generation. A
+    /// prior-shape schema is accepted as it is, never upgraded: only a
+    /// connection opened for its generation upgrades it.
     pub fn open(path: &Path) -> Result<Store, PersistenceError> {
+        Ok(Store::open_with(path, BUSY_TIMEOUT)?.0)
+    }
+
+    /// Opens the store of the session's write owner (`crate::jobs::writer`)
+    /// as [`Store::open_expecting`] does, but with no busy timeout: contention
+    /// for the database, from opening and configuration on, is reported at
+    /// once ([`PersistenceError::transient`]) instead of waited out inside
+    /// the call, and the owner decides when to attempt again while it serves
+    /// other requests. Other connections keep their busy timeout.
+    pub fn open_writer(path: &Path, generation: &str) -> Result<Store, PersistenceError> {
+        let (store, shape) = Store::open_with(path, Duration::ZERO)?;
+        store.expecting(generation, shape)
+    }
+
+    /// Opens a connection of the session's read service (`crate::reads`)
+    /// for `generation`, then makes it read-only (`query_only`), so nothing
+    /// read through it can ever write. Read with [`Store::read`], which
+    /// confirms the generation each time. It never upgrades the schema: a
+    /// prior-shape database is read as it is.
+    pub fn open_reader(path: &Path, generation: &str) -> Result<Store, PersistenceError> {
+        let (store, _) = Store::open_with(path, BUSY_TIMEOUT)?;
+        if store.generation != generation {
+            store.close()?;
+            return Err(PersistenceError::GenerationMismatch);
+        }
+        store.conn.pragma_update(None, "query_only", true)?;
+        Ok(store)
+    }
+
+    /// The store if it holds `generation`, its prior-shape schema upgraded
+    /// first ([`schema::upgrade`]), so only a connection that may write for
+    /// the generation ever upgrades it.
+    fn expecting(mut self, generation: &str, shape: schema::Shape) -> Result<Store, PersistenceError> {
+        if self.generation != generation {
+            self.close()?;
+            return Err(PersistenceError::GenerationMismatch);
+        }
+        if shape == schema::Shape::Prior {
+            schema::upgrade(&mut self.conn, generation)?;
+        }
+        Ok(self)
+    }
+
+    /// Runs `body` inside one deferred read transaction, so everything it
+    /// reads is one consistent snapshot, after confirming in that snapshot
+    /// that the database is still the store's generation. Nothing `body`
+    /// does can commit anything: a read transaction holds no write lock.
+    pub fn read<T>(&self, body: impl FnOnce(&Store) -> T) -> Result<T, PersistenceError> {
+        let tx = self.conn.unchecked_transaction()?;
+        check_generation(&tx, &self.generation)?;
+        let value = body(self);
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn open_with(path: &Path, busy_timeout: Duration) -> Result<(Store, schema::Shape), PersistenceError> {
         // No SQLITE_OPEN_CREATE: a missing database is an error, not a new file.
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        configure(&conn)?;
-        schema::validate(&conn)?;
+        configure(&conn, busy_timeout)?;
+        let shape = schema::validate(&conn)?;
         let generation = read_generation(&conn)?;
-        Ok(Store { conn, generation })
+        Ok((
+            Store {
+                conn,
+                generation,
+                observing: None,
+                #[cfg(test)]
+                lost_confirmations: std::collections::VecDeque::new(),
+            },
+            shape,
+        ))
     }
 
-    /// Opens the database only if it holds `generation`. A worker started
-    /// for one database generation therefore never writes to the database a
-    /// Restore has since put at the same path, however late it opens.
+    /// Opens the database only if it holds `generation`, upgrading a
+    /// prior-shape schema. A worker started for one database generation
+    /// therefore never writes to the database a Restore has since put at the
+    /// same path, however late it opens.
     pub fn open_expecting(path: &Path, generation: &str) -> Result<Store, PersistenceError> {
-        let store = Store::open(path)?;
-        if store.generation != generation {
-            store.close()?;
-            return Err(PersistenceError::GenerationMismatch);
-        }
-        Ok(store)
+        let (store, shape) = Store::open_with(path, BUSY_TIMEOUT)?;
+        store.expecting(generation, shape)
     }
 
     /// The database generation captured when the store was opened.
@@ -127,15 +537,189 @@ impl Store {
         &mut self,
         body: impl FnOnce(&Write<'_>) -> Result<T, PersistenceError>,
     ) -> Result<T, PersistenceError> {
+        #[cfg(test)]
+        let lose = self.lost_confirmations.pop_front() == Some(true);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if read_generation(&tx)? != self.generation {
-            return Err(PersistenceError::GenerationMismatch);
-        }
+        check_generation(&tx, &self.generation)?;
         let value = body(&Write::new(&tx, &self.generation))?;
         tx.commit()?;
+        #[cfg(test)]
+        if lose {
+            return Err(PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("the commit's confirmation was lost".to_owned()),
+            )));
+        }
         Ok(value)
+    }
+
+    /// Runs `body` as [`Store::write`] does, reporting whether a failure
+    /// happened before the commit, so that the transaction certainly did not
+    /// commit, or at the commit itself, so that it may have.
+    pub fn attempt<T>(
+        &mut self,
+        body: impl FnOnce(&Write<'_>) -> Result<T, PersistenceError>,
+    ) -> Attempted<T> {
+        self.attempt_with(None, body)
+    }
+
+    /// [`Store::attempt`] that stops once `interruption` is to stop (see
+    /// "Interruption" in the module documentation): an attempt to stop
+    /// before it begins issues nothing, and one that is to stop while it
+    /// runs, in its own code or inside a statement, fails before its commit,
+    /// `NotCommitted` with [`Failure::Interrupted`], its transaction rolled
+    /// back. A commit already issued is stopped neither by the flag nor by
+    /// the progress handler, and its failure is classified as any failed
+    /// commit is.
+    pub fn attempt_interruptible<T>(
+        &mut self,
+        interruption: &Interruption,
+        body: impl FnOnce(&Write<'_>) -> Result<T, PersistenceError>,
+    ) -> Attempted<T> {
+        self.attempt_with(Some(interruption), body)
+    }
+
+    /// Installs SQLite's progress handler on this connection for
+    /// `interruption`, unless it already observes it: every
+    /// [`STATEMENT_CHECK_OPS`] instructions a statement of an armed
+    /// transaction stops with SQLite's own interruption once the attempt is
+    /// to stop. The handler runs on the thread executing the statement and
+    /// only reads atomics.
+    fn observe(&mut self, interruption: &Interruption) -> Result<(), PersistenceError> {
+        if self.observing.as_ref().is_some_and(|observing| Arc::ptr_eq(observing, &interruption.0)) {
+            return Ok(());
+        }
+        let stopping = Arc::clone(&interruption.0);
+        self.conn
+            .progress_handler(STATEMENT_CHECK_OPS, Some(move || stopping.stops_statement()))?;
+        self.observing = Some(Arc::clone(&interruption.0));
+        Ok(())
+    }
+
+    /// The handle through which another thread asks SQLite to interrupt the
+    /// statement this connection is executing. It names this connection
+    /// only: once the store is closed, interrupting through it does nothing.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
+    fn attempt_with<T>(
+        &mut self,
+        interruption: Option<&Interruption>,
+        body: impl FnOnce(&Write<'_>) -> Result<T, PersistenceError>,
+    ) -> Attempted<T> {
+        #[cfg(test)]
+        let lose = self.lost_confirmations.pop_front() == Some(true);
+        let stopped = || interruption.is_some_and(Interruption::stopping);
+        if stopped() {
+            return Attempted::NotCommitted(interrupted());
+        }
+        if let Some(interruption) = interruption
+            && let Err(error) = self.observe(interruption)
+        {
+            return Attempted::NotCommitted(error);
+        }
+        let tx = match self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(tx) => tx,
+            Err(error) => return Attempted::NotCommitted(error.into()),
+        };
+        // Declared after the transaction, so dropped before it: the rollback
+        // of an attempt that fails before its commit is never stopped by the
+        // progress handler.
+        let armed = interruption.map(Interruption::arm);
+        if let Err(error) = check_generation(&tx, &self.generation) {
+            return Attempted::NotCommitted(error);
+        }
+        let value = match body(&Write::interruptible(&tx, &self.generation, interruption)) {
+            Ok(value) => value,
+            Err(error) => return Attempted::NotCommitted(error),
+        };
+        drop(armed);
+        // The transaction is still open, so dropping it rolls it back.
+        if stopped() {
+            return Attempted::NotCommitted(interrupted());
+        }
+        // COMMIT is issued on the transaction's own connection, not through
+        // `Transaction::commit`, whose drop would roll back before the
+        // connection's state could be read. SQLite keeps a transaction open
+        // when its COMMIT fails for contention or for a deferred constraint
+        // (a deferred foreign key checked only at COMMIT): a ROLLBACK that
+        // succeeds then establishes that nothing committed. A failed COMMIT
+        // that leaves no transaction open may have been applied, or rolled
+        // back automatically (an I/O or capacity failure while committing),
+        // so only the authoritative records can tell which.
+        if let Err(error) = tx.execute_batch("COMMIT") {
+            let error = PersistenceError::from(error);
+            if !tx.is_autocommit() {
+                return match tx.execute_batch("ROLLBACK") {
+                    Ok(()) if tx.is_autocommit() => Attempted::NotCommitted(error),
+                    _ => Attempted::Uncertain(error),
+                };
+            }
+            return Attempted::Uncertain(error);
+        }
+        drop(tx);
+        #[cfg(test)]
+        if lose {
+            return Attempted::Uncertain(PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("the commit's confirmation was lost".to_owned()),
+            )));
+        }
+        Attempted::Committed(value)
+    }
+
+    /// Makes the connection report contention at once, from its next
+    /// statement on, instead of waiting out a busy timeout: the session's
+    /// write owner configures every store it accepts this way, whether it
+    /// opened the store itself or was handed one already open.
+    pub fn make_prompt(&self) -> Result<(), PersistenceError> {
+        self.conn.busy_timeout(Duration::ZERO)?;
+        Ok(())
+    }
+
+    /// The database file the store was opened on, for reopening it; `None`
+    /// for a database without a file.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    /// The connection's busy timeout as SQLite reports it, in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_ms(&self) -> i64 {
+        self.conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Makes each of the next writes whose entry in `pattern` is true commit
+    /// and then report contention, as a commit whose confirmation is lost
+    /// does: its caller cannot tell it committed. A write that fails before
+    /// its commit consumes its entry too.
+    #[cfg(test)]
+    pub(crate) fn lose_confirmations(&mut self, pattern: &[bool]) {
+        self.lost_confirmations = pattern.iter().copied().collect();
+    }
+
+    /// Leaves a prepared statement unfinalized, so the connection's close
+    /// fails, as SQLite reports a close it cannot complete.
+    #[cfg(test)]
+    pub(crate) fn obstruct_close(&self) {
+        std::mem::forget(self.conn.prepare("SELECT 1").unwrap());
+    }
+
+    /// Shortens the busy timeout, so a test of contention waits less.
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) {
+        self.conn.busy_timeout(timeout).unwrap();
     }
 
     pub fn operation(&self, id: &OperationId) -> Result<Option<OperationRecord>, PersistenceError> {
@@ -153,6 +737,19 @@ impl Store {
         root_label: &str,
     ) -> Result<Vec<OperationRecord>, PersistenceError> {
         records::read_unsettled(&self.conn, project_id, root_label)
+    }
+
+    /// A bounded batch of the unsettled operations of one recorded scope
+    /// ([`records::read_unsettled_batch`]).
+    pub fn unsettled_batch(
+        &self,
+        project_id: Option<i64>,
+        root_label: &str,
+        from: Option<(i64, &OperationId)>,
+        including: bool,
+        limit: u32,
+    ) -> Result<Vec<OperationRecord>, PersistenceError> {
+        records::read_unsettled_batch(&self.conn, project_id, root_label, from, including, limit)
     }
 
     /// A bounded batch of the unacknowledged settled operations of one
@@ -234,8 +831,8 @@ impl Store {
     }
 }
 
-fn configure(conn: &Connection) -> Result<(), PersistenceError> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+fn configure(conn: &Connection, busy_timeout: Duration) -> Result<(), PersistenceError> {
+    conn.busy_timeout(busy_timeout)?;
     // The application creates the database in WAL mode, and the mode persists
     // in the file. Changing it here would change it for every connection, so
     // anything else is refused instead.
@@ -267,6 +864,34 @@ fn read_generation(conn: &Connection) -> Result<String, PersistenceError> {
         .optional()?;
     match value {
         Some(value) if records::is_hex128(&value) => Ok(value),
+        _ => Err(PersistenceError::GenerationInvalid),
+    }
+}
+
+/// Confirms that the database holds the generation `expected`, as
+/// [`read_generation`] reads it, comparing the stored value where SQLite
+/// holds it: every transaction checks this before anything else, after a
+/// physical effect too, so the check copies nothing out of the row.
+fn check_generation(conn: &Connection, expected: &str) -> Result<(), PersistenceError> {
+    let found = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            [GENERATION_KEY],
+            |row| {
+                Ok(match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(value) => match std::str::from_utf8(value) {
+                        Ok(value) if !records::is_hex128(value) => None,
+                        Ok(value) => Some(value == expected),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                })
+            },
+        )
+        .optional()?;
+    match found {
+        Some(Some(true)) => Ok(()),
+        Some(Some(false)) => Err(PersistenceError::GenerationMismatch),
         _ => Err(PersistenceError::GenerationInvalid),
     }
 }

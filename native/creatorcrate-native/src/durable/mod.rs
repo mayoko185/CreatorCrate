@@ -1,7 +1,10 @@
 //! Durable physical effects: the shared filesystem operations executed under
 //! the native operation records.
 //!
-//! **Order.** An operation is recorded in `preparing` before its private
+//! **Order.** An operation is owned by the job preparing it
+//! (`crate::jobs::Ownership`) before it is first recorded, so a record whose
+//! owner is live is never taken for an interrupted one. It is recorded in
+//! `preparing` before its private
 //! directory exists (`prepare`), so an interrupted preparation names the only
 //! place it could have created; the record alone never establishes that the
 //! directory exists or is the operation's. Once its exclusive `mkdir`
@@ -11,13 +14,16 @@
 //! remove an interrupted preparation's private staging
 //! ([`clear_preparation`]). Private staging needs no further records.
 //! Before the first consequential public mutation the operation
-//! records its complete intent, every item `planned` and pending, and enters
-//! `executing` in the same transaction (`Prepared::begin`): only an
+//! records its complete intent, every item `planned` and not yet pending, and
+//! enters `executing` in the same transaction (`Prepared::begin`): only an
 //! [`Executing`] operation can issue mutations, so a failed intent leaves the
-//! public namespace untouched. Each shared filesystem call then executes the
-//! next item or items in ordinal order, and its typed outcome is recorded
-//! before anything else is issued. No transaction is held across a
-//! filesystem call.
+//! public namespace untouched, and the recorded plan protects no path. Each
+//! shared filesystem call then executes the next item or items in ordinal
+//! order: immediately before it is issued, those items alone are admitted
+//! against the pending effects of the scope's other operations in one short
+//! transaction ([`admission`]), becoming pending, or refused with nothing
+//! attempted; and its typed outcome is recorded before anything else is
+//! issued. No transaction is held across a filesystem call.
 //!
 //! **Outcomes.** Recorded states come only from the typed results of the
 //! shared operations, never from an error's text or a success flag:
@@ -31,11 +37,27 @@
 //! returned.
 //!
 //! **Interruption.** Because each call's outcome is recorded before the next
-//! is issued, the `planned` items of an `executing` operation are the call
-//! that was in flight, which may have reached any of its mutations, followed
-//! by items never attempted ([`statuses`]). A failure to record an outcome
-//! halts the operation in memory with its record unchanged, so the same
-//! inference holds; nothing is compensated or issued again.
+//! is admitted, the `planned` items of an `executing` operation are at most
+//! the admitted call that was in flight, which may have reached any of its
+//! mutations, followed by items never attempted ([`statuses`]). A planned
+//! item that is not pending was never admitted, so never issued. A record
+//! written before admission existed has every planned item pending, and is
+//! still read by execution order alone.
+//!
+//! **Settlement.** A typed outcome is the authoritative physical result, so
+//! a database that cannot take it yet only delays its recording, as it does
+//! an admission or the intent's completion ([`settle`]): the owning job keeps
+//! the outcome, its ownership and the items' pending protection, parked
+//! without an execution slot, and records it as soon as the database allows,
+//! however many attempts that takes; nothing is issued again. Every such
+//! step is replay-safe, so a commit whose confirmation was lost is recognized
+//! rather than repeated. The kept outcome lives only in memory: if the
+//! worker ends first, or the session's retirement drain ends before an
+//! attempt succeeds, the record still shows the call admitted and unrecorded, and
+//! recovery takes it as possibly issued, keeping its paths protected and its
+//! data. Any other recording failure halts the operation in memory with its
+//! record unchanged, so the same inference holds; nothing is compensated or
+//! issued again.
 //!
 //! **Authority.** The composition grants each recorded scope as one
 //! [`Scope`]: the project and root label, the root, and the native workspace
@@ -64,9 +86,16 @@
 //! actions and cleanup belong to `crate::recovery`, which works through the
 //! same scope, operation directory and reattached capabilities.
 
+mod admission;
+pub mod resumable;
+
 use std::fmt;
 
-use crate::filesystem::movement::{self, Capture, Ending, Hop, OrderedMoves, Retained};
+pub use admission::{Conflict, Names};
+use admission::Mutation;
+
+use crate::filesystem::directory::create_directories;
+use crate::filesystem::movement::{self, Capture, Checked, Ending, Hop, OrderedMoves, Retained};
 use crate::filesystem::publish::{self, Publication, Published, Uncopied, Unpublished};
 use crate::filesystem::read::EntryKind;
 use crate::filesystem::replacement::{self, Authority, Replacement};
@@ -76,17 +105,35 @@ use crate::filesystem::workspace::{
     flush_directory, generated_name_bytes,
 };
 use crate::persistence::records::{
-    Effect, ItemOutcome, ItemRecord, ItemState, NewItem, NewOperation, OperationId,
-    OperationRecord, Origin, Phase, RetainedKind,
+    Effect, ItemOutcome, ItemRecord, ItemState, OperationFields, OperationId, OperationRecord,
+    Origin, Phase, PlannedItem, RetainedKind, Write,
 };
+use crate::jobs::{Ownership, Retry, Settler};
 use crate::persistence::registration::RegistrationRequest;
 use crate::persistence::{PersistenceError, Store};
+use rustix::fs::Stat;
 
 /// Prefix of the private workspaces allocated inside an operation directory.
 const OPERATION_AREA_PREFIX: &str = "work";
 /// The item columns' limits (`schema/effects.sql`).
-const MAX_DETAIL_BYTES: usize = 1024;
-const MAX_STAGE_NAME_BYTES: usize = 255;
+pub(crate) const MAX_DETAIL_BYTES: usize = 1024;
+pub(crate) const MAX_STAGE_NAME_BYTES: usize = 255;
+/// The most memory one recorded item outcome holds: the value itself and
+/// its text, each within its column's limit, a detail being bounded where it
+/// is made (`fact`) and a kept stage's location checked against its column
+/// before the mutation (`Kept::new`); a retention slot's name is a generated
+/// workspace name, far shorter. The outcome reservation of a member of a
+/// physical call (AR-01) is this much.
+pub const RECORDED_ITEM_BYTES: u64 =
+    (std::mem::size_of::<ItemOutcome>() + MAX_DETAIL_BYTES + 2 * MAX_STAGE_NAME_BYTES) as u64;
+/// The most items an operation records for one affected path: a
+/// replacement records the capture of the incumbent and the publication of
+/// its replacement on the same path ([`check_intent`]); every other effect
+/// records one item for the paths it affects. An operation's outcome
+/// capacity (AR-01) is therefore sized in items, this many per declared
+/// path, so a replacement's two items never make a supported operation
+/// unreservable.
+pub const MAX_ITEMS_PER_PATH: usize = 2;
 // A copy stages in a workspace that it allocates in the operation area, so
 // the location of a kept copy stage always fits its column.
 const _: () = assert!(
@@ -160,11 +207,24 @@ pub fn private_dir(id: &OperationId) -> String {
 /// operation records its scope from the grant it is prepared under, executes
 /// beneath that grant's root only, and is reopened only under a grant of the
 /// same recorded scope.
+///
+/// The grant also says how the binding's storage compares names
+/// ([`Names`]): `Folded` unless the composition establishes `Exact` with
+/// [`Scope::with_names`] (RC02-D4a). Different scopes are never compared:
+/// a project's scope is its own directory, a direct child of the projects
+/// root named with its unique identifier and bound to it by its ownership
+/// marker, so no other project's directory is it or lies inside it.
 pub struct Scope {
     project_id: Option<i64>,
     root_label: String,
     root: ContainedRoot,
     native: WorkspaceArea,
+    names: Names,
+    /// The project directory beneath the projects root that `root` was
+    /// opened as, where the composition granted the scope from a catalogue
+    /// project: the storage binding its live write claims are compared in
+    /// (EA-14). `None` for a scope granted without one.
+    directory: Option<String>,
 }
 
 impl Scope {
@@ -179,7 +239,31 @@ impl Scope {
             root_label,
             root,
             native,
+            names: Names::default(),
+            directory: None,
         }
+    }
+
+    /// The composition's explicit naming grant for the binding.
+    pub fn with_names(mut self, names: Names) -> Scope {
+        self.names = names;
+        self
+    }
+
+    /// The project directory the composition opened the root as.
+    pub fn with_directory(mut self, directory: String) -> Scope {
+        self.directory = Some(directory);
+        self
+    }
+
+    /// How the binding's storage compares names.
+    pub(crate) fn names(&self) -> Names {
+        self.names
+    }
+
+    /// The project directory the root was opened as, where granted so.
+    pub(crate) fn directory(&self) -> Option<&str> {
+        self.directory.as_deref()
     }
 
     /// The root the scope's item paths are relative to, such as for
@@ -229,6 +313,7 @@ pub struct Prepared<'s, 'a> {
     store: &'s mut Store,
     scope: &'a Scope,
     id: OperationId,
+    settler: Settler,
 }
 
 /// An operation's private directory, held open, and the area in which the
@@ -254,6 +339,7 @@ impl<'a> OperationDir<'a> {
         scope: &'a Scope,
         workspace: Workspace<'a>,
         workspace_bytes: u64,
+        marker_bound: bool,
     ) -> Result<OperationDir<'a>, FsError> {
         let dir = workspace.dir().try_clone().map_err(|e| {
             classify(
@@ -267,6 +353,10 @@ impl<'a> OperationDir<'a> {
             OPERATION_AREA_PREFIX,
             workspace_bytes,
         );
+        // Only a directory this process has just created and bound with its
+        // marker accounts for residue left at a verified name in it; a
+        // reopened one keeps the generic latch.
+        let area = if marker_bound { area.expendable_residue() } else { area };
         Ok(OperationDir {
             id,
             scope,
@@ -312,6 +402,43 @@ impl<'a> OperationDir<'a> {
         workspace.remove_empty()
     }
 
+    /// Holds the directory beyond the borrow of its scope, for an operation
+    /// that waits between steps (`resumable`): its directory handle and its
+    /// area are kept, so it is never reopened by name.
+    pub(crate) fn hold(self) -> Result<HeldDir, DurableError> {
+        self.held().map_err(|id| {
+            DurableError::Refused(format!(
+                "{}: the private directory is not a retained, open workspace",
+                id.as_str()
+            ))
+        })
+    }
+
+    /// [`OperationDir::hold`] without a report: a refusal hands back only
+    /// the operation's identifier. A resumable operation holds its directory
+    /// again right after an issued call, where a refusal only halts it, so
+    /// nothing is allocated for that.
+    pub(crate) fn held(self) -> Result<HeldDir, OperationId> {
+        let OperationDir {
+            id,
+            scope,
+            workspace,
+            area,
+        } = self;
+        let scope_area = scope.native.id();
+        // Only `prepare` and `reopen_operation` make one, and both make its
+        // workspace retained and open; a refused one stays retained.
+        let Ok(workspace) = workspace.hold() else {
+            return Err(id);
+        };
+        Ok(HeldDir {
+            id,
+            scope_area,
+            workspace,
+            area,
+        })
+    }
+
     /// Where `stage` of `workspace` is, relative to the operation directory,
     /// if `workspace` is the operation directory or a workspace of its area,
     /// `stage` is that workspace's own, and the location fits the record.
@@ -333,8 +460,66 @@ impl<'a> OperationDir<'a> {
     }
 }
 
+/// An operation's private directory held between the steps of a resumable
+/// operation ([`OperationDir::hold`]): attached again only to the scope
+/// grant it was opened under.
+pub struct HeldDir {
+    id: OperationId,
+    /// The scope grant's native area, which the directory belongs to.
+    scope_area: u64,
+    workspace: crate::filesystem::workspace::HeldWorkspace,
+    area: WorkspaceArea,
+}
+
+impl HeldDir {
+    /// The area inside the held operation directory, for the operation's
+    /// private staging while the directory waits between steps: a
+    /// workspace created or held there is attached again only to this very
+    /// area value, which attaching the directory keeps.
+    pub(crate) fn area(&self) -> &WorkspaceArea {
+        &self.area
+    }
+
+    /// The directory again, under `scope`, which must be the scope grant
+    /// it was held from; otherwise it is handed back unchanged.
+    pub(crate) fn attach(self, scope: &Scope) -> Result<OperationDir<'_>, HeldDir> {
+        let HeldDir {
+            id,
+            scope_area,
+            workspace,
+            area,
+        } = self;
+        if scope.native.id() != scope_area {
+            return Err(HeldDir {
+                id,
+                scope_area,
+                workspace,
+                area,
+            });
+        }
+        match workspace.attach(&scope.native) {
+            Ok(workspace) => Ok(OperationDir {
+                id,
+                scope,
+                workspace,
+                area,
+            }),
+            Err(workspace) => Err(HeldDir {
+                id,
+                scope_area,
+                workspace,
+                area,
+            }),
+        }
+    }
+}
+
 /// Records the operation in `preparing` under `scope`, then creates its
-/// private directory in the scope's native workspace area. The recorded
+/// private directory in the scope's native workspace area. `owned` must be
+/// the preparing job's ownership of exactly this operation of the store's
+/// generation, taken before anything is recorded, so the record never
+/// exists without its live owner and recovery cannot mistake it for an
+/// interrupted preparation while that job can still act on it. The recorded
 /// project and root label are the scope's own, and the operation executes
 /// beneath the scope's root only. The directory is created exclusively and
 /// retained: it is never removed recursively, so effects recorded against it
@@ -354,29 +539,24 @@ pub fn prepare<'s, 'a>(
     scope: &'a Scope,
     spec: OperationSpec,
     workspace_bytes: u64,
+    owned: &Ownership<'_>,
 ) -> Result<(Prepared<'s, 'a>, OperationDir<'a>), DurableError> {
-    let name = private_dir(&spec.id);
+    if !owned.covers(store.generation(), spec.id.as_str()) {
+        return Err(DurableError::Refused(format!(
+            "{}: the preparation does not own this operation",
+            spec.id.as_str()
+        )));
+    }
     let marker = marker_text(store.generation(), &spec.id);
-    store.write(|w| {
-        w.insert_operation(&NewOperation {
-            id: spec.id.clone(),
-            label: spec.label,
-            project_id: scope.project_id,
-            root_label: scope.root_label.clone(),
-            private_dir: name.clone(),
-            registration_context: spec.registration_context,
-        })
-    })?;
-    let created = scope.native.create_recorded(&name).and_then(|workspace| {
-        write_marker(&workspace, &marker)?;
-        OperationDir::bind(spec.id.clone(), scope, workspace, workspace_bytes)
-    });
+    store.write(|w| record_preparation(w, scope, &spec))?;
+    let created = create_operation_dir(scope, &spec.id, &marker, workspace_bytes);
     match created {
         Ok(dir) => Ok((
             Prepared {
                 store,
                 scope,
                 id: spec.id,
+                settler: owned.settler(),
             },
             dir,
         )),
@@ -389,6 +569,275 @@ pub fn prepare<'s, 'a>(
             Err(DurableError::Filesystem(error))
         }
     }
+}
+
+/// Records the operation of `spec` in `preparing` under `scope`, or
+/// recognizes the record this very preparation already committed, as a
+/// replay after a lost confirmation finds it: a record of the same identity
+/// that is no longer preparing, or records anything else, is refused.
+///
+/// Every field is bound borrowed from `spec` and `scope`, and a replay
+/// compares the stored record with them in SQLite (`Write::recorded_as`):
+/// neither path copies the operation's registration context.
+pub(crate) fn record_preparation(
+    w: &Write<'_>,
+    scope: &Scope,
+    spec: &OperationSpec,
+) -> Result<(), PersistenceError> {
+    let name = private_dir(&spec.id);
+    let operation = OperationFields {
+        id: &spec.id,
+        label: &spec.label,
+        project_id: scope.project_id,
+        root_label: &scope.root_label,
+        private_dir: &name,
+        registration_context: spec.registration_context.as_deref(),
+    };
+    match w.recorded_as(&operation)? {
+        None => w.insert_native_operation(&operation),
+        Some((Phase::Preparing, true)) => Ok(()),
+        Some((phase, _)) => Err(PersistenceError::Conflict(format!(
+            "{} is already recorded in {} as another preparation",
+            spec.id.as_str(),
+            phase.as_str()
+        ))),
+    }
+}
+
+/// Creates the private directory of operation `id`, whose preparation is
+/// recorded, in the scope's native area, and binds it with its marker
+/// (see [`prepare`]).
+fn create_operation_dir<'a>(
+    scope: &'a Scope,
+    id: &OperationId,
+    marker: &str,
+    workspace_bytes: u64,
+) -> Result<OperationDir<'a>, FsError> {
+    let name = private_dir(id);
+    scope.native.create_recorded(&name).and_then(|workspace| {
+        write_marker(&workspace, marker)?;
+        OperationDir::bind(id.clone(), scope, workspace, workspace_bytes, true)
+    })
+}
+
+/// Records the complete intent `items` of operation `id` and moves it to
+/// `executing` (see [`Prepared::begin`]), or recognizes the intent this very
+/// call already committed: an operation already executing with exactly these
+/// items. Anything else is refused.
+///
+/// The operation's phase is read once, without its registration context;
+/// the items are inserted through one prepared statement with their fields
+/// bound borrowed from `items`, and the phase transition records the
+/// operation's update time once for all of them. A replay compares the
+/// stored rows with `items` one by one as it reads them (`Write::plan_matches`),
+/// never materializing the stored plan.
+pub(crate) fn record_intent(
+    w: &Write<'_>,
+    id: &OperationId,
+    items: &[ItemSpec],
+) -> Result<(), PersistenceError> {
+    let planned = || {
+        items.iter().map(|item| PlannedItem {
+            effect: item.effect,
+            path: &item.path,
+            source_path: item.source_path.as_deref(),
+            registration_context: item.registration_context.as_deref(),
+        })
+    };
+    let record = w
+        .phase_record(id)?
+        .ok_or_else(|| PersistenceError::Conflict(format!("{} does not exist", id.as_str())))?;
+    match record.phase {
+        Phase::Preparing => {
+            w.insert_plan(id, planned())?;
+            w.advance(id, Phase::Preparing, Phase::Executing)
+        }
+        Phase::Executing => {
+            if w.plan_matches(id, planned())? {
+                Ok(())
+            } else {
+                Err(PersistenceError::Conflict(format!(
+                    "{} is executing another intent",
+                    id.as_str()
+                )))
+            }
+        }
+        phase => Err(PersistenceError::Conflict(format!(
+            "{} is in {}, not preparing",
+            id.as_str(),
+            phase.as_str()
+        ))),
+    }
+}
+
+/// The admission of the items `start..start + count` of operation `id`, in
+/// this transaction (see [`Executing::admit`]): `None` once they are
+/// admitted, pending; otherwise the refusal recorded for them, `not_applied`.
+/// A replay after a lost confirmation finds the decision the committed
+/// attempt recorded and returns it without deciding again, so the decision
+/// always comes from the authoritative records: the refusal of a business
+/// precondition is recorded as `not authorized: <why>`.
+pub(crate) fn decide_admission(
+    w: &Write<'_>,
+    scope: &Scope,
+    id: &OperationId,
+    start: usize,
+    footprint: &[(Mutation, &str)],
+    count: usize,
+    precondition: Option<Precondition<'_>>,
+) -> Result<Option<String>, PersistenceError> {
+    if !matches!(w.operation(id)?, Some(record) if record.phase == Phase::Executing) {
+        return Err(PersistenceError::Conflict(format!(
+            "{} is no longer executing",
+            id.as_str()
+        )));
+    }
+    // Only this call's own admission makes its items pending or records
+    // them refused, and its owner issues nothing until it is confirmed.
+    let current = w.items_in(id, start as u32, (start + count) as u32)?;
+    if current.len() == count {
+        if current
+            .iter()
+            .all(|item| item.state == ItemState::Planned && item.pending)
+        {
+            return Ok(None);
+        }
+        if current
+            .iter()
+            .all(|item| item.state == ItemState::NotApplied && !item.pending)
+        {
+            return Ok(Some(current[0].detail.clone().unwrap_or_default()));
+        }
+    }
+    let refusal = match admission::conflict(w, scope, id, footprint)? {
+        Some(conflict) => Some(conflict.to_string()),
+        None => match precondition {
+            Some(precondition) => precondition(w)?
+                .err()
+                .map(|why| format!("{NOT_AUTHORIZED}{why}")),
+            None => None,
+        },
+    };
+    let refusal = refusal.map(bounded);
+    for ordinal in start..start + count {
+        match &refusal {
+            Some(refusal) => w.record_item(id, ordinal as u32, &not_applied(refusal.clone()))?,
+            None => w.admit_item(id, ordinal as u32)?,
+        }
+    }
+    Ok(refusal)
+}
+
+/// How a refused business precondition's reason is recorded.
+pub const NOT_AUTHORIZED: &str = "not authorized: ";
+
+/// Records `outcomes` for the items from `start` of operation `id`, each
+/// only from `planned` (`Write::record_outcome`), so a replay after a lost
+/// confirmation changes nothing and a different outcome is never
+/// overwritten.
+pub(crate) fn record_outcomes(
+    w: &Write<'_>,
+    id: &OperationId,
+    start: usize,
+    outcomes: &[ItemOutcome],
+) -> Result<(), PersistenceError> {
+    for (ordinal, item) in (start..).zip(outcomes) {
+        w.record_outcome(id, ordinal as u32, item)?;
+    }
+    Ok(())
+}
+
+/// Completes the execution of operation `id` (see [`Executing::finish`]):
+/// records the `unattempted` items, the runs of items the execution never
+/// admitted (one run from the first not executed on for a sequential
+/// execution; any runs for one that admitted independent items out of order,
+/// EA-12), as never attempted and fixes the first registration round, or
+/// moves it to `after`. A replay finds what the committed transaction
+/// established.
+///
+/// Only a plan never admitted is recorded as never attempted: an item that
+/// is admitted (pending, not yet recorded), so possibly issued, or already
+/// holds an outcome refuses the completion as a conflict, changing nothing,
+/// so no caller can release the protection of an effect that may have run.
+/// Every run is checked before any is recorded, each reading at most one
+/// row (`Write::first_attempted`); each is then recorded by one guarded
+/// statement (`Write::record_items`). Nothing is inferred from an ordinal's
+/// position: only the records say an item was never attempted.
+pub(crate) fn record_completion<I>(
+    w: &Write<'_>,
+    id: &OperationId,
+    after: Phase,
+    unattempted: I,
+) -> Result<Option<RegistrationRequest>, PersistenceError>
+where
+    I: IntoIterator<Item = std::ops::Range<usize>>,
+    I::IntoIter: Clone,
+{
+    let unattempted = unattempted.into_iter();
+    let record = w
+        .phase_record(id)?
+        .ok_or_else(|| PersistenceError::Conflict(format!("{} does not exist", id.as_str())))?;
+    if record.phase != Phase::Executing {
+        // Nothing but this transaction moves an owned operation out of
+        // `executing`, so it committed already.
+        return match (record.phase, record.permit_token) {
+            (Phase::Registering, Some(permit_token)) => Ok(Some(RegistrationRequest {
+                operation_id: id.clone(),
+                generation: record.generation,
+                round: record.registration_round,
+                permit_token,
+            })),
+            (phase, _) if phase == after => Ok(None),
+            (phase, _) => Err(PersistenceError::Conflict(format!(
+                "{} left executing for {}",
+                id.as_str(),
+                phase.as_str()
+            ))),
+        };
+    }
+    let ordinals = |index: usize| {
+        u32::try_from(index)
+            .map_err(|_| PersistenceError::Conflict(format!("{}: item {index} is out of range", id.as_str())))
+    };
+    for run in unattempted.clone() {
+        let range = ordinals(run.start)?..ordinals(run.end)?;
+        if let Some((ordinal, state, pending)) = w.first_attempted(id, range)? {
+            return Err(PersistenceError::Conflict(format!(
+                "{}: item {ordinal} is {}{}, so it is not recorded as never attempted",
+                id.as_str(),
+                state.as_str(),
+                if pending { " and pending" } else { "" }
+            )));
+        }
+    }
+    for run in unattempted {
+        let range = ordinals(run.start)?..ordinals(run.end)?;
+        if !range.is_empty() {
+            w.record_items(id, range, &not_applied(NOT_ATTEMPTED.to_owned()))?;
+        }
+    }
+    let request = w.issue_registration(id)?;
+    if request.is_none() {
+        w.advance(id, Phase::Executing, after)?;
+    }
+    Ok(request)
+}
+
+/// [`prepare`] under an ownership granted without an engine, for tests of
+/// the durable and recovery layers that run outside a job.
+#[cfg(test)]
+pub(crate) fn prepare_unsupervised<'s, 'a>(
+    store: &'s mut Store,
+    scope: &'a Scope,
+    spec: OperationSpec,
+    workspace_bytes: u64,
+) -> Result<(Prepared<'s, 'a>, OperationDir<'a>), DurableError> {
+    use crate::jobs::Owners as _;
+    let owners = crate::jobs::Unsupervised;
+    let owned = owners
+        .own(store.generation(), spec.id.as_str())
+        .expect("an unsupervised ownership is always granted");
+    prepare(store, scope, spec, workspace_bytes, &owned)
 }
 
 impl<'s, 'a> Prepared<'s, 'a> {
@@ -409,8 +858,11 @@ impl<'s, 'a> Prepared<'s, 'a> {
         Ok(())
     }
 
-    /// Records the complete intent, every item `planned` and pending, and
-    /// moves the operation to `executing`, in one transaction. A replacement
+    /// Records the complete intent, every item `planned` and not yet
+    /// admitted, so protecting no path, and moves the operation to
+    /// `executing`, in one transaction. The plan keeps the order and the
+    /// items that required-output accounting, recovery and registration
+    /// rely on; each call's items are admitted only when it is issued. A replacement
     /// is a `Replace` item immediately preceded by the `Capture` of the same
     /// path. If the transaction fails, the operation stays in `preparing`
     /// without items, and no `Executing` exists to issue a mutation.
@@ -420,24 +872,11 @@ impl<'s, 'a> Prepared<'s, 'a> {
     pub fn begin(self, items: Vec<ItemSpec>) -> Result<Executing<'s, 'a>, DurableError> {
         check_intent(&items)?;
         let id = self.id;
-        self.store.write(|w| {
-            for (ordinal, item) in (0u32..).zip(&items) {
-                w.insert_item(
-                    &id,
-                    &NewItem {
-                        ordinal,
-                        effect: item.effect,
-                        path: item.path.clone(),
-                        source_path: item.source_path.clone(),
-                        registration_context: item.registration_context.clone(),
-                    },
-                )?;
-            }
-            w.advance(&id, Phase::Preparing, Phase::Executing)
-        })?;
+        self.store.write(|w| record_intent(w, &id, &items))?;
         Ok(Executing {
             store: self.store,
             scope: self.scope,
+            settler: self.settler,
             id,
             items: items
                 .into_iter()
@@ -495,11 +934,14 @@ pub struct Executing<'s, 'a> {
     /// The scope the operation was prepared under: its root is the only one
     /// the operation mutates beneath.
     scope: &'a Scope,
+    /// The database settlement waits of the job that owns the operation.
+    settler: Settler,
     items: Vec<Intended>,
     /// The first item not yet executed.
     next: usize,
-    /// Set when an outcome could not be recorded: nothing further runs, so
-    /// the unrecorded call stays the first planned one.
+    /// Set when an outcome or an admission could not be recorded at all:
+    /// nothing further runs, so the unrecorded call stays the first planned
+    /// one.
     halted: bool,
 }
 
@@ -508,10 +950,71 @@ pub struct Executed<T> {
     /// The shared operation's own typed result, returned whatever happened
     /// to the record: it may hold retained data or a stage.
     pub outcome: T,
-    /// After a failure the record still shows the call's items as planned,
-    /// the operation is halted, and the outcome is left to reconciliation; a
-    /// persistence failure is not evidence about the filesystem.
+    /// Contention delays the recording ([`settle`]); it fails only once the
+    /// session retires. After a failure the record still shows the call's
+    /// items as planned, the operation is halted, and the outcome is left to
+    /// reconciliation; a persistence failure is not evidence about the
+    /// filesystem.
     pub recorded: Result<(), PersistenceError>,
+}
+
+/// Runs `write`, a replay-safe database-only step of an operation the
+/// caller owns, in its own short transaction until it settles. Ordinary
+/// contention only delays it: after its first attempt the job is parked
+/// while it attempts again ([`Settler::settle`]), however long the database
+/// takes, so it never occupies an execution slot meanwhile and never turns a
+/// known physical outcome into a failure. Any other error is returned, but
+/// only after one more attempt: a commit that reported an error need not
+/// have rolled back, and `write` establishes from the records what is
+/// already there before it changes anything. So `write` must recognize its
+/// own committed effect, never repeat a transition and never overwrite a
+/// different outcome. The error of a wait the session's retirement ended is
+/// the last contention seen; nothing was then established.
+pub(crate) fn settle<T>(
+    store: &mut Store,
+    settler: &Settler,
+    mut write: impl FnMut(&Write<'_>) -> Result<T, PersistenceError>,
+) -> Result<T, PersistenceError> {
+    let mut last = match store.write(&mut write) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if !last.transient() {
+        last = match store.write(&mut write) {
+            Ok(value) => return Ok(value),
+            Err(error) if error.transient() => error,
+            Err(error) => return Err(error),
+        };
+    }
+    settler
+        .settle(|| match store.write(&mut write) {
+            Ok(value) => Retry::Done(Ok(value)),
+            Err(error) if error.transient() => {
+                last = error;
+                Retry::Again
+            }
+            Err(error) => Retry::Done(Err(error)),
+        })
+        .unwrap_or(Err(last))
+}
+
+/// A caller's business precondition of an admission, evaluated on the rows
+/// the admission transaction itself reads, after the physical compatibility
+/// check and before anything is recorded: `Ok(Ok(()))` lets the call be
+/// admitted, `Ok(Err(why))` is a definite refusal recorded as the items'
+/// `not_applied` outcome, and a database error fails the transaction, which
+/// is no refusal. It may only read, and it runs inside the transaction, so it
+/// must never reach the filesystem, hash, run a codec or wait on IPC. The
+/// durable layer does not interpret it: business rules stay with the caller.
+pub type Precondition<'c> = &'c dyn Fn(&Write<'_>) -> Result<Result<(), String>, PersistenceError>;
+
+/// A call the durable layer did not admit ([`Executing::admit`]): nothing
+/// of it was attempted. Each operation hands its inputs back in its own
+/// typed refusal holding `error` (`FsErrorKind::NotAdmitted`), with
+/// `recorded` as for any executed call.
+struct NotAdmitted {
+    error: FsError,
+    recorded: Result<(), PersistenceError>,
 }
 
 /// A replacement refused before anything was attempted or recorded: the
@@ -575,15 +1078,69 @@ impl Executing<'_, '_> {
         Ok(items)
     }
 
+    /// Admits the next `count` items, the call about to be issued, in one
+    /// transaction ([`admission`]): the operation must still be executing,
+    /// no pending effect of another unsettled operation of its scope may be
+    /// incompatible with them, and the caller's `precondition`, if any, must
+    /// hold on the rows this same transaction reads. Admitted items become
+    /// pending, so they stay protected and count as possibly issued from here
+    /// on. A conflict or an unmet precondition records them `not_applied`
+    /// instead, with its reason, and the operation goes on with its next
+    /// items; nothing of them was attempted. Contention only delays the
+    /// admission ([`settle`]), and a replay finds the decision a commit whose
+    /// confirmation was lost already made. If the transaction fails for any
+    /// other reason, a precondition's read included, nothing is attempted,
+    /// and the operation halts as when an outcome cannot be recorded: that is
+    /// no definite refusal.
+    fn admit(&mut self, count: usize, precondition: Option<Precondition<'_>>) -> Result<(), NotAdmitted> {
+        let start = self.next;
+        let intended = &self.items[start..start + count];
+        let footprint: Vec<(Mutation, &str)> = intended
+            .iter()
+            .flat_map(|item| {
+                admission::footprint(item.effect, &item.path, item.source_path.as_deref())
+            })
+            .collect();
+        let (id, scope) = (&self.id, self.scope);
+        let decided = settle(self.store, &self.settler, |w| {
+            decide_admission(w, scope, id, start, &footprint, count, precondition)
+        });
+        match decided {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => {
+                for item in &mut self.items[start..start + count] {
+                    item.state = ItemState::NotApplied;
+                }
+                self.next = start + count;
+                Err(NotAdmitted {
+                    error: FsError::new(FsErrorKind::NotAdmitted, refusal),
+                    recorded: Ok(()),
+                })
+            }
+            Err(error) => {
+                self.halted = true;
+                Err(NotAdmitted {
+                    error: FsError::new(
+                        FsErrorKind::NotAdmitted,
+                        format!("not attempted: its admission could not be recorded: {error}"),
+                    ),
+                    recorded: Err(error),
+                })
+            }
+        }
+    }
+
+    /// Records the typed outcomes of the call just issued, from its first
+    /// item on. They are the authoritative physical result, so contention
+    /// only delays their recording ([`settle`]) and the call is never issued
+    /// again: the job keeps them, and its ownership and the items' pending
+    /// protection, parked until the database takes them. Each item is
+    /// recorded only from `planned` (`Write::record_outcome`), so a replay
+    /// after a lost confirmation changes nothing.
     fn record<T>(&mut self, outcome: T, outcomes: Vec<ItemOutcome>) -> Executed<T> {
         let start = self.next;
         let id = &self.id;
-        let recorded = self.store.write(|w| {
-            for (ordinal, item) in (start..).zip(&outcomes) {
-                w.record_item(id, ordinal as u32, item)?;
-            }
-            Ok(())
-        });
+        let recorded = settle(self.store, &self.settler, |w| record_outcomes(w, id, start, &outcomes));
         match &recorded {
             Ok(()) => {
                 for (item, recorded) in self.items[start..].iter_mut().zip(&outcomes) {
@@ -617,26 +1174,65 @@ impl Executing<'_, '_> {
     }
 
     /// `publish`, with the shared publication's final stop decision
-    /// (`Workspace::publish_unless_stopped`): `decide` is consulted after the
-    /// destination lookup, which may block on a network filesystem, and
-    /// immediately before the link attempt. A stop hands the stage back and
-    /// records the item as not applied.
+    /// (`Workspace::publish_unless_stopped`): `decide` is consulted before
+    /// each missing directory is created, after the destination lookup,
+    /// which may block on a network filesystem, and immediately before the
+    /// link attempt. A stop hands the stage back and records the item as not
+    /// applied.
+    ///
+    /// The path's missing directories are created only once the item is
+    /// admitted (`create_directories`), never earlier: while it is pending,
+    /// its creation protects its ancestors from another operation's capture,
+    /// movement or removal, and its admission was refused while another
+    /// operation holds one of them captured or moved away, awaiting
+    /// restoration. A directory therefore never takes a name another
+    /// operation must restore. The directories stay, as ordinary empty
+    /// directories, whatever the publication's outcome, and are no durable
+    /// effect of their own.
     pub fn publish_unless_stopped(
         &mut self,
         dir: &OperationDir<'_>,
         workspace: &Workspace<'_>,
         stage: Stage,
-        decide: impl FnOnce() -> Flow,
+        decide: impl FnMut() -> Flow,
+    ) -> Result<Executed<Result<Publication, Unpublished>>, DurableError> {
+        self.publish_if(dir, workspace, stage, None, decide)
+    }
+
+    /// `publish_unless_stopped`, admitted only if `precondition` holds in the
+    /// admission transaction ([`Precondition`]); otherwise the item is
+    /// recorded `not_applied`, nothing is attempted and the stage is handed
+    /// back with `NotAdmitted`.
+    pub fn publish_if(
+        &mut self,
+        dir: &OperationDir<'_>,
+        workspace: &Workspace<'_>,
+        stage: Stage,
+        precondition: Option<Precondition<'_>>,
+        mut decide: impl FnMut() -> Flow,
     ) -> Result<Executed<Result<Publication, Unpublished>>, DurableError> {
         self.check_dir(dir)?;
         let path = self.take(&[Effect::Publish])?[0].path.clone();
         let kept = dir
             .locate(workspace, &stage)
             .map_err(|why| self.refused(why))?;
+        if let Err(NotAdmitted { error, recorded }) = self.admit(1, precondition) {
+            return Ok(Executed {
+                outcome: Err(Unpublished {
+                    error,
+                    stage: Some(stage),
+                }),
+                recorded,
+            });
+        }
         let root = &self.scope.root;
         let (directory, name) = split(&path);
-        let published = match open_directory(root, directory) {
-            Ok(Some(opened)) => workspace.publish_unless_stopped(stage, &opened, name, decide),
+        let created = directory
+            .map(|directory| create_directories(root, directory, &mut decide))
+            .transpose();
+        let published = match created {
+            Ok(Some(Some(opened))) => workspace.publish_unless_stopped(stage, &opened, name, decide),
+            Ok(Some(None)) => Ok(Publication::Stopped(stage)),
             Ok(None) => workspace.publish_unless_stopped(stage, root, name, decide),
             Err(error) => Err(Unpublished {
                 error,
@@ -661,6 +1257,12 @@ impl Executing<'_, '_> {
             item.path.clone(),
             item.source_path.clone().unwrap_or_default(),
         );
+        if let Err(NotAdmitted { error, recorded }) = self.admit(1, None) {
+            return Ok(Executed {
+                outcome: Err(error.into()),
+                recorded,
+            });
+        }
         let (root, area) = (&self.scope.root, dir.area());
         let (directory, name) = split(&path);
         let copied = match open_directory(root, directory) {
@@ -683,9 +1285,65 @@ impl Executing<'_, '_> {
     ) -> Result<Executed<Capture<'a>>, DurableError> {
         self.check_dir(dir)?;
         let path = self.take(&[Effect::Capture])?[0].path.clone();
+        if let Err(NotAdmitted { error, recorded }) = self.admit(1, None) {
+            return Ok(Executed {
+                outcome: Capture::Refused {
+                    error,
+                    cleanup: None,
+                },
+                recorded,
+            });
+        }
         let captured = movement::capture(&self.scope.root, &path, kind, dir.area(), decide);
         let recorded = capture_outcome(&captured);
         Ok(self.record(captured, vec![recorded]))
+    }
+
+    /// `capture`, admitted only if `precondition` holds in the admission
+    /// transaction ([`Precondition`]), with `check` as the capture's
+    /// operation-time authorization of the entry (`movement::capture_checked`):
+    /// it receives the scope's root, the item's path and the entry's no-follow
+    /// lookup once the capture's preliminary steps have succeeded, immediately
+    /// before its stop decision and rename, and its refusal moves nothing.
+    /// From admission the path and everything beneath it are protected, so no
+    /// other operation's effect can change the entry between the check and
+    /// the rename. `Checked::Absent` reports that the capture's own lookup
+    /// established that nothing is at the path: nothing was moved, so it is
+    /// recorded `not_applied`, but, unlike a refusal, it keeps its admitted
+    /// protection. That records-only removal is a member of the operation's
+    /// next registration round (`persistence::registration`), so the path
+    /// stays protected until the removal's records are registered, or the
+    /// round is closed, and the operation's settlement releases it.
+    pub fn capture_if<'a>(
+        &mut self,
+        dir: &'a OperationDir<'_>,
+        kind: EntryKind,
+        precondition: Option<Precondition<'_>>,
+        check: impl FnOnce(&ContainedRoot, &str, &Stat) -> Result<(), FsError>,
+        decide: impl FnOnce() -> Flow,
+    ) -> Result<Executed<Checked<'a>>, DurableError> {
+        self.check_dir(dir)?;
+        let path = self.take(&[Effect::Capture])?[0].path.clone();
+        if let Err(NotAdmitted { error, recorded }) = self.admit(1, precondition) {
+            return Ok(Executed {
+                outcome: Checked::Capture(Capture::Refused {
+                    error,
+                    cleanup: None,
+                }),
+                recorded,
+            });
+        }
+        let scope = self.scope;
+        let checked = movement::capture_checked(
+            &scope.root,
+            &path,
+            kind,
+            dir.area(),
+            |found| check(&scope.root, &path, found),
+            decide,
+        );
+        let recorded = checked_outcome(&checked);
+        Ok(self.record(checked, vec![recorded]))
     }
 
     /// Replaces the regular file at the path of the next two items, a
@@ -707,6 +1365,22 @@ impl Executing<'_, '_> {
         candidate: Workspace<'a>,
         stage: Stage,
         authority: Authority<'_>,
+        decide: impl FnMut() -> Flow,
+    ) -> Result<Executed<Replacement<'a>>, ReplaceRefused<'a>> {
+        self.replace_if(dir, candidate, stage, authority, None, decide)
+    }
+
+    /// `replace`, its capture and replacement admitted as one group only if
+    /// `precondition` holds in the admission transaction ([`Precondition`]):
+    /// otherwise both items are recorded `not_applied`, nothing is captured,
+    /// and the incumbent is neither read nor touched.
+    pub fn replace_if<'a>(
+        &mut self,
+        dir: &'a OperationDir<'_>,
+        candidate: Workspace<'a>,
+        stage: Stage,
+        authority: Authority<'_>,
+        precondition: Option<Precondition<'_>>,
         decide: impl FnMut() -> Flow,
     ) -> Result<Executed<Replacement<'a>>, ReplaceRefused<'a>> {
         // Before any refusal can hand the candidate back: a refused
@@ -739,6 +1413,15 @@ impl Executing<'_, '_> {
                 });
             }
         };
+        // The capture and its replacement are admitted as one group: the
+        // path stays protected from the capture until the replacement's
+        // outcome, its registration and any restoration are settled.
+        if let Err(NotAdmitted { error, recorded }) = self.admit(2, precondition) {
+            return Ok(Executed {
+                outcome: replacement::refuse(candidate, stage, &authority, error),
+                recorded,
+            });
+        }
         let (root, retention) = (&self.scope.root, dir.area());
         let (directory, name) = split(&path);
         let replaced = match open_directory(root, directory) {
@@ -773,6 +1456,15 @@ impl Executing<'_, '_> {
                 self.id.as_str()
             )));
         }
+        // One ordered plan, its intermediate names included, is admitted as
+        // one group; a caller keeps independent movements apart by issuing
+        // them as separate plans.
+        if let Err(NotAdmitted { error, recorded }) = self.admit(hops.len(), None) {
+            return Ok(Executed {
+                outcome: Err(error),
+                recorded,
+            });
+        }
         let moved = movement::move_ordered(&self.scope.root, hops, decide);
         let recorded = movement_outcomes(&moved, hops.len());
         Ok(self.record(moved, recorded))
@@ -782,7 +1474,9 @@ impl Executing<'_, '_> {
     /// first registration round of the eligible applied items and moves the
     /// operation to `registering`; with nothing eligible it moves to
     /// `attention` or `cleanup` instead ([`Finished::after_registration`]).
-    /// All of that is one transaction. Refused once halted.
+    /// All of that is one transaction, which contention only delays
+    /// ([`settle`]); a replay after a lost confirmation reads what the
+    /// committed transaction established. Refused once halted.
     pub fn finish(self) -> Result<Finished, DurableError> {
         if self.halted {
             return Err(DurableError::Refused(format!(
@@ -790,26 +1484,18 @@ impl Executing<'_, '_> {
                 self.id.as_str()
             )));
         }
-        let mut states: Vec<(Effect, &str, ItemState)> = self
-            .items
-            .iter()
-            .map(|item| (item.effect, item.path.as_str(), item.state))
-            .collect();
-        let unattempted: Vec<usize> = (self.next..states.len()).collect();
-        for &index in &unattempted {
-            states[index].2 = ItemState::NotApplied;
-        }
-        let after = next_phase(&states);
+        let unattempted = self.next..self.items.len();
+        let after = next_phase(self.items.iter().enumerate().map(|(index, item)| {
+            let state = if index >= self.next {
+                ItemState::NotApplied
+            } else {
+                item.state
+            };
+            (item.effect, item.path.as_str(), state)
+        }));
         let id = &self.id;
-        let registration = self.store.write(|w| {
-            for &index in &unattempted {
-                w.record_item(id, index as u32, &not_applied(NOT_ATTEMPTED.to_owned()))?;
-            }
-            let request = w.issue_registration(id)?;
-            if request.is_none() {
-                w.advance(id, Phase::Executing, after)?;
-            }
-            Ok(request)
+        let registration = settle(self.store, &self.settler, |w| {
+            record_completion(w, id, after, [unattempted.clone()])
         })?;
         Ok(Finished {
             phase: if registration.is_some() {
@@ -820,6 +1506,20 @@ impl Executing<'_, '_> {
             registration,
             after_registration: after,
         })
+    }
+}
+
+#[cfg(test)]
+impl Executing<'_, '_> {
+    /// Admits the next `count` items without issuing them, as a call
+    /// interrupted right after its admission leaves its records.
+    pub(crate) fn admit_next(&mut self, count: usize) {
+        assert!(self.admit(count, None).is_ok(), "the next items are admitted");
+    }
+
+    /// The operation's store, to arrange what its next writes meet.
+    pub(crate) fn store(&mut self) -> &mut Store {
+        self.store
     }
 }
 
@@ -836,30 +1536,23 @@ pub struct Finished {
 
 /// `attention` if an item is uncertain or a capture is withheld from
 /// registration because its replacement was not applied; otherwise
-/// `cleanup`.
-fn next_phase(items: &[(Effect, &str, ItemState)]) -> Phase {
-    let withheld = items.windows(2).any(|pair| {
-        let [
-            (capture, path, captured),
-            (replace, replaced_path, replaced),
-        ] = pair
-        else {
-            return false;
-        };
-        *capture == Effect::Capture
-            && *captured == ItemState::Applied
-            && *replace == Effect::Replace
-            && path == replaced_path
-            && *replaced != ItemState::Applied
-    });
-    let uncertain = items
-        .iter()
-        .any(|(_, _, state)| *state == ItemState::Uncertain);
-    if withheld || uncertain {
-        Phase::Attention
-    } else {
-        Phase::Cleanup
+/// `cleanup`. `items` are the operation's items in order, as `(effect,
+/// path, state)`; one pass compares each with the one before it, so the
+/// facts are never collected.
+fn next_phase<'p>(items: impl IntoIterator<Item = (Effect, &'p str, ItemState)>) -> Phase {
+    let mut previous: Option<(Effect, &str, ItemState)> = None;
+    for (effect, path, state) in items {
+        let withheld = matches!(
+            previous,
+            Some((Effect::Capture, captured_path, ItemState::Applied))
+                if effect == Effect::Replace && captured_path == path && state != ItemState::Applied
+        );
+        if withheld || state == ItemState::Uncertain {
+            return Phase::Attention;
+        }
+        previous = Some((effect, path, state));
     }
+    Phase::Cleanup
 }
 
 fn split(path: &str) -> (Option<&str>, &str) {
@@ -899,7 +1592,7 @@ fn joined(parts: impl IntoIterator<Item = String>) -> Option<String> {
 
 /// A kept stage's location relative to the operation directory, and its
 /// length. It always fits the item's `stage_name` column.
-struct Kept {
+pub(crate) struct Kept {
     path: String,
     len: u64,
 }
@@ -1010,6 +1703,26 @@ fn stopped_or(error: &Option<FsError>, stopped: &str) -> String {
 
 fn cleanup_detail(cleanup: &Option<FsError>) -> Option<String> {
     cleanup.as_ref().map(|e| format!("cleanup: {e}"))
+}
+
+/// The recorded outcome of a checked capture: an absent entry moved nothing
+/// but keeps its admitted protection (see [`Executing::capture_if`]).
+fn checked_outcome(checked: &Checked<'_>) -> ItemOutcome {
+    match checked {
+        Checked::Capture(captured) => capture_outcome(captured),
+        Checked::Absent { error, cleanup } => {
+            let mut absent = not_applied(
+                joined(
+                    [Some(format!("absent: {error}")), cleanup_detail(cleanup)]
+                        .into_iter()
+                        .flatten(),
+                )
+                .unwrap_or_default(),
+            );
+            absent.pending = true;
+            absent
+        }
+    }
 }
 
 fn capture_outcome(captured: &Capture<'_>) -> ItemOutcome {
@@ -1143,6 +1856,389 @@ fn replacement_outcomes(replaced: &Replacement<'_>, kept: Kept) -> Vec<ItemOutco
     }
 }
 
+/// The outcome storage of one physical call, reserved before the call is
+/// issued (AR-01, WP2-R1 F5): one outcome per member the call can return,
+/// each with its texts allocated at their full bounded capacity (a stage
+/// location and a slot name within [`MAX_STAGE_NAME_BYTES`], a detail within
+/// [`MAX_DETAIL_BYTES`]). Recording what the issued call returned only
+/// writes into this storage ([`Reserved::capture`], [`Reserved::movement`],
+/// [`Reserved::publication`], [`Reserved::replacement`]) and so allocates
+/// nothing: the conversion of an outcome is never what fails after its
+/// effect. What the shared filesystem call itself allocates while it settles
+/// is not covered here. Reserving it is what a member's outcome reservation
+/// ([`RECORDED_ITEM_BYTES`]) accounts for.
+pub(crate) struct Reserved {
+    outcomes: Vec<ItemOutcome>,
+}
+
+/// Writes text into a string within `limit` bytes, never past its existing
+/// capacity, so it never reallocates; text past the limit is cut at a
+/// character boundary and the cut marked, as [`bounded`] marks it, however
+/// the text arrives in fragments: a fragment that no longer fits cuts back
+/// what earlier fragments wrote where the marker would not fit beside it.
+struct Within<'s> {
+    text: &'s mut String,
+    limit: usize,
+    cut: bool,
+}
+
+impl<'s> Within<'s> {
+    fn new(text: &'s mut String, limit: usize) -> Within<'s> {
+        let limit = limit.min(text.capacity());
+        Within { text, limit, cut: false }
+    }
+}
+
+impl fmt::Write for Within<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        const CUT: &str = "...";
+        if self.cut {
+            return Err(fmt::Error);
+        }
+        if text.len() <= self.limit.saturating_sub(self.text.len()) {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        // Everything up to the marker's room, then the marker, then nothing.
+        let keep = self.limit.saturating_sub(CUT.len());
+        if self.text.len() > keep {
+            let mut end = keep;
+            while !self.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.truncate(end);
+        } else {
+            let mut end = (keep - self.text.len()).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&text[..end]);
+        }
+        if self.limit >= CUT.len() {
+            self.text.push_str(CUT);
+        }
+        self.cut = true;
+        Err(fmt::Error)
+    }
+}
+
+/// Appends `text` to `buffer` within `limit` bytes and the capacity it
+/// already has, never reallocating ([`Within`]): what a consumer that must
+/// not allocate after an effect writes into storage it reserved before
+/// (`crate::generated::cleanup`).
+pub(crate) fn write_within(buffer: &mut String, limit: usize, text: fmt::Arguments<'_>) {
+    use std::fmt::Write as _;
+    let _ = Within::new(buffer, limit).write_fmt(text);
+}
+
+/// An empty text with room for `capacity` bytes, or `None` where that much
+/// cannot be allocated: the caller reserves it before an effect, so a
+/// failure there issues nothing.
+pub(crate) fn reserved_text(capacity: usize) -> Option<String> {
+    let mut text = String::new();
+    text.try_reserve_exact(capacity).ok()?;
+    Some(text)
+}
+
+/// One recorded outcome's storage as [`Reserved`] allocates it, every text
+/// at its column's bounded capacity, or `None` where it cannot be
+/// allocated.
+pub(crate) fn reserved_outcome() -> Option<ItemOutcome> {
+    Some(ItemOutcome {
+        state: ItemState::NotApplied,
+        stage_name: Some(reserved_text(MAX_STAGE_NAME_BYTES)?),
+        stage_length: None,
+        retained_slot: Some(reserved_text(MAX_STAGE_NAME_BYTES)?),
+        retained_kind: None,
+        pending: false,
+        detail: Some(reserved_text(MAX_DETAIL_BYTES)?),
+    })
+}
+
+/// The detail of a reserved outcome, written as [`joined`] joins its parts,
+/// into the outcome's reserved storage ([`Within`]).
+struct Parts<'w, 's> {
+    within: &'w mut Within<'s>,
+    any: bool,
+}
+
+impl Parts<'_, '_> {
+    fn part(&mut self, part: fmt::Arguments<'_>) {
+        use std::fmt::Write as _;
+        if self.any {
+            let _ = self.within.write_str("; ");
+        }
+        self.any = true;
+        let _ = self.within.write_fmt(part);
+    }
+
+    /// `error`, or `stopped` without one ([`stopped_or`]).
+    fn stopped_or(&mut self, error: &Option<FsError>, stopped: &str) {
+        match error {
+            Some(error) => self.part(format_args!("{error}")),
+            None => self.part(format_args!("{stopped}")),
+        }
+    }
+
+    /// The private data a call could not remove ([`cleanup_detail`]).
+    fn cleanup(&mut self, cleanup: &[FsError]) {
+        for error in cleanup {
+            self.part(format_args!("cleanup: {error}"));
+        }
+    }
+}
+
+impl Reserved {
+    pub(crate) fn new(members: usize) -> Reserved {
+        let outcomes = (0..members)
+            .map(|_| ItemOutcome {
+                state: ItemState::NotApplied,
+                stage_name: Some(String::with_capacity(MAX_STAGE_NAME_BYTES)),
+                stage_length: None,
+                retained_slot: Some(String::with_capacity(MAX_STAGE_NAME_BYTES)),
+                retained_kind: None,
+                pending: false,
+                detail: Some(String::with_capacity(MAX_DETAIL_BYTES)),
+            })
+            .collect();
+        Reserved { outcomes }
+    }
+
+    /// Fills the next outcome slot as [`fact`] would make it, writing its
+    /// texts into their reserved storage: the kept `stage`'s location, the
+    /// `retained` slot's name and the parts `detail` writes, none of them a
+    /// detail if it writes nothing. Fields left unused are dropped, which
+    /// frees and never allocates.
+    fn fill(
+        slot: &mut ItemOutcome,
+        state: ItemState,
+        stage: Option<&Kept>,
+        retained: Option<&Retained<'_>>,
+        detail: impl FnOnce(&mut Parts<'_, '_>),
+    ) {
+        use std::fmt::Write as _;
+        slot.state = state;
+        match stage {
+            Some(kept) => {
+                if let Some(text) = slot.stage_name.as_mut() {
+                    // `Kept::new` checked that it fits.
+                    let _ = Within::new(text, MAX_STAGE_NAME_BYTES).write_str(&kept.path);
+                }
+                slot.stage_length = Some(kept.len);
+            }
+            None => {
+                slot.stage_name = None;
+                slot.stage_length = None;
+            }
+        }
+        match retained {
+            Some(retained) => {
+                if let Some(text) = slot.retained_slot.as_mut() {
+                    let _ = Within::new(text, MAX_STAGE_NAME_BYTES).write_str(retained.slot_name());
+                }
+                slot.retained_kind = Some(match retained.kind() {
+                    EntryKind::Directory => RetainedKind::Directory,
+                    _ => RetainedKind::File,
+                });
+            }
+            None => {
+                slot.retained_slot = None;
+                slot.retained_kind = None;
+            }
+        }
+        let written = match slot.detail.as_mut() {
+            Some(text) => {
+                let mut within = Within::new(text, MAX_DETAIL_BYTES);
+                let mut parts = Parts {
+                    within: &mut within,
+                    any: false,
+                };
+                detail(&mut parts);
+                parts.any
+            }
+            None => false,
+        };
+        if !written {
+            slot.detail = None;
+        }
+        slot.pending =
+            state != ItemState::NotApplied || slot.stage_name.is_some() || slot.retained_slot.is_some();
+    }
+
+    /// The recorded outcome of a checked capture ([`checked_outcome`]) in the
+    /// first reserved slot, the rest given back.
+    pub(crate) fn capture(mut self, checked: &Checked<'_>) -> Vec<ItemOutcome> {
+        self.outcomes.truncate(1);
+        let Some(slot) = self.outcomes.first_mut() else {
+            return self.outcomes;
+        };
+        match checked {
+            Checked::Capture(Capture::Captured(retained)) => {
+                Reserved::fill(slot, ItemState::Applied, None, Some(retained), |_| {});
+            }
+            Checked::Capture(Capture::Uncertain { error, retained }) => {
+                Reserved::fill(slot, ItemState::Uncertain, None, Some(retained), |d| d.part(format_args!("{error}")));
+            }
+            // The texts of `capture_outcome` and `checked_outcome`.
+            Checked::Capture(Capture::Stopped { cleanup }) => Reserved::fill(slot, ItemState::NotApplied, None, None, |d| {
+                d.part(format_args!("stopped before the capture"));
+                d.cleanup(cleanup.as_slice());
+            }),
+            Checked::Capture(Capture::Refused { error, cleanup }) => Reserved::fill(slot, ItemState::NotApplied, None, None, |d| {
+                d.part(format_args!("{error}"));
+                d.cleanup(cleanup.as_slice());
+            }),
+            Checked::Absent { error, cleanup } => {
+                Reserved::fill(slot, ItemState::NotApplied, None, None, |d| {
+                    d.part(format_args!("absent: {error}"));
+                    d.cleanup(cleanup.as_slice());
+                });
+                // An absent entry keeps its admitted protection.
+                slot.pending = true;
+            }
+        }
+        self.outcomes
+    }
+
+    /// One outcome per hop of an ordered movement ([`movement_outcomes`]).
+    pub(crate) fn movement(mut self, moved: &Result<OrderedMoves, FsError>, hops: usize) -> Vec<ItemOutcome> {
+        self.outcomes.truncate(hops);
+        let mut slots = self.outcomes.iter_mut();
+        let not_attempted = |d: &mut Parts<'_, '_>| d.part(format_args!("{NOT_ATTEMPTED}"));
+        match moved {
+            Err(error) => {
+                if let Some(slot) = slots.next() {
+                    Reserved::fill(slot, ItemState::NotApplied, None, None, |d| d.part(format_args!("plan refused: {error}")));
+                }
+            }
+            Ok(moved) => {
+                for _ in &moved.completed {
+                    if let Some(slot) = slots.next() {
+                        Reserved::fill(slot, ItemState::Applied, None, None, |_| {});
+                    }
+                }
+                if let Some(slot) = slots.next() {
+                    match &moved.ending {
+                        Ending::Complete => Reserved::fill(slot, ItemState::NotApplied, None, None, not_attempted),
+                        Ending::Stopped => Reserved::fill(slot, ItemState::NotApplied, None, None, |d| {
+                            d.part(format_args!("stopped before this hop"));
+                        }),
+                        Ending::Failed(error) if error.kind == FsErrorKind::Uncertain => {
+                            Reserved::fill(slot, ItemState::Uncertain, None, None, |d| d.part(format_args!("{error}")));
+                        }
+                        Ending::Failed(error) => {
+                            Reserved::fill(slot, ItemState::NotApplied, None, None, |d| d.part(format_args!("{error}")));
+                        }
+                    }
+                }
+            }
+        }
+        for slot in slots {
+            Reserved::fill(slot, ItemState::NotApplied, None, None, not_attempted);
+        }
+        self.outcomes
+    }
+
+    /// The recorded outcome of a publication ([`publication`]) in the first
+    /// reserved slot, the rest given back; an uncertain one records where
+    /// its stage was kept (`kept`).
+    pub(crate) fn publication(mut self, published: &Result<Publication, Unpublished>, kept: &Kept) -> Vec<ItemOutcome> {
+        self.outcomes.truncate(1);
+        let Some(slot) = self.outcomes.first_mut() else {
+            return self.outcomes;
+        };
+        match published {
+            Ok(Publication::Published(published)) => Reserved::fill(slot, ItemState::Applied, None, None, |d| {
+                if let Some(residue) = &published.residue {
+                    d.part(format_args!("completed; private residue: {residue}"));
+                }
+            }),
+            Ok(Publication::Stopped(_)) => Reserved::fill(slot, ItemState::NotApplied, None, None, |d| {
+                d.part(format_args!("stopped before publication"));
+            }),
+            Err(Unpublished { error, stage: None }) => {
+                Reserved::fill(slot, ItemState::Uncertain, Some(kept), None, |d| d.part(format_args!("{error}")));
+            }
+            Err(Unpublished { error, .. }) => {
+                Reserved::fill(slot, ItemState::NotApplied, None, None, |d| d.part(format_args!("{error}")));
+            }
+        }
+        self.outcomes
+    }
+
+    /// The capture item and the replacement item of one replacement
+    /// ([`replacement_outcomes`]) in the first two reserved slots.
+    pub(crate) fn replacement(mut self, replaced: &Replacement<'_>, kept: &Kept) -> Vec<ItemOutcome> {
+        self.outcomes.truncate(2);
+        let [capture, replace] = self.outcomes.as_mut_slice() else {
+            return self.outcomes;
+        };
+        let no_incumbent = |d: &mut Parts<'_, '_>| d.part(format_args!("no incumbent was captured"));
+        let captured = |slot: &mut ItemOutcome, incumbent: &Option<Retained<'_>>| match incumbent {
+            Some(retained) => Reserved::fill(slot, ItemState::Applied, None, Some(retained), |_| {}),
+            None => Reserved::fill(slot, ItemState::NotApplied, None, None, no_incumbent),
+        };
+        match replaced {
+            Replacement::Unchanged { phase, error, cleanup } => match phase {
+                replacement::Phase::Capture => {
+                    Reserved::fill(capture, ItemState::NotApplied, None, None, |d| {
+                        d.stopped_or(error, "stopped before the capture");
+                    });
+                    Reserved::fill(replace, ItemState::NotApplied, None, None, |d| {
+                        d.part(format_args!("{NOT_ATTEMPTED}"));
+                        d.cleanup(cleanup);
+                    });
+                }
+                replacement::Phase::Publication => {
+                    Reserved::fill(capture, ItemState::NotApplied, None, None, no_incumbent);
+                    Reserved::fill(replace, ItemState::NotApplied, None, None, |d| {
+                        d.stopped_or(error, "stopped before publication");
+                        d.cleanup(cleanup);
+                    });
+                }
+            },
+            Replacement::Published { published, incumbent, cleanup } => {
+                captured(capture, incumbent);
+                Reserved::fill(replace, ItemState::Applied, None, None, |d| {
+                    if let Some(residue) = &published.residue {
+                        d.part(format_args!("completed; private residue: {residue}"));
+                    }
+                    d.cleanup(cleanup);
+                });
+            }
+            Replacement::CapturedUnpublished { error, incumbent, .. } => {
+                Reserved::fill(capture, ItemState::Applied, None, Some(incumbent), |_| {});
+                Reserved::fill(replace, ItemState::NotApplied, Some(kept), None, |d| {
+                    d.stopped_or(error, "stopped after the incumbent was captured");
+                });
+            }
+            Replacement::Uncertain {
+                phase: replacement::Phase::Capture,
+                error,
+                incumbent,
+                ..
+            } => {
+                Reserved::fill(capture, ItemState::Uncertain, None, incumbent.as_ref(), |d| {
+                    d.part(format_args!("{error}"));
+                });
+                Reserved::fill(replace, ItemState::NotApplied, Some(kept), None, |d| {
+                    d.part(format_args!("{NOT_ATTEMPTED}: the capture's outcome is unknown"));
+                });
+            }
+            Replacement::Uncertain {
+                phase: replacement::Phase::Publication,
+                error,
+                incumbent,
+                ..
+            } => {
+                captured(capture, incumbent);
+                Reserved::fill(replace, ItemState::Uncertain, Some(kept), None, |d| d.part(format_args!("{error}")));
+            }
+        }
+        self.outcomes
+    }
+}
+
 /// One outcome per hop of an ordered movement.
 fn movement_outcomes(moved: &Result<OrderedMoves, FsError>, hops: usize) -> Vec<ItemOutcome> {
     let mut outcomes = Vec::with_capacity(hops);
@@ -1198,44 +2294,97 @@ pub enum Status {
 /// ordered plan executes many hops in one call and records them only when it
 /// returns. A completed hop that was not recorded is therefore never treated
 /// as completed or as unstarted.
+///
+/// A call's items are admitted together, becoming pending, before it is
+/// issued, so a planned item that is not pending was never admitted and is
+/// never taken as possibly issued, wherever it is in the plan. A record
+/// written before admission existed has every planned item pending, so it
+/// keeps the conservative classification by execution order alone: its
+/// first planned call stays possibly issued.
+///
+/// Recovery classifies item by item ([`Classifier`]); this whole-list form
+/// states the rule for the records' tests.
+#[cfg(test)]
 pub fn statuses(phase: Phase, items: &[ItemRecord]) -> Vec<Status> {
-    let first = items
-        .iter()
-        .position(|item| item.state == ItemState::Planned);
-    let mut in_flight = 0;
-    if let (Phase::Executing, Some(first)) = (phase, first) {
-        in_flight = 1;
-        let lead = &items[first];
-        for next in &items[first + 1..] {
-            let same_call = next.state == ItemState::Planned
-                && match lead.effect {
-                    Effect::Capture => {
-                        in_flight == 1 && next.effect == Effect::Replace && next.path == lead.path
-                    }
-                    Effect::Move => next.effect == Effect::Move,
-                    _ => false,
-                };
-            if !same_call {
-                break;
-            }
-            in_flight += 1;
+    let mut classifier = Classifier::new(phase);
+    items.iter().map(|item| classifier.next(item)).collect()
+}
+
+/// [`statuses`] one item at a time, in ordinal order, holding only the
+/// first planned call's lead: what a reading that walks an operation's items
+/// rather than holding them all classifies them with (D2-READ01).
+pub(crate) struct Classifier {
+    phase: Phase,
+    /// Whether the first planned item was met.
+    met: bool,
+    /// The first planned call's lead effect and path, while later items may
+    /// still belong to that call.
+    lead: Option<(Effect, String)>,
+    in_flight: usize,
+}
+
+impl Classifier {
+    pub(crate) fn new(phase: Phase) -> Classifier {
+        Classifier {
+            phase,
+            met: false,
+            lead: None,
+            in_flight: 0,
         }
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| match item.state {
-            ItemState::Planned
-                if first.is_some_and(|first| (first..first + in_flight).contains(&index)) =>
-            {
-                Status::PossiblyIssued
+
+    /// The status of `item`, the next item in ordinal order.
+    pub(crate) fn next(&mut self, item: &ItemRecord) -> Status {
+        let settled = match item.state {
+            ItemState::Planned => None,
+            ItemState::Applied => Some(Status::Applied),
+            ItemState::NotApplied => Some(Status::NotApplied),
+            ItemState::Uncertain => Some(Status::Uncertain),
+        };
+        if let Some(status) = settled {
+            // Any item after the lead that is not of its call ends it.
+            self.lead = None;
+            return status;
+        }
+        if !self.met {
+            self.met = true;
+            if self.phase == Phase::Executing && item.pending {
+                self.lead = Some((item.effect, item.path.clone()));
+                self.in_flight = 1;
+                return Status::PossiblyIssued;
             }
-            ItemState::Planned => Status::NotAttempted,
-            ItemState::Applied => Status::Applied,
-            ItemState::NotApplied => Status::NotApplied,
-            ItemState::Uncertain => Status::Uncertain,
-        })
-        .collect()
+            return Status::NotAttempted;
+        }
+        let same_call = self.lead.as_ref().is_some_and(|(effect, path)| {
+            item.pending
+                && match effect {
+                    Effect::Capture => self.in_flight == 1 && item.effect == Effect::Replace && item.path == *path,
+                    Effect::Move => item.effect == Effect::Move,
+                    _ => false,
+                }
+        });
+        if same_call {
+            self.in_flight += 1;
+            return Status::PossiblyIssued;
+        }
+        self.lead = None;
+        Status::NotAttempted
+    }
+}
+
+/// The admission of a recovery restoration of `path` for operation `id`
+/// under `scope` ([`admission`]): the conflict if a pending effect of
+/// another unsettled operation of the scope is incompatible with creating
+/// that entry. It is read in the caller's transaction `w`, which also
+/// records the protection the restoration holds while it is issued, so no
+/// other admission can grant a contradictory effect in between.
+pub(crate) fn restoration_conflict(
+    w: &Write<'_>,
+    scope: &Scope,
+    id: &OperationId,
+    path: &str,
+) -> Result<Option<Conflict>, PersistenceError> {
+    admission::conflict(w, scope, id, &[(Mutation::Create, path)])
 }
 
 /// Reopens, after a restart, the private directory of `record` in the native
@@ -1292,12 +2441,12 @@ pub fn reopen_operation<'a>(
         .native
         .reopen_recorded(&record.private_dir)
         .and_then(|workspace| {
-            OperationDir::bind(record.id.clone(), scope, workspace, workspace_bytes)
+            OperationDir::bind(record.id.clone(), scope, workspace, workspace_bytes, false)
         })
         .map_err(DurableError::Filesystem)
 }
 
-fn marker_text(generation: &str, id: &OperationId) -> String {
+pub(crate) fn marker_text(generation: &str, id: &OperationId) -> String {
     format!("{MARKER_PREFIX}{generation} {}\n", id.as_str())
 }
 

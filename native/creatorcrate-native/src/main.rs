@@ -5,8 +5,12 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(test)]
+mod allocations;
 #[cfg(target_os = "linux")]
 mod archive;
+#[cfg(target_os = "linux")]
+mod category;
 #[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
@@ -30,12 +34,24 @@ mod protocol;
 #[cfg(target_os = "linux")]
 mod read_qualification;
 #[cfg(target_os = "linux")]
+mod reads;
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod reports;
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "its accounting is used only by the resumable Archive staging, which is not activated")
+)]
+mod specification;
 #[cfg(target_os = "linux")]
 mod staging;
 #[cfg(target_os = "linux")]
 mod watermark;
+#[cfg(all(test, target_os = "linux"))]
+mod diagnostics_tests;
 
 const NAME: &str = "creatorcrate-native-worker";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,9 +76,9 @@ const CODEC_FLAG: &str = "--codec";
 /// Follows the job roots (and the codec, when present), with the application
 /// database and the database generation the session is started for, to give
 /// that session the native effect store. The store is opened before the
-/// handshake and closed only after the job engine has settled, so the
-/// session's exit confirms that no native connection to that database
-/// remains. Not an operator interface either.
+/// handshake and closed only after the job engine has settled; the session's
+/// exit, which its client confirms, is what proves that no native connection
+/// to that database remains. Not an operator interface either.
 #[cfg(target_os = "linux")]
 const DATABASE_FLAG: &str = "--database";
 /// Follows the database and its generation, with the projects root, the
@@ -136,11 +152,13 @@ fn large_file_bytes(size: &OsString) -> Option<u64> {
 fn run(
     args: &[OsString],
     input: &mut impl Read,
-    out: &mut impl Write,
-    err: &mut impl Write,
+    out: &mut (impl Write + Send),
+    err: &mut (impl Write + Send),
+    stdio: bool,
 ) -> io::Result<u8> {
+    let ends = Ends { input, out, stdio };
     match args {
-        [flag] if flag == PROTOCOL_FLAG => Ok(protocol::serve(input, out, err, &IDENTITY, None)),
+        [flag] if flag == PROTOCOL_FLAG => Ok(ends.serve(err, None)),
         #[cfg(target_os = "linux")]
         [flag, jobs, input_root, workspace_root] if flag == PROTOCOL_FLAG && jobs == JOBS_FLAG => {
             serve_jobs(
@@ -149,8 +167,7 @@ fn run(
                 None,
                 None,
                 None,
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -164,8 +181,7 @@ fn run(
                 Some((Path::new(node), Path::new(adapter))),
                 None,
                 None,
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -182,8 +198,7 @@ fn run(
                 None,
                 Some((Path::new(database), generation.to_str().unwrap_or_default())),
                 None,
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -217,8 +232,7 @@ fn run(
                     Path::new(native),
                     label.to_str().unwrap_or_default(),
                 )),
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -236,8 +250,7 @@ fn run(
                 Some((Path::new(node), Path::new(adapter))),
                 Some((Path::new(database), generation.to_str().unwrap_or_default())),
                 None,
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -252,8 +265,7 @@ fn run(
                 generation.to_str().unwrap_or_default(),
                 Path::new(projects),
                 (Path::new(node), Path::new(adapter)),
-                input,
-                out,
+                ends,
                 err,
             )
         }
@@ -262,21 +274,21 @@ fn run(
             effects_qualification::writer(
                 Path::new(database),
                 generation.to_str().unwrap_or_default(),
-                input,
-                out,
+                ends.input,
+                ends.out,
             )
         }
         [flag] if flag == "--version" || flag == "-V" => {
-            writeln!(out, "{}", version_line())?;
+            writeln!(ends.out, "{}", version_line())?;
             Ok(0)
         }
         [flag] if flag == "--build-info" => {
-            write!(out, "{}", build_info())?;
+            write!(ends.out, "{}", build_info())?;
             Ok(0)
         }
         #[cfg(target_os = "linux")]
         [flag, root] if flag == QUALIFY_FS_FLAG => {
-            fs_qualification::qualify(Path::new(root), &Default::default(), out)
+            fs_qualification::qualify(Path::new(root), &Default::default(), ends.out)
         }
         #[cfg(target_os = "linux")]
         [flag, root, size_flag, size]
@@ -287,12 +299,12 @@ fn run(
             let options = fs_qualification::Options {
                 large_file_bytes: large_file_bytes(size).unwrap_or_default(),
             };
-            fs_qualification::qualify(Path::new(root), &options, out)
+            fs_qualification::qualify(Path::new(root), &options, ends.out)
         }
         #[cfg(target_os = "linux")]
         [flag, dir, name] if flag == BLOCKING_READ_FLAG && name.to_str().is_some() => {
             let name = name.to_str().unwrap_or_default();
-            match fs_qualification::blocking_read(Path::new(dir), name, out) {
+            match fs_qualification::blocking_read(Path::new(dir), name, ends.out) {
                 Ok(code) => Ok(code),
                 Err(e) => {
                     writeln!(err, "{NAME}: blocking read failed: {e}")?;
@@ -303,7 +315,7 @@ fn run(
         #[cfg(target_os = "linux")]
         [flag, root, path] if flag == RANGE_READ_FLAG && path.to_str().is_some() => {
             let path = path.to_str().unwrap_or_default();
-            read_qualification::range_read(Path::new(root), path, input, out, err)
+            read_qualification::range_read(Path::new(root), path, ends.input, ends.out, err)
         }
         #[cfg(target_os = "linux")]
         [flag, root, path, node, adapter]
@@ -315,12 +327,15 @@ fn run(
                 path,
                 Path::new(node),
                 Path::new(adapter),
-                out,
+                ends.out,
                 err,
             )
         }
         _ => {
-            write!(err, "{}", usage())?;
+            // The usage text is advisory: a protocol invocation's stderr is
+            // non-blocking, and a write that cannot complete must not turn
+            // the usage error into a general failure.
+            let _ = write!(err, "{}", usage());
             Ok(2)
         }
     }
@@ -335,10 +350,11 @@ fn run(
 /// With `recovery` as well (the projects root, the native workspace area and
 /// the root label) the session offers the `recovery` capability; each
 /// recovery job opens and closes its own connection for the same generation.
-/// When the session ends, for whatever reason, queued
-/// jobs are cancelled and running bodies are asked to stop; the process exits
-/// only after every body has returned, its codec processes have been reaped,
-/// and it has cleaned up and settled, and then only after the store is closed.
+/// When the session ends, for whatever reason, it retires within one deadline
+/// ([`retire_session`]): queued jobs are cancelled, running bodies are asked
+/// to stop and no new physical call starts, while known outcomes are still
+/// recorded; the process exits once every body has returned and settled and
+/// the store has closed, or at the deadline, reporting what had not.
 #[cfg(target_os = "linux")]
 fn serve_jobs(
     input_root: &Path,
@@ -346,15 +362,14 @@ fn serve_jobs(
     codec: Option<(&Path, &Path)>,
     database: Option<(&Path, &str)>,
     recovery: Option<(&Path, &Path, &str)>,
-    input: &mut impl Read,
-    out: &mut impl Write,
-    err: &mut impl Write,
+    ends: Ends<'_, impl Read, impl Write + Send>,
+    err: &mut (impl Write + Send),
 ) -> io::Result<u8> {
     let staging =
         match staging::Staging::open(input_root, workspace_root, staging::Limits::QUALIFICATION) {
             Ok(staging) => std::sync::Arc::new(staging),
             Err(e) => {
-                writeln!(err, "{NAME}: cannot open the staging roots: {e}")?;
+                let _ = writeln!(err, "{NAME}: cannot open the staging roots: {e}");
                 return Ok(1);
             }
         };
@@ -366,7 +381,7 @@ fn serve_jobs(
     {
         Ok(codec) => codec.map(std::sync::Arc::new),
         Err(e) => {
-            writeln!(err, "{NAME}: cannot use the codec: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot use the codec: {e}");
             return Ok(1);
         }
     };
@@ -376,7 +391,7 @@ fn serve_jobs(
     {
         Ok(store) => store,
         Err(e) => {
-            writeln!(err, "{NAME}: cannot open the native database: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot open the native database: {e}");
             return Ok(1);
         }
     };
@@ -385,7 +400,8 @@ fn serve_jobs(
             match recovery::job::Composition::open(path, generation, projects, native, label) {
                 Ok(composition) => Some(std::sync::Arc::new(composition)),
                 Err(e) => {
-                    writeln!(err, "{NAME}: cannot open the recovery roots: {e}")?;
+                    // An undelivered diagnostic never skips the store's close.
+                    let _ = writeln!(err, "{NAME}: cannot open the recovery roots: {e}");
                     let _ = store.map(|store| close_store(store, err));
                     return Ok(1);
                 }
@@ -396,26 +412,191 @@ fn serve_jobs(
     let engine = match jobs::Engine::new(jobs::Limits::QUALIFICATION) {
         Ok(engine) => engine,
         Err(e) => {
-            writeln!(err, "{NAME}: cannot start job engine: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot start job engine: {e}");
+            let _ = store.map(|store| close_store(store, err));
             return Ok(1);
         }
+    };
+    let database = match (database, store) {
+        (Some((path, generation)), Some(store)) => match own_database(&engine, path, generation, store, err) {
+            Some(reads) => Some(reads),
+            None => {
+                retire_session(&engine, None, 1, err);
+                return Ok(1);
+            }
+        },
+        _ => None,
     };
     let jobs = protocol::Jobs {
         engine: &engine,
         staging: Some(&staging),
         codec: codec.as_ref(),
-        recovery: store
+        recovery: database
             .as_ref()
             .zip(composition.as_ref())
-            .map(|(store, composition)| protocol::Recovery { store, composition }),
+            .map(|(reads, composition)| protocol::Recovery { reads, composition }),
         gated: false,
+        retires: true,
     };
-    let code = protocol::serve(input, out, err, &IDENTITY, Some(&jobs));
+    let code = ends.serve(err, Some(&jobs));
     drop(jobs);
-    let settled = settle_jobs(&engine, err);
-    // Only after settlement, so no job body can still be using the store.
-    let closed = store.is_none_or(|store| close_store(store, err));
-    Ok(if settled && closed { code } else { 1 })
+    Ok(retire_session(&engine, database.as_ref(), code, err))
+}
+
+/// Hands the session's store, opened and initialized before the handshake,
+/// to the session's write owner, the only holder of a writable connection of
+/// the session from then on, and starts the session's read service; returns
+/// the read service. No connection of the session remains with the protocol
+/// thread.
+#[cfg(target_os = "linux")]
+fn own_database(
+    engine: &jobs::Engine,
+    database: &Path,
+    generation: &str,
+    store: persistence::Store,
+    err: &mut impl Write,
+) -> Option<reads::Reads> {
+    let reads = match reads::Reads::start(database, generation, std::sync::Arc::clone(engine.resources())) {
+        Ok(reads) => reads,
+        Err(e) => {
+            let _ = writeln!(err, "{NAME}: cannot start the read service: {e}");
+            close_store(store, err);
+            return None;
+        }
+    };
+    if let Err(e) = engine.start_writer_with(store) {
+        let _ = writeln!(err, "{NAME}: cannot start the database write owner: {e}");
+        reads.join();
+        return None;
+    }
+    Some(reads)
+}
+
+/// The exit status of a session whose retirement did not complete by its
+/// deadline: work was still running or a known outcome was left unrecorded.
+/// Distinct from 1 (a failure) so its client can report incomplete retirement.
+#[cfg(target_os = "linux")]
+const INCOMPLETE_RETIREMENT: u8 = 3;
+/// The unfinished jobs and abandoned writes the retirement report names one
+/// by one; it counts the rest, so it stays within the supervisor's bounded
+/// diagnostic tail.
+#[cfg(target_os = "linux")]
+const REPORTED: usize = 16;
+
+/// Retires the session once its protocol session has ended, within the one
+/// deadline already in force: its client's (`engine_shutdown`) or the one
+/// the protocol session's end began (`protocol::Jobs::retires`), and the
+/// provisional default only when neither began one (a composition that
+/// failed before serving); never a renewed one. Retires the engine and the
+/// read service together,
+/// waits for both no longer than the deadline, and reports what it verified.
+/// "job engine settled" only once every job settled and every worker was
+/// joined; "native database closed" only once the write owner ended with its
+/// store closed and every read thread ended with its connections closed, all
+/// without failure. Anything else is reported as such, with the jobs still
+/// running and the writes ended unsettled, and the session exits with
+/// [`INCOMPLETE_RETIREMENT`] (or 1 after another failure): a timed-out wait
+/// proves nothing stopped, and only the process's exit, which its client
+/// confirms, ends what is left. Returns the exit status.
+#[cfg(target_os = "linux")]
+fn retire_session(
+    engine: &jobs::Engine,
+    reads: Option<&reads::Reads>,
+    code: u8,
+    err: &mut impl Write,
+) -> u8 {
+    let deadline = engine
+        .retirement_deadline()
+        .unwrap_or_else(|| std::time::Instant::now() + jobs::RETIREMENT_BUDGET);
+    let summary = engine.retire_by(deadline);
+    if let Some(reads) = reads {
+        reads.retire();
+    }
+    if !summary.settled() {
+        let _ = writeln!(
+            err,
+            "{NAME}: waiting for {} running job(s) to settle",
+            summary.running
+        );
+    }
+    let retired = engine.join_by(deadline);
+    let readers_joined = reads.is_none_or(|reads| reads.join_by(deadline));
+    let settled = retired.settled();
+    if settled {
+        let _ = writeln!(err, "{NAME}: job engine settled");
+    } else {
+        let _ = writeln!(
+            err,
+            "{NAME}: job engine did not settle by the retirement deadline: {} job(s) still running",
+            retired.unfinished.len()
+        );
+        for job in retired.unfinished.iter().take(REPORTED) {
+            let write = match job.write {
+                None => "none".to_owned(),
+                Some(jobs::WriteView::Accepted) => "accepted".to_owned(),
+                Some(jobs::WriteView::Deferred {
+                    reason,
+                    uncertain,
+                    reopening,
+                }) => {
+                    format!("deferred ({reason}, uncertain: {uncertain}, reopening: {reopening})")
+                }
+            };
+            let _ = writeln!(
+                err,
+                "{NAME}: unfinished job {} ({}, project {}): issuing {}, write {write}, operations [{}]",
+                job.id,
+                job.kind,
+                job.project,
+                job.issuing,
+                job.operations.join(", ")
+            );
+        }
+    }
+    for abandoned in retired.abandoned.iter().take(REPORTED) {
+        let _ = writeln!(
+            err,
+            "{NAME}: write of job {} (operation {}, {}, {:?}) ended unsettled at the drain deadline: last failure {}, uncertain: {}, known physical outcome unrecorded: {}",
+            abandoned.job,
+            abandoned.operation.as_deref().unwrap_or("none"),
+            abandoned.phase,
+            abandoned.class,
+            abandoned.last.map_or("none (not attempted)", |class| class.name()),
+            abandoned.uncertain,
+            abandoned.outcome
+        );
+    }
+    let omitted = retired.unfinished.len().saturating_sub(REPORTED)
+        + retired.abandoned.len().saturating_sub(REPORTED);
+    if omitted > 0 {
+        let _ = writeln!(err, "{NAME}: and {omitted} more not listed");
+    }
+    let closed = if reads.is_some() || !retired.writer_joined || !engine.writer_closed() {
+        let writer = retired.writer_joined && engine.writer_closed();
+        let readers = readers_joined && reads.is_none_or(|reads| reads.closed_cleanly());
+        let closed = writer && readers;
+        if closed {
+            let _ = writeln!(err, "{NAME}: native database closed");
+        } else {
+            let _ = writeln!(
+                err,
+                "{NAME}: native database close not confirmed: write owner {}, read service {}",
+                if writer { "closed" } else if retired.writer_joined { "close failed" } else { "still running" },
+                if readers { "closed" } else if readers_joined { "close failed" } else { "still running" },
+            );
+        }
+        closed
+    } else {
+        true
+    };
+    if retired.complete() && closed {
+        code
+    } else if !retired.complete() || !readers_joined {
+        let _ = writeln!(err, "{NAME}: retirement incomplete");
+        if code == 0 { INCOMPLETE_RETIREMENT } else { code.max(1) }
+    } else {
+        1
+    }
 }
 
 /// Runs the production worker session: the session's store for the
@@ -425,30 +606,29 @@ fn serve_jobs(
 /// the database's ownership token), the
 /// codec, and a job engine with the production limits whose every job waits
 /// at its execution gate. Its lifecycle is that of `serve_jobs`: the process
-/// exits only after every job has settled and then the store has closed.
+/// retires within one deadline ([`retire_session`]).
 #[cfg(target_os = "linux")]
 fn serve_production(
     database: &Path,
     generation: &str,
     projects_root: &Path,
     (node, adapter): (&Path, &Path),
-    input: &mut impl Read,
-    out: &mut impl Write,
-    err: &mut impl Write,
+    ends: Ends<'_, impl Read, impl Write + Send>,
+    err: &mut (impl Write + Send),
 ) -> io::Result<u8> {
     // No elapsed-time deadline: a healthy but slow production run must not
     // fail for its duration alone.
     let codec = match codec::Codec::node(node, adapter, None) {
         Ok(codec) => std::sync::Arc::new(codec),
         Err(e) => {
-            writeln!(err, "{NAME}: cannot use the codec: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot use the codec: {e}");
             return Ok(1);
         }
     };
     let mut store = match persistence::Store::open_expecting(database, generation) {
         Ok(store) => store,
         Err(e) => {
-            writeln!(err, "{NAME}: cannot open the native database: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot open the native database: {e}");
             return Ok(1);
         }
     };
@@ -456,11 +636,11 @@ fn serve_production(
         match recovery::job::Composition::open_production(&mut store, database, projects_root) {
             // Recovery after a restart or registration retry disposes of what
             // a job's own cleanup pass would have.
-            Ok(composition) => {
-                std::sync::Arc::new(composition.with_dispositions(generated::disposition))
-            }
+            Ok(composition) => std::sync::Arc::new(composition.with_dispositions(|record, item| {
+                generated::disposition(record, item).or_else(|| category::disposition(record, item))
+            })),
             Err(e) => {
-                writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}")?;
+                let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
                 close_store(store, err);
                 return Ok(1);
             }
@@ -468,27 +648,31 @@ fn serve_production(
     let engine = match jobs::Engine::new(jobs::Limits::production()) {
         Ok(engine) => engine,
         Err(e) => {
-            writeln!(err, "{NAME}: cannot start job engine: {e}")?;
+            let _ = writeln!(err, "{NAME}: cannot start job engine: {e}");
             close_store(store, err);
             return Ok(1);
         }
+    };
+    // The workspace binding above was the exclusive startup initialization;
+    // the store passes to the write owner before anything is admitted.
+    let Some(reads) = own_database(&engine, database, generation, store, err) else {
+        retire_session(&engine, None, 1, err);
+        return Ok(1);
     };
     let jobs = protocol::Jobs {
         engine: &engine,
         staging: None,
         codec: Some(&codec),
         recovery: Some(protocol::Recovery {
-            store: &store,
+            reads: &reads,
             composition: &composition,
         }),
         gated: true,
+        retires: true,
     };
-    let code = protocol::serve(input, out, err, &IDENTITY, Some(&jobs));
+    let code = ends.serve(err, Some(&jobs));
     drop(jobs);
-    let settled = settle_jobs(&engine, err);
-    // Only after settlement, so no job body can still be using the store.
-    let closed = close_store(store, err);
-    Ok(if settled && closed { code } else { 1 })
+    Ok(retire_session(&engine, Some(&reads), code, err))
 }
 
 /// Closes the session's store. The process exits only after this returns, so
@@ -508,39 +692,62 @@ fn close_store(store: persistence::Store, err: &mut impl Write) -> bool {
     }
 }
 
-/// Retires the session, whose client is gone, and waits for its execution
-/// threads. Settlement is reported, and true returned, only when the engine
-/// confirms it; an internal engine failure aborts the process before this
-/// returns.
-#[cfg(target_os = "linux")]
-fn settle_jobs(engine: &jobs::Engine, err: &mut impl Write) -> bool {
-    let summary = engine.retire();
-    if !summary.settled() {
-        let _ = writeln!(
-            err,
-            "{NAME}: waiting for {} running job(s) to settle",
-            summary.running
-        );
+/// The ends a protocol session runs over: the given streams, or with
+/// `stdio` the process's own stdin and stdout, whose waits for readiness the
+/// session can interrupt at its retirement deadline (`protocol::wire`).
+struct Ends<'a, R, W> {
+    input: &'a mut R,
+    out: &'a mut W,
+    stdio: bool,
+}
+
+impl<R: Read, W: Write + Send> Ends<'_, R, W> {
+    fn serve(self, err: &mut (impl Write + Send), jobs: Option<&protocol::Jobs>) -> u8 {
+        #[cfg(target_os = "linux")]
+        if self.stdio {
+            let mut output = match protocol::wire::Stdout::new() {
+                Ok(output) => output,
+                Err(e) => {
+                    let _ = writeln!(err, "{NAME}: cannot prepare stdout for the protocol session: {e}");
+                    return 1;
+                }
+            };
+            return protocol::serve(&mut protocol::wire::Stdin::new(), &mut output, err, &IDENTITY, jobs);
+        }
+        protocol::serve(self.input, self.out, err, &IDENTITY, jobs)
     }
-    let settled = engine.join().settled();
-    let outcome = if settled { "settled" } else { "did not settle" };
-    let _ = writeln!(err, "{NAME}: job engine {outcome}");
-    settled
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    // stderr stays unlocked between writes so job engine threads can report
-    // an internal failure while the protocol session is running.
-    match run(
-        &args,
-        &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
-        &mut io::stderr(),
-    ) {
+    match process(&args) {
         Ok(code) => ExitCode::from(code),
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// The worker process: [`run`] over the process's own stdin, stdout and
+/// stderr. stderr stays unlocked between writes so job engine threads can
+/// report an internal failure while the protocol session is running. stdout
+/// is not locked: a protocol session writes it from its writer thread.
+fn process(args: &[OsString]) -> io::Result<u8> {
+    // A protocol invocation's diagnostics are advisory and never waited for:
+    // stderr is non-blocking from before its first diagnostic until after
+    // its retirement's last, then restored, so an unread stderr holds up no
+    // request, communication thread, retirement or exit
+    // (`protocol::wire::Diagnostics`).
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|flag| flag == PROTOCOL_FLAG) {
+        let mut diagnostics = protocol::wire::Diagnostics::over(io::stderr(), NAME);
+        return run(args, &mut io::stdin().lock(), &mut io::stdout(), &mut diagnostics, true);
+    }
+    run(
+        args,
+        &mut io::stdin().lock(),
+        &mut io::stdout(),
+        &mut io::stderr(),
+        cfg!(target_os = "linux"),
+    )
 }
 
 #[cfg(test)]
@@ -549,7 +756,7 @@ mod tests {
 
     fn invoke_os(args: &[OsString]) -> (u8, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(args, &mut io::empty(), &mut out, &mut err).unwrap();
+        let code = run(args, &mut io::empty(), &mut out, &mut err, false).unwrap();
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -591,6 +798,37 @@ mod tests {
         assert!(PROFILE == "debug" || PROFILE == "release");
         assert!(lines[3].starts_with("rustc: rustc "));
         assert_eq!(lines.len(), 4);
+    }
+
+    /// A stderr that refuses every write, as a full non-blocking
+    /// diagnostics pipe does.
+    struct Refusing;
+
+    impl Write for Refusing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    #[test]
+    fn an_invalid_invocation_is_a_usage_error_whether_or_not_its_usage_is_written() {
+        for args in [
+            &["--protocol-stdio", "extra"][..],
+            &["--protocol-stdio", "--qualify-jobs", "/in"],
+            &["--protocol-stdio", "--production", "/db", "g", "/p", "/node"],
+            &["serve"],
+        ] {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let mut out = Vec::new();
+            let code = run(&args, &mut io::empty(), &mut out, &mut Refusing, false);
+            assert_eq!(code.ok(), Some(2), "{args:?}");
+            assert!(out.is_empty());
+            assert_usage_error(invoke_os(&args));
+        }
     }
 
     #[test]
@@ -730,7 +968,7 @@ mod tests {
         let (code, out, err) = session(GENERATION, &projects, node);
         assert_eq!(code, 0, "{err}");
         assert!(out.is_empty());
-        assert!(err.contains("protocol session started (protocol 2)"), "{err}");
+        assert!(err.contains("protocol session started (protocol 3)"), "{err}");
         assert!(
             err.ends_with("job engine settled\ncreatorcrate-native-worker: native database closed\n"),
             "{err}"

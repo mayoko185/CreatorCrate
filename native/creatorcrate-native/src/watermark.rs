@@ -822,13 +822,14 @@ pub mod production {
     use super::{Format, Part, fs, leading_type, prepare_input};
     use crate::codec::{Codec, Operation, Ran};
     use crate::durable::{self, OperationDir};
-    use crate::filesystem::directory::create_directories;
     use crate::filesystem::workspace::{
-        self, CHUNK_BYTES, ContainedRoot, Flow, FsError, InputFile, Stage, Workspace,
+        self, CHUNK_BYTES, ContainedRoot, FsError, InputFile, Stage, Workspace,
     };
     use crate::generated::{self, Destination};
     use crate::jobs::Execution;
     use crate::recovery::job::{Composition, Project};
+
+    pub mod resumable;
 
     /// One planned output, in plan order.
     #[derive(Clone, Debug, PartialEq)]
@@ -842,11 +843,10 @@ pub mod production {
         pub format: String,
         /// The output's longest side; `None` keeps the source size.
         pub max_dimension: Option<u64>,
-        /// The generated output recorded at the destination, offered for
-        /// replacement; without it the destination must be free.
-        pub incumbent: Option<generated::Incumbent>,
-        /// The output's registration context: opaque here.
-        pub registration: Value,
+        /// The incumbent offered for replacement, if any (without it the
+        /// destination must be free), the output's registration context,
+        /// opaque here, and its business authorization.
+        pub publication: generated::Publication,
     }
 
     /// The validated execution-time specification of Watermark image
@@ -864,7 +864,7 @@ pub mod production {
     pub struct WatermarkRequest {
         pub project: Project,
         /// The operation's registration context: opaque here.
-        pub registration: Value,
+        pub registration: generated::Context,
         pub watermark: String,
         options: Value,
         scale_map: Value,
@@ -890,7 +890,7 @@ pub mod production {
                 Some(object @ Value::Object(_)) => Ok(object.clone()),
                 _ => Err(format!("\"{name}\" must be an object")),
             };
-            let registration = generated::registration_context(
+            let registration = generated::Context::parse(
                 value.get("registration"),
                 generated::MAX_OPERATION_CONTEXT_BYTES,
             )
@@ -970,17 +970,16 @@ pub mod production {
             ),
             None => return Err("requires \"max_dimension\"".to_owned()),
         };
-        let generated::Publication {
-            incumbent,
-            registration,
-        } = generated::Publication::parse(output)?;
+        let publication = generated::Publication::parse(output, path)?;
+        if !matches!(publication.authorization, generated::Authorization::Watermark(_)) {
+            return Err("\"authorization\" is not a Watermark output's".to_owned());
+        }
         Ok(WatermarkOutput {
             source: source.to_owned(),
             path: path.to_owned(),
             format: format.to_owned(),
             max_dimension,
-            incumbent,
-            registration,
+            publication,
         })
     }
 
@@ -997,21 +996,32 @@ pub mod production {
         pub candidate: Option<Workspace<'d>>,
     }
 
+    /// How staging ended for one output: staged, failed while it was
+    /// rendered, with nothing of it left in the operation directory, or not
+    /// rendered because its destination was refused before rendering.
+    pub enum Rendition<'d> {
+        Staged(StagedWatermark<'d>),
+        Failed(String),
+        Skipped,
+    }
+
     /// What staging has written to the operation directory so far.
     struct Staged<'d> {
-        outputs: Vec<StagedWatermark<'d>>,
+        outputs: Vec<Rendition<'d>>,
         /// The output stage being written to the operation directory.
         unfinished: Option<String>,
     }
 
-    /// Stages every output of `request`, in order, in the private directory
+    /// Stages the outputs of `request`, in order, in the private directory
     /// of `dir`, whose operation was prepared under the project scope whose
     /// root `sources` is. `watermark` is the managed Watermark as the
     /// composition opened it, read as it is now: it must be a PNG, as Scan
     /// admits, and the renderer decides whether it is a valid image.
-    /// `destinations` is each output's eligibility, as
-    /// [`generated::eligibility`] established it before any rendering, which
-    /// decides where the output is staged.
+    /// `destinations` is how each output's destination is to be published,
+    /// as the inexpensive validation before any rendering found it
+    /// ([`generated::eligibility`]), which decides where the output is
+    /// staged; an output whose destination it refused (`None`) is not
+    /// rendered.
     ///
     /// One scratch workspace of the operation's area holds the Watermark's
     /// codec input, the Watermark prepared once for the batch and the codec
@@ -1023,20 +1033,29 @@ pub mod production {
     /// its stage is written, and the renderer's own check of its format and
     /// size is the only validation: nothing is decoded or read back.
     ///
+    /// An output whose source is missing, linked or unreadable, whose
+    /// rendering fails or returns nothing, or whose stage cannot be written
+    /// fails alone: what it wrote is removed, or left as residue the
+    /// operation accounts for if it cannot be, and the next output is
+    /// rendered. The Watermark's preparation, which every output needs, fails
+    /// the batch.
+    ///
     /// Returns `None` once a stop was observed, checked before each output
     /// and immediately before each codec run, which a stop also ends. On a
-    /// stop or failure, every stage this wrote is removed, so the operation
-    /// directory holds nothing of the batch; a removal failure is reported
-    /// with the error. Otherwise every output is staged when this returns.
+    /// stop or a failure of the batch, every stage this wrote is removed, so
+    /// the operation directory holds nothing of the batch; a removal failure
+    /// is reported with the error. Otherwise every output has its
+    /// [`Rendition`] when this returns, in plan order, even if the scratch
+    /// workspace stays behind as residue.
     pub fn stage_watermarks<'d>(
         sources: &ContainedRoot,
         watermark: InputFile,
         dir: &'d OperationDir<'_>,
         codec: &Codec,
         request: &WatermarkRequest,
-        destinations: &[Destination],
+        destinations: &[Option<Destination>],
         execution: &Execution,
-    ) -> Result<Option<Vec<StagedWatermark<'d>>>, String> {
+    ) -> Result<Option<Vec<Rendition<'d>>>, String> {
         if destinations.len() != request.outputs.len() {
             return Err(format!(
                 "{} destinations were given for {} outputs",
@@ -1060,7 +1079,23 @@ pub mod production {
             execution,
             &mut staged,
         );
-        let removed = scratch.remove();
+        // Scratch left at its verified name in the operation directory is
+        // harmless private residue its operation accounts for, settling with
+        // residue; it discards no staged output. Scratch that moved away or
+        // whose location is unknown latched the area and is not accounted
+        // for, so it still fails the batch.
+        let removed = match scratch.remove() {
+            Err(error) if dir.area().residue().is_none() => {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "creatorcrate-native-worker: {}: the scratch workspace is left as private residue: {error}",
+                    CREATE.operation
+                );
+                Ok(())
+            }
+            removed => removed,
+        };
         let (outcome, removed) = match (outcome, removed) {
             (Ok(true), Ok(())) => return Ok(Some(staged.outputs)),
             other => other,
@@ -1096,7 +1131,7 @@ pub mod production {
         ),
         codec: &Codec,
         request: &WatermarkRequest,
-        destinations: &[Destination],
+        destinations: &[Option<Destination>],
         execution: &Execution,
         staged: &mut Staged<'d>,
     ) -> Result<bool, String> {
@@ -1139,74 +1174,141 @@ pub mod production {
         for (index, (output, destination)) in
             request.outputs.iter().zip(destinations).enumerate()
         {
+            let Some(destination) = destination else {
+                staged.outputs.push(Rendition::Skipped);
+                continue;
+            };
             if execution.stop_requested() {
                 return Ok(false);
             }
-            let source = sources
-                .open_regular_file_nofollow(&output.source)
-                .map_err(fs)?;
-            let header = json!({
-                "options": request.options,
-                "scaleMap": request.scale_map,
-                "format": output.format,
-                "maxDimension": output.max_dimension,
-            });
-            let Some((input, header_bytes)) = prepare_input(
-                scratch,
-                &format!("input-{index}"),
-                vec![
-                    Part::File(source, &output.source),
-                    Part::Stage(scratch, &prepared),
-                ],
-                header,
-                u64::MAX,
+            let rendered = render(
+                (sources, dir, scratch, &prepared),
+                codec,
+                request,
+                (index, output, *destination),
                 &mut buffer,
                 execution,
-            )?
-            else {
-                return Ok(false);
-            };
-            let candidate = match destination {
-                Destination::Free => None,
-                Destination::Incumbent => Some(dir.area().create().map_err(fs)?),
-            };
-            let name = format!("watermark-{index}");
-            if candidate.is_none() {
-                staged.unfinished = Some(name.clone());
+                &mut staged.unfinished,
+            );
+            match rendered {
+                Ok(Some(watermark)) => staged.outputs.push(Rendition::Staged(watermark)),
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    // Its candidate workspace went as it was dropped; an
+                    // unfinished stage of the operation directory goes now.
+                    // One that cannot be removed stays in the directory its
+                    // marker binds to the operation, harmless private residue
+                    // with which the operation settles, so it fails only this
+                    // output, never the outputs independent of it.
+                    let error = match remove_unfinished(dir, &mut staged.unfinished) {
+                        Ok(()) => error,
+                        Err(cleanup) => {
+                            format!("{error}; its private stage is left as residue: {cleanup}")
+                        }
+                    };
+                    staged.outputs.push(Rendition::Failed(error));
+                }
             }
-            let target: &Workspace<'_> = match &candidate {
-                Some(candidate) => candidate,
-                None => dir.workspace(),
-            };
-            let Some((stage, sha256)) = run_to_stage(
-                codec,
-                (Operation::WatermarkRender, header_bytes),
-                (scratch, &input),
-                (target, &name),
-                execution,
-            )?
-            else {
-                return Ok(false);
-            };
-            staged.unfinished = None;
-            let empty = stage.len() == 0;
-            staged.outputs.push(StagedWatermark {
-                path: output.path.clone(),
-                stage,
-                sha256,
-                candidate,
-            });
-            if empty {
-                return Err(format!(
-                    "the Watermark renderer returned no bytes for {}",
-                    output.source
-                ));
-            }
-            // Nonessential: whatever stays goes with the scratch workspace.
-            let _ = scratch.discard(input);
             execution.progress(2 + index as u64, total);
         }
         Ok(true)
+    }
+
+    /// Renders output `index` of the batch to its stage: in its own new
+    /// candidate workspace to replace an incumbent, otherwise in the
+    /// operation directory, its stage's name held in `unfinished` until it
+    /// is complete. `None` once a stop was observed, with the incomplete
+    /// stage left for the caller. On a failure the candidate workspace is
+    /// removed as it is dropped, and a completed but empty stage of the
+    /// operation directory is discarded.
+    fn render<'d>(
+        (sources, dir, scratch, prepared): (
+            &ContainedRoot,
+            &'d OperationDir<'_>,
+            &Workspace<'d>,
+            &Stage,
+        ),
+        codec: &Codec,
+        request: &WatermarkRequest,
+        (index, output, destination): (usize, &WatermarkOutput, Destination),
+        buffer: &mut [u8],
+        execution: &Execution,
+        unfinished: &mut Option<String>,
+    ) -> Result<Option<StagedWatermark<'d>>, String> {
+        let source = sources
+            .open_regular_file_nofollow(&output.source)
+            .map_err(fs)?;
+        let header = json!({
+            "options": request.options,
+            "scaleMap": request.scale_map,
+            "format": output.format,
+            "maxDimension": output.max_dimension,
+        });
+        let Some((input, header_bytes)) = prepare_input(
+            scratch,
+            &format!("input-{index}"),
+            vec![
+                Part::File(source, &output.source),
+                Part::Stage(scratch, prepared),
+            ],
+            header,
+            u64::MAX,
+            buffer,
+            execution,
+        )?
+        else {
+            return Ok(None);
+        };
+        let candidate = match destination {
+            Destination::Free => None,
+            Destination::Incumbent(_) => Some(dir.area().create().map_err(fs)?),
+        };
+        let name = format!("watermark-{index}");
+        if candidate.is_none() {
+            *unfinished = Some(name.clone());
+        }
+        let target: &Workspace<'_> = match &candidate {
+            Some(candidate) => candidate,
+            None => dir.workspace(),
+        };
+        let rendered = run_to_stage(
+            codec,
+            (Operation::WatermarkRender, header_bytes),
+            (scratch, &input),
+            (target, &name),
+            execution,
+        );
+        // Nonessential: whatever stays goes with the scratch workspace.
+        let _ = scratch.discard(input);
+        let Some((stage, sha256)) = rendered? else {
+            return Ok(None);
+        };
+        if stage.len() == 0 {
+            return Err(format!(
+                "the Watermark renderer returned no bytes for {}",
+                output.source
+            ));
+        }
+        *unfinished = None;
+        Ok(Some(StagedWatermark {
+            path: output.path.clone(),
+            stage,
+            sha256,
+            candidate,
+        }))
+    }
+
+    /// Removes the unfinished stage `unfinished` names from the operation
+    /// directory, if any; one already gone is not an error.
+    fn remove_unfinished(dir: &OperationDir<'_>, unfinished: &mut Option<String>) -> Result<(), FsError> {
+        let Some(name) = unfinished.take() else {
+            return Ok(());
+        };
+        match dir.workspace().dir().remove_file(&name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(workspace::classify(format_args!("remove stage {name}"), e)),
+        }
     }
 
     /// Runs `operation`, told the header length of its input, on the
@@ -1216,15 +1318,26 @@ pub mod production {
     /// caller to remove.
     fn run_to_stage(
         codec: &Codec,
-        (operation, header_bytes): (Operation, u64),
-        (owner, input): (&Workspace<'_>, &Stage),
-        (target, name): (&Workspace<'_>, &str),
+        run: (Operation, u64),
+        input: (&Workspace<'_>, &Stage),
+        output: (&Workspace<'_>, &str),
         execution: &Execution,
     ) -> Result<Option<(Stage, [u8; 32])>, String> {
-        let stopped = || execution.stop_requested();
         let Some(_grant) = execution.codec_grant() else {
             return Ok(None);
         };
+        run_granted(codec, run, input, output, &|| execution.stop_requested())
+    }
+
+    /// The codec run of [`run_to_stage`] under a codec unit the caller
+    /// holds until this returns, by when the codec has been reaped.
+    fn run_granted(
+        codec: &Codec,
+        (operation, header_bytes): (Operation, u64),
+        (owner, input): (&Workspace<'_>, &Stage),
+        (target, name): (&Workspace<'_>, &str),
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<(Stage, [u8; 32])>, String> {
         let file = owner.open_stage(input).map_err(fs)?.into_std();
         let mut writer = target.create_stage(name, u64::MAX).map_err(fs)?;
         if stopped() {
@@ -1242,7 +1355,7 @@ pub mod production {
                 hasher.update(chunk);
                 Ok(())
             },
-            &stopped,
+            stopped,
         )?;
         let Ran::Completed(_) = ran else {
             return Ok(None);
@@ -1256,9 +1369,12 @@ pub mod production {
     /// Removes what staging wrote to the operation directory, through its
     /// own handle: every completed output stage and the one being written.
     /// A candidate workspace is removed with everything in it.
-    fn discard(dir: &OperationDir<'_>, staged: Staged<'_>) -> Result<(), FsError> {
+    fn discard(dir: &OperationDir<'_>, mut staged: Staged<'_>) -> Result<(), FsError> {
         let mut first = None;
-        for output in staged.outputs {
+        for output in std::mem::take(&mut staged.outputs) {
+            let Rendition::Staged(output) = output else {
+                continue;
+            };
             let removed = match output.candidate {
                 Some(candidate) => candidate.remove(),
                 None => dir.workspace().discard(output.stage),
@@ -1267,17 +1383,8 @@ pub mod production {
                 first.get_or_insert(error);
             }
         }
-        if let Some(name) = staged.unfinished {
-            match dir.workspace().dir().remove_file(&name) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => {
-                    first.get_or_insert(workspace::classify(
-                        format_args!("remove stage {name}"),
-                        e,
-                    ));
-                }
-            }
+        if let Err(error) = remove_unfinished(dir, &mut staged.unfinished) {
+            first.get_or_insert(error);
         }
         first.map_or(Ok(()), Err)
     }
@@ -1300,14 +1407,18 @@ pub mod production {
     /// output the planner skipped has nothing to render, publish or register,
     /// so the job succeeds without a durable operation. Otherwise, inside the
     /// operation's private directory, the managed Watermark is opened and the
-    /// batch's eligibility established before anything is rendered
-    /// ([`generated::eligible`]): any missing or linked source, or a
-    /// destination that is neither free nor the generated output the
-    /// application authorized replacing, refuses the whole job before codec
-    /// work or public change. Every output is then staged
-    /// ([`stage_watermarks`]), each destination's missing directories
-    /// created, and every output published or replaced, registered and
-    /// cleaned up. Sources are only read.
+    /// batch's inexpensive validation runs before anything is rendered
+    /// ([`generated::eligible`]): a destination that is neither free nor a
+    /// regular file the application authorized replacing refuses only its
+    /// own output, which is not rendered. The other outputs are then staged
+    /// ([`stage_watermarks`]), an output whose rendering fails, its own
+    /// source missing, linked or unreadable included, failing alone, and
+    /// every staged output published or
+    /// replaced, registered and cleaned up as [`generated::create`]
+    /// describes: a destination's missing directories are created only once
+    /// its publication is admitted, and an incumbent is replaced only if it
+    /// holds the recorded bytes when it is captured, read once there. Sources
+    /// are only read.
     pub fn run_create(
         composition: &Composition,
         codec: &Codec,
@@ -1331,30 +1442,26 @@ pub mod production {
         }
         let scope = composition.project_scope(&request.project, generated::WORKSPACE_BYTES)?;
         let mut store = composition.store()?;
-        let contexts: Vec<&Value> = request
-            .outputs
-            .iter()
-            .map(|output| &output.registration)
-            .collect();
+        let publications: Vec<&generated::Publication> =
+            request.outputs.iter().map(|output| &output.publication).collect();
         let result = generated::create(
             &mut store,
             &scope,
             &CREATE,
             &request.registration,
-            &contexts,
+            &publications,
             execution,
-            |dir, decide| {
-                stage_for_publication(composition, &scope, dir, codec, &request, execution, decide)
-            },
+            |dir| stage_for_publication(composition, &scope, dir, codec, &request, execution),
         );
         generated::settle(execution, store, result)
     }
 
-    /// Opens the managed Watermark, establishes the batch's eligibility,
-    /// stages every output and creates each destination's missing
-    /// directories. `None` once a stop was observed. Nothing public changes
-    /// but the creation of empty directories; on a stop or failure after
-    /// staging, every stage is discarded through [`discard`].
+    /// Opens the managed Watermark, runs the batch's inexpensive validation
+    /// and stages every output whose destination it did not refuse. A
+    /// refused destination or a failed rendering is that output's alone
+    /// ([`generated::Unstaged`]). `None` once a stop was observed. Nothing
+    /// public changes; on a stop after staging, every stage is discarded
+    /// through [`discard`].
     fn stage_for_publication<'d>(
         composition: &Composition,
         scope: &durable::Scope,
@@ -1362,74 +1469,60 @@ pub mod production {
         codec: &Codec,
         request: &WatermarkRequest,
         execution: &Execution,
-        decide: &mut dyn FnMut() -> Flow,
-    ) -> Result<Option<Vec<generated::Output<'d>>>, String> {
+    ) -> Result<Option<Vec<Result<generated::Output<'d>, generated::Unstaged>>>, String> {
         let watermark = composition.open_watermark(&request.watermark)?;
         let outputs = &request.outputs;
         let Some(destinations) = generated::eligible(
             scope.root(),
             &CREATE,
-            outputs.iter().map(|output| output.source.as_str()),
             outputs
                 .iter()
-                .map(|output| (output.path.as_str(), output.incumbent.as_ref())),
+                .map(|output| (output.path.as_str(), output.publication.incumbent.as_ref())),
             execution,
         )?
         else {
             return Ok(None);
         };
+        let planned: Vec<Option<Destination>> = destinations
+            .iter()
+            .map(|destination| destination.as_ref().ok().copied())
+            .collect();
         let Some(staged) =
-            stage_watermarks(scope.root(), watermark, dir, codec, request, &destinations, execution)?
+            stage_watermarks(scope.root(), watermark, dir, codec, request, &planned, execution)?
         else {
             return Ok(None);
         };
-        let created = create_parents(scope.root(), request, decide);
-        if created != Ok(true) || execution.stop_requested() {
+        if execution.stop_requested() {
             let staged = Staged {
                 outputs: staged,
                 unfinished: None,
             };
-            let discarded =
-                discard(dir, staged).map_err(|e| format!("a private stage was not removed: {e}"));
-            return match (created, discarded) {
-                (Err(error), Ok(())) => Err(error),
-                (Err(error), Err(discard)) => Err(format!("{error}; {discard}")),
-                (Ok(_), Err(discard)) => Err(discard),
-                (Ok(_), Ok(())) => Ok(None),
-            };
+            discard(dir, staged).map_err(|e| format!("a private stage was not removed: {e}"))?;
+            return Ok(None);
         }
         Ok(Some(
             staged
                 .into_iter()
                 .zip(destinations)
-                .map(|(output, destination)| generated::Output {
-                    path: output.path,
-                    stage: output.stage,
-                    sha256: output.sha256,
-                    destination,
-                    workspace: output.candidate,
+                .zip(outputs)
+                .map(|((rendition, destination), planned)| match (rendition, destination) {
+                    (Rendition::Staged(output), Ok(destination)) => Ok(generated::Output {
+                        path: output.path,
+                        stage: output.stage,
+                        sha256: output.sha256,
+                        destination,
+                        workspace: output.candidate,
+                    }),
+                    (_, Err(refused)) => Err(refused),
+                    (Rendition::Failed(error), Ok(_)) => {
+                        Err(generated::Unstaged::failed(&planned.path, error))
+                    }
+                    (Rendition::Skipped, Ok(_)) => {
+                        unreachable!("an output whose destination was validated is rendered")
+                    }
                 })
                 .collect(),
         ))
-    }
-
-    /// Creates each destination's missing directories; `false` once `decide`
-    /// stopped before a creation.
-    fn create_parents(
-        root: &ContainedRoot,
-        request: &WatermarkRequest,
-        decide: &mut dyn FnMut() -> Flow,
-    ) -> Result<bool, String> {
-        for output in &request.outputs {
-            if let Some((parent, _)) = output.path.rsplit_once('/')
-                && create_directories(root, parent, &mut *decide)
-                    .map_err(|e| format!("image {:?}: {e}", output.path))?
-                    .is_none()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     #[cfg(test)]
@@ -1438,10 +1531,10 @@ pub mod production {
         use crate::codec::tests::script;
         use crate::durable::{self, OperationSpec};
         use crate::filesystem::workspace::tests::Scratch;
-        use crate::archive::tests::{commit, gated_engine, operations, presented, waiting_token};
-        use crate::jobs::{Attempt, Declared, Engine, JobState, Limits as EngineLimits, Registration, Snapshot, Work};
+        use crate::archive::tests::{gated_engine, operations, presented, waiting_token};
+        use crate::jobs::{Attempt, Declared, Engine, JobState, Limits as EngineLimits, Snapshot, Work};
         use crate::persistence::records::{Effect, OperationId};
-        use crate::persistence::tests::{GENERATION, database};
+        use crate::persistence::tests::{GENERATION, application_database};
         use std::io::Read as _;
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Mutex};
@@ -1457,6 +1550,7 @@ pub mod production {
         struct Fixture {
             scratch: Scratch,
             composition: Arc<Composition>,
+            database: PathBuf,
         }
 
         impl Fixture {
@@ -1466,13 +1560,33 @@ pub mod production {
                 std::fs::create_dir(projects.join("7-p")).unwrap();
                 std::fs::create_dir(projects.join("watermarks")).unwrap();
                 let native = scratch.subdir("native");
-                let database = database(&scratch, "app.db", Some(EFFECTS_SQL));
+                // SQLite stays local when the scratch directory (TMPDIR) is
+                // on network storage, as for `category::tests`.
+                let name = match std::env::var_os("CREATORCRATE_TEST_LOCAL_DIR") {
+                    Some(local) => {
+                        let local = PathBuf::from(local).join(scratch.path.file_name().unwrap());
+                        std::fs::create_dir_all(&local).unwrap();
+                        local.join("app.db").to_str().unwrap().to_owned()
+                    }
+                    None => "app.db".to_owned(),
+                };
+                // An absolute name replaces the scratch directory in the join.
+                let database = application_database(&scratch, &name, Some(EFFECTS_SQL));
+                // The project the native registration writes catalogue rows for.
+                rusqlite::Connection::open(&database)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO projects (id, title, slug, status, project_type) VALUES (7, 'p', '7-p', 'tbd', 'images')",
+                        [],
+                    )
+                    .unwrap();
                 let composition =
                     Composition::open(&database, GENERATION, &projects, &native, "projects")
                         .unwrap();
                 Fixture {
                     scratch,
                     composition: Arc::new(composition),
+                    database,
                 }
             }
 
@@ -1539,7 +1653,7 @@ pub mod production {
         fn specification(watermark: &str, outputs: Value) -> Value {
             json!({
                 "scope": { "project_id": 7, "directory": "7-p", "archived": false },
-                "registration": { "operation": "watermark", "watermarkId": 3, "mode": "custom" },
+                "registration": { "operation": "watermark", "version": 2, "watermarkId": 3, "mode": "custom" },
                 "watermark": watermark,
                 "options": {
                     "position": "br", "marginPx": 4, "fixedWatermarkWidthPx": 120,
@@ -1551,11 +1665,104 @@ pub mod production {
             })
         }
 
+        /// The managed Watermark the test specifications are rendered with.
+        const WATERMARK_KEY: &str = "wm-00000000-0000-4000-8000-000000000003.png";
+        /// The first destination row identifier [`authorize`] plans.
+        const DESTINATION_IDS: i64 = 500;
+
+        /// A source asset row identifier derived from its path.
+        fn source_id(source: &str) -> i64 {
+            1 + source.bytes().fold(7i64, |hash, byte| (hash * 31 + byte as i64) % 999_983)
+        }
+
         fn output(source: &str, path: &str, format: &str, max: Option<u64>) -> Value {
+            let nested = path.rsplit_once('/').map_or("", |(directory, _)| directory);
             json!({
                 "source": source, "path": path, "format": format, "max_dimension": max,
-                "registration": { "sourceAssetId": 1, "variant": "unresized" },
+                "registration": {
+                    "relativePath": path,
+                    "filename": path.rsplit_once('/').map_or(path, |(_, name)| name),
+                    "extension": path.rsplit_once('.').map_or("", |(_, extension)| extension),
+                },
+                "authorization": { "watermark": {
+                    "watermark": { "id": 3, "storage_key": WATERMARK_KEY },
+                    "mode": "custom", "variant": "unresized",
+                    "source": { "id": source_id(source), "path": source },
+                    "category": null, "nested_path": nested, "destination": null,
+                }},
             })
+        }
+
+        /// `spec` with the owned destination row the application would plan
+        /// for every output offered an incumbent without one.
+        fn authorize(spec: &Value) -> Value {
+            let mut spec = spec.clone();
+            for (index, output) in spec["outputs"].as_array_mut().unwrap().iter_mut().enumerate() {
+                let Some(sha256) = output.get("incumbent").map(|i| i["sha256"].clone()) else {
+                    continue;
+                };
+                let authorization = &mut output["authorization"]["watermark"];
+                if authorization["destination"].is_null() {
+                    authorization["destination"] = json!({
+                        "id": DESTINATION_IDS + index as i64,
+                        "generated_source_asset_id": authorization["source"]["id"],
+                        "generated_source_relative_path": authorization["source"]["path"],
+                        "generated_mode": "custom", "generated_variant": "unresized",
+                        "generated_output_sha256": sha256, "generated_watermark_id": 3,
+                        "generated_output_provenance": null,
+                    });
+                }
+            }
+            spec
+        }
+
+        /// Records in the catalogue what `spec`'s authorizations expect: the
+        /// managed Watermark, each source row and each owned destination row.
+        fn catalogue(database: &Path, spec: &Value) {
+            let conn = rusqlite::Connection::open(database).unwrap();
+            // Catalogue rows only: the fixture has no projects row to reference.
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO watermarks (id, display_name, storage_key, sha256, width, height)
+                 VALUES (3, 'test', ?1, ?2, 1, 1)",
+                rusqlite::params![WATERMARK_KEY, "0".repeat(64)],
+            )
+            .unwrap();
+            for output in spec["outputs"].as_array().into_iter().flatten() {
+                let authorization = &output["authorization"]["watermark"];
+                let Some(source) = authorization.get("source") else {
+                    continue;
+                };
+                conn.execute(
+                    "INSERT OR IGNORE INTO assets (id, project_id, relative_path, filename) VALUES (?1, 7, ?2, 's')",
+                    rusqlite::params![source["id"].as_i64().unwrap(), source["path"].as_str().unwrap()],
+                )
+                .unwrap();
+                let destination = &authorization["destination"];
+                if destination.is_null() {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO assets
+                        (id, project_id, relative_path, filename, nested_path, generated_by,
+                         generated_source_asset_id, generated_source_relative_path, generated_mode,
+                         generated_variant, generated_output_sha256, generated_watermark_id,
+                         generated_output_provenance)
+                     VALUES (?1, 7, ?2, 'd', ?3, 'watermark', ?4, ?5, ?6, ?7, ?8, 3, ?9)",
+                    rusqlite::params![
+                        destination["id"].as_i64().unwrap(),
+                        output["path"].as_str().unwrap(),
+                        authorization["nested_path"].as_str().unwrap(),
+                        destination["generated_source_asset_id"].as_i64().unwrap(),
+                        destination["generated_source_relative_path"].as_str().unwrap(),
+                        destination["generated_mode"].as_str().unwrap(),
+                        destination["generated_variant"].as_str(),
+                        destination["generated_output_sha256"].as_str().unwrap(),
+                        destination["generated_output_provenance"].as_str(),
+                    ],
+                )
+                .unwrap();
+            }
         }
 
         /// One staged output as a test reads it back from its stage.
@@ -1574,6 +1781,8 @@ pub mod production {
         struct Ran {
             outcome: Option<Result<bool, String>>,
             outputs: Vec<Captured>,
+            /// Why each output that was not staged was not.
+            failed: Vec<String>,
             during: Vec<String>,
             abandoned: Option<Result<(), String>>,
             after: Vec<String>,
@@ -1593,6 +1802,7 @@ pub mod production {
             let (composition, codec, out) =
                 (Arc::clone(&fx.composition), Arc::clone(codec), Arc::clone(&ran));
             let native = fx.scratch.path.join("native");
+            let spec = authorize(&spec);
             let body = Work::Test(Box::new(move |execution| {
                 let request = WatermarkRequest::parse(spec.to_string().as_bytes(), "7")?;
                 let scope = composition.project_scope(&request.project, u64::MAX)?;
@@ -1600,28 +1810,25 @@ pub mod production {
                 let id = store
                     .write(|w| w.random_operation_id())
                     .map_err(|e| e.to_string())?;
+                let owned = execution
+                    .own(store.generation(), id.as_str())
+                    .map_err(|e| format!("{e:?}"))?;
                 let operation = OperationSpec {
                     id,
                     label: "Watermark".to_owned(),
-                    registration_context: Some(request.registration.to_string()),
+                    registration_context: Some(request.registration.as_str().to_owned()),
                 };
-                let (prepared, dir) = durable::prepare(&mut store, &scope, operation, u64::MAX)
-                    .map_err(|e| e.to_string())?;
-                let mut buffer = vec![0u8; CHUNK_BYTES];
+                let (prepared, dir) =
+                    durable::prepare(&mut store, &scope, operation, u64::MAX, &owned)
+                        .map_err(|e| e.to_string())?;
                 let destinations = request
                     .outputs
                     .iter()
                     .map(|output| {
-                        generated::eligibility(
-                            scope.root(),
-                            &output.path,
-                            output.incumbent.as_ref(),
-                            &mut buffer,
-                            &|| false,
-                        )
-                        .map(|destination| destination.unwrap())
+                        generated::eligibility(scope.root(), &output.path, output.publication.incumbent.as_ref())
+                            .ok()
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Vec<_>>();
                 let watermark = composition.open_watermark(&request.watermark)?;
                 let staged = stage_watermarks(
                     scope.root(),
@@ -1635,7 +1842,18 @@ pub mod production {
                 let mut out = out.lock().unwrap();
                 out.during = names(&native);
                 out.outcome = Some(staged.as_ref().map(Option::is_some).map_err(Clone::clone));
-                for output in staged.ok().flatten().unwrap_or_default() {
+                for rendition in staged.ok().flatten().unwrap_or_default() {
+                    let output = match rendition {
+                        Rendition::Staged(output) => output,
+                        Rendition::Failed(error) => {
+                            out.failed.push(error);
+                            continue;
+                        }
+                        Rendition::Skipped => {
+                            out.failed.push("skipped".to_owned());
+                            continue;
+                        }
+                    };
                     let owner = output.candidate.as_ref().unwrap_or(dir.workspace());
                     let mut bytes = Vec::new();
                     owner
@@ -1788,12 +2006,14 @@ pub mod production {
             assert!(ran.after.is_empty());
         }
 
-        /// A failure or a stop leaves nothing of the batch private or public:
-        /// every stage written to the operation directory is removed with
-        /// the candidate and scratch workspaces, so the preparation can be
-        /// abandoned at once.
+        /// A stop or a failure of the whole batch leaves nothing of the batch
+        /// private or public: every stage written to the operation directory
+        /// is removed with the candidate and scratch workspaces, so the
+        /// preparation can be abandoned at once. An output whose rendering
+        /// fails, or whose source cannot be read, fails alone: only what it
+        /// wrote is removed, and the outputs around it are staged.
         #[test]
-        fn a_failure_or_stop_removes_every_stage_of_the_batch() {
+        fn a_stop_or_batch_failure_removes_every_stage_and_an_output_failure_only_its_own() {
             let fx = Fixture::new();
             fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
             fx.write("watermarks/not-png.png", b"GIF89a really a GIF");
@@ -1810,21 +2030,40 @@ pub mod production {
             let mut replaced = output("a.png", "old.png", "png", None);
             replaced["incumbent"] = json!({ "sha256": hex(&Sha256::digest(b"recorded output")) });
             let free = |source: &str, path: &str| output(source, path, "png", None);
-            let cases: [(&str, Value, Option<&str>); 4] = [
+            let isolated: [(Value, &str); 2] = [
                 (
-                    "logo.png",
-                    json!([free("a.png", "a_wm.png"), replaced.clone(), free("b.png", "b_wm.png")]),
-                    Some("codec watermark_render: exited with status 1; stderr: render exploded"),
+                    json!([free("b.png", "b_wm.png"), free("a.png", "a_wm.png"), replaced.clone()]),
+                    "codec watermark_render: exited with status 1; stderr: render exploded",
                 ),
+                (
+                    json!([free("a.png", "a_wm.png"), free("missing.png", "m_wm.png"), replaced.clone()]),
+                    "open input missing.png: not found",
+                ),
+            ];
+            for (outputs, message) in isolated {
+                let (done, ran) = stage(&fx, &codec, specification("logo.png", outputs), no_cancel);
+                assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+                assert_eq!(ran.outcome, Some(Ok(true)));
+                assert_eq!(ran.failed.len(), 1, "{:?}", ran.failed);
+                assert!(ran.failed[0].contains(message), "{:?}", ran.failed);
+                assert_eq!(
+                    ran.outputs.iter().map(|output| output.path.as_str()).collect::<Vec<_>>(),
+                    ["a_wm.png", "old.png"]
+                );
+                assert_eq!(ran.outputs[1].candidate, true);
+                // The marker, the free output's stage and the candidate's;
+                // nothing of the failed output.
+                assert_eq!(ran.during.len(), 3, "{:?}", ran.during);
+                assert!(ran.during.iter().any(|name| name.ends_with("/.creatorcrate-operation")));
+                assert_eq!(ran.abandoned, Some(Ok(())));
+                assert!(ran.after.is_empty(), "{:?}", ran.after);
+                assert_eq!(tree(&fx.path("7-p")), before);
+            }
+            let cases: [(&str, Value, Option<&str>); 2] = [
                 (
                     "logo.png",
                     json!([free("a.png", "a_wm.png"), replaced, free("c.png", "c_wm.png")]),
                     None,
-                ),
-                (
-                    "logo.png",
-                    json!([free("a.png", "a_wm.png"), free("missing.png", "m_wm.png")]),
-                    Some("open input missing.png: not found"),
                 ),
                 (
                     "not-png.png",
@@ -1915,11 +2154,21 @@ pub mod production {
             let with = |pointer: &str, value: Value| {
                 let mut spec = specification("logo.png", json!([output("a.png", "wm/a.png", "png", None)]));
                 spec["outputs"][0]["incumbent"] = json!({ "sha256": hex(&Sha256::digest(b"x")) });
+                let mut spec = authorize(&spec);
                 *spec.pointer_mut(pointer).unwrap() = value;
                 spec
             };
-            assert!(parse(&with("/outputs/0/incumbent/sha256", json!(hex(&Sha256::digest(b"y"))))).is_ok());
+            assert!(parse(&with("/outputs/0/path", json!("wm/a.png"))).is_ok());
             for (spec, message) in [
+                // The authorization must agree with itself and with the
+                // incumbent it authorizes replacing, before any private work.
+                (with("/outputs/0/incumbent/sha256", json!(hex(&Sha256::digest(b"y")))), "not the one its owned row records"),
+                (with("/outputs/0/authorization/watermark/destination", json!(null)), "only together with the owned row"),
+                (with("/outputs/0/authorization/watermark/destination/generated_mode", json!("other")), "may own"),
+                (with("/outputs/0/authorization/watermark/destination/generated_variant", json!("resized")), "may own"),
+                (with("/outputs/0/authorization/watermark/watermark/storage_key", json!(1)), "storage_key"),
+                (with("/outputs/0/authorization", json!({ "archive": {} })), "\"archive.kind\""),
+                (with("/outputs/0/authorization", json!(null)), "\"authorization\" must be an object"),
                 (with("/scope/archived", json!(true)), "archived"),
                 (with("/scope/project_id", json!(8)), "not the job's project"),
                 (with("/registration", json!(null)), "\"registration\""),
@@ -2013,7 +2262,7 @@ pub mod production {
 
         impl Fixture {
             fn database(&self) -> PathBuf {
-                self.scratch.path.join("app.db")
+                self.database.clone()
             }
 
             fn native(&self) -> Vec<String> {
@@ -2027,8 +2276,11 @@ pub mod production {
             }
 
             /// Submits a `watermark_create` job and authorizes `spec` at its
-            /// gate.
+            /// gate, with its owned destinations planned ([`authorize`]) and
+            /// its expected catalogue rows recorded first ([`catalogue`]).
             fn submit_create(&self, engine: &Engine, codec: &Arc<Codec>, submission: u64, spec: &Value) -> u64 {
+                let spec = &authorize(spec);
+                catalogue(&self.database(), spec);
                 let work = Work::WatermarkCreate {
                     composition: Arc::clone(&self.composition),
                     codec: Arc::clone(codec),
@@ -2043,14 +2295,9 @@ pub mod production {
                 id
             }
 
-            /// Commits the round job `id` presents, as Node.js does.
-            fn register(&self, engine: &Engine, id: u64) -> Registration {
-                let (token, registration) = presented(engine, id);
-                commit(&self.database(), &registration);
-                engine
-                    .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-                    .unwrap();
-                registration
+            /// Waits until job `id`, which registers its round natively, ends.
+            fn register(&self, engine: &Engine, id: u64) {
+                crate::category::tests::terminal(engine, id);
             }
         }
 
@@ -2101,8 +2348,14 @@ pub mod production {
             let engine = gated_engine();
             let id = fx.submit_create(&engine, &codec, 1, &spec);
 
-            let (token, registration) = presented(&engine, id);
-            let operation = OperationId::parse(&registration.operation_id).unwrap();
+            // The round is registered natively: nothing is presented to the client.
+            let done = settled(&engine, id);
+            assert!(!matches!(done.gate, Some(crate::jobs::GateView::Registration { .. })), "{done:?}");
+            let id_text: String = rusqlite::Connection::open(fx.database())
+                .unwrap()
+                .query_row("SELECT operation_id FROM native_operations", [], |row| row.get(0))
+                .unwrap();
+            let operation = OperationId::parse(&id_text).unwrap();
             let store = crate::persistence::Store::open_expecting(&fx.database(), GENERATION).unwrap();
             let record = store.operation(&operation).unwrap().unwrap();
             let items = store.items(&operation).unwrap();
@@ -2115,10 +2368,6 @@ pub mod production {
                 [(Effect::Publish, "wm/new/a_wm.png"), (Effect::Capture, "wm/b_wm.webp"), (Effect::Replace, "wm/b_wm.webp")]
             );
             assert_eq!(items[1].registration_context.as_deref(), Some(generated::SUPERSEDED));
-            commit(&fx.database(), &registration);
-            engine
-                .registered(id, &token, &registration.operation_id, registration.round, Attempt::Committed)
-                .unwrap();
 
             let done = settled(&engine, id);
             assert_eq!(done.state, JobState::Succeeded, "{done:?}");
@@ -2147,10 +2396,12 @@ pub mod production {
 
         /// A stop accepted while the first image's outcome is being recorded
         /// keeps that published image and leaves the others unattempted: the
-        /// job settles cancelled, their stages in the operation directory are
-        /// discarded and the withheld round stays due. Once recovery
-        /// registers it, the emptied directory retires and the operation
-        /// settles resolved, with no residue to report.
+        /// job settles cancelled and their stages in the operation directory
+        /// are discarded, but the published image is still registered: a stop
+        /// never withholds the registration of what is already public. The
+        /// stopped cleanup pass leaves the operation in `cleanup`; once recovery
+        /// passes, the emptied directory retires and the operation settles
+        /// resolved, with no residue to report.
         #[test]
         fn a_stop_during_publication_discards_unattempted_stages_and_retires_the_operation() {
             let fx = Fixture::new();
@@ -2187,7 +2438,7 @@ pub mod production {
                      WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 250)
                      INSERT INTO slow SELECT x FROM n;
                      CREATE TRIGGER slow_first_outcome BEFORE UPDATE ON native_operation_items
-                     WHEN OLD.ordinal = 0 AND OLD.state = 'planned'
+                     WHEN OLD.ordinal = 0 AND OLD.state = 'planned' AND NEW.state <> 'planned'
                      BEGIN SELECT count(*) FROM slow AS a, slow AS b, slow AS c; END;",
                 )
                 .unwrap();
@@ -2205,7 +2456,9 @@ pub mod production {
                 .execute_batch("DROP TRIGGER slow_first_outcome; DROP TABLE slow;")
                 .unwrap();
             let outcome = outcome(&done);
-            assert_eq!(outcome["registered"], false);
+            // The stop leaves the rest unattempted but never withholds the
+            // registration of what is already public.
+            assert_eq!(outcome["registered"], true);
             assert_eq!(
                 states(&outcome),
                 [
@@ -2218,13 +2471,14 @@ pub mod production {
             let native = fx.native();
             assert_eq!(native.len(), 1, "{native:?}");
             assert!(native[0].ends_with("/.creatorcrate-operation"), "{native:?}");
-            assert_eq!(operations(&fx.database()), [("registering".to_owned(), None)]);
+            assert_eq!(operations(&fx.database()), [("cleanup".to_owned(), None)]);
 
             let check = json!({
                 "kind": "recovery", "project": "7", "action": "check",
                 "scope": { "project_id": 7, "directory": "7-p", "archived": false },
             });
             let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
+            crate::recovery::generated::writing(&engine, &fx.database());
             let work = Work::Recovery { composition: Arc::clone(&fx.composition), request };
             let check = engine.submit(2, "7", work).unwrap().id;
             fx.register(&engine, check);
@@ -2236,9 +2490,9 @@ pub mod production {
         }
 
         /// A publication refused once its destination is taken (here by the
-        /// directory a later image needed) fails the job; the later image is
-        /// still published and registered, the refused image's stage is
-        /// discarded and the operation settles resolved.
+        /// directory an earlier image's publication created) fails the job;
+        /// the earlier image stays published and registered, the refused
+        /// image's stage is discarded and the operation settles resolved.
         #[test]
         fn a_refused_publication_discards_its_stage_and_the_rest_settles() {
             let fx = Fixture::new();
@@ -2247,7 +2501,7 @@ pub mod production {
             fx.write("7-p/b.png", b"source b");
             let spec = specification(
                 "logo.png",
-                json!([output("a.png", "x", "png", None), output("b.png", "x/b_wm.png", "png", None)]),
+                json!([output("b.png", "x/b_wm.png", "png", None), output("a.png", "x", "png", None)]),
             );
             let engine = gated_engine();
             let id = fx.submit_create(&engine, &fx.codec("true"), 1, &spec);
@@ -2259,11 +2513,522 @@ pub mod production {
             assert_eq!(outcome["registered"], true);
             assert_eq!(
                 states(&outcome),
-                [("x".into(), "not_published".into()), ("x/b_wm.png".into(), "published".into())]
+                [("x/b_wm.png".into(), "published".into()), ("x".into(), "not_published".into())]
             );
+            assert_eq!(outcome["images"][1]["reason"], "occupied");
             assert_eq!(operations(&fx.database()), resolved());
             assert!(fx.native().is_empty(), "{:?}", fx.native());
             assert_eq!(names(&fx.path("7-p")), ["a.png", "b.png", "x/b_wm.png"]);
+        }
+
+        /// A linked individual source fails only the image that needs it: the
+        /// independent images are rendered, published and registered, and
+        /// the job is incomplete. Then the managed Watermark the batch is
+        /// rendered with is deleted while it renders, and its numeric
+        /// identifier reused by another Watermark: no image is attributed to
+        /// the other one. Every image is refused at its admission
+        /// (`not_admitted`), with nothing published, registered or left
+        /// protected (WP3-D4).
+        #[test]
+        fn a_linked_source_fails_its_image_alone_and_a_deleted_watermark_refuses_at_admission() {
+            let fixture = || {
+                let fx = Fixture::new();
+                fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
+                fx.write("7-p/a.png", b"source a");
+                fx.write("7-p/b.png", b"source b");
+                std::os::unix::fs::symlink("a.png", fx.path("7-p/c.png")).unwrap();
+                fx
+            };
+            let spec = specification(
+                "logo.png",
+                json!([
+                    output("a.png", "a_wm.png", "png", None),
+                    output("c.png", "c_wm.png", "png", None),
+                    output("b.png", "b_wm.png", "png", None),
+                ]),
+            );
+
+            let fx = fixture();
+            let engine = gated_engine();
+            let id = fx.submit_create(&engine, &fx.codec("true"), 1, &spec);
+            fx.register(&engine, id);
+            let done = settled(&engine, id);
+            let JobState::Failed(failure) = &done.state else { panic!("{done:?}") };
+            assert!(failure.contains("c_wm.png"), "{failure}");
+            let first = outcome(&done);
+            assert_eq!(first["registered"], true);
+            assert_eq!(
+                states(&first),
+                [
+                    ("a_wm.png".into(), "published".into()),
+                    ("c_wm.png".into(), "not_published".into()),
+                    ("b_wm.png".into(), "published".into()),
+                ]
+            );
+            assert_eq!(first["images"][1]["sha256"], Value::Null);
+            assert!(first["images"][1]["detail"].as_str().unwrap().contains("c.png"));
+            assert_eq!(names(&fx.path("7-p")), ["a.png", "a_wm.png", "b.png", "b_wm.png", "c.png"]);
+            assert!(fx.native().is_empty(), "{:?}", fx.native());
+
+            let fx = fixture();
+            let release = fx.scratch.path.join("release");
+            let codec = fx.codec(&format!("while [ ! -e '{}' ]; do sleep 0.01; done", release.display()));
+            let engine = gated_engine();
+            let mut independent = spec.clone();
+            independent["outputs"] = json!([spec["outputs"][0].clone(), spec["outputs"][2].clone()]);
+            let id = fx.submit_create(&engine, &codec, 1, &independent);
+            let deadline = Instant::now() + WAIT;
+            while engine.summary().codec == 0 {
+                assert!(Instant::now() < deadline, "the job never rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(fx.pending(), 0, "rendering protects nothing");
+            let conn = rusqlite::Connection::open(fx.database()).unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM watermarks WHERE id = 3;
+                 INSERT INTO watermarks (id, display_name, storage_key, sha256, width, height)
+                     VALUES (3, 'another', 'wm-00000000-0000-4000-8000-0000000000ff.png', '{}', 1, 1);",
+                "1".repeat(64)
+            ))
+            .unwrap();
+            std::fs::write(&release, b"").unwrap();
+            let done = settled(&engine, id);
+            assert!(matches!(done.state, JobState::Failed(_)), "{done:?}");
+            let outcome = outcome(&done);
+            assert_eq!(outcome["registered"], Value::Null, "no round: nothing was applied");
+            for image in outcome["images"].as_array().unwrap() {
+                assert_eq!(image["state"], "not_published");
+                assert_eq!(image["reason"], "not_admitted");
+                assert!(image["detail"].as_str().unwrap().contains("was deleted"), "{image}");
+            }
+            assert_eq!(names(&fx.path("7-p")), ["a.png", "b.png", "c.png"]);
+            assert_eq!(fx.pending(), 0);
+            assert!(fx.native().is_empty(), "{:?}", fx.native());
+            let attributed: i64 = conn
+                .query_row("SELECT count(*) FROM assets WHERE generated_watermark_id = 3", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(attributed, 0);
+        }
+
+        /// Category eligibility and the generation the registration advances
+        /// are checked at admission (RC-02-WP3-C2A). While the batch renders,
+        /// protecting nothing, the category of `b` is disabled, the owned row
+        /// `c` would replace is refreshed to a source generation its
+        /// registration cannot advance, and the indexed row of `d`, whose
+        /// file is missing, gets a descriptive refresh one below that limit.
+        /// `b` and `c` are refused at their admission (`not_admitted`): no
+        /// public directory is created, the incumbent is never captured and
+        /// nothing stays protected. `a` and `d` are published and join the
+        /// round, which commits although their category is disabled once
+        /// they were admitted. The job is incomplete.
+        #[test]
+        fn a_disabled_category_or_an_unadvanceable_generation_refuses_only_its_own_image() {
+            const LIMIT: i64 = 9_007_199_254_740_991;
+            let fx = Fixture::new();
+            fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
+            for source in ["a", "b", "c", "d"] {
+                fx.write(&format!("7-p/{source}.png"), format!("source {source}").as_bytes());
+            }
+            let recorded = b"the generated output recorded here";
+            fx.write("7-p/wm/c_wm.png", recorded);
+            let categorized = |source: &str, path: &str, category: i64| {
+                let mut planned = output(source, path, "png", None);
+                let nested = path.split_once('/').and_then(|(_, rest)| rest.rsplit_once('/')).map_or("", |(d, _)| d);
+                planned["authorization"]["watermark"]["category"] = json!(category);
+                planned["authorization"]["watermark"]["nested_path"] = json!(nested);
+                planned
+            };
+            let owned = |mut planned: Value, id: i64, sha256: String| {
+                let authorization = &mut planned["authorization"]["watermark"];
+                let source = authorization["source"].clone();
+                authorization["destination"] = json!({
+                    "id": id, "generated_source_asset_id": source["id"],
+                    "generated_source_relative_path": source["path"],
+                    "generated_mode": "custom", "generated_variant": "unresized",
+                    "generated_output_sha256": sha256, "generated_watermark_id": 3,
+                    "generated_output_provenance": null,
+                });
+                planned
+            };
+            let mut replaced = owned(categorized("c.png", "wm/c_wm.png", 40), 602, hex(&Sha256::digest(recorded)));
+            replaced["incumbent"] = json!({ "sha256": hex(&Sha256::digest(recorded)) });
+            let spec = specification(
+                "logo.png",
+                json!([
+                    categorized("a.png", "wm/new/a_wm.png", 40),
+                    categorized("b.png", "off/n/b_wm.png", 41),
+                    replaced,
+                    owned(categorized("d.png", "wm/d_wm.png", 40), 603, "d".repeat(64)),
+                ]),
+            );
+            let conn = rusqlite::Connection::open(fx.database()).unwrap();
+            // Catalogue rows only: the fixture has no projects row to reference.
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            conn.execute_batch(
+                "INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled)
+                     VALUES (40, 7, 'Watermarked', 'wm', 0, 1), (41, 7, 'Off', 'off', 1, 1);",
+            )
+            .unwrap();
+            for (index, id) in [(2, 602), (3, 603)] {
+                let planned = &spec["outputs"][index];
+                let destination = &planned["authorization"]["watermark"]["destination"];
+                conn.execute(
+                    "INSERT INTO assets
+                        (id, project_id, relative_path, filename, category_id, nested_path, generated_by,
+                         generated_source_asset_id, generated_source_relative_path, generated_mode,
+                         generated_variant, generated_output_sha256, generated_watermark_id, source_generation)
+                     VALUES (?1, 7, ?2, 'd', 40, '', 'watermark', ?3, ?4, 'custom', 'unresized', ?5, 3, 7)",
+                    rusqlite::params![
+                        id,
+                        planned["path"].as_str().unwrap(),
+                        destination["generated_source_asset_id"].as_i64().unwrap(),
+                        destination["generated_source_relative_path"].as_str().unwrap(),
+                        destination["generated_output_sha256"].as_str().unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+            let release = fx.scratch.path.join("release");
+            let codec = fx.codec(&format!("while [ ! -e '{}' ]; do sleep 0.01; done", release.display()));
+            let engine = gated_engine();
+            let id = fx.submit_create(&engine, &codec, 1, &spec);
+            let deadline = Instant::now() + WAIT;
+            while engine.summary().codec == 0 {
+                assert!(Instant::now() < deadline, "the job never rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(fx.pending(), 0, "rendering protects nothing");
+            conn.execute_batch(&format!(
+                "UPDATE project_asset_categories SET enabled = 0 WHERE id = 41;
+                 UPDATE assets SET source_generation = {LIMIT} WHERE id = 602;
+                 UPDATE assets SET source_generation = {}, size_bytes = 5, is_present = 0 WHERE id = 603;",
+                LIMIT - 1
+            ))
+            .unwrap();
+            std::fs::write(&release, b"").unwrap();
+            let done = settled(&engine, id);
+            let JobState::Failed(failure) = &done.state else { panic!("{done:?}") };
+            assert!(failure.contains("b_wm.png") && failure.contains("category is disabled"), "{failure}");
+            let outcome = outcome(&done);
+            assert_eq!(outcome["registered"], true);
+            assert_eq!(
+                states(&outcome),
+                [
+                    ("wm/new/a_wm.png".into(), "published".into()),
+                    ("off/n/b_wm.png".into(), "not_published".into()),
+                    ("wm/c_wm.png".into(), "not_published".into()),
+                    ("wm/d_wm.png".into(), "published".into()),
+                ]
+            );
+            for (index, why) in [(1, "its category is disabled"), (2, "source generation its registration cannot advance")] {
+                let image = &outcome["images"][index];
+                assert_eq!(image["reason"], "not_admitted");
+                assert!(image["detail"].as_str().unwrap().contains(why), "{image}");
+            }
+            let items: Vec<(String, String, i64, Option<i64>)> = conn
+                .prepare("SELECT effect, state, pending, registered_round FROM native_operation_items ORDER BY ordinal")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let items: Vec<_> = items.iter().map(|(e, s, p, r)| (e.as_str(), s.as_str(), *p, *r)).collect();
+            assert_eq!(
+                items,
+                [
+                    ("publish", "applied", 0, Some(1)),
+                    ("publish", "not_applied", 0, None),
+                    ("capture", "not_applied", 0, None),
+                    ("replace", "not_applied", 0, None),
+                    ("publish", "applied", 0, Some(1)),
+                ]
+            );
+            assert!(!fx.path("7-p/off").exists(), "no public directory for a refused output");
+            assert_eq!(std::fs::read(fx.path("7-p/wm/c_wm.png")).unwrap(), recorded);
+            assert_eq!(names(&fx.path("7-p/wm")), ["c_wm.png", "d_wm.png", "new/a_wm.png"]);
+            assert_eq!(operations(&fx.database()), resolved());
+            assert_eq!(fx.pending(), 0);
+            assert!(fx.native().is_empty(), "{:?}", fx.native());
+        }
+
+        /// A category deletion and a Watermark output of that category
+        /// exclude each other in either order, and nothing else is held up.
+        /// An output admitted first and waiting for its registration refuses
+        /// the deletion at once, with nothing moved or deleted, and then
+        /// registers; meanwhile another category's deletion completes. A
+        /// deletion admitted first, while a batch is still rendering, refuses
+        /// that batch's output into the category at its admission, with no
+        /// directory recreated, while the batch's output into another
+        /// category publishes and registers; the deletion then settles, and a
+        /// later output requiring the deleted category is refused by the
+        /// catalogue.
+        #[test]
+        fn a_category_deletion_and_its_outputs_exclude_each_other_in_either_order() {
+            use crate::category::tests::{connection, deletion, register_deletion, submit_deletion, terminal};
+            let fx = Fixture::new();
+            fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
+            for source in ["a", "b", "c"] {
+                fx.write(&format!("7-p/{source}.png"), format!("source {source}").as_bytes());
+            }
+            for directory in ["wm", "spare", "gone"] {
+                std::fs::create_dir(fx.path(&format!("7-p/{directory}"))).unwrap();
+            }
+            connection(&fx.database())
+                .execute_batch(
+                    "INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled)
+                         VALUES (40, 7, 'Watermarked', 'wm', 0, 1), (41, 7, 'Spare', 'spare', 1, 1),
+                                (42, 7, 'Keep', 'keep', 2, 1), (43, 7, 'Gone', 'gone', 3, 1);",
+                )
+                .unwrap();
+            let categorized = |source: &str, path: &str, category: i64| {
+                let mut planned = output(source, path, "png", None);
+                let nested = path.split_once('/').and_then(|(_, rest)| rest.rsplit_once('/')).map_or("", |(d, _)| d);
+                planned["authorization"]["watermark"]["category"] = json!(category);
+                planned["authorization"]["watermark"]["nested_path"] = json!(nested);
+                planned
+            };
+            let engine = gated_engine();
+            // Rendering waits while `hold` exists.
+            let hold = fx.scratch.path.join("hold");
+            let codec = fx.codec(&format!("while [ -e '{}' ]; do sleep 0.01; done", hold.display()));
+
+            // The output first: published, pending, awaiting registration
+            // (its registration cannot commit while the trigger refuses its
+            // receipt, installed once the job has opened its database: an
+            // open refuses a foreign trigger).
+            std::fs::write(&hold, b"").unwrap();
+            let first = specification("logo.png", json!([categorized("a.png", "wm/a_wm.png", 40)]));
+            let watermarked = fx.submit_create(&engine, &codec, 1, &first);
+            let deadline = Instant::now() + WAIT;
+            while engine.summary().codec == 0 {
+                assert!(Instant::now() < deadline, "the job never rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            connection(&fx.database())
+                .execute_batch(
+                    "CREATE TRIGGER hold_registration BEFORE INSERT ON native_registration_receipts
+                     BEGIN SELECT RAISE(ABORT, 'registration held'); END;",
+                )
+                .unwrap();
+            std::fs::remove_file(&hold).unwrap();
+            let done = terminal(&engine, watermarked);
+            let JobState::Failed(failure) = &done.state else { panic!("{done:?}") };
+            assert!(failure.contains("registration held"), "{failure}");
+            assert_eq!(states(&outcome(&done)), [("wm/a_wm.png".into(), "published".into())]);
+            connection(&fx.database()).execute_batch("DROP TRIGGER hold_registration").unwrap();
+            let refused = submit_deletion(&fx.composition, &engine, 2, 40, "wm");
+            let refusal = deletion(&terminal(&engine, refused));
+            assert_eq!((refusal["outcome"].as_str(), refusal["refusal"].as_str()), (Some("refused"), Some("in_use")));
+            assert_eq!(refusal["reason"], "not_admitted");
+            assert!(fx.path("7-p/wm/a_wm.png").is_file(), "nothing was moved");
+            let spare = submit_deletion(&fx.composition, &engine, 3, 41, "spare");
+            register_deletion(&engine, &fx.database(), spare);
+            assert_eq!(deletion(&terminal(&engine, spare))["outcome"], "deleted");
+            assert!(!fx.path("7-p/spare").exists());
+            // A recovery check registers the output's round natively.
+            let check = json!({
+                "kind": "recovery",
+                "project": "7",
+                "scope": { "project_id": 7, "directory": "7-p", "archived": false },
+                "action": "check",
+            });
+            let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
+            crate::recovery::generated::writing(&engine, &fx.database());
+            let work = Work::Recovery { composition: Arc::clone(&fx.composition), request };
+            let check = engine.submit(4, "7", work).unwrap().id;
+            assert_eq!(terminal(&engine, check).state, JobState::Succeeded);
+            let registered: i64 = connection(&fx.database())
+                .query_row("SELECT COUNT(*) FROM assets WHERE relative_path = 'wm/a_wm.png'", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(registered, 1);
+            let rows = |id: i64| {
+                connection(&fx.database())
+                    .query_row("SELECT COUNT(*) FROM project_asset_categories WHERE id = ?1", [id], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!((rows(40), rows(41)), (1, 0));
+
+            // The deletion first: captured while a batch renders.
+            std::fs::write(&hold, b"").unwrap();
+            let second = specification(
+                "logo.png",
+                json!([categorized("b.png", "gone/b_wm.png", 43), categorized("c.png", "keep/c_wm.png", 42)]),
+            );
+            let rendering = fx.submit_create(&engine, &codec, 5, &second);
+            let deadline = Instant::now() + WAIT;
+            while engine.summary().codec == 0 {
+                assert!(Instant::now() < deadline, "the job never rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let deleting = submit_deletion(&fx.composition, &engine, 6, 43, "gone");
+            let (token, registration) = presented(&engine, deleting);
+            assert!(!fx.path("7-p/gone").exists(), "captured");
+            std::fs::remove_file(&hold).unwrap();
+            let done = terminal(&engine, rendering);
+            assert!(matches!(done.state, JobState::Failed(_)), "{done:?}");
+            let batch = outcome(&done);
+            assert_eq!(
+                states(&batch),
+                [("gone/b_wm.png".into(), "not_published".into()), ("keep/c_wm.png".into(), "published".into())]
+            );
+            assert_eq!(batch["images"][0]["reason"], "not_admitted");
+            assert!(!fx.path("7-p/gone").exists(), "a refused output recreates no directory");
+            crate::category::tests::commit_deletion(
+                &fx.database(),
+                &registration.operation_id,
+                registration.round,
+                &registration.permit_token,
+            );
+            engine
+                .registered(deleting, &token, &registration.operation_id, registration.round, Attempt::Committed)
+                .unwrap();
+            assert_eq!(deletion(&terminal(&engine, deleting))["outcome"], "deleted");
+            assert_eq!(rows(43), 0);
+
+            // Settled first: the catalogue refuses an output of the deleted category.
+            let third = specification("logo.png", json!([categorized("b.png", "gone/b_wm.png", 43)]));
+            let late = fx.submit_create(&engine, &codec, 7, &third);
+            let done = terminal(&engine, late);
+            let image = &outcome(&done)["images"][0];
+            assert_eq!(image["reason"], "not_admitted");
+            assert!(image["detail"].as_str().unwrap().contains("its category no longer exists"), "{image}");
+            assert!(!fx.path("7-p/gone").exists());
+            assert!(fx.path("7-p/keep/c_wm.png").is_file() && fx.path("7-p/wm/a_wm.png").is_file());
+            assert_eq!(fx.pending(), 0);
+            assert!(fx.native().is_empty(), "{:?}", fx.native());
+        }
+
+        /// The batch's scratch workspace cannot be removed once every image
+        /// is staged (a directory in it refuses removal of its contents):
+        /// that harmless private residue discards nothing, every image is
+        /// published and registered, the job succeeds, and the operation
+        /// settles `resolved_with_residue`, its directory kept and protecting
+        /// no public path.
+        #[test]
+        fn a_scratch_workspace_left_as_residue_discards_no_staged_image() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let fx = Fixture::new();
+            fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
+            fx.write("7-p/a.png", b"source a");
+            fx.write("7-p/b.png", b"source b");
+            let release = fx.scratch.path.join("release");
+            let codec = fx.codec(&format!("while [ ! -e '{}' ]; do sleep 0.01; done", release.display()));
+            let spec = specification(
+                "logo.png",
+                json!([output("a.png", "a_wm.png", "png", None), output("b.png", "b_wm.png", "png", None)]),
+            );
+            let engine = gated_engine();
+            let id = fx.submit_create(&engine, &codec, 1, &spec);
+            let native = fx.scratch.path.join("native");
+            let deadline = Instant::now() + WAIT;
+            let scratch = loop {
+                let found = names(&native).into_iter().find(|name| name.contains("/work-"));
+                if let Some(found) = found {
+                    let (operation, rest) = found.split_once("/work-").unwrap();
+                    let workspace = rest.split('/').next().unwrap();
+                    break native.join(operation).join(format!("work-{workspace}"));
+                }
+                assert!(Instant::now() < deadline, "no scratch workspace");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let jam = scratch.join("jam");
+            std::fs::create_dir(&jam).unwrap();
+            std::fs::write(jam.join("kept"), b"x").unwrap();
+            std::fs::set_permissions(&jam, std::fs::Permissions::from_mode(0o500)).unwrap();
+            std::fs::write(&release, b"").unwrap();
+            fx.register(&engine, id);
+            let done = settled(&engine, id);
+            std::fs::set_permissions(&jam, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+            let outcome = outcome(&done);
+            assert_eq!(
+                states(&outcome),
+                [("a_wm.png".into(), "published".into()), ("b_wm.png".into(), "published".into())]
+            );
+            assert_eq!(outcome["registered"], true);
+            assert_eq!(names(&fx.path("7-p")), ["a.png", "a_wm.png", "b.png", "b_wm.png"]);
+            assert_eq!(
+                operations(&fx.database()),
+                [("settled".to_owned(), Some("resolved_with_residue".to_owned()))]
+            );
+            assert_eq!(fx.pending(), 0);
+            assert!(jam.join("kept").exists(), "residue is never removed by force");
+        }
+
+        /// An output directory is never created at a name another operation
+        /// must restore: while an interrupted operation holds the file `x`
+        /// captured, an image beneath `x` is refused before its directory is
+        /// created, an image in an independent new directory is published
+        /// and registered, and recovery then restores `x` where it was.
+        #[test]
+        fn an_output_directory_never_takes_a_name_awaiting_restoration() {
+            let fx = Fixture::new();
+            fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
+            fx.write("7-p/a.png", b"source a");
+            fx.write("7-p/b.png", b"source b");
+            fx.write("7-p/x", b"original x");
+            {
+                let project = Project { id: 7, directory: "7-p".to_owned(), archived: false };
+                let scope = fx.composition.project_scope(&project, u64::MAX).unwrap();
+                let mut store = fx.composition.store().unwrap();
+                let spec = OperationSpec {
+                    id: OperationId::parse(&format!("{:032x}", 1)).unwrap(),
+                    label: "Watermark".to_owned(),
+                    registration_context: None,
+                };
+                let (prepared, dir) =
+                    durable::prepare_unsupervised(&mut store, &scope, spec, u64::MAX).unwrap();
+                let item = |effect| durable::ItemSpec {
+                    effect,
+                    path: "x".to_owned(),
+                    source_path: None,
+                    registration_context: None,
+                };
+                let mut interrupted = prepared.begin(vec![item(Effect::Capture), item(Effect::Replace)]).unwrap();
+                let captured = interrupted
+                    .capture(&dir, crate::filesystem::read::EntryKind::File, || {
+                        crate::filesystem::workspace::Flow::Continue
+                    })
+                    .unwrap();
+                captured.recorded.unwrap();
+            }
+            assert!(!fx.path("7-p/x").exists());
+
+            let spec = specification(
+                "logo.png",
+                json!([output("b.png", "x/b_wm.png", "png", None), output("a.png", "y/a_wm.png", "png", None)]),
+            );
+            let engine = gated_engine();
+            let id = fx.submit_create(&engine, &fx.codec("true"), 1, &spec);
+            fx.register(&engine, id);
+            let done = settled(&engine, id);
+            let JobState::Failed(failure) = &done.state else { panic!("{done:?}") };
+            assert!(failure.contains("image \"x/b_wm.png\" was not published"), "{failure}");
+            let outcome = outcome(&done);
+            assert_eq!(
+                states(&outcome),
+                [("x/b_wm.png".into(), "not_published".into()), ("y/a_wm.png".into(), "published".into())]
+            );
+            assert!(outcome["images"][0]["detail"].as_str().unwrap().contains("not admitted"));
+            // The refusal is structured, apart from an occupied destination
+            // or a failed attempt, and the independent image registered.
+            assert_eq!(outcome["images"][0]["reason"], "not_admitted");
+            assert_eq!(outcome["images"][1]["reason"], Value::Null);
+            assert_eq!(outcome["registered"], true);
+            assert!(!fx.path("7-p/x").exists(), "no directory took the captured name");
+
+            let check = json!({
+                "kind": "recovery", "project": "7", "action": "check",
+                "scope": { "project_id": 7, "directory": "7-p", "archived": false },
+            });
+            let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
+            crate::recovery::generated::writing(&engine, &fx.database());
+            let work = Work::Recovery { composition: Arc::clone(&fx.composition), request };
+            let check = engine.submit(2, "7", work).unwrap().id;
+            assert_eq!(settled(&engine, check).state, JobState::Succeeded);
+            assert_eq!(std::fs::read(fx.path("7-p/x")).unwrap(), b"original x");
+            assert_eq!(names(&fx.path("7-p")), ["a.png", "b.png", "x", "y/a_wm.png"]);
+            assert_eq!(fx.pending(), 0);
         }
 
         /// Every output skipped by the planner leaves nothing to do: the job

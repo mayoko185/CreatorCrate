@@ -222,7 +222,9 @@ function normalizeEntryPath(value) {
   return normalized;
 }
 
-function replaceExtension(relativePath, extension) {
+// An archive member's name: the source's normalized relative path with its POSIX
+// extension replaced (the native decoder derives the same, crate::archive::member_name).
+export function replaceExtension(relativePath, extension) {
   const normalized = normalizeEntryPath(relativePath);
   const sourceExtension = path.posix.extname(normalized);
   const stem = sourceExtension ? normalized.slice(0, -sourceExtension.length) : normalized;

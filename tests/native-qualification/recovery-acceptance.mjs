@@ -464,13 +464,15 @@ async function main() {
 
   const server = http.createServer(createApplicationRequestHandler(appContext));
   server.listen(config.port, () => console.log(`RECOVERY ACCEPTANCE READY port ${config.port}`));
-  // Connected shutdown: queued jobs are cancelled and running ones stopped,
-  // each settling before the worker's exit is confirmed.
+  // Connected shutdown within one budget: queued jobs are cancelled and
+  // running ones stopped, each settling, until the worker's deadline; its
+  // report says whether the retirement completed and the exit was confirmed.
   const shutdown = async () => {
     server.close();
-    await composition.processing.shutdown().catch(() => worker.close()).catch(() => {});
+    const report = await composition.processing.shutdown().catch((error) => ({ complete: false, error: String(error) }));
+    console.log(`native retirement: ${json(report)}`);
     closeDatabase(appContext.db);
-    process.exit(0);
+    process.exit(report.complete ? 0 : 1);
   };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);

@@ -636,7 +636,11 @@ export function createWatermarkService({
      */
     resolveForNativeProcessing(id) {
       const { watermark, relativePath } = resolveNative(id);
-      return { watermark, relativePath };
+      // The original identity a native operation's admission and registration rely on: the
+      // storage key is unique and never reassigned, so a deletion followed by the reuse of the
+      // numeric ID is told apart (WP3-D4).
+      const { storage_key: storageKey } = requireRecord(id);
+      return { watermark, relativePath, identity: { id, storageKey } };
     },
 
     /**

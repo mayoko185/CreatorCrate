@@ -9,20 +9,29 @@
 //! recovery qualification composition.
 //!
 //! **Coordination.** A pass works under the composition's [`Scope`] grant,
-//! and only operations of that scope's project change its paths. The
-//! composition runs the pass as the body of a job of that project, so the job
-//! engine's project grant keeps every other CreatorCrate operation of the
-//! project out of it for the whole pass; nothing here coordinates on its
-//! own.
+//! and only operations of that scope's project change its paths. Recovery
+//! acts on one operation only while it owns it (`crate::jobs::Ownership`):
+//! a pass takes each operation's ownership before it reads the record it
+//! decides from, and gives it up before moving to the next, so an
+//! enumeration is never authority. An operation another job owns, a live
+//! producer or an outstanding request, is reported as in progress
+//! ([`Condition::InProgress`]) and left exactly as it is, while the pass
+//! goes on with the others. The composition also still runs the pass as the
+//! body of a job of that project, whose project grant keeps every other job
+//! of the project out of it; ownership does not rely on that.
 //!
 //! **Records decide.** Every action follows from the durable record alone;
 //! the filesystem is observed only to carry out what the record already
 //! authorizes and to tell an absent entry from storage that does not answer.
 //! A present entry never establishes that a mutation took effect, an absent
 //! receipt never establishes that it did not, and an interrupted call's items
-//! are classified by the execution order (`durable::statuses`): a call that
-//! may have been in flight is recorded `uncertain` and keeps its paths
-//! protected, and the rest of the plan `not_applied`. Nothing is replayed,
+//! are classified by their admission and the execution order
+//! (`durable::statuses`): an admitted call that may have been in flight is
+//! recorded `uncertain` and keeps its paths protected, and the rest of the
+//! plan, never admitted, `not_applied`. A restoration is admitted against
+//! the other operations' pending effects like any creation
+//! (`durable::restoration_conflict`); an incompatible one is refused and
+//! stays for a later pass or a decision. Nothing is replayed,
 //! reversed or compensated, and unrecorded private data is never adopted.
 //!
 //! **What settles automatically.** A preparation that left nothing, only an
@@ -30,7 +39,11 @@
 //! (`durable::clear_preparation`); the registration of recorded completed effects and a
 //! round whose receipt exists; the restoration of an original captured for a
 //! replacement that definitely did not publish, and then the removal of that
-//! replacement's unneeded candidate stage; the disposal of a retained
+//! replacement's unneeded candidate stage; the restoration of the entries a
+//! closed removal round captured (`Write::close_registration`: a removal
+//! whose registration definitively did not commit is reversed, never
+//! retried, and a removal round still awaiting its decision after a
+//! definitive refusal is closed first); the disposal of a retained
 //! original whose registration committed and whose disposal the composition
 //! authorizes; empty-only removal of withdrawn slots, candidate workspaces
 //! and finally the operation directory. An operation with nothing
@@ -41,7 +54,8 @@
 //! protection; a preparation whose directory holds data that nothing binds to
 //! it; a restoration that
 //! is refused, such as by an occupied destination; a retained original no
-//! disposal authority covers; a refused registration round; recorded private
+//! disposal authority covers; a refused registration round other than a
+//! removal round; recorded private
 //! data that is missing; anything on storage that does not answer; and every
 //! record of another database generation, which is only observed.
 //!
@@ -86,33 +100,38 @@
 //! paths is settled only by "Accept current situation", through the covering
 //! scanner reconciliation [`legacy`] shares for both origins; Keep, which
 //! releases protection without a scan, applies to it only once nothing of it
-//! is pending.
+//! is pending other than standalone captures. A standalone capture (a
+//! category deletion's) protects a vacated directory, which no scan covers;
+//! its operation can never register or restore in this generation, and Keep
+//! leaves whatever it retained in its slot, so Keep is its resolution.
 
 use rustix::fs::Stat;
 
 use crate::durable::{
     ABANDONED, Cleared, DurableError, OperationDir, Scope, Status, clear_preparation, reattach,
-    reopen_operation, statuses,
+    reopen_operation, restoration_conflict, settle,
 };
 use crate::filesystem::movement::{Disposal, DisposalMode, Moved, Restoration, Unmoved};
 use crate::filesystem::removal::{self, Outcome};
 use crate::filesystem::workspace::{ContainedRoot, Flow, FsError, FsErrorKind, classify};
+use crate::jobs::{Owners, Ownership, OwnershipRefused, Settler};
 use crate::persistence::records::{
-    Effect, ItemOutcome, ItemRecord, ItemState, OperationId, OperationRecord, Origin, Phase,
+    Effect, ItemOutcome, ItemRecord, ItemState, OperationId, OperationRecord, Origin, Phase, Write,
 };
-use crate::persistence::registration::{RegistrationRequest, RoundSettlement};
+use crate::persistence::registration::{RegistrationRequest, RoundSettlement, Standings};
 use crate::persistence::{PersistenceError, Store};
 
+pub mod generated;
 pub mod job;
 pub mod legacy;
 pub mod projection;
 
 /// Settled outcomes recorded here.
-const RESOLVED: &str = "resolved";
-const RESOLVED_WITH_RESIDUE: &str = "resolved_with_residue";
+pub(crate) const RESOLVED: &str = "resolved";
+pub(crate) const RESOLVED_WITH_RESIDUE: &str = "resolved_with_residue";
 const KEPT: &str = "kept";
 
-const RESTORED_CANDIDATE_REMOVED: &str = "its original was restored; the candidate was removed";
+pub(crate) const RESTORED_CANDIDATE_REMOVED: &str = "its original was restored; the candidate was removed";
 
 /// What a pass established about one operation, as of its end.
 #[derive(Debug)]
@@ -141,9 +160,28 @@ pub enum Condition {
     /// The registration round must be requested, again if it was before,
     /// unchanged under its permit.
     RegistrationDue(RegistrationRequest),
-    /// The current round was definitively refused: [`retry_registration`]
-    /// requests it again unchanged.
+    /// The current round waits in `attention` without a receipt:
+    /// [`retry_registration`] requests it again unchanged. It covers both a
+    /// recorded refusal and a round historical registration left there
+    /// without one (REG-03), which the records tell apart
+    /// (`Write::reattempt_standing`) but this condition does not yet.
     RegistrationRefused { round: u32 },
+    /// The registration of the current round was attempted and failed for a
+    /// database reason, never a business refusal (REG-01): its outcome is
+    /// established only by its receipt, so the round stays `registering`,
+    /// its effects and their protection stay as they are, and a later pass
+    /// attempts it again under the same permit. `failure` is the class of
+    /// the attempt's failure (`persistence::Failure::name`), `recoverable`
+    /// whether attempting again may pass without anyone acting, and
+    /// `uncertain` whether its commit may have taken effect, which only the
+    /// receipt a later attempt reads establishes.
+    RegistrationUnresolved {
+        round: u32,
+        failure: &'static str,
+        recoverable: bool,
+        uncertain: bool,
+        detail: String,
+    },
     /// The item's outcome is unknown: its paths stay protected and its data
     /// is kept.
     Uncertain { ordinal: u32, path: String },
@@ -188,6 +226,37 @@ pub enum Condition {
     Unauthorized { ordinal: u32, path: String },
     /// Mutations and scans are withheld while the project is archived.
     Archived,
+    /// Job `job` owns the operation: its producer is still running, or it
+    /// carries an outstanding request. Nothing was observed or changed.
+    InProgress { job: u64 },
+    /// A database failure of this operation's own reconciliation ended it
+    /// before it completed: what was recorded before stands, nothing was
+    /// concluded from the failure, and a later pass reconciles again. The
+    /// pass went on with the other operations ([`shared_failure`]).
+    DatabaseFailure {
+        failure: &'static str,
+        recoverable: bool,
+        detail: String,
+    },
+    /// The recovery of a generated operation was not entered: the capacity
+    /// it needs was in use when the check ended, so a later check enters it,
+    /// or (`never`) more than the protected share could ever hold. Nothing
+    /// of it was changed, and its protection stands (`job`'s generated
+    /// recovery, R7).
+    Deferred { detail: String, never: bool },
+}
+
+/// Whether a database failure invalidates the pass's shared store, session
+/// or generation, so that nothing further may be decided through it: a
+/// retired or invalid generation, corruption, a database that cannot be
+/// written, a configuration or schema native writes cannot use, or a
+/// connection whose own state is in the way. Any other failure (contention
+/// outlasting the connection's wait, a recoverable storage failure, a record
+/// in an unexpected state, a constraint) concerns the operation being
+/// reconciled, whose records stay as they were, so the pass goes on with
+/// the independent others.
+pub(crate) fn shared_failure(error: &PersistenceError) -> bool {
+    error.class().invalidates_store()
 }
 
 /// What an observation found at a recorded private directory name.
@@ -210,32 +279,114 @@ pub type Dispositions<'f> = &'f dyn Fn(&OperationRecord, &ItemRecord) -> Option<
 /// `decide` is consulted before each operation and before each mutation; a
 /// stop ends the pass with every record as accurate as before.
 ///
-/// The caller holds the project grant of the scope's project for the whole
-/// pass. A persistence failure ends the pass: nothing further is safe to
-/// decide without the records.
+/// Each operation is reconciled only under its ownership, taken from
+/// `owners` and with its record read again under it ([`acquire`]), so an
+/// enumeration is never authority; one that another job owns is reported in
+/// progress and left alone. A persistence failure of one operation's own
+/// reconciliation is reported on it ([`Condition::DatabaseFailure`]) and the
+/// pass goes on with the others; only a failure that invalidates the shared
+/// store, session or generation ([`shared_failure`]) ends the pass, as
+/// nothing further is safe to decide through it.
 pub fn recover(
     store: &mut Store,
     scope: &Scope,
     workspace_bytes: u64,
     dispositions: Dispositions<'_>,
     decide: &mut dyn FnMut() -> Flow,
+    owners: &dyn Owners,
 ) -> Result<Vec<Report>, PersistenceError> {
-    pass_over(store, scope, workspace_bytes, dispositions, decide, None)
+    pass_over(store, scope, workspace_bytes, dispositions, decide, Ownerships::Each(owners), false)
 }
 
-/// The pass of [`recover`] over the one native operation `id`, if it is
-/// unsettled under `scope`, and over nothing else: an explicit decision about
-/// one operation, such as [`retry_registration`], must not act on the other
-/// operations of the project.
+/// [`recover`] over every unsettled native operation of `scope` except this
+/// database generation's generated operations (Archive and Watermark,
+/// `persistence::generated::registers_natively`), which "Check again"
+/// recovers through the shared registration and cleanup continuations
+/// instead (`job`'s native generated recovery): this pass never mutates
+/// them, nor reports a registration of theirs due. A generated record of
+/// another generation is still only observed here.
+pub fn recover_excluding_generated(
+    store: &mut Store,
+    scope: &Scope,
+    workspace_bytes: u64,
+    dispositions: Dispositions<'_>,
+    decide: &mut dyn FnMut() -> Flow,
+    owners: &dyn Owners,
+) -> Result<Vec<Report>, PersistenceError> {
+    pass_over(store, scope, workspace_bytes, dispositions, decide, Ownerships::Each(owners), true)
+}
+
+/// Whether `record` is one of this generation's native generated
+/// operations, which [`recover_excluding_generated`] leaves to the shared
+/// continuations.
+pub(crate) fn recovered_by_continuation(record: &OperationRecord, generation: &str) -> bool {
+    record.origin == Origin::Native
+        && record.generation == generation
+        && crate::persistence::generated::registers_natively(&record.label)
+}
+
+/// The pass of [`recover`] over the one native operation `owned` names, if
+/// it is unsettled under `scope`, and over nothing else: an explicit
+/// decision about one operation, such as [`retry_registration`], or a
+/// producer's own cleanup, must not act on the other operations of the
+/// project. The caller already owns it.
 pub fn recover_operation(
     store: &mut Store,
     scope: &Scope,
     workspace_bytes: u64,
     dispositions: Dispositions<'_>,
     decide: &mut dyn FnMut() -> Flow,
-    id: &OperationId,
+    owned: &Ownership<'_>,
 ) -> Result<Vec<Report>, PersistenceError> {
-    pass_over(store, scope, workspace_bytes, dispositions, decide, Some(id))
+    pass_over(store, scope, workspace_bytes, dispositions, decide, Ownerships::Only(owned), false)
+}
+
+/// Where a pass's ownership comes from.
+enum Ownerships<'o, 'e> {
+    /// Taken for each operation in turn.
+    Each(&'o dyn Owners),
+    /// Already held by the caller, for its one operation.
+    Only(&'o Ownership<'e>),
+}
+
+/// Takes the ownership of the enumerated operation `id` and reads its record
+/// again under it, so what is decided never comes from the enumeration's
+/// snapshot: one settled or gone since is skipped, and one another job owns
+/// is reported in progress and left alone. The ownership lasts as long as
+/// the caller holds it.
+pub(crate) fn acquire<'o>(
+    store: &Store,
+    owners: &'o dyn Owners,
+    id: &OperationId,
+) -> Result<Acquired<'o>, PersistenceError> {
+    let owned = match owners.own(store.generation(), id.as_str()) {
+        Ok(owned) => owned,
+        Err(OwnershipRefused::Held { job, .. }) => return Ok(Acquired::InProgress(job)),
+        Err(OwnershipRefused::Retired) => return Ok(Acquired::Retired),
+    };
+    Ok(match store.operation(id)? {
+        Some(record) if record.phase != Phase::Settled => Acquired::Owned(owned, record),
+        _ => Acquired::Settled,
+    })
+}
+
+/// What [`acquire`] established about one enumerated operation.
+pub(crate) enum Acquired<'o> {
+    Owned(Ownership<'o>, OperationRecord),
+    InProgress(u64),
+    Settled,
+    Retired,
+}
+
+/// The report of an operation that job `job` owns, as it was enumerated.
+pub(crate) fn in_progress(record: &OperationRecord, job: u64) -> Report {
+    Report {
+        operation_id: record.id.clone(),
+        phase: record.phase,
+        outcome: None,
+        conditions: vec![Condition::InProgress { job }],
+        observed: false,
+    }
 }
 
 fn pass_over(
@@ -244,22 +395,68 @@ fn pass_over(
     workspace_bytes: u64,
     dispositions: Dispositions<'_>,
     decide: &mut dyn FnMut() -> Flow,
-    only: Option<&OperationId>,
+    ownerships: Ownerships<'_, '_>,
+    excluding_generated: bool,
 ) -> Result<Vec<Report>, PersistenceError> {
     // Adopted legacy records name legacy staging directories, not native
     // ones: only `legacy::recover_legacy` reconciles them.
+    let only = match &ownerships {
+        Ownerships::Only(owned) if owned.generation() != store.generation() => {
+            return Ok(Vec::new());
+        }
+        Ownerships::Only(owned) => Some(owned.operation()),
+        Ownerships::Each(_) => None,
+    };
     let records = store.unsettled(scope.project_id(), scope.root_label())?;
     let mut reports = Vec::with_capacity(records.len());
-    for record in records.into_iter().filter(|record| {
-        record.origin == Origin::Native && only.is_none_or(|id| record.id == *id)
+    let generation = store.generation().to_owned();
+    for enumerated in records.into_iter().filter(|record| {
+        record.origin == Origin::Native
+            && only.is_none_or(|id| record.id.as_str() == id)
+            && !(excluding_generated && recovered_by_continuation(record, &generation))
     }) {
         if decide() == Flow::Stop {
             break;
         }
-        let mut pass = Pass::new(store, scope, workspace_bytes, decide, record.id.clone());
-        pass.operation(record, dispositions)?;
+        // Held until this operation's report is taken, and no longer.
+        let (_owned, settler, record) = match &ownerships {
+            Ownerships::Only(owned) => (None, owned.settler(), enumerated),
+            Ownerships::Each(owners) => match acquire(store, *owners, &enumerated.id)? {
+                Acquired::Owned(owned, record) => {
+                    let settler = owned.settler();
+                    (Some(owned), settler, record)
+                }
+                Acquired::InProgress(job) => {
+                    reports.push(in_progress(&enumerated, job));
+                    continue;
+                }
+                Acquired::Settled => continue,
+                Acquired::Retired => break,
+            },
+        };
+        let (id, phase) = (record.id.clone(), record.phase);
+        let mut pass = Pass::new(store, scope, workspace_bytes, decide, id.clone())
+            .settled_by(settler);
+        let reconciled = pass.operation(record, dispositions);
         let stopped = pass.stopped;
-        reports.push(pass.report()?);
+        let report = match reconciled.and_then(|()| pass.report()) {
+            Ok(report) => report,
+            Err(error) if shared_failure(&error) => return Err(error),
+            // This operation's failure alone: its records stay as they were,
+            // and the independent operations after it are still reconciled.
+            Err(error) => Report {
+                operation_id: id,
+                phase,
+                outcome: None,
+                conditions: vec![Condition::DatabaseFailure {
+                    failure: error.class().name(),
+                    recoverable: error.class().recoverable(),
+                    detail: error.to_string(),
+                }],
+                observed: false,
+            },
+        };
+        reports.push(report);
         if stopped {
             break;
         }
@@ -272,11 +469,13 @@ fn pass_over(
 /// decision to accept an unresolved operation as it stands. It never deletes
 /// anything and never stands in for registration: an operation of this
 /// generation must first be reconciled into `attention` (or still be
-/// `preparing`), have no unconfirmed registration round, and have no
-/// completed effect awaiting registration. A record of another generation,
-/// which can never be registered or recovered here, is kept only once none
-/// of its items is pending: its protected paths are released only by the
-/// covering scan of `legacy::accept_current_situation`.
+/// `preparing`), have no unconfirmed registration round other than a closed
+/// one, and have no completed effect awaiting registration. A record of
+/// another generation, which can never be registered or recovered here, is
+/// kept only once none of its items is pending other than standalone
+/// captures: its other protected paths are released only by the covering
+/// scan of `legacy::accept_current_situation`, which never covers the
+/// vacated directory a standalone capture protects.
 /// An adopted legacy record is kept only through `legacy::keep`, which names
 /// the obligations it relinquishes.
 pub fn keep(store: &mut Store, id: &OperationId) -> Result<(), DurableError> {
@@ -313,7 +512,9 @@ fn keep_refusal(
         return Ok(Some("the operation is already settled"));
     }
     if record.generation != store.generation() {
-        return Ok(items.iter().any(|item| item.pending).then_some(
+        let scanned = (0..items.len())
+            .any(|index| items[index].pending && !standalone_capture(items, index));
+        return Ok(scanned.then_some(
             "its protected paths await reconciliation by a scan; accept the current situation instead",
         ));
     }
@@ -323,7 +524,13 @@ fn keep_refusal(
         ));
     }
     let round = record.registration_round;
-    if round > 0 && !store.committed_rounds(&record.id)?.contains(&round) {
+    let standings = store.standings(&record.id)?;
+    if withholding(&standings).is_some() {
+        return Ok(Some(
+            "its registration evidence contradicts itself or its authority, so none of its protection is released",
+        ));
+    }
+    if round > 0 && !record.registration_closed() && !standings.committed(round) {
         return Ok(Some(
             "its registration round is unconfirmed; retry the registration instead",
         ));
@@ -351,14 +558,19 @@ pub fn retry_registration(
 /// `ordinal`, on explicit direction. Only an applied capture whose
 /// registration has committed and whose entry is retained and settled
 /// qualifies; an original whose replacement was not applied is never
-/// disposed of. The disposal is recorded exactly as a pass records it, and
-/// `Retained::dispose` enforces the recorded kind.
+/// disposed of. Where the composition's business disposition covers the
+/// item (`dispositions`), only that mode is accepted: a request can never
+/// widen it, such as to a recursive removal of a category directory whose
+/// deletion authorizes only an empty one. The disposal is recorded exactly
+/// as a pass records it, and `Retained::dispose` enforces the recorded kind.
+#[allow(clippy::too_many_arguments)]
 pub fn dispose(
     store: &mut Store,
     scope: &Scope,
     id: &OperationId,
     ordinal: u32,
     mode: DisposalMode,
+    dispositions: Dispositions<'_>,
     workspace_bytes: u64,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<Vec<Condition>, DurableError> {
@@ -373,15 +585,25 @@ pub fn dispose(
         ));
     }
     let items = store.items(id)?;
-    let committed = store.committed_rounds(id)?;
+    let standings = store.standings(id)?;
+    if let Some(why) = withholding(&standings) {
+        return Err(refused(&why));
+    }
     let index = items
         .iter()
         .position(|item| item.ordinal == ordinal)
         .ok_or_else(|| refused("no such item"))?;
-    if !disposable(&items[index], &committed) {
+    if !disposable_under(&items[index], &|round| standings.committed(round)) {
         return Err(refused(
             "only a retained original whose registration committed can be disposed of",
         ));
+    }
+    if let Some(authorized) = dispositions(&record, &items[index])
+        && authorized != mode
+    {
+        return Err(refused(&format!(
+            "its operation authorizes only {authorized:?} disposal, not {mode:?}"
+        )));
     }
     let dir = reopen_operation(scope, store.generation(), &record, workspace_bytes)?;
     let mut pass = Pass::new(store, scope, workspace_bytes, decide, id.clone());
@@ -410,6 +632,10 @@ struct Pass<'p, 'a> {
     unavailable: bool,
     /// The project is archived: nothing is mutated and no scan is requested.
     archived: bool,
+    /// The settlement waits of the job that owns the operation, where the
+    /// pass holds its ownership: then contention only delays what it records
+    /// ([`Pass::record`]).
+    settler: Option<Settler>,
 }
 
 enum Next {
@@ -470,7 +696,15 @@ impl<'p, 'a> Pass<'p, 'a> {
             stopped: false,
             unavailable: false,
             archived: false,
+            settler: None,
         }
+    }
+
+    /// The pass acts under the ownership `settler` came from, whose job
+    /// settles what it records.
+    fn settled_by(mut self, settler: Settler) -> Self {
+        self.settler = Some(settler);
+        self
     }
 
     fn condition(&mut self, condition: Condition) {
@@ -507,9 +741,17 @@ impl<'p, 'a> Pass<'p, 'a> {
         Ok(report)
     }
 
+    /// Records `outcome` of `item`, the complete state it is to have, such as
+    /// what a restoration it just issued established. Writing the same state
+    /// again changes nothing, so under the operation's ownership contention
+    /// only delays it, with the job parked (`durable::settle`), and the
+    /// effect is never issued again because its recording waited.
     fn record(&mut self, item: &ItemRecord, outcome: &ItemOutcome) -> Result<(), PersistenceError> {
-        self.store
-            .write(|w| w.record_item(&item.operation_id, item.ordinal, outcome))
+        let write = |w: &Write<'_>| w.record_item(&item.operation_id, item.ordinal, outcome);
+        match &self.settler {
+            Some(settler) => settle(self.store, settler, write),
+            None => self.store.write(write),
+        }
     }
 
     fn operation(
@@ -605,35 +847,7 @@ impl<'p, 'a> Pass<'p, 'a> {
     /// effects are registered, exactly as `Executing::finish` would have, in
     /// one transaction.
     fn interrupted(&mut self, id: &OperationId) -> Result<Next, PersistenceError> {
-        let items = self.store.items(id)?;
-        let classified = statuses(Phase::Executing, &items);
-        self.store.write(|w| {
-            for (item, status) in items.iter().zip(&classified) {
-                let outcome = match status {
-                    Status::PossiblyIssued => ItemOutcome {
-                        state: ItemState::Uncertain,
-                        pending: true,
-                        detail: Some(
-                            "interrupted: the call may have been issued, with unknown outcome"
-                                .to_owned(),
-                        ),
-                        ..none()
-                    },
-                    Status::NotAttempted => ItemOutcome {
-                        state: ItemState::NotApplied,
-                        pending: false,
-                        detail: Some("interrupted before it was attempted".to_owned()),
-                        ..none()
-                    },
-                    _ => continue,
-                };
-                w.record_item(id, item.ordinal, &outcome)?;
-            }
-            if w.issue_registration(id)?.is_none() {
-                w.advance(id, Phase::Executing, Phase::Attention)?;
-            }
-            Ok(())
-        })?;
+        self.store.write(|w| classify_interrupted(w, id))?;
         Ok(Next::Again)
     }
 
@@ -677,16 +891,33 @@ impl<'p, 'a> Pass<'p, 'a> {
         dispositions: Dispositions<'_>,
     ) -> Result<Next, PersistenceError> {
         let id = &record.id;
-        let committed = self.store.committed_rounds(id)?;
+        // The complete authoritative standing, never a receipt's presence
+        // alone: evidence contradicting the registration anywhere withholds
+        // every action, protection reconciliation included, as the shared
+        // cleanup withholds it.
+        let standings = self.store.standings(id)?;
+        if let Some(why) = withholding(&standings) {
+            self.condition(Condition::Refused(why));
+            return Ok(Next::Done);
+        }
+        let committed = |round: u32| standings.committed(round);
         let round = record.registration_round;
-        if round > 0 && !committed.contains(&round) {
-            // Outside `registering`, only a definite refusal leaves the
-            // current round unconfirmed. Its members' physical effects stand
-            // and stay protected until the round is retried and commits.
+        let closed = record.registration_closed();
+        if round > 0 && !committed(round) && !closed {
+            // Outside `registering`, the current round is unconfirmed only
+            // after a refusal, recorded or reported historically. A removal
+            // round is closed, and what it captured restored; any other
+            // round's members' physical effects stand and stay protected
+            // until it is requested again and commits.
+            if self.store.write(|w| w.removal_round(id, round))? {
+                self.store.write(|w| w.close_registration(id, round))?;
+                return Ok(Next::Again);
+            }
             self.condition(Condition::RegistrationRefused { round });
             return Ok(Next::Done);
         }
         if record.phase == Phase::Attention
+            && !closed
             && let Some(request) = self.store.write(|w| w.issue_registration(id))?
         {
             self.condition(Condition::RegistrationDue(request));
@@ -712,13 +943,19 @@ impl<'p, 'a> Pass<'p, 'a> {
         if !matches!(observed, Observed::Unobservable) {
             self.answered();
         }
+        let reversed = closed.then_some(round);
         match &observed {
-            Observed::Present(dir) => self.act(record, dir, &committed, dispositions)?,
+            Observed::Present(dir) => self.act(record, dir, &committed, reversed, dispositions)?,
             Observed::Absent => self.clear_absent_candidates(id)?,
             Observed::Unobservable => {}
         }
         let items = self.store.items(id)?;
-        let unresolved = self.protect(&items, &committed, matches!(observed, Observed::Absent))?;
+        let unresolved = self.protect(
+            &items,
+            &committed,
+            reversed,
+            matches!(observed, Observed::Absent),
+        )?;
         let mut phase = record.phase;
         if unresolved {
             if phase == Phase::Cleanup {
@@ -767,11 +1004,13 @@ impl<'p, 'a> Pass<'p, 'a> {
     /// The authorized physical actions, in dependency order: restorations,
     /// then the candidate stages they make unneeded, then disposals, then
     /// withdrawn slots. Each acts on records reread after the previous one.
+    /// `reversed` is the closed removal round, whose captures are restored.
     fn act(
         &mut self,
         record: &OperationRecord,
         dir: &OperationDir<'_>,
-        committed: &[u32],
+        committed: &dyn Fn(u32) -> bool,
+        reversed: Option<u32>,
         dispositions: Dispositions<'_>,
     ) -> Result<(), PersistenceError> {
         for step in 0..4 {
@@ -781,9 +1020,11 @@ impl<'p, 'a> Pass<'p, 'a> {
                     return Ok(());
                 }
                 match step {
-                    0 if restorable(&items, index) => self.restore(dir, item)?,
+                    0 if restorable(&items, index) || returned(item, reversed) => {
+                        self.restore(dir, item)?
+                    }
                     1 if unneeded_candidate(&items, index) => self.remove_candidate(dir, item)?,
-                    2 if disposable(item, committed) => match dispositions(record, item) {
+                    2 if disposable_under(item, committed) => match dispositions(record, item) {
                         Some(mode) => self.dispose(dir, item, mode)?,
                         None => {}
                     },
@@ -796,7 +1037,8 @@ impl<'p, 'a> Pass<'p, 'a> {
     }
 
     /// Restores a captured original whose replacement definitely did not
-    /// publish to its own path, never replacing anything there.
+    /// publish, or whose removal round was closed, to its own path, never
+    /// replacing anything there.
     fn restore(
         &mut self,
         dir: &OperationDir<'_>,
@@ -819,6 +1061,24 @@ impl<'p, 'a> Pass<'p, 'a> {
                 return Ok(());
             }
         };
+        // The restoration is admitted like any other creation: the capture's
+        // own pending protection of its path is the authority it holds while
+        // the move is issued, and no other operation's pending effect may be
+        // incompatible with recreating the entry there.
+        let scope = self.scope;
+        let admitted = self.store.write(|w| {
+            let conflict = restoration_conflict(w, scope, &item.operation_id, &item.path)?;
+            if conflict.is_none() && !item.pending {
+                let mut protected = facts(item);
+                protected.pending = true;
+                w.record_item(&item.operation_id, item.ordinal, &protected)?;
+            }
+            Ok(conflict)
+        })?;
+        if let Some(conflict) = admitted {
+            let error = FsError::new(FsErrorKind::NotAdmitted, conflict.to_string());
+            return self.settle_restoration(item, false, Attempt::Refused(error), facts(item));
+        }
         let mut restored = facts(item).released();
         restored.retained_kind = None;
         restored.detail = Some("restored to its path".to_owned());
@@ -1118,65 +1378,17 @@ impl<'p, 'a> Pass<'p, 'a> {
     fn protect(
         &mut self,
         items: &[ItemRecord],
-        committed: &[u32],
+        committed: &dyn Fn(u32) -> bool,
+        reversed: Option<u32>,
         dir_absent: bool,
     ) -> Result<bool, PersistenceError> {
-        let mut unresolved = false;
-        let mut changes = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            let (ordinal, path) = (item.ordinal, item.path.clone());
-            let retains = holds_entry(item);
-            // The candidate of a restored original is private and protects
-            // nothing: the restored original holds the path. Until its
-            // removal is issued it is still due; afterwards it is residue.
-            let candidate = unneeded_candidate(items, index);
-            let kept_stage = item.stage_name.is_some() && !(candidate && item.stage_length.is_none());
-            let pending = match item.state {
-                ItemState::NotApplied if candidate => {
-                    let stage = item.stage_name.clone().unwrap_or_default();
-                    if kept_stage {
-                        self.condition(Condition::CandidateDue { ordinal, stage });
-                    } else {
-                        self.condition(Condition::Residue(format!(
-                            "candidate stage {stage}: its removal was issued and is not issued again"
-                        )));
-                    }
-                    false
-                }
-                ItemState::Uncertain | ItemState::Planned => {
-                    self.condition(Condition::Uncertain { ordinal, path });
-                    true
-                }
-                ItemState::Applied if retains => {
-                    self.condition(Condition::Retained { ordinal, path });
-                    // The path of an original awaiting restoration stays
-                    // protected; after a committed replacement it holds the
-                    // registered replacement, and the original is private.
-                    withheld(items, index)
-                }
-                ItemState::NotApplied if item.stage_name.is_some() => {
-                    self.condition(Condition::KeptStage { ordinal, path });
-                    true
-                }
-                ItemState::Applied => item
-                    .registered_round
-                    .is_some_and(|round| !committed.contains(&round)),
-                ItemState::NotApplied => false,
-            };
-            unresolved |= pending || retains || kept_stage;
-            if item.retained_slot.is_some() && !retains {
-                let slot = item.retained_slot.clone().unwrap_or_default();
-                self.condition(Condition::Residue(format!(
-                    "withdrawn retention slot {slot}"
-                )));
-            }
-            if dir_absent && (retains || kept_stage) {
-                self.condition(Condition::PrivateDataMissing);
-            }
-            if pending != item.pending {
-                changes.push((item, pending));
-            }
-        }
+        let (unresolved, changes) = protection(
+            items,
+            committed,
+            reversed,
+            dir_absent,
+            &mut |condition| self.condition(condition),
+        );
         if !changes.is_empty() {
             self.store.write(|w| {
                 for (item, pending) in &changes {
@@ -1191,6 +1403,102 @@ impl<'p, 'a> Pass<'p, 'a> {
     }
 }
 
+/// The pending protection each item's record calls for, and whether
+/// anything keeps the operation from settling: the one rule of the
+/// synchronous pass ([`Pass::protect`]) and of the shared cleanup
+/// continuation (`crate::generated::cleanup`). `committed` says whether a
+/// round's registration authorizes its members as registered; `reversed` is
+/// the closed removal round; `dir_absent` a confirmed absence of the
+/// operation directory. Returns the items whose protection changes, with
+/// the protection each is to have; each unresolved fact is reported through
+/// `condition`.
+pub(crate) fn protection<'i>(
+    items: &'i [ItemRecord],
+    committed: &dyn Fn(u32) -> bool,
+    reversed: Option<u32>,
+    dir_absent: bool,
+    condition: &mut dyn FnMut(Condition),
+) -> (bool, Vec<(&'i ItemRecord, bool)>) {
+    let mut unresolved = false;
+    let mut changes = Vec::new();
+    for index in 0..items.len() {
+        let (keeps, pending) = protect_one(items, index, committed, reversed, dir_absent, condition);
+        unresolved |= keeps;
+        if let Some(pending) = pending {
+            changes.push((&items[index], pending));
+        }
+    }
+    (unresolved, changes)
+}
+
+/// [`protection`] of the item at `index` alone, which reads of `items` only
+/// that item and its neighbours (`index - 1`, `index + 1`): whether it keeps
+/// the operation from settling, and the protection it is to have where that
+/// changes. A walk over an operation's items with a window of three applies
+/// it item by item (`crate::generated::cleanup`, D2-READ01).
+pub(crate) fn protect_one(
+    items: &[ItemRecord],
+    index: usize,
+    committed: &dyn Fn(u32) -> bool,
+    reversed: Option<u32>,
+    dir_absent: bool,
+    condition: &mut dyn FnMut(Condition),
+) -> (bool, Option<bool>) {
+    {
+        let item = &items[index];
+        let (ordinal, path) = (item.ordinal, item.path.clone());
+        let retains = holds_entry(item);
+        // The candidate of a restored original is private and protects
+        // nothing: the restored original holds the path. Until its removal
+        // is issued it is still due; afterwards it is residue.
+        let candidate = unneeded_candidate(items, index);
+        let kept_stage = item.stage_name.is_some() && !(candidate && item.stage_length.is_none());
+        let pending = match item.state {
+            ItemState::NotApplied if candidate => {
+                let stage = item.stage_name.clone().unwrap_or_default();
+                if kept_stage {
+                    condition(Condition::CandidateDue { ordinal, stage });
+                } else {
+                    condition(Condition::Residue(format!(
+                        "candidate stage {stage}: its removal was issued and is not issued again"
+                    )));
+                }
+                false
+            }
+            ItemState::Uncertain | ItemState::Planned => {
+                condition(Condition::Uncertain { ordinal, path });
+                true
+            }
+            ItemState::Applied if retains => {
+                condition(Condition::Retained { ordinal, path });
+                // The path of an original awaiting restoration stays
+                // protected; after a committed replacement it holds the
+                // registered replacement, and the original is private.
+                withheld(items, index) || returned(item, reversed)
+            }
+            ItemState::NotApplied if item.stage_name.is_some() => {
+                condition(Condition::KeptStage { ordinal, path });
+                true
+            }
+            // A closed round's member registers nothing any more: once its
+            // entry is restored it protects nothing.
+            ItemState::Applied => item
+                .registered_round
+                .is_some_and(|round| !committed(round) && Some(round) != reversed),
+            ItemState::NotApplied => false,
+        };
+        let keeps = pending || retains || kept_stage;
+        if item.retained_slot.is_some() && !retains {
+            let slot = item.retained_slot.clone().unwrap_or_default();
+            condition(Condition::Residue(format!("withdrawn retention slot {slot}")));
+        }
+        if dir_absent && (retains || kept_stage) {
+            condition(Condition::PrivateDataMissing);
+        }
+        (keeps, (pending != item.pending).then_some(pending))
+    }
+}
+
 /// Observes, without acquiring it, the directory a record names.
 fn observe(scope: &Scope, private_dir: &str) -> Presence {
     match scope.native().reopen_recorded(private_dir) {
@@ -1200,7 +1508,54 @@ fn observe(scope: &Scope, private_dir: &str) -> Presence {
     }
 }
 
-fn none() -> ItemOutcome {
+/// Classifies the operation `id`, interrupted in `executing`, in the
+/// transaction `w`, as `Executing::finish` would have ended it: the call
+/// that may have been in flight becomes `uncertain` and stays protected, the
+/// never-attempted rest `not_applied` (`durable::statuses`), and the
+/// recorded completed effects' round is issued, or the operation moves to
+/// `attention`. Returns whether a round was issued. The one rule of the
+/// synchronous pass and of the shared cleanup of a recovered operation
+/// (`crate::generated::cleanup`).
+///
+/// The items are read one at a time in ordinal order, as neighbours
+/// (`Kept::Neighbour`: no texts beside their paths), and classified as they
+/// are read ([`crate::durable::Classifier`]): what it holds does not grow
+/// with the operation's size (D2-READ01).
+pub(crate) fn classify_interrupted(w: &Write<'_>, id: &OperationId) -> Result<bool, PersistenceError> {
+    use crate::persistence::records::{At, Kept};
+    let mut classifier = crate::durable::Classifier::new(Phase::Executing);
+    let mut at = At::From(0);
+    // Any recorded path is read here: the synchronous pass classifies
+    // every operation it may meet, and one row at a time is bounded by the
+    // column's limit.
+    while let Some(item) = w.planning_item(id, at, Kept::Neighbour, "", usize::MAX)? {
+        at = At::After(item.ordinal);
+        let status = classifier.next(&item);
+        let outcome = match status {
+            Status::PossiblyIssued => ItemOutcome {
+                state: ItemState::Uncertain,
+                pending: true,
+                detail: Some("interrupted: the call may have been issued, with unknown outcome".to_owned()),
+                ..none()
+            },
+            Status::NotAttempted => ItemOutcome {
+                state: ItemState::NotApplied,
+                pending: false,
+                detail: Some("interrupted before it was attempted".to_owned()),
+                ..none()
+            },
+            _ => continue,
+        };
+        w.record_item(id, item.ordinal, &outcome)?;
+    }
+    if w.issue_registration(id)?.is_some() {
+        return Ok(true);
+    }
+    w.advance(id, Phase::Executing, Phase::Attention)?;
+    Ok(false)
+}
+
+pub(crate) fn none() -> ItemOutcome {
     ItemOutcome {
         state: ItemState::Planned,
         stage_name: None,
@@ -1213,7 +1568,7 @@ fn none() -> ItemOutcome {
 }
 
 /// The item's recorded facts, to be written back with some changed.
-fn facts(item: &ItemRecord) -> ItemOutcome {
+pub(crate) fn facts(item: &ItemRecord) -> ItemOutcome {
     ItemOutcome {
         state: item.state,
         stage_name: item.stage_name.clone(),
@@ -1226,14 +1581,14 @@ fn facts(item: &ItemRecord) -> ItemOutcome {
 }
 
 impl ItemOutcome {
-    fn released(mut self) -> ItemOutcome {
+    pub(crate) fn released(mut self) -> ItemOutcome {
         self.pending = false;
         self
     }
 
     /// An unknown outcome of a movement of the retained entry: it keeps its
     /// slot and kind, and its path stays protected.
-    fn uncertain(mut self, detail: String) -> ItemOutcome {
+    pub(crate) fn uncertain(mut self, detail: String) -> ItemOutcome {
         self.state = ItemState::Uncertain;
         self.pending = true;
         self.detail = Some(detail);
@@ -1249,7 +1604,7 @@ impl ItemOutcome {
 /// kept, because it may guard a public path whose reconciliation is
 /// independent of the stage. A caller whose stage alone was protected
 /// releases it.
-fn stage_cleared(item: &ItemRecord, detail: &str) -> ItemOutcome {
+pub(crate) fn stage_cleared(item: &ItemRecord, detail: &str) -> ItemOutcome {
     let mut cleared = facts(item);
     cleared.stage_name = None;
     cleared.stage_length = None;
@@ -1283,35 +1638,47 @@ pub fn acknowledgeable(record: &OperationRecord, items: &[ItemRecord]) -> bool {
 }
 
 /// Acknowledges the resolved notice `id` of the recorded scope `project_id`
-/// and `root_label`, deciding and writing in one transaction. Records only:
-/// nothing is observed or mutated, no obligation is released, and an
-/// archived project's history may be acknowledged like any other.
+/// and `root_label`, deciding and writing in the caller's transaction `w`;
+/// the inner `Err` is the refusal, decided from the records `w` reads.
+/// Records only: nothing is observed or mutated, no obligation is released,
+/// and an archived project's history may be acknowledged like any other. The
+/// live acknowledgement attempts this through the session's write owner
+/// (`job::Acknowledgement`).
+pub fn acknowledge_in(
+    w: &crate::persistence::records::Write<'_>,
+    project_id: Option<i64>,
+    root_label: &str,
+    id: &OperationId,
+) -> Result<Result<(), DurableError>, PersistenceError> {
+    let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
+    let Some(record) = w.operation(id)? else {
+        return Ok(Err(refused("no such operation")));
+    };
+    if record.project_id != project_id || record.root_label != root_label {
+        return Ok(Err(refused(
+            "the record does not belong to the requested project root",
+        )));
+    }
+    if !acknowledgeable(&record, &w.items(id)?) {
+        return Ok(Err(refused("it is not an unacknowledged resolved notice")));
+    }
+    w.acknowledge(id)?;
+    Ok(Ok(()))
+}
+
+/// [`acknowledge_in`] in a transaction of its own, for the records' tests.
+#[cfg(test)]
 pub fn acknowledge(
     store: &mut Store,
     project_id: Option<i64>,
     root_label: &str,
     id: &OperationId,
 ) -> Result<(), DurableError> {
-    let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    store.write(|w| {
-        let Some(record) = w.operation(id)? else {
-            return Ok(Err(refused("no such operation")));
-        };
-        if record.project_id != project_id || record.root_label != root_label {
-            return Ok(Err(refused(
-                "the record does not belong to the requested project root",
-            )));
-        }
-        if !acknowledgeable(&record, &w.items(id)?) {
-            return Ok(Err(refused("it is not an unacknowledged resolved notice")));
-        }
-        w.acknowledge(id)?;
-        Ok(Ok(()))
-    })?
+    store.write(|w| acknowledge_in(w, project_id, root_label, id))?
 }
 
 /// Whether the item records a retained entry: a slot and its kind.
-fn holds_entry(item: &ItemRecord) -> bool {
+pub(crate) fn holds_entry(item: &ItemRecord) -> bool {
     item.effect == Effect::Capture && item.retained_slot.is_some() && item.retained_kind.is_some()
 }
 
@@ -1326,13 +1693,13 @@ fn replacement_of(items: &[ItemRecord], index: usize) -> Option<&ItemRecord> {
 }
 
 /// An applied capture whose replacement was not applied: never registered.
-fn withheld(items: &[ItemRecord], index: usize) -> bool {
+pub(crate) fn withheld(items: &[ItemRecord], index: usize) -> bool {
     items[index].state == ItemState::Applied
         && replacement_of(items, index).is_some_and(|replace| replace.state != ItemState::Applied)
 }
 
 /// A retained original whose replacement definitely did not publish.
-fn restorable(items: &[ItemRecord], index: usize) -> bool {
+pub(crate) fn restorable(items: &[ItemRecord], index: usize) -> bool {
     withheld(items, index)
         && holds_entry(&items[index])
         && items[index].registered_round.is_none()
@@ -1342,7 +1709,7 @@ fn restorable(items: &[ItemRecord], index: usize) -> bool {
 
 /// The recorded candidate stage of a replacement whose original was
 /// restored, whether its removal is still due or already issued.
-fn unneeded_candidate(items: &[ItemRecord], index: usize) -> bool {
+pub(crate) fn unneeded_candidate(items: &[ItemRecord], index: usize) -> bool {
     let item = &items[index];
     let Some(capture) = index.checked_sub(1) else {
         return false;
@@ -1354,17 +1721,44 @@ fn unneeded_candidate(items: &[ItemRecord], index: usize) -> bool {
         && items[capture].retained_kind.is_none()
 }
 
-/// A retained, settled original of a capture whose registration committed.
-fn disposable(item: &ItemRecord, committed: &[u32]) -> bool {
+/// A capture with no replacement taking its path: a removal of its entry,
+/// such as a category deletion's.
+fn standalone_capture(items: &[ItemRecord], index: usize) -> bool {
+    items[index].effect == Effect::Capture && replacement_of(items, index).is_none()
+}
+
+/// A retained entry of an applied capture in the closed removal round
+/// `reversed`: restored, never disposed of.
+pub(crate) fn returned(item: &ItemRecord, reversed: Option<u32>) -> bool {
     item.state == ItemState::Applied
         && holds_entry(item)
-        && item
-            .registered_round
-            .is_some_and(|round| committed.contains(&round))
+        && reversed.is_some()
+        && item.registered_round == reversed
+}
+
+/// Why the complete authoritative standing of an operation's registration
+/// withholds every action on its members' effects, if it does: the
+/// operation is not the records' authority, or its registration evidence
+/// contradicts itself anywhere (`Standings::unauthorized`,
+/// `Standings::contradiction`). The one withholding rule of the synchronous
+/// pass, its explicit decisions, the Recovery Details eligibility and the
+/// shared cleanup continuation (`crate::generated::cleanup`).
+pub(crate) fn withholding(standings: &Standings) -> Option<String> {
+    if let Some(why) = standings.unauthorized() {
+        return Some(format!("unauthorized: {why}"));
+    }
+    standings.contradiction().map(|why| format!("contradicted: {why}"))
+}
+
+/// A retained, settled original of a capture whose registration
+/// authorizes its members as registered, `committed` saying whether a
+/// round's does (`Standings::committed`).
+pub(crate) fn disposable_under(item: &ItemRecord, committed: &dyn Fn(u32) -> bool) -> bool {
+    item.state == ItemState::Applied && holds_entry(item) && item.registered_round.is_some_and(committed)
 }
 
 /// A slot recorded without a kind: it holds no authorized entry.
-fn withdrawn(item: &ItemRecord) -> bool {
+pub(crate) fn withdrawn(item: &ItemRecord) -> bool {
     item.effect == Effect::Capture && item.retained_slot.is_some() && item.retained_kind.is_none()
 }
 

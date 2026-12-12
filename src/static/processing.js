@@ -1522,6 +1522,183 @@ function renderResult(root, operation, result) {
   resultEl.hidden = false;
   forgetAssetRefreshReport(root);
   (RESULT_RENDERERS[operation] || (() => {}))(body, result || {});
+  // A later result replaces this one, and with it any report still loading.
+  const job = root.__ccProcessingJob ?? null;
+  body.__ccProcessingReportJob = job?.id ?? null;
+  if (job) offerProcessingJobReport(root, body, job);
+}
+
+// ─── Detailed job report ────────────────────────────────────────────────
+//
+// A settled native job may keep a detailed report beside its result: its
+// original sources, every archive's outcome, every member, the identities
+// its registration recorded and its full diagnostics. Its status says
+// whether one was published (summary first); only then is any detail asked
+// for, one page at a time, only as far as the user asks, each page replacing
+// the last, so what the page holds stays bounded however large the report.
+// A job without one shows nothing more and asks for nothing.
+
+const REPORT_SECTIONS = Object.freeze([
+  ['artifacts', 'Archives', (summary) => summary.outputs],
+  ['sources', 'Sources', (summary) => summary.sources],
+  ['members', 'Members', (summary) => summary.members],
+  ['identities', 'Registered identities', (summary) => summary.identities?.count],
+  ['diagnostics', 'Diagnostics', (summary) => summary.diagnostics],
+]);
+
+const REPORT_REFUSALS = Object.freeze({
+  PROCESSING_REPORT_EXPIRED: 'The detailed report is no longer available.',
+  PROCESSING_REPORT_BUSY: 'Too many report pages are being read. Try again.',
+  PROCESSING_REPORT_NOT_FOUND: 'This job has no detailed report.',
+  PROCESSING_UNAVAILABLE: 'Processing is unavailable; the report cannot be read now.',
+});
+
+function processingJobReportPath(jobId, section, cursor) {
+  const query = new URLSearchParams({ section });
+  if (cursor) {
+    query.set('position', String(cursor.position));
+    query.set('offset', String(cursor.offset));
+  }
+  return `${PROCESSING_JOB_PATH(jobId)}/report?${query}`;
+}
+
+function reportItemText(section, item) {
+  if (section === 'sources') return `${item.path} (asset ${item.asset_id ?? 'unknown'})`;
+  if (section === 'members') return `${item.name} ← ${item.source_path} (asset ${item.asset_id ?? 'unknown'})`;
+  if (section === 'identities') return `Item ${item.ordinal}: ${item.role} ${item.entity_id}`;
+  if (section === 'artifacts') {
+    const detail = item.detail ? ` — ${item.detail}` : '';
+    return `${item.path ?? `Archive ${item.ordinal + 1}`}: ${String(item.state).replaceAll('_', ' ')}${detail}`;
+  }
+  return String(item.text ?? '');
+}
+
+function count(value, singular, plural = `${singular}s`) {
+  const number = Number(value) || 0;
+  return `${number} ${number === 1 ? singular : plural}`;
+}
+
+function reportSummaryText(summary) {
+  const identities = summary.identities?.state === 'recorded'
+    ? `, ${count(summary.identities.count, 'registered identity', 'registered identities')}`
+    : '';
+  return `Detailed report: ${count(summary.outputs, 'archive')}, ${count(summary.sources, 'source')}, `
+    + `${count(summary.members, 'member')}${identities}, ${count(summary.diagnostics, 'diagnostic')}.`;
+}
+
+async function fetchProcessingJobReport(root, jobId, section, cursor) {
+  const payload = await processingFetchJson(processingJobReportPath(jobId, section, cursor), {
+    method: 'GET',
+    csrf: root.dataset.csrf,
+  });
+  const page = payload?.report;
+  if (!page || page.section !== section || !Array.isArray(page.items)) {
+    throw new ProcessingRequestError('The report returned an unexpected response. Try again.');
+  }
+  return page;
+}
+
+/**
+ * Offers `job`'s detailed report where its status says one was published:
+ * its summary at once, from the status, and each section's detail only once
+ * opened. A job whose status names no report asks for nothing.
+ */
+export function offerProcessingJobReport(root, body, job) {
+  const report = job?.report;
+  if (report?.state !== 'published' || !report.summary) return;
+  const document = body.ownerDocument || globalThis.document;
+  const section = document.createElement('section');
+  section.dataset.processingReport = String(job.id);
+  const summary = document.createElement('p');
+  summary.textContent = reportSummaryText(report.summary);
+  section.append(summary);
+  if (report.detail === 'expired') {
+    const expired = document.createElement('p');
+    expired.textContent = REPORT_REFUSALS.PROCESSING_REPORT_EXPIRED;
+    section.append(expired);
+  } else {
+    for (const [name, label, total] of REPORT_SECTIONS) {
+      if (!(Number(total(report.summary)) > 0)) continue;
+      section.append(reportSection(root, body, document, job.id, name, label));
+    }
+  }
+  body.append(section);
+}
+
+// One section, read only once opened, one page at a time: each page replaces
+// the one shown, so the page holds one page of items however large the
+// report. "Next" follows the page's own cursor, "Previous" the cursors already
+// followed, "Retry" repeats the last request after a failure; a diagnostic
+// cut across pages continues where the last page ended.
+function reportSection(root, body, document, jobId, section, label) {
+  const details = document.createElement('details');
+  details.dataset.processingReportSection = section;
+  const title = document.createElement('summary');
+  title.textContent = label;
+  const list = document.createElement('ul');
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  const buttons = Object.fromEntries(['Previous', 'Next', 'Retry'].map((text) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = text;
+    button.hidden = true;
+    button.dataset.processingReportNav = text.toLowerCase();
+    return [text, button];
+  }));
+  details.append(title, list, status, buttons.Previous, buttons.Next, buttons.Retry);
+  // The cursors of the pages before the one shown, and the one shown.
+  const state = { trail: [], cursor: null, next: null, loading: false, started: false, shownFrom: 0 };
+
+  const show = (page) => {
+    list.replaceChildren(...page.items.map((item) => {
+      const li = document.createElement('li');
+      li.textContent = reportItemText(section, item);
+      if (section === 'diagnostics' && item.offset > 0) li.dataset.processingReportContinued = 'true';
+      return li;
+    }));
+    state.next = page.next;
+    state.started = true;
+    buttons.Next.hidden = page.next === null;
+    buttons.Previous.hidden = state.trail.length === 0;
+    buttons.Retry.hidden = true;
+    const first = state.cursor?.position ?? 0;
+    status.textContent = page.items.length === 0
+      ? 'Nothing to show.'
+      : `Showing ${first + 1}–${first + page.items.length} of ${page.total}.`;
+  };
+
+  const load = async (cursor, trail) => {
+    if (state.loading) return;
+    state.loading = true;
+    Object.values(buttons).forEach((button) => { button.disabled = true; });
+    try {
+      const page = await fetchProcessingJobReport(root, jobId, section, cursor);
+      if (!body.isConnected || body.__ccProcessingReportJob !== jobId) return;
+      state.cursor = cursor;
+      state.trail = trail;
+      show(page);
+    } catch (error) {
+      status.textContent = REPORT_REFUSALS[error?.code] || error?.message || 'The report could not be read. Try again.';
+      buttons.Retry.hidden = error?.code === 'PROCESSING_REPORT_EXPIRED' || error?.code === 'PROCESSING_REPORT_NOT_FOUND';
+      state.retry = () => load(cursor, trail);
+    } finally {
+      state.loading = false;
+      Object.values(buttons).forEach((button) => { button.disabled = false; });
+    }
+  };
+
+  details.addEventListener('toggle', () => {
+    if (details.open && !state.started && !state.loading) void load(null, []);
+  });
+  buttons.Next.addEventListener('click', () => {
+    if (state.next) void load(state.next, [...state.trail, state.cursor]);
+  });
+  buttons.Previous.addEventListener('click', () => {
+    if (state.trail.length > 0) void load(state.trail.at(-1), state.trail.slice(0, -1));
+  });
+  buttons.Retry.addEventListener('click', () => state.retry?.());
+  return details;
 }
 
 // ─── Preset handling ─────────────────────────────────────────────────────
@@ -2904,6 +3081,8 @@ async function pollProcessingJob(root) {
     if (root.dataset.processingOperation === 'archive') showError(root, '');
     job.state = nextJob.state;
     job.progress = nextJob.progress || null;
+    // Summary first: a job whose report was published says so in its status.
+    job.report = nextJob.report ?? null;
 
     if (ACTIVE_PROCESSING_JOB_STATES.has(job.state)) {
       setStatus(root, processingJobStatus(job));

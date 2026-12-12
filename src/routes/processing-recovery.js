@@ -148,7 +148,16 @@ const NATIVE_FAILURES = Object.freeze({
   protocol_error: [502, 'RECOVERY_FAILED', 'Recovery did not answer as expected.'],
 });
 
+// Recovery refused unadmitted work as temporarily busy: worth asking again
+// shortly. Provisional (RS-01).
+const NATIVE_BUSY_RETRY_AFTER_SECONDS = 1;
+
 function handleNativeError(error, res) {
+  // A delivery's own refusal (`native_busy`) or, for a read, the channel's.
+  if (['NativeRecoveryError', 'NativeJobError'].includes(error?.name) && error.code === 'native_busy') {
+    res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
+    return sendError(res, 503, 'RECOVERY_BUSY', 'Recovery is busy. Try again shortly.');
+  }
   if (error?.name === 'NativeRecoveryError' && Object.hasOwn(NATIVE_FAILURES, error.code)) {
     const [status, code, message] = NATIVE_FAILURES[error.code];
     return sendError(res, status, code, message);

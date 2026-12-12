@@ -34,6 +34,13 @@ import {
 
 export { AssetCategoryValidationError, AssetCategoryNotFoundError, ProjectNotFoundError };
 
+/**
+ * The label of a native category deletion operation, which routes its
+ * registration round to {@link registerNativeDeletion}
+ * (native/creatorcrate-native/src/category.rs, `LABEL`).
+ */
+export const NATIVE_CATEGORY_DELETION_LABEL = 'Category deletion';
+
 export class ProjectArchivedError extends Error {
   constructor(projectId) {
     super(`Project ${projectId} is archived and cannot be modified.`);
@@ -90,6 +97,14 @@ function isReorderValidationError(err) {
  * @param {ReturnType<import('../data/project-directory-ownership-repository.js').createProjectDirectoryOwnershipRepository>} deps.projectDirectoryOwnershipRepository
  * @param {string} deps.projectsRoot
  * @param {Console} [deps.logger]
+ * @param {{ deleteCategory: Function }|null} [deps.nativeCategoryDeletion] - the
+ *   native processing client of the native composition: when present, a
+ *   category's directory is deleted only by the native category deletion
+ *   (WP3-D5), never by the filesystem steps below
+ * @param {{ writeIfClear: Function }|null} [deps.nativePendingPaths] - the
+ *   native pending-path protection: in the native composition a category
+ *   directory is created only atomically with a check that no native effect
+ *   holds its path, such as a native category deletion (C1B-D3)
  */
 export function createProjectAssetCategoryService({
   db,
@@ -101,6 +116,8 @@ export function createProjectAssetCategoryService({
   projectsRoot,
   logger = console,
   applicationLogger = null,
+  nativeCategoryDeletion = null,
+  nativePendingPaths = null,
 } = {}) {
   if (!db) throw new Error('createProjectAssetCategoryService requires a db dependency.');
   if (!projectRepository) throw new Error('createProjectAssetCategoryService requires a projectRepository dependency.');
@@ -109,6 +126,34 @@ export function createProjectAssetCategoryService({
   if (!projectsRoot) throw new Error('createProjectAssetCategoryService requires a projectsRoot dependency.');
   if (!assetBrowserPreferenceRepository) throw new Error('createProjectAssetCategoryService requires an assetBrowserPreferenceRepository dependency.');
   if (!projectDirectoryOwnershipRepository) throw new Error('createProjectAssetCategoryService requires a projectDirectoryOwnershipRepository dependency.');
+  if (nativeCategoryDeletion && !nativePendingPaths) {
+    throw new Error('A native category deletion requires the native pending-path protection.');
+  }
+
+  function directoryInUse(slug) {
+    return new ProjectAssetCategoryError(
+      `Category directory "${slug}" is held by native work that has not settled yet. Try again once it has.`,
+      { code: 'DIRECTORY_IN_USE' }
+    );
+  }
+
+  /**
+   * Creates a category directory as `create` does, in the native composition
+   * only together with a check that no native effect holds its path (C1B-D3):
+   * the check, the creation and `write`, the catalogue change it belongs to,
+   * run in one IMMEDIATE transaction, which every native admission also needs,
+   * so a native category deletion is either admitted before (and this
+   * creation refused) or after it (and it finds the directory this created).
+   * The single mkdir it holds the write lock across is what the existing
+   * synchronous legacy creation already does inside its own transaction.
+   * Without the native composition `create` and `write` run as before.
+   */
+  function createGuarded(projectId, slug, create) {
+    if (!nativePendingPaths) return create();
+    const { written, value } = nativePendingPaths.writeIfClear(projectId, [slug], create);
+    if (!written) throw directoryInUse(slug);
+    return value;
+  }
 
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({
     ownershipRepository: projectDirectoryOwnershipRepository,
@@ -178,6 +223,93 @@ export function createProjectAssetCategoryService({
         `Category directory slug "${directorySlug}" already exists in this project.`,
         { code: 'SLUG_CONFLICT' }
       );
+    }
+  }
+
+  function hasAssets(slug, assetCount) {
+    return new ProjectAssetCategoryError(
+      `Category "${slug}" still has ${assetCount} referenced asset(s). Disable it instead.`,
+      { code: 'HAS_ASSETS' }
+    );
+  }
+
+  function inUse(slug) {
+    return new ProjectAssetCategoryError(
+      `Category "${slug}" is used by native work that has not settled yet.`, { code: 'IN_USE' }
+    );
+  }
+
+  // The existing category transaction: the selected preference is reset in
+  // the same transaction as the row's deletion and the order's compaction.
+  function deleteCategoryRows(projectId, categoryId) {
+    assetBrowserPreferenceRepository.resetProjectPreferenceIfCategory(projectId, categoryId);
+    assetCategoryRepository.deleteProjectCategoryAndCompact(projectId, categoryId);
+  }
+
+  /**
+   * The native deletion of a category's directory (WP3-D5). The worker
+   * admits the directory's capture under the project's durable effects and
+   * the catalogue's current facts in one transaction, refuses it at once if
+   * another operation holds the directory or the category, captures it only
+   * while empty, and has the round registered by {@link registerNativeDeletion},
+   * which deletes the row; the retained directory is removed only after that
+   * commits. A directory found absent is settled by the same round, records
+   * only, under the same protection (C1B-D2). A round definitively refused is
+   * closed and the directory restored by the worker (C1B-D1): the deletion
+   * fails with the category and its directory as they were.
+   */
+  async function deleteNatively(projectId, categoryId) {
+    const project = requireMutableProject(projectId);
+    const category = requireCategory(projectId, categoryId);
+    const slug = category.directory_slug;
+    // Fails fast in the common case; the native admission decides.
+    const assetCount = assetRepository.countByCategoryId(projectId, categoryId);
+    if (assetCount > 0) throw hasAssets(slug, assetCount);
+    resolveOwnedProjectAbsPath(project);
+
+    let outcome;
+    try {
+      outcome = await nativeCategoryDeletion.deleteCategory({ projectId, categoryId, slug });
+    } catch (err) {
+      logProblem(logger, projectId, `native deletion of category "${slug}" did not run (${err.message})`);
+      throw new ProjectAssetCategoryError(`Category "${slug}" could not be deleted.`, { code: 'NATIVE_FAILED' });
+    }
+    const refusal = (code, message) => new ProjectAssetCategoryError(message, { code });
+    switch (outcome?.outcome) {
+      case 'deleted':
+        logActivity('asset_category.deleted', projectId, { categoryId });
+        return true;
+      case 'refused':
+        switch (outcome.refusal) {
+          case 'has_assets': throw hasAssets(slug, assetRepository.countByCategoryId(projectId, categoryId));
+          case 'not_registered': {
+            // The category transaction refused the round; the worker kept the
+            // row and put the directory back. Report why, as of now.
+            const count = assetRepository.countByCategoryId(projectId, categoryId);
+            if (count > 0) throw hasAssets(slug, count);
+            throw refusal('NOT_DELETED', `Category "${slug}" could not be deleted. Its directory was kept.`);
+          }
+          case 'not_empty': throw refusal('NOT_EMPTY', `Category directory "${slug}" is not empty. Disable it instead.`);
+          case 'in_use': throw inUse(slug);
+          case 'category_missing': throw new AssetCategoryNotFoundError(categoryId);
+          case 'archived': throw new ProjectArchivedError(projectId);
+          case 'changed':
+            throw refusal('CONCURRENT_MODIFICATION', `Category directory "${slug}" changed during deletion. Try again.`);
+          case 'wrong_type':
+          case 'link':
+            throw refusal('PATH_UNSAFE', `Category path "${slug}" is not a directory. Disable it instead.`);
+          default:
+            throw refusal('PATH_UNSAFE', `Cannot access category directory "${slug}".`);
+        }
+      default:
+        // Unregistered, uncertain or interrupted: the operation's recovery
+        // keeps the directory and the row as the records establish them.
+        logProblem(
+          logger, projectId,
+          `native deletion of category "${slug}" ended ${outcome?.outcome ?? 'without an outcome'}`
+            + `${outcome?.detail ? ` (${outcome.detail})` : ''}${outcome?.failure ? `; ${outcome.failure}` : ''}`
+        );
+        throw new ProjectAssetCategoryError(`Category "${slug}" could not be deleted.`, { code: 'NATIVE_UNSETTLED' });
     }
   }
 
@@ -261,7 +393,9 @@ export function createProjectAssetCategoryService({
       });
 
       try {
-        const category = runAdd();
+        // Only an enabled category creates a directory; a disabled one is a
+        // catalogue change alone.
+        const category = enabled ? createGuarded(projectId, directorySlug, runAdd) : runAdd();
         logActivity('asset_category.created', projectId, { categoryId: category.id, enabled: Boolean(category.enabled) });
         return category;
       } catch (err) {
@@ -332,27 +466,35 @@ export function createProjectAssetCategoryService({
       const absPath = resolveOwnedProjectAbsPath(project);
       const slug = category.directory_slug;
       const categoryPath = resolveCategoryDir(absPath, slug);
-      let existedAlready = false;
-      try {
-        fs.lstatSync(categoryPath);
-        existedAlready = true;
-      } catch (err) {
-        if (err.code !== 'ENOENT') {
-          throw new ProjectAssetCategoryError(
-            `Cannot access category directory "${slug}".`, { code: 'DESTINATION_UNSAFE' }
-          );
+      function exists() {
+        try {
+          fs.lstatSync(categoryPath);
+          return true;
+        } catch (err) {
+          if (err.code !== 'ENOENT') {
+            throw new ProjectAssetCategoryError(
+              `Cannot access category directory "${slug}".`, { code: 'DESTINATION_UNSAFE' }
+            );
+          }
+          return false;
         }
       }
 
       let createdDir = null;
-      if (existedAlready) {
-        requireRealCategoryDir(categoryPath);
-      } else {
-        createdDir = createCategoryDirExclusive(absPath, slug);
-      }
+      const enable = () => {
+        if (exists()) {
+          requireRealCategoryDir(categoryPath);
+        } else {
+          createdDir = createCategoryDirExclusive(absPath, slug);
+        }
+        return assetCategoryRepository.setProjectCategoryEnabled(projectId, categoryId, true);
+      };
 
       try {
-        const updated = assetCategoryRepository.setProjectCategoryEnabled(projectId, categoryId, true);
+        // Enabling over an existing directory changes the catalogue only;
+        // only a creation is checked against native effects on its path, and
+        // the directory's presence is decided again inside that check.
+        const updated = exists() ? enable() : createGuarded(projectId, slug, enable);
         if (!Boolean(category.enabled)) logActivity('asset_category.enabled', projectId, { categoryId, enabled: true });
         return updated;
       } catch (err) {
@@ -422,6 +564,9 @@ export function createProjectAssetCategoryService({
       // Validate every argument before any repository/filesystem lookup.
       assertPositiveIntegerId(projectId, 'projectId');
       assertPositiveIntegerId(categoryId, 'categoryId');
+      // In the native composition the directory belongs to the native
+      // deletion alone; it resolves with the same result asynchronously.
+      if (nativeCategoryDeletion) return deleteNatively(projectId, categoryId);
 
       const project = requireMutableProject(projectId);
       const category = requireCategory(projectId, categoryId);
@@ -551,13 +696,9 @@ export function createProjectAssetCategoryService({
       }
 
       try {
-        const runDelete = db.transaction(() => {
-          // All non-transactional deletion preconditions and filesystem
-          // cleanup have completed above. Reset the selected preference only
-          // inside the same transaction as category deletion.
-          assetBrowserPreferenceRepository.resetProjectPreferenceIfCategory(projectId, categoryId);
-          assetCategoryRepository.deleteProjectCategoryAndCompact(projectId, categoryId);
-        });
+        // All non-transactional deletion preconditions and filesystem
+        // cleanup have completed above.
+        const runDelete = db.transaction(() => deleteCategoryRows(projectId, categoryId));
         runDelete();
       } catch (err) {
         // SQLite has already rolled the row and its order back on its own
@@ -585,6 +726,46 @@ export function createProjectAssetCategoryService({
 
       logActivity('asset_category.deleted', projectId, { categoryId });
       return true;
+    },
+
+    /**
+     * The domain registration of a native category deletion's round, run
+     * synchronously inside the native registration receipt transaction. The
+     * round's one member is the category directory's capture: `applied`, the
+     * directory captured, or `not_applied`, the directory established absent
+     * and nothing moved (C1B-D2). Either way committing it deletes the
+     * category row with the existing preference reset and order compaction,
+     * and no retained material is needed here. The native side removes a
+     * retained directory, empty-only, only once this commits; a refusal
+     * closes the round and the native side restores the directory (C1B-D1).
+     * A category already gone has nothing left to delete, so the round
+     * commits deleting nothing.
+     */
+    registerNativeDeletion({ operation, items }) {
+      const member = items?.length === 1 && items[0].effect === 'capture'
+        && (items[0].state === 'applied' || items[0].state === 'not_applied') ? items[0] : null;
+      let deletion = null;
+      try {
+        deletion = member ? JSON.parse(member.context)?.category_deletion : null;
+      } catch {
+        deletion = null;
+      }
+      const { project_id: projectId, category_id: categoryId, slug } = deletion ?? {};
+      if (!Number.isSafeInteger(categoryId) || categoryId <= 0 || typeof slug !== 'string'
+        || projectId !== operation?.projectId || member.path !== slug) {
+        throw new ProjectAssetCategoryError('The category deletion round is malformed.', { code: 'INVALID_ROUND' });
+      }
+      const category = assetCategoryRepository.findProjectCategoryById(projectId, categoryId);
+      if (!category) return { deleted: 0 };
+      if (category.directory_slug !== slug) {
+        throw new ProjectAssetCategoryError(
+          `Category ${categoryId} no longer names directory "${slug}".`, { code: 'INVALID_ROUND' }
+        );
+      }
+      const assetCount = assetRepository.countByCategoryId(projectId, categoryId);
+      if (assetCount > 0) throw hasAssets(slug, assetCount);
+      deleteCategoryRows(projectId, categoryId);
+      return { deleted: 1 };
     },
   };
 }

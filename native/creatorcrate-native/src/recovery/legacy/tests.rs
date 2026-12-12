@@ -13,6 +13,7 @@ use super::*;
 use crate::filesystem::workspace::WorkspaceArea;
 use crate::filesystem::workspace::tests::Scratch;
 use crate::persistence::legacy::METADATA_BYTES;
+use crate::jobs::Unsupervised;
 use crate::persistence::records::PendingPath;
 
 const EFFECTS_SQL: &str = include_str!("../../../schema/effects.sql");
@@ -359,7 +360,7 @@ fn report<'r>(reports: &'r [Report], id: &OperationId) -> &'r Report {
 }
 
 fn pass(store: &mut Store, scope: &Scope, access: Access) -> Vec<Report> {
-    recover_legacy(store, scope, access, &mut || Flow::Continue).unwrap()
+    recover_legacy(store, scope, access, &mut || Flow::Continue, &Unsupervised).unwrap()
 }
 
 fn staged(token: u8, name: &str) -> String {
@@ -960,7 +961,7 @@ fn ordinary_cases_settle_and_valuable_data_is_preserved() {
     let no_disposal = |_: &OperationRecord, _: &ItemRecord| None;
     let native = super::super::recover(&mut store, &scope, BYTES, &no_disposal, &mut || {
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     assert!(native.is_empty(), "{native:?}");
 
@@ -1370,7 +1371,7 @@ fn interrupted_and_uncertain_restorations_stay_protected_and_are_never_replayed(
             decisions += 1;
             assert!(decisions < 2, "interrupted at the restoration");
             Flow::Continue
-        })
+        }, &Unsupervised)
     }));
     assert!(interrupted.is_err());
     let item = &store.items(first).unwrap()[0];
@@ -1415,7 +1416,7 @@ fn interrupted_and_uncertain_restorations_stay_protected_and_are_never_replayed(
             std::fs::remove_file(&staged_path).unwrap();
         }
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     assert_eq!(decisions, 2);
     let item = &store.items(second).unwrap()[0];
@@ -1500,6 +1501,7 @@ fn legacy_records_never_acquire_native_registration_retention_or_label_authority
             &id,
             1,
             crate::filesystem::movement::DisposalMode::File,
+            &|_, _| None,
             BYTES,
             &mut || Flow::Continue
         ),
@@ -1528,7 +1530,7 @@ fn legacy_records_never_acquire_native_registration_retention_or_label_authority
     let no_disposal = |_: &OperationRecord, _: &ItemRecord| None;
     let native = super::super::recover(&mut store, &scope, BYTES, &no_disposal, &mut || {
         Flow::Continue
-    })
+    }, &Unsupervised)
     .unwrap();
     assert!(native.is_empty(), "{native:?}");
 
@@ -2293,6 +2295,7 @@ mod details {
             ROOT_LABEL,
             access,
             reports,
+            &Default::default(),
             after,
             budget,
         )

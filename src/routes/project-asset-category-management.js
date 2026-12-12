@@ -444,6 +444,22 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
       }
       return renderCategoryAssetsPage(req, res, next, project, { status: 422, addValues, addErrors: err.errors });
     }
+    if (err instanceof ProjectAssetCategoryError && err.code === 'DIRECTORY_IN_USE') {
+      if (enhanced) {
+        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+          status: 409,
+          message: PROJECT_ASSET_CATEGORY_NOTICES.category_directory_in_use.text,
+          notice: resolveProjectAssetCategoryNotice('category_directory_in_use'),
+          addValues,
+          values: addValues,
+        });
+      }
+      return renderCategoryAssetsPage(req, res, next, project, {
+        status: 409,
+        addValues,
+        notice: resolveProjectAssetCategoryNotice('category_directory_in_use'),
+      });
+    }
     if (err instanceof ProjectAssetCategoryError && err.code === 'SLUG_CONFLICT') {
       const addErrors = { directorySlug: 'A category with this directory slug already exists in this project.' };
       if (enhanced) {
@@ -690,6 +706,9 @@ function handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId
         notice: resolveProjectAssetCategoryNotice('category_archived'),
       });
     }
+    if (err instanceof ProjectAssetCategoryError && err.code === 'DIRECTORY_IN_USE') {
+      return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_directory_in_use'));
+    }
     return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_enable_failed'));
   }
 }
@@ -758,7 +777,7 @@ router.post('/:projectId/asset-categories/:categoryId/move-down', (req, res, nex
   handleMoveCategory(req, res, next, 'down')
 ));
 
-router.post('/:projectId/asset-categories/:categoryId/delete', (req, res, next) => {
+router.post('/:projectId/asset-categories/:categoryId/delete', async (req, res, next) => {
   const project = loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
@@ -766,7 +785,8 @@ router.post('/:projectId/asset-categories/:categoryId/delete', (req, res, next) 
   const enhanced = isEnhancedAssetRequest(req);
 
   try {
-    projectAssetCategoryService.delete(project.id, categoryId);
+    // Asynchronous where the native composition deletes the directory.
+    await projectAssetCategoryService.delete(project.id, categoryId);
     if (enhanced) {
       return sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_deleted.text,
@@ -800,6 +820,17 @@ router.post('/:projectId/asset-categories/:categoryId/delete', (req, res, next) 
         });
       }
       return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_delete_disable_instead'));
+    }
+    if (err instanceof ProjectAssetCategoryError && err.code === 'IN_USE') {
+      if (enhanced) {
+        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+          status: 409,
+          message: PROJECT_ASSET_CATEGORY_NOTICES.category_delete_in_use.text,
+          notice: resolveProjectAssetCategoryNotice('category_delete_in_use'),
+          categoryId,
+        });
+      }
+      return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_delete_in_use'));
     }
     if (enhanced) {
       return sendEnhancedCategoryManagementResponse(req, res, next, project, {

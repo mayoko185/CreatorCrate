@@ -4,8 +4,10 @@
 //! name in a contained destination directory. A name already taken is
 //! refused as `Occupied` before any attempt. `linkat` itself never replaces
 //! an existing name, so an occupant that appears after that lookup is left
-//! as it was too; the attempt then fails as `Uncertain`, because a network
-//! client may also report its own replayed, successful link that way. The
+//! as it was too. A network client may report its own replayed, successful
+//! link the same way, so that refusal is `Occupied` only where the storage
+//! shows the occupant is another entry and the stage still has its one name
+//! (`taken_by_another`), and `Uncertain` otherwise. The
 //! public file is the stage itself: it exists only complete, never grows
 //! under its public name, and no bytes are copied into it. The private name
 //! is then removed, leaving one ordinary single-link file.
@@ -21,6 +23,7 @@
 //! Choosing a free name, registering the result and recovery of uncertain
 //! outcomes belong to callers and to the durable-effect stage.
 
+use std::fmt::{self, Display};
 use std::io;
 
 use cap_std::fs::Dir;
@@ -29,7 +32,7 @@ use rustix::io::Errno;
 
 use super::workspace::{
     CHUNK_BYTES, ContainedRoot, Flow, FsError, FsErrorKind, Stage, Workspace, WorkspaceArea,
-    classify, failure, plain_name,
+    classify, classify_after, failure_after, plain_name,
 };
 
 /// The name of a copy's stage in its workspace.
@@ -91,12 +94,17 @@ pub enum Publication {
 /// does not support hard links; the stage is owned by this process, so the
 /// protected-hardlinks restriction does not apply.
 ///
-/// `EEXIST` is uncertain because the name was free at the preliminary lookup:
-/// either a competing creator took it since, or a network client replayed a
-/// link whose first attempt succeeded and lost its reply (Linux CIFS replays
-/// after a reconnect). `EOPNOTSUPP` is uncertain because Linux CIFS reports
+/// `EEXIST` alone is uncertain because the name was free at the preliminary
+/// lookup: either a competing creator took it since, or a network client
+/// replayed a link whose first attempt succeeded and lost its reply (Linux
+/// CIFS replays after a reconnect); `settle_link` tells the two apart where
+/// the storage shows which. `EOPNOTSUPP` is uncertain because Linux CIFS reports
 /// `EIO` and `EINVAL` from the server's hard-link request as `EOPNOTSUPP`.
-fn link_failure(errno: Errno, what: &str) -> FsError {
+///
+/// The link may follow a consequential effect of its group, a replacement's
+/// capture of the incumbent, so the failure is written as after an effect
+/// ([`FsError::after_effect`]).
+fn link_failure(errno: Errno, what: impl Display) -> FsError {
     let error = io::Error::from(errno);
     let (kind, meaning) = match errno {
         Errno::XDEV | Errno::PERM | Errno::NOSYS => {
@@ -110,10 +118,23 @@ fn link_failure(errno: Errno, what: &str) -> FsError {
         | Errno::DQUOT
         | Errno::MLINK
         | Errno::NAMETOOLONG
-        | Errno::LOOP => return classify(what, error),
+        | Errno::LOOP => return classify_after(what, error),
         _ => (FsErrorKind::Uncertain, "the outcome is unknown"),
     };
-    failure(kind, what, meaning, error)
+    failure_after(kind, what, meaning, error)
+}
+
+/// What a failed link reports it attempted: formatted only for a failure.
+#[derive(Clone, Copy)]
+struct Linking<'a> {
+    stage: &'a str,
+    name: &'a str,
+}
+
+impl Display for Linking<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "publish stage {} as {}", self.stage, self.name)
+    }
 }
 
 impl Workspace<'_> {
@@ -146,10 +167,38 @@ impl Workspace<'_> {
         name: &str,
         decide: impl FnOnce() -> Flow,
     ) -> Result<Publication, Unpublished> {
-        let checked = self
-            .check_owns(&stage)
-            .and_then(|()| plain_name(name))
-            .and_then(|name| vacant(destination, name, &format!("publish as {name}")));
+        let checked = self.check_owns(&stage).and_then(|()| plain_name(name));
+        if let Err(error) = checked {
+            let error = (decide() == Flow::Continue).then_some(error);
+            return match error {
+                None => Ok(Publication::Stopped(stage)),
+                Some(error) => Err(Unpublished {
+                    error,
+                    stage: Some(stage),
+                }),
+            };
+        }
+        // The published name a success reports, made before the attempt so
+        // that settling a link that was made allocates nothing for it.
+        let published = name.to_owned();
+        self.publish_checked(stage, destination, name, published, decide)
+    }
+
+    /// `publish_unless_stopped` of a `stage` this workspace owns under the
+    /// plain `name`, with `published`, the name a success reports, already
+    /// made. A replacement calls it after its capture of the incumbent, its
+    /// group's first consequential effect, having made everything this
+    /// allocates on success before that capture; a failure after it is
+    /// written as after an effect ([`FsError::after_effect`]).
+    pub(super) fn publish_checked(
+        &self,
+        stage: Stage,
+        destination: &ContainedRoot,
+        name: &str,
+        published: String,
+        decide: impl FnOnce() -> Flow,
+    ) -> Result<Publication, Unpublished> {
+        let checked = vacant(destination, name, format_args!("publish as {name}"));
         if decide() == Flow::Stop {
             return Ok(Publication::Stopped(stage));
         }
@@ -166,18 +215,38 @@ impl Workspace<'_> {
             name,
             AtFlags::empty(),
         );
-        self.settle_link(stage, name, linked).map(Publication::Published)
+        #[cfg(test)]
+        crate::allocations::issued(name);
+        self.settle_link(stage, destination, name, published, linked)
+            .map(Publication::Published)
     }
 
     fn settle_link(
         &self,
         stage: Stage,
+        destination: &ContainedRoot,
         name: &str,
+        published: String,
         linked: Result<(), Errno>,
     ) -> Result<Published, Unpublished> {
         if let Err(errno) = linked {
-            let what = format!("publish stage {} as {name}", stage.name);
-            let mut error = link_failure(errno, &what);
+            let what = Linking {
+                stage: &stage.name,
+                name,
+            };
+            if errno == Errno::EXIST && self.taken_by_another(&stage, destination, name) {
+                let error = failure_after(
+                    FsErrorKind::Occupied,
+                    what,
+                    "another entry took the name after the lookup; this stage was not linked",
+                    io::Error::from(errno),
+                );
+                return Err(Unpublished {
+                    error,
+                    stage: Some(stage),
+                });
+            }
+            let mut error = link_failure(errno, what);
             if error.kind != FsErrorKind::Uncertain {
                 return Err(Unpublished {
                     error,
@@ -188,16 +257,38 @@ impl Workspace<'_> {
             return Err(Unpublished { error, stage: None });
         }
         let residue = self.dir().remove_file(&stage.name).err().map(|e| {
-            classify(
+            classify_after(
                 format_args!("remove the private name of published stage {}", stage.name),
                 e,
             )
         });
         Ok(Published {
-            name: name.to_owned(),
+            name: published,
             len: stage.len,
             residue,
         })
+    }
+
+    /// Whether a link refused with `EEXIST` definitely made nothing: `name`
+    /// in `destination` is an entry other than the stage, and the stage
+    /// still has exactly one name, its private one, so no link to it exists
+    /// anywhere. Each fact alone rules out this publication's own replayed
+    /// link where the storage reports it faithfully; both are required so
+    /// that one unreliable report, such as client-generated inode numbers or
+    /// a cached link count, cannot turn a link that was made into a refusal.
+    /// Anything not observed, such as a lookup that fails or finds no
+    /// occupant, leaves the outcome uncertain. Two metadata lookups on this
+    /// path only; nothing is read back.
+    fn taken_by_another(&self, stage: &Stage, destination: &ContainedRoot, name: &str) -> bool {
+        let flags = AtFlags::SYMLINK_NOFOLLOW;
+        let (Ok(staged), Ok(occupant)) = (
+            rustix::fs::statat(self.dir(), stage.name.as_str(), flags),
+            rustix::fs::statat(&destination.dir, name, flags),
+        ) else {
+            return false;
+        };
+        staged.st_nlink == 1
+            && (occupant.st_dev, occupant.st_ino) != (staged.st_dev, staged.st_ino)
     }
 }
 
@@ -246,11 +337,10 @@ impl Workspace<'_> {
     /// uncertain rename may have moved the stage before its reply was lost.
     pub(super) fn keep_unsettled(&self, stage: &Stage, target: &str, error: &mut FsError) {
         self.retain("it holds data of a publication whose outcome is unknown");
-        let location = self.location();
-        error.append(&format!(
+        error.note(format_args!(
             "; the workspace {} is retained; the stage was at {} and the attempt targeted {target}; whether either currently holds the data is not established",
-            location.display(),
-            location.join(&stage.name).display()
+            self.shown(None),
+            self.shown(Some(&stage.name))
         ));
     }
 }
@@ -258,17 +348,20 @@ impl Workspace<'_> {
 /// Refuses a `name` already taken in `destination`, so an ordinary collision
 /// of operation `what` is settled before any attempt. This lookup is not what
 /// protects the name: a creator may take it afterwards, and only the
-/// operation's own no-replace primitive then refuses to replace it.
-pub(super) fn vacant(destination: &ContainedRoot, name: &str, what: &str) -> Result<(), FsError> {
+/// operation's own no-replace primitive then refuses to replace it. A
+/// replacement's publication looks its freed name up after capturing the
+/// incumbent, so `what` is formatted only for a refusal, which is written as
+/// after an effect ([`FsError::after_effect`]).
+pub(super) fn vacant(destination: &ContainedRoot, name: &str, what: impl Display) -> Result<(), FsError> {
     match rustix::fs::statat(&destination.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => Err(failure(
+        Ok(_) => Err(failure_after(
             FsErrorKind::Occupied,
             what,
             "the name is already taken",
             io::Error::from(Errno::EXIST),
         )),
         Err(Errno::NOENT) => Ok(()),
-        Err(errno) => Err(classify(format_args!("{what}: look up {name}"), errno.into())),
+        Err(errno) => Err(classify_after(format_args!("{what}: look up {name}"), errno.into())),
     }
 }
 
@@ -494,13 +587,13 @@ mod tests {
 
     /// A competing creator and a publication race for one name. Exactly one
     /// wins; the loser changes nothing. A creator that takes the name after
-    /// the preliminary lookup makes the publication `Uncertain`, and the
-    /// stage is kept.
+    /// the preliminary lookup refuses the link, which is a definite
+    /// `Occupied` that hands the stage back, like the lookup's own refusal.
     #[test]
     fn a_competing_creator_and_a_publication_never_overwrite_each_other() {
         let roots = Roots::new();
         let out = roots.scratch.path.join("out");
-        let (mut published, mut foreign, mut kept) = (0, 0, Vec::new());
+        let (mut published, mut foreign, mut after) = (0, 0, 0);
         for round in 0..20 {
             let name = format!("race-{round}");
             let workspace = roots.area.create().unwrap();
@@ -532,31 +625,23 @@ mod tests {
                 }
                 (Err(refused), Ok(())) if refused.error.kind == FsErrorKind::Occupied => {
                     assert!(refused.stage.is_some());
-                    foreign += 1;
-                    b"foreign creator"
-                }
-                (Err(refused), Ok(())) if refused.error.kind == FsErrorKind::Uncertain => {
-                    assert!(refused.stage.is_none());
-                    kept.push(workspace.name().to_owned());
+                    if refused.error.to_string().contains("after the lookup") {
+                        after += 1;
+                    } else {
+                        foreign += 1;
+                    }
                     b"foreign creator"
                 }
                 other => panic!("round {round}: {other:?}"),
             };
             assert_eq!(read_published(&roots.out, &name).0, expected, "round {round}");
-            let retained = kept.last().is_some_and(|kept| kept == workspace.name());
             drop(outcome);
-            // A retained workspace stays in place and reports `Uncertain`.
-            let removed = workspace.remove();
-            assert_eq!(removed.is_err(), retained, "round {round}: {removed:?}");
+            workspace.remove().unwrap();
         }
         eprintln!(
-            "race: publication won {published}, competing creator won {foreign} before and {} after the lookup",
-            kept.len()
+            "race: publication won {published}, competing creator won {foreign} before and {after} after the lookup"
         );
-        for workspace in &kept {
-            assert_kept_and_area_open(&roots, workspace, b"published bytes");
-        }
-        assert_eq!(roots.work().len(), kept.len());
+        assert!(roots.work().is_empty());
     }
 
     /// Exercises the classification only; it does not reproduce a lost SMB
@@ -579,11 +664,12 @@ mod tests {
             assert_eq!(link_failure(errno, "publish").kind, FsErrorKind::Uncertain);
         }
         // After a vacant lookup, EEXIST may be this publication's own
-        // replayed link, and CIFS reports some server failures as EOPNOTSUPP.
+        // replayed link, here with no occupant observed, and CIFS reports
+        // some server failures as EOPNOTSUPP.
         for errno in [Errno::EXIST, Errno::OPNOTSUPP, Errno::IO] {
             let workspace = roots.area.create().unwrap();
             let stage = roots.stage(&workspace, "s", b"keep me");
-            let refused = workspace.settle_link(stage, "x", Err(errno)).unwrap_err();
+            let refused = workspace.settle_link(stage, &roots.out, "x", "x".to_owned(), Err(errno)).unwrap_err();
             assert_eq!(refused.error.kind, FsErrorKind::Uncertain, "{}", refused.error);
             assert!(refused.stage.is_none());
             let kept_at = workspace.location().join("s").display().to_string();
@@ -604,6 +690,47 @@ mod tests {
         }
         assert_eq!(roots.work().len(), 3);
         assert!(roots.scratch.names("out").is_empty());
+    }
+
+    /// A link refused with EEXIST is a definite `Occupied` only when another
+    /// entry holds the name and the stage still has only its private name;
+    /// this publication's own replayed link stays `Uncertain`.
+    #[test]
+    fn a_refused_link_is_occupied_only_when_another_entry_holds_the_name() {
+        let roots = Roots::new();
+        let out = roots.scratch.path.join("out");
+        std::fs::write(out.join("taken"), b"winner").unwrap();
+        std::fs::create_dir(out.join("dir")).unwrap();
+        let workspace = roots.area.create().unwrap();
+        let mut stage = roots.stage(&workspace, "s", b"loser");
+        for name in ["taken", "dir"] {
+            let refused = workspace
+                .settle_link(stage, &roots.out, name, name.to_owned(), Err(Errno::EXIST))
+                .unwrap_err();
+            assert_eq!(refused.error.kind, FsErrorKind::Occupied, "{name}: {}", refused.error);
+            stage = refused.stage.expect("a definitely unlinked stage is handed back");
+        }
+        assert_eq!(roots.read_out("taken"), b"winner");
+        let published = workspace.publish(stage, &roots.out, "elsewhere").unwrap();
+        assert_eq!(roots.read_out("elsewhere"), b"loser");
+        assert!(published.residue.is_none());
+        workspace.remove().unwrap();
+
+        // The name holds this very stage, as after a replayed link whose
+        // first attempt succeeded: the outcome is not definite.
+        let workspace = roots.area.create().unwrap();
+        let stage = roots.stage(&workspace, "s", b"mine");
+        let staged = roots.scratch.path.join("work").join(workspace.name()).join("s");
+        std::fs::hard_link(&staged, out.join("mine")).unwrap();
+        let refused = workspace
+            .settle_link(stage, &roots.out, "mine", "mine".to_owned(), Err(Errno::EXIST))
+            .unwrap_err();
+        assert_eq!(refused.error.kind, FsErrorKind::Uncertain, "{}", refused.error);
+        assert!(refused.stage.is_none());
+        let name = workspace.name().to_owned();
+        drop(workspace);
+        assert_kept_and_area_open(&roots, &name, b"mine");
+        assert_eq!(roots.read_out("mine"), b"mine");
     }
 
     /// The retained stage is still in its workspace, the area records no

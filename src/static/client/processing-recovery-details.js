@@ -969,6 +969,13 @@ function operationConditionText(condition) {
     case 'unadopted_directory': return 'A folder this processing prepared still holds data; it was left in place.';
     case 'registration_due': return 'Recording the results in the catalogue has not finished yet.';
     case 'registration_refused': return 'Recording the results in the catalogue was refused.';
+    // A database failure, never a refusal: the files stay protected and the
+    // recording is attempted again; whether it already succeeded is decided
+    // from the database's own record, never assumed.
+    case 'registration_unresolved': return conditionParts(condition)[3] === true
+      ? 'Recording the results in the catalogue could not be completed because the database was temporarily unavailable. It will be tried again automatically; the files are kept and protected meanwhile.'
+      : 'Recording the results in the catalogue could not be completed because of a database problem. Nothing was refused and the files are kept and protected; Check again retries it once the problem is resolved.';
+    case 'database_failure': return 'Part of this recovery could not be recorded because of a database problem. Nothing was changed for it, and the next check tries again.';
     case 'private_data_missing': return 'A recovery copy that may hold the only copy of some data is missing. That data has not been restored.';
     case 'residue': return 'A leftover temporary file was left in place; recovery does not need it.';
     case 'refused': return 'CreatorCrate could not act on part of this recovery, so nothing there was changed.';
@@ -1048,6 +1055,10 @@ const NATIVE_ACTION_LABELS = Object.freeze({
 });
 
 function attentionStatus(entry, actions, conditions, items) {
+  // Live work, or a decision about it already under way, is not interrupted.
+  if (conditions.some((c) => conditionParts(c)[0] === 'in_progress')) {
+    return ['In progress', 'neutral', 'This processing or recovery is still running. CreatorCrate leaves it alone until it finishes.'];
+  }
   if (entry.standing === 'unavailable') {
     return ['Storage unavailable', 'warning', 'The last check could not reach the storage holding these files, so nothing about them was concluded. Check again once the storage is available.'];
   }
@@ -1158,10 +1169,15 @@ export function mergeNativeRecoveryPage(entries, page) {
   return merged;
 }
 
+const inProgressEntry = (entry) => Array.isArray(entry?.conditions)
+  && entry.conditions.some((c) => conditionParts(c)[0] === 'in_progress');
+
 export function presentNativeRecoverySummary(view, { readOnly = false } = {}) {
   const entries = Array.isArray(view?.entries) ? view.entries : [];
-  const attention = entries.filter((entry) => ATTENTION_STANDINGS.has(entry?.standing)).length;
-  const history = entries.length - attention;
+  const active = entries.filter((entry) => ATTENTION_STANDINGS.has(entry?.standing));
+  const inProgress = active.filter(inProgressEntry).length;
+  const attention = active.length - inProgress;
+  const history = entries.length - active.length;
   const restricted = view?.processingRestricted === true;
   const paragraphs = [];
   let tone;
@@ -1174,6 +1190,10 @@ export function presentNativeRecoverySummary(view, { readOnly = false } = {}) {
   if (attention > 0) {
     tone ??= 'warning';
     paragraphs.push(`${plural(attention, 'recovery record')} ${attention === 1 ? 'needs' : 'need'} attention.`);
+  }
+  if (inProgress > 0) {
+    tone ??= 'info';
+    paragraphs.push(`${plural(inProgress, 'record')} ${inProgress === 1 ? 'is' : 'are'} still in progress; CreatorCrate leaves ${inProgress === 1 ? 'it' : 'them'} alone until ${inProgress === 1 ? 'it finishes' : 'they finish'}.`);
   }
   if (history > 0) {
     tone ??= 'info';
@@ -1225,10 +1245,13 @@ export function nativeCheckMessage(job) {
       : '';
     return `${unsettledText(job, 'Check again')}${recorded}`;
   }
-  const { operations = 0, settled = 0, native_pass: nativePass } = job.result;
+  const {
+    operations = 0, settled = 0, in_progress: inProgress = 0, native_pass: nativePass,
+  } = job.result;
   const parts = [operations === 0
     ? 'Check complete. Nothing needed recovery.'
     : `Check complete: ${plural(operations, 'recovery record')} checked, ${settled} resolved.`];
+  if (inProgress > 0) parts.push(`${plural(inProgress, 'record')} still in progress ${inProgress === 1 ? 'was' : 'were'} left alone.`);
   if (nativePass === 'withheld_archived') parts.push('This project is archived, so its files were only checked, not changed.');
   return parts.join(' ');
 }

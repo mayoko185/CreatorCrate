@@ -4,12 +4,36 @@
 // and production compositions, job requests, detects failure, keeps a bounded
 // stderr tail and shuts the process down with verified exit. Native job
 // admission, scheduling, lifecycle, gates, cancellation and outcomes belong to
-// the worker: this module relays one request at a time and keeps no job
-// state. Nothing in production starts it; see src/native/qualify-worker.js,
+// the worker: this module carries requests and keeps no job state. Nothing in
+// production starts it; see src/native/qualify-worker.js,
 // src/native/processing-client.js and src/native/recovery.js.
 //
-// There are deliberately no retries, restarts, heartbeats or request queues:
-// any connection failure ends the connection and terminates the process.
+// Transport (D3-DEC11 to DEC13, D3-DEC21). A job composition negotiates the
+// `correlated` capability: one physical reader and one physical writer, and
+// up to 8 ordinary, 8 protected bulk, 8 protected control and 1 retirement
+// exchange outstanding at once, each answered by its id, out of order. A
+// request is protected only when it presents the owner token of what it
+// names (the delivery channel holds the tokens); `engine_shutdown` takes the
+// retirement exchange. Requests beyond an exchange class's credit wait here
+// in that class's queue; new work (submissions and new reads) is encoded as
+// it is queued and bounded (264 frames and the N8 caller allowance), so only
+// new work is ever answered as busy here. One frame is written at a time and
+// the next only once the stream has taken it; a written frame is not an
+// answer, so its exchange stays owned until its reply has been received and
+// decoded. Requests naming the same job, read or submission sequence reach
+// the worker in the order they were made. Replies are decoded one frame at a
+// time, each charged at 24 bytes a payload byte against the ordinary (N1) or
+// protected (N2) decoding allowance from before it is parsed until its
+// caller's `consume` has finished with it; a frame that does not fit waits
+// undecoded in its exchange, holding only that exchange. A result page is
+// never decoded here: its counted frame goes to its consumer as it is.
+//
+// There are deliberately no retries, restarts or heartbeats: any connection
+// failure ends the connection and terminates the process, and every request
+// still here is settled once with what is known of it (never sent, or
+// possibly received by the worker). A session of a database fences it until
+// its exit is confirmed. A worker that does not grant `correlated` is served
+// one exchange at a time, as the original contract requires.
 
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -17,9 +41,89 @@ import { access, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  FrameDecoder, JOB_CAPABILITY, RECOVERY_CAPABILITY, RECOVERY_REQUESTS, WorkerErrorResponse,
-  encodeFrame, helloMessage, jobRequestMessage, pingMessage, readHelloReply, readJobReply, readPingReply,
+  BULK_REQUESTS, CONTROL_REQUESTS, CORRELATED_CAPABILITY, EXCHANGES, FrameReader, JOB_CAPABILITY,
+  READ_REQUESTS, RECOVERY_CAPABILITY, RECOVERY_REQUESTS, WorkerErrorResponse, WorkerProtocolError, decodeMessage,
+  encodeFrame,
+  encodeRequestBody, helloMessage, isCanonicalDecimal, pingMessage, readHelloReply, readJobReply, readPingReply,
+  requestExpectation, requestFrame, routedId, scanEnvelope,
 } from './worker-protocol.js';
+
+const MIB = 1024 * 1024;
+const FRAME_BYTES = 4 + 64 * 1024;
+
+/**
+ * The approved Node communication allowance of one connected session
+ * (D3-DEC21, provisional; RS-01 qualifies it). Explicit frame backing:
+ * ordinary 280 frames (264 waiting new-work frames, 8 outbound, 8 inbound),
+ * protected 290 (256 delivered result pages, 8 + 8 outbound and 8 + 8
+ * inbound bulk and control, 1 + 1 retirement), shared 2 (the partial input
+ * frame and the one frame being written). Additional: N1 decoded ordinary
+ * and N2 decoded protected responses (24 bytes a payload byte, 8 and 17
+ * maximal frames), N3 256 result consumers, N4 to N7 descriptors,
+ * subscribers, shared statuses and subscriber projections, N8 the caller
+ * objects of waiting new work, N9 transient decoding and stream reading, and
+ * runtime headroom. Separate ordinary, protected and shared ownership: no
+ * figure lends to another. Accounting ceilings, nothing preallocated.
+ */
+export const NODE_COMMUNICATION = Object.freeze({
+  frameBytes: FRAME_BYTES,
+  frames: Object.freeze({ ordinary: 280, protected: 290, shared: 2 }),
+  frameBacking: Object.freeze({ ordinary: 18_351_200, protected: 19_006_600, shared: 131_080, total: 37_488_880 }),
+  decodedCharge: 24,
+  ordinaryDecoded: 12_582_912,
+  protectedDecoded: 26_738_688,
+  resultConsumers: 17_825_792,
+  consumers: 256,
+  consumerBytes: 64 * 1024 + 4096,
+  descriptors: 874,
+  descriptorBytes: 1024,
+  subscribers: 4096,
+  subscriberBytes: 256,
+  sharedStatuses: 64,
+  sharedStatusBytes: 24 * 1024,
+  projections: 4096,
+  projectionBytes: 4096,
+  newWorkWaiting: 264,
+  newWorkCallers: 24 * MIB,
+  transient: 192 * 1024,
+  headroom: 31_414_272,
+  additional: 128 * MIB,
+  total: 171_706_608,
+});
+{
+  const c = NODE_COMMUNICATION;
+  const n47 = c.descriptors * c.descriptorBytes + c.subscribers * c.subscriberBytes
+    + c.sharedStatuses * c.sharedStatusBytes + c.projections * c.projectionBytes;
+  const checks = [
+    c.frames.ordinary * FRAME_BYTES === c.frameBacking.ordinary,
+    c.frames.protected * FRAME_BYTES === c.frameBacking.protected,
+    c.frames.shared * FRAME_BYTES === c.frameBacking.shared,
+    c.frameBacking.ordinary + c.frameBacking.protected + c.frameBacking.shared === c.frameBacking.total,
+    c.ordinaryDecoded === 8 * c.decodedCharge * 64 * 1024,
+    c.protectedDecoded === 17 * c.decodedCharge * 64 * 1024,
+    c.resultConsumers === c.consumers * c.consumerBytes,
+    n47 === 20_293_632,
+    c.ordinaryDecoded + c.protectedDecoded + c.resultConsumers + n47 + c.newWorkCallers + c.transient
+      + c.headroom === c.additional,
+    c.additional + c.frameBacking.total === c.total,
+  ];
+  if (checks.includes(false)) throw new Error('the Node communication allowance does not add up');
+}
+
+// Requests that start new work; every other request serves work already
+// under way or asks for status.
+const NEW_WORK = new Set(['job_submit', ...READ_REQUESTS.keys()]);
+// The requests whose page replies may be consumed raw, and the reply type
+// each page arrives as: never decoded here, held until its consumer is done.
+const RAW_PAGES = new Map([['result_read', 'result_page'], ['report_read', 'report_page']]);
+// Requests a correlated session keeps in order with the job or read they name.
+const JOB_KEYED = new Set(['job_proceed', 'job_cancel', 'job_registration', 'job_report', 'job_release',
+  'result_read', 'result_release', 'result_publish_report', 'report_read', 'report_release']);
+const READ_KEYED = new Set(['read_query', 'read_release']);
+// A waiting lower class is served after this many consecutive higher ones,
+// as the worker's own writer does (transport::FAIRNESS).
+const FAIRNESS = 4;
+const CLASS_ORDER = ['control', 'bulk', 'ordinary'];
 
 const PROTOCOL_FLAG = '--protocol-stdio';
 // Selects the worker's explicit job-qualification composition; followed by the
@@ -71,6 +175,13 @@ export class NativeWorkerError extends Error {
     this.name = 'NativeWorkerError';
     this.code = code;
   }
+}
+
+// Marks a request refused before anything of it was written: the worker
+// never saw it, so nothing it named was admitted or changed.
+function unsent(error) {
+  error.sent = false;
+  return error;
 }
 
 function describeExit({ code, signal }) {
@@ -135,16 +246,42 @@ class NativeWorkerConnection {
   #options;
   #child = null;
   #handlers = null;
-  #decoder = new FrameDecoder();
+  #reader = new FrameReader();
   #state = 'starting';
   #identity = null;
   #failure = null;
   #startup = null;
   #startupTimer = null;
-  #pending = null;
   #nextId = 1;
   #jobs = false;
   #recovery = false;
+  #correlated = false;
+  // Exchanges held per class: from the write of a request until its reply
+  // was received and decoded (or handed over raw).
+  #held = { ordinary: 0, bulk: 0, control: 0, retirement: 0 };
+  // Requests waiting for their class's credit or the writer, in call order;
+  // ordinary requests in two lanes that take turns.
+  #queues = { retirement: [], control: [], bulk: [], new: [], query: [] };
+  #passed = { control: 0, bulk: 0, ordinary: 0 };
+  #laneTurn = 'query';
+  // Unwritten requests per ordering key, oldest first.
+  #keyed = new Map();
+  // Written requests awaiting their reply, by exchange id.
+  #outstanding = new Map();
+  // The one request being written.
+  #writing = null;
+  #fenced = false;
+  #newWaiting = 0;
+  #callerCharged = 0;
+  #decodedCharged = { ordinary: 0, protected: 0 };
+  // Received replies waiting undecoded for their decoding allowance.
+  #parked = { ordinary: [], protected: [] };
+  #pagesHeld = 0;
+  #peaks = {
+    ordinary: 0, bulk: 0, control: 0, retirement: 0, newWaiting: 0, callerCharged: 0,
+    decodedOrdinary: 0, decodedProtected: 0, parkedOrdinary: 0, parkedProtected: 0, pagesHeld: 0,
+  };
+  #framesWritten = 0;
   #stderrTail = Buffer.alloc(0);
   #stderrBytes = 0;
   #exit = null;
@@ -158,6 +295,7 @@ class NativeWorkerConnection {
   #termination = null;
   #awaitingLateExit = false;
   #closing = null;
+  #closeDeadline = null;
 
   constructor(executable, options) {
     this.#executable = executable;
@@ -174,6 +312,34 @@ class NativeWorkerConnection {
   get jobs() { return this.#jobs; }
   // True once the worker granted the recovery capability.
   get recovery() { return this.#recovery; }
+  // True once the worker granted correlated exchanges.
+  get correlated() { return this.#correlated; }
+  // The worker session's identity, a canonical decimal, in a correlated job session.
+  get session() { return this.#identity?.session ?? null; }
+
+  /**
+   * What the transport owns now and the most it owned at once: exchanges
+   * per class, waiting new work and its caller allowance, decoding charges
+   * and undecoded replies per allowance, result pages held by consumers, and
+   * frames written. Observation only.
+   */
+  communication() {
+    return Object.freeze({
+      correlated: this.#correlated,
+      held: Object.freeze({ ...this.#held }),
+      waiting: Object.freeze(Object.fromEntries(Object.entries(this.#queues).map(([lane, queue]) => [lane, queue.length]))),
+      outstanding: this.#outstanding.size,
+      newWaiting: this.#newWaiting,
+      callerCharged: this.#callerCharged,
+      decoded: Object.freeze({ ...this.#decodedCharged }),
+      parked: Object.freeze({ ordinary: this.#parked.ordinary.length, protected: this.#parked.protected.length }),
+      pagesHeld: this.#pagesHeld,
+      writing: this.#writing !== null,
+      framesWritten: this.#framesWritten,
+      fenced: this.#fenced,
+      peaks: Object.freeze({ ...this.#peaks }),
+    });
+  }
   // True for the production composition, which holds every job at its
   // execution gate until `job_proceed`.
   get gated() { return Boolean(this.#options.production); }
@@ -245,102 +411,382 @@ class NativeWorkerConnection {
     throw error;
   }
 
+  // A job composition asks for correlated exchanges; the qualification
+  // handshake without jobs keeps the original reply.
   #requestedCapabilities() {
     const { qualifyJobs, production } = this.#options;
-    if (production) return [JOB_CAPABILITY, RECOVERY_CAPABILITY];
+    if (production) return [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY];
     if (!qualifyJobs) return undefined;
-    return qualifyJobs.recovery ? [JOB_CAPABILITY, RECOVERY_CAPABILITY] : [JOB_CAPABILITY];
+    return qualifyJobs.recovery
+      ? [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY] : [JOB_CAPABILITY, CORRELATED_CAPABILITY];
   }
 
   // Sends one qualification ping and resolves with the echoed payload. A
   // worker error frame in reply ends the connection.
   ping(payload, { timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs } = {}) {
-    return this.#request({
-      label: (id) => `qualification ping ${id}`,
-      build: (id) => pingMessage(id, payload),
-      read: readPingReply,
-      requestTimeoutMs,
-      fatalWorkerErrors: true,
-      settle: (id, echoed, roundTripMs) => ({ id, payload: echoed, roundTripMs }),
-    });
-  }
-
-  // Relays one job request (`job_submit`, `job_query`, `job_cancel`,
-  // `job_release`, `job_proceed`, `job_registration`, `job_report`, `engine_query`,
-  // `engine_drain` or `engine_shutdown`) and resolves with the
-  // worker's reply fields. A worker rejection of the request, such as
-  // `capacity_reached` or `unknown_job`, rejects with WorkerErrorResponse and
-  // leaves the connection usable; a malformed or uncorrelated reply ends it.
-  // Requires the granted job capability.
-  // The records-only `recovery_view`, `recovery_obligations` and
-  // `recovery_result` requests take the same path and require the granted
-  // recovery capability.
-  jobRequest(type, fields = {}, { timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs } = {}) {
-    if (this.#state === 'ready' && !this.#jobs) {
-      return Promise.reject(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability'));
-    }
-    if (this.#state === 'ready' && RECOVERY_REQUESTS.includes(type) && !this.#recovery) {
-      return Promise.reject(new NativeWorkerError('capability_unavailable', 'the worker did not grant the recovery capability'));
-    }
-    // The reply is checked against the request as encoded, not against `fields`.
-    let request;
-    return this.#request({
-      label: (id) => `job request ${id} (${type})`,
-      build: (id) => {
-        request = jobRequestMessage(id, type, fields);
-        return request;
-      },
-      read: (message) => readJobReply(message, request),
-      requestTimeoutMs,
-      fatalWorkerErrors: false,
-      settle: (id, reply) => reply,
-    });
-  }
-
-  // Only one request may be outstanding; there is no request queue.
-  #request({ label, build, read, requestTimeoutMs, fatalWorkerErrors, settle }) {
-    if (this.#state !== 'ready') return Promise.reject(this.#unavailableError());
-    if (this.#pending) {
-      return Promise.reject(new NativeWorkerError('request_in_progress', 'a request is already outstanding'));
-    }
-    const id = this.#nextId;
-    let frame;
+    let built;
     try {
       timeoutMs('timeoutMs', requestTimeoutMs);
-      frame = encodeFrame(build(id));
+      // Validated as the original message, then sent like any other request.
+      pingMessage(0, payload);
+      built = payload === undefined ? {} : { payload };
     } catch (err) {
-      return Promise.reject(new NativeWorkerError('invalid_request', err.message, { cause: err }));
+      return Promise.reject(unsent(new NativeWorkerError('invalid_request', err.message, { cause: err })));
     }
-    this.#nextId += 1;
-    return new Promise((resolve, reject) => {
-      const started = performance.now();
-      // A late reply would leave the stream position unknown, so a timeout ends the connection.
-      const timer = setTimeout(() => this.#fail(new NativeWorkerError(
-        'request_timeout',
-        `no reply to ${label(id)} within ${requestTimeoutMs} ms`,
-      )), requestTimeoutMs);
-      this.#pending = {
-        id,
-        label: label(id),
-        read,
-        fatalWorkerErrors,
-        timer,
-        resolve: (value) => resolve(settle(id, value, performance.now() - started)),
-        reject,
-      };
-      this.#child.stdin.write(frame);
+    return this.#enqueue({
+      type: 'ping',
+      fields: built,
+      label: (id) => `qualification ping ${id}`,
+      read: (message, id) => readPingReply(message, id),
+      requestTimeoutMs,
+      fatalWorkerErrors: true,
+      consume: (echoed, entry) => ({ id: entry.id, payload: echoed, roundTripMs: performance.now() - entry.started }),
     });
+  }
+
+  /**
+   * Carries one request (`job_submit`, `job_query`, `job_status`,
+   * `job_cancel`, `job_release`, `job_proceed`, `job_registration`,
+   * `job_report`, `result_read`, `result_release`, `engine_query`,
+   * `engine_drain` or `engine_shutdown`; with the recovery capability also
+   * `recovery_view`, `recovery_obligations`, `recovery_result`, `read_query`
+   * and `read_release`) and resolves with what `consume` returns for the
+   * worker's validated reply fields (the fields themselves by default). The
+   * reply stays charged to its decoding allowance until `consume` has
+   * finished with it, so `consume` is where a caller takes what it keeps.
+   *
+   * `owner`, the owner token of the job, read or result the request names,
+   * makes a request of a protected class protected; without it the request
+   * is ordinary. With `raw: true` (a `result_read` or `report_read`), a page is not decoded:
+   * `consume({ payload, id })` receives its counted frame payload and the
+   * exchange id, and the page stays held until `consume` has finished.
+   * `onWrite` is called as the request's frame is handed to the writer.
+   * `beforeWrite`, for new work, is called just before its frame would be
+   * written, once it holds no queue position any longer: returning an error
+   * refuses the request unsent with that error instead, so a caller can take
+   * what an acceptance needs only when the request is actually written.
+   *
+   * A worker refusal of the request, such as `capacity_reached` or
+   * `unknown_job`, rejects with WorkerErrorResponse and leaves the
+   * connection usable; a malformed or uncorrelated reply ends it. A request
+   * refused before it was written (busy new work, a fenced or failed
+   * connection, an invalid request) rejects with a NativeWorkerError whose
+   * `sent` is false: the worker never saw it.
+   */
+  jobRequest(type, fields = {}, {
+    timeoutMs: requestTimeoutMs = this.#options.requestTimeoutMs, owner, consume, raw = false, onWrite, beforeWrite,
+  } = {}) {
+    if (this.#state === 'ready' && !this.#jobs) {
+      return Promise.reject(unsent(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability')));
+    }
+    if (this.#state === 'ready' && RECOVERY_REQUESTS.includes(type) && !this.#recovery) {
+      return Promise.reject(unsent(new NativeWorkerError('capability_unavailable', 'the worker did not grant the recovery capability')));
+    }
+    let request = fields;
+    try {
+      timeoutMs('timeoutMs', requestTimeoutMs);
+      if (owner !== undefined) {
+        if (!isCanonicalDecimal(owner)) throw new TypeError('owner must be a canonical decimal owner token');
+        request = { ...fields, owner };
+      }
+      if (consume !== undefined && typeof consume !== 'function') throw new TypeError('consume must be a function');
+      if (raw && !RAW_PAGES.has(type)) throw new TypeError('only a result or report page is consumed raw');
+      if (beforeWrite !== undefined && (typeof beforeWrite !== 'function' || !NEW_WORK.has(type))) {
+        throw new TypeError('beforeWrite must be a function, and only new work takes one');
+      }
+    } catch (err) {
+      return Promise.reject(unsent(new NativeWorkerError('invalid_request', err.message, { cause: err })));
+    }
+    return this.#enqueue({
+      type,
+      fields: request,
+      owner,
+      raw,
+      onWrite,
+      beforeWrite,
+      label: (id) => `job request ${id} (${type})`,
+      read: (message, id, expectation) => readJobReply(message, expectation),
+      requestTimeoutMs,
+      fatalWorkerErrors: false,
+      consume: consume ?? ((reply) => reply),
+    });
+  }
+
+  /**
+   * Stops admitting new work for good (retirement's local fence): new work
+   * still waiting here, never written, is refused as not sent, and any
+   * later new work at once. Work already accepted keeps its control,
+   * status, retrieval and release.
+   */
+  fence() {
+    if (this.#fenced) return;
+    this.#fenced = true;
+    const waiting = this.#queues.new.splice(0);
+    for (const entry of waiting) {
+      this.#unkey(entry);
+      this.#settleUnsent(entry, new NativeWorkerError('fenced', 'the native session stopped admitting new work'));
+    }
+  }
+
+  // The exchange class of a request: retirement, protected (presenting its
+  // owner) or ordinary. Without correlated exchanges every request is one
+  // exchange of the original contract.
+  #classOf(type, owner) {
+    if (!this.#correlated) return 'ordinary';
+    if (type === 'engine_shutdown' && this.#jobs) return 'retirement';
+    if (owner !== undefined && CONTROL_REQUESTS.has(type)) return 'control';
+    if (owner !== undefined && BULK_REQUESTS.has(type) && (type !== 'recovery_result' || this.#recovery)) return 'bulk';
+    return 'ordinary';
+  }
+
+  static #keyOf(type, fields) {
+    if (type === 'job_submit') return 'submission';
+    if (JOB_KEYED.has(type) && fields.job_id !== undefined) return `job:${fields.job_id}`;
+    if (READ_KEYED.has(type) && fields.read_id !== undefined) return `read:${fields.read_id}`;
+    return null;
+  }
+
+  #enqueue(spec) {
+    if (this.#state !== 'ready') return Promise.reject(unsent(this.#unavailableError()));
+    const cls = this.#classOf(spec.type, spec.owner);
+    const lane = cls === 'ordinary' ? (NEW_WORK.has(spec.type) ? 'new' : 'query') : cls;
+    const entry = {
+      ...spec,
+      cls,
+      lane,
+      key: NativeWorkerConnection.#keyOf(spec.type, spec.fields),
+      body: null,
+      expectation: null,
+      callerCharge: 0,
+      decodedCharge: 0,
+      budget: cls === 'ordinary' ? 'ordinary' : 'protected',
+      id: null,
+      timer: null,
+      started: 0,
+      state: 'waiting',
+      resolve: null,
+      reject: null,
+    };
+    if (lane === 'new') {
+      // New work waits as its encoded frame; its caller's objects are charged
+      // to the N8 allowance until it is answered.
+      if (this.#fenced) {
+        return Promise.reject(unsent(new NativeWorkerError('fenced', 'the native session stopped admitting new work')));
+      }
+      try {
+        entry.body = encodeRequestBody(spec.type, spec.fields);
+      } catch (err) {
+        return Promise.reject(unsent(new NativeWorkerError('invalid_request', err.message, { cause: err })));
+      }
+      const charge = NODE_COMMUNICATION.decodedCharge * entry.body.length;
+      if (this.#newWaiting >= NODE_COMMUNICATION.newWorkWaiting
+        || this.#callerCharged + charge > NODE_COMMUNICATION.newWorkCallers) {
+        return Promise.reject(unsent(new NativeWorkerError('busy', 'native new work is waiting at its bound')));
+      }
+      entry.expectation = requestExpectation(spec.type, null, spec.fields);
+      entry.fields = null;
+      entry.callerCharge = charge;
+      this.#callerCharged += charge;
+      this.#newWaiting += 1;
+      this.#peak('newWaiting', this.#newWaiting);
+      this.#peak('callerCharged', this.#callerCharged);
+    }
+    const answer = new Promise((resolve, reject) => {
+      entry.resolve = resolve;
+      entry.reject = reject;
+    });
+    this.#queues[lane].push(entry);
+    if (entry.key !== null) {
+      const keyed = this.#keyed.get(entry.key);
+      if (keyed) keyed.push(entry);
+      else this.#keyed.set(entry.key, [entry]);
+    }
+    this.#pump();
+    return answer;
+  }
+
+  #peak(name, value) {
+    if (value > this.#peaks[name]) this.#peaks[name] = value;
+  }
+
+  #unkey(entry) {
+    if (entry.key === null) return;
+    const keyed = this.#keyed.get(entry.key);
+    if (!keyed) return;
+    const at = keyed.indexOf(entry);
+    if (at >= 0) keyed.splice(at, 1);
+    if (keyed.length === 0) this.#keyed.delete(entry.key);
+  }
+
+  #available(cls) {
+    if (!this.#correlated) {
+      return this.#held.ordinary + this.#held.bulk + this.#held.control + this.#held.retirement === 0;
+    }
+    return this.#held[cls] < EXCHANGES[cls];
+  }
+
+  // The first request of `lane` whose earlier requests of the same job, read
+  // or submission sequence have all been written.
+  #headOf(lane) {
+    for (const entry of this.#queues[lane]) {
+      if (entry.key === null || this.#keyed.get(entry.key)[0] === entry) return entry;
+    }
+    return null;
+  }
+
+  // The next request to write: retirement first; then the highest class
+  // with credit and a ready request, except that a lower one passed over
+  // FAIRNESS times is served once; ordinary lanes take turns.
+  #select() {
+    if (this.#available('retirement')) {
+      const retiring = this.#headOf('retirement');
+      if (retiring) return retiring;
+    }
+    const ready = {};
+    for (const cls of CLASS_ORDER) {
+      if (!this.#available(cls)) continue;
+      if (cls === 'ordinary') {
+        const query = this.#headOf('query');
+        const fresh = this.#headOf('new');
+        if (query && fresh) ready.ordinary = this.#laneTurn === 'query' ? query : fresh;
+        else ready.ordinary = query ?? fresh;
+      } else {
+        ready[cls] = this.#headOf(cls);
+      }
+    }
+    const waiting = CLASS_ORDER.filter((cls) => ready[cls]);
+    if (waiting.length === 0) return null;
+    const overdue = [...waiting].reverse().find((cls) => this.#passed[cls] >= FAIRNESS);
+    const chosen = overdue ?? waiting[0];
+    for (const cls of waiting) {
+      if (cls === chosen) this.#passed[cls] = 0;
+      else if (CLASS_ORDER.indexOf(cls) > CLASS_ORDER.indexOf(chosen)) this.#passed[cls] += 1;
+    }
+    const entry = ready[chosen];
+    if (chosen === 'ordinary') this.#laneTurn = entry.lane === 'query' ? 'new' : 'query';
+    return entry;
+  }
+
+  // Writes the next request if the writer is free: one frame at a time, the
+  // exchange id bound as it is written.
+  #pump() {
+    while (this.#writing === null && (this.#state === 'ready' || this.#state === 'closing')) {
+      const entry = this.#select();
+      if (entry === null) return;
+      const queue = this.#queues[entry.lane];
+      queue.splice(queue.indexOf(entry), 1);
+      this.#unkey(entry);
+      if (entry.beforeWrite !== undefined) {
+        let refusal;
+        try {
+          refusal = entry.beforeWrite();
+        } catch (err) {
+          refusal = err;
+        }
+        if (refusal != null) {
+          this.#settleUnsent(entry, refusal);
+          continue;
+        }
+      }
+      let body = entry.body;
+      if (body === null) {
+        try {
+          body = encodeRequestBody(entry.type, entry.fields);
+        } catch (err) {
+          this.#settleUnsent(entry, new NativeWorkerError('invalid_request', err.message, { cause: err }));
+          continue;
+        }
+        entry.expectation = requestExpectation(entry.type, null, entry.fields);
+        entry.fields = null;
+      } else {
+        this.#newWaiting -= 1;
+      }
+      const id = this.#nextId;
+      this.#nextId += 1;
+      entry.id = id;
+      entry.expectation.id = id;
+      entry.body = null;
+      const frame = requestFrame(body, id);
+      this.#held[entry.cls] += 1;
+      this.#peak(entry.cls, this.#held[entry.cls]);
+      entry.state = 'writing';
+      entry.started = performance.now();
+      this.#outstanding.set(id, entry);
+      this.#writing = entry;
+      // A late reply would leave the session's exchanges unknown, so a
+      // timeout ends the connection.
+      entry.timer = setTimeout(() => this.#fail(new NativeWorkerError(
+        'request_timeout',
+        `no reply to ${entry.label(id)} within ${entry.requestTimeoutMs} ms`,
+      )), entry.requestTimeoutMs);
+      try {
+        entry.onWrite?.();
+      } catch {
+        // An observer's failure is the observer's own.
+      }
+      this.#child.stdin.write(frame, (err) => this.#written(entry, err));
+    }
+  }
+
+  // The stream took the frame, or failed. Taken is not answered: the
+  // exchange stays held until its reply.
+  #written(entry, err) {
+    if (this.#writing === entry) this.#writing = null;
+    if (err) {
+      this.#onStreamError(err);
+      return;
+    }
+    this.#framesWritten += 1;
+    if (entry.state === 'writing') entry.state = 'sent';
+    this.#pump();
+  }
+
+  #releaseExchange(cls) {
+    this.#held[cls] -= 1;
+  }
+
+  #settleUnsent(entry, error) {
+    if (entry.callerCharge > 0) {
+      this.#callerCharged -= entry.callerCharge;
+      entry.callerCharge = 0;
+      if (entry.lane === 'new' && entry.state === 'waiting') this.#newWaiting -= 1;
+    }
+    entry.state = 'done';
+    entry.reject(unsent(error));
+  }
+
+  // The caller's allowance for waiting new work ends with its answer.
+  #answered(entry) {
+    if (entry.callerCharge > 0) {
+      this.#callerCharged -= entry.callerCharge;
+      entry.callerCharge = 0;
+    }
+  }
+
+  // What a deadline-bounded close keeps after its graceful wait: the SIGTERM
+  // and SIGKILL steps, each waiting for the exit.
+  get terminationReserveMs() {
+    return this.#options.terminateTimeoutMs + this.#options.killTimeoutMs;
   }
 
   // Closes the worker's input so it exits at end of input, then escalates.
   // Resolves only once the process has actually exited; safe to call repeatedly.
-  // If exit was not confirmed by the SIGKILL deadline, calls reject with
-  // termination_unconfirmed until the process is seen to exit; later calls
-  // then resolve with that exit, marked `lateExit`.
-  close() {
+  // With `deadline` (on performance.now()), the graceful wait lasts until the
+  // deadline less `terminationReserveMs`, so the escalation ends by it; the
+  // first close that starts termination fixes its steps, and no later call
+  // extends them. If exit was not confirmed by the SIGKILL step, calls reject
+  // with termination_unconfirmed until the process is seen to exit; later
+  // calls then resolve with that exit, marked `lateExit`.
+  close({ deadline } = {}) {
+    if (deadline !== undefined && !Number.isFinite(deadline)) {
+      return Promise.reject(new TypeError('deadline must be a performance.now() time'));
+    }
+    if (deadline !== undefined && this.#termination === null) {
+      this.#closeDeadline = Math.min(this.#closeDeadline ?? Infinity, deadline);
+    }
     this.#closing ??= (async () => {
       if (this.#state === 'ready') this.#state = 'closing';
-      this.#settlePending((p) => p.reject(new NativeWorkerError('closed', 'the native worker connection was closed')));
+      this.#abandon(new NativeWorkerError('closed', 'the native worker connection was closed'));
       try {
         return await this.#terminate();
       } finally {
@@ -443,7 +889,7 @@ class NativeWorkerConnection {
     this.#stdoutEnded = true;
     if (this.#isActive()) {
       try {
-        this.#decoder.end();
+        this.#reader.end();
       } catch (err) {
         this.#fail(new NativeWorkerError('protocol_error', `worker output ended inside a frame: ${err.message}`, { cause: err }));
         return;
@@ -483,21 +929,236 @@ class NativeWorkerConnection {
     }
   }
 
+  // One frame at a time: each complete frame is routed before the next is
+  // read, so nothing accumulates per chunk.
   #onData(chunk) {
     if (!this.#isActive()) return;
-    let messages;
+    const reader = this.#reader;
     try {
-      messages = this.#decoder.push(chunk);
+      reader.feed(chunk);
     } catch (err) {
-      this.#fail(this.#state === 'starting'
-        ? handshakeError(err)
-        : new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
+      this.#fail(new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
       return;
     }
-    for (const message of messages) {
-      if (!this.#isActive()) return;
-      this.#onMessage(message);
+    for (;;) {
+      if (!this.#isActive() || this.#reader !== reader) return;
+      let payload;
+      try {
+        payload = reader.next();
+      } catch (err) {
+        this.#fail(this.#state === 'starting'
+          ? handshakeError(err)
+          : new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
+        return;
+      }
+      if (payload === null) return;
+      if (this.#state === 'starting') this.#onHandshake(payload);
+      else this.#onFrame(payload);
     }
+  }
+
+  // Routes one reply frame to its exchange by its envelope alone. An answer
+  // to no outstanding exchange (unsolicited, stale or duplicate) leaves the
+  // session's exchanges unknown and ends the connection; nothing guesses
+  // whose reply it was.
+  #onFrame(payload) {
+    let envelope;
+    try {
+      envelope = scanEnvelope(payload);
+    } catch (err) {
+      this.#fail(new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
+      return;
+    }
+    const id = routedId(envelope.id);
+    if (id === undefined) {
+      this.#fail(new NativeWorkerError('protocol_error', `worker reply id ${envelope.id} is not a valid exchange id`));
+      return;
+    }
+    if (id === null) {
+      this.#onUncorrelated(envelope, payload);
+      return;
+    }
+    const entry = this.#outstanding.get(id);
+    if (!entry) {
+      // With nothing outstanding the frame is unsolicited; otherwise it
+      // names an exchange other than those awaiting replies.
+      this.#fail(this.#outstanding.size === 0
+        ? new NativeWorkerError('unexpected_message', `worker sent "${envelope.type}" with no request outstanding`)
+        : new NativeWorkerError('protocol_error', `worker sent "${envelope.type}" for exchange ${id}, which is not outstanding`, {
+          cause: new WorkerProtocolError('correlation_mismatch', `reply id ${id} matches no outstanding exchange`),
+        }));
+      return;
+    }
+    this.#outstanding.delete(id);
+    clearTimeout(entry.timer);
+    entry.state = 'received';
+    if (entry.raw && envelope.type === RAW_PAGES.get(entry.type)) {
+      // The page leaves its exchange for its consumer as the counted frame
+      // it is; it is held until the consumer has finished with it.
+      this.#releaseExchange(entry.cls);
+      this.#answered(entry);
+      this.#pagesHeld += 1;
+      this.#peak('pagesHeld', this.#pagesHeld);
+      this.#consume(entry, { payload, id }, () => { this.#pagesHeld -= 1; });
+      this.#pump();
+      return;
+    }
+    this.#decodeOrPark(entry, payload);
+  }
+
+  // A frame naming no exchange: a refusal of one exchange (`exchange`), or
+  // the session's terminal error.
+  #onUncorrelated(envelope, payload) {
+    let message;
+    try {
+      message = decodeMessage(payload);
+    } catch (err) {
+      this.#fail(new NativeWorkerError('protocol_error', `invalid worker output: ${err.message}`, { cause: err }));
+      return;
+    }
+    const valid = message.type === 'error' && typeof message.code === 'string' && typeof message.message === 'string';
+    const exchange = this.#correlated ? routedId(envelope.exchange) : null;
+    if (valid && exchange !== null && exchange !== undefined) {
+      const entry = this.#outstanding.get(exchange);
+      if (!entry) {
+        this.#fail(new NativeWorkerError('protocol_error', `worker refused exchange ${exchange}, which is not outstanding`));
+        return;
+      }
+      // Refused unbuilt for want of an exchange: nothing of it was done.
+      this.#outstanding.delete(exchange);
+      clearTimeout(entry.timer);
+      this.#releaseExchange(entry.cls);
+      this.#answered(entry);
+      entry.state = 'done';
+      const refusal = new WorkerErrorResponse({ code: message.code, message: message.message, id: exchange });
+      refusal.refused = true;
+      entry.reject(refusal);
+      this.#pump();
+      return;
+    }
+    // Under the original contract every reply names its request, so an
+    // id-less error while one is outstanding cannot be attributed to it.
+    if (valid && !this.#correlated && this.#outstanding.size > 0) {
+      this.#fail(new NativeWorkerError('protocol_error', `worker sent an error naming no request: ${message.code}`, {
+        cause: new WorkerProtocolError('correlation_mismatch', 'error id null does not match the outstanding request'),
+      }));
+      return;
+    }
+    if (valid) {
+      this.#fail(new NativeWorkerError('worker_error', `the worker ended the session: ${message.code}: ${message.message}`, {
+        cause: new WorkerErrorResponse(message),
+      }));
+      return;
+    }
+    this.#fail(new NativeWorkerError('unexpected_message', `worker sent "${message.type}" for no exchange`));
+  }
+
+  // Decodes a reply within its allowance, or leaves it undecoded in its
+  // exchange (which stays held) until the allowance has room.
+  #decodeOrPark(entry, payload) {
+    const budget = entry.budget;
+    const charge = NODE_COMMUNICATION.decodedCharge * payload.length;
+    const limit = budget === 'ordinary' ? NODE_COMMUNICATION.ordinaryDecoded : NODE_COMMUNICATION.protectedDecoded;
+    if (this.#parked[budget].length > 0 || this.#decodedCharged[budget] + charge > limit) {
+      entry.parked = payload;
+      this.#parked[budget].push(entry);
+      this.#peak(budget === 'ordinary' ? 'parkedOrdinary' : 'parkedProtected', this.#parked[budget].length);
+      return;
+    }
+    this.#decode(entry, payload, charge);
+  }
+
+  #decode(entry, payload, charge) {
+    const budget = entry.budget;
+    this.#decodedCharged[budget] += charge;
+    entry.decodedCharge = charge;
+    this.#peak(budget === 'ordinary' ? 'decodedOrdinary' : 'decodedProtected', this.#decodedCharged[budget]);
+    let message;
+    try {
+      message = decodeMessage(payload);
+    } catch (err) {
+      this.#uncharge(entry);
+      this.#failWith(entry, new NativeWorkerError('protocol_error', `${entry.label(entry.id)} failed: ${err.message}`, { cause: err }));
+      return;
+    }
+    // Decoded: the frame is no longer held, and the exchange's credit returns.
+    this.#releaseExchange(entry.cls);
+    this.#answered(entry);
+    let value;
+    try {
+      value = entry.read(message, entry.id, entry.expectation);
+    } catch (err) {
+      const rejected = err instanceof WorkerErrorResponse;
+      this.#uncharge(entry);
+      if (rejected && !entry.fatalWorkerErrors) {
+        entry.state = 'done';
+        entry.reject(err);
+        this.#pump();
+        return;
+      }
+      const code = rejected ? 'worker_error' : 'protocol_error';
+      this.#failWith(entry, new NativeWorkerError(code, `${entry.label(entry.id)} failed: ${err.message}`, { cause: err }));
+      return;
+    }
+    this.#consume(entry, value, () => this.#uncharge(entry));
+    this.#pump();
+  }
+
+  // Hands the reply to its caller's consume; what it holds is released once
+  // consume has finished, whether it succeeded or not.
+  #consume(entry, value, release) {
+    entry.state = 'consuming';
+    let consumed;
+    try {
+      consumed = Promise.resolve(entry.consume(value, entry));
+    } catch (err) {
+      consumed = Promise.reject(err);
+    }
+    consumed.then(
+      (out) => {
+        entry.state = 'done';
+        release();
+        entry.resolve(out);
+      },
+      (err) => {
+        entry.state = 'done';
+        release();
+        entry.reject(err);
+      },
+    );
+  }
+
+  #uncharge(entry) {
+    if (entry.decodedCharge === 0) return;
+    this.#decodedCharged[entry.budget] -= entry.decodedCharge;
+    entry.decodedCharge = 0;
+    this.#drainParked(entry.budget);
+  }
+
+  // Decodes the replies that waited, oldest first, while they fit.
+  #drainParked(budget) {
+    const limit = budget === 'ordinary' ? NODE_COMMUNICATION.ordinaryDecoded : NODE_COMMUNICATION.protectedDecoded;
+    const parked = this.#parked[budget];
+    while (parked.length > 0 && this.#isActive()) {
+      const entry = parked[0];
+      const charge = NODE_COMMUNICATION.decodedCharge * entry.parked.length;
+      if (this.#decodedCharged[budget] + charge > limit) return;
+      parked.shift();
+      const payload = entry.parked;
+      entry.parked = null;
+      this.#decode(entry, payload, charge);
+    }
+  }
+
+  #onHandshake(payload) {
+    let message;
+    try {
+      message = decodeMessage(payload);
+    } catch (err) {
+      this.#fail(handshakeError(err));
+      return;
+    }
+    this.#onMessage(message);
   }
 
   #onMessage(message) {
@@ -508,6 +1169,7 @@ class NativeWorkerConnection {
         this.#fail(handshakeError(err));
         return;
       }
+      this.#correlated = this.#identity.capabilities?.includes(CORRELATED_CAPABILITY) === true;
       const { qualifyJobs, production } = this.#options;
       if (qualifyJobs || production) {
         if (!this.#identity.capabilities.includes(JOB_CAPABILITY)) {
@@ -527,35 +1189,46 @@ class NativeWorkerConnection {
       this.#startupTimer = null;
       this.#state = 'ready';
       this.#startup.resolve();
-      return;
     }
-    const pending = this.#pending;
-    if (!pending) {
-      this.#fail(new NativeWorkerError('unexpected_message', `worker sent "${message.type}" with no request outstanding`));
-      return;
-    }
-    let value;
-    try {
-      value = pending.read(message, pending.id);
-    } catch (err) {
-      const rejected = err instanceof WorkerErrorResponse;
-      if (rejected && !pending.fatalWorkerErrors) {
-        this.#settlePending((p) => p.reject(err));
-        return;
-      }
-      const code = rejected ? 'worker_error' : 'protocol_error';
-      this.#fail(new NativeWorkerError(code, `${pending.label} failed: ${err.message}`, { cause: err }));
-      return;
-    }
-    this.#settlePending((p) => p.resolve(value));
   }
 
-  #settlePending(settle) {
-    const pending = this.#pending;
-    if (!pending) return;
-    this.#pending = null;
-    clearTimeout(pending.timer);
-    settle(pending);
+  /**
+   * Settles every request still held here exactly once, as its fate is
+   * known: one never written was not sent (`sent: false`, nothing of it
+   * reached the worker); one written, being written, or answered but not yet
+   * decoded may have been received and acted on, and is rejected with
+   * `error` alone, never with a guessed answer. A reply already being
+   * consumed finishes on its own.
+   */
+  #abandon(error) {
+    for (const lane of Object.keys(this.#queues)) {
+      for (const entry of this.#queues[lane].splice(0)) {
+        this.#settleUnsent(entry, new NativeWorkerError('not_sent', `${entry.label('-')} was never sent: ${error.message}`, { cause: error }));
+      }
+    }
+    this.#keyed.clear();
+    const sent = [...this.#outstanding.values(), ...this.#parked.ordinary, ...this.#parked.protected];
+    this.#outstanding.clear();
+    this.#parked.ordinary.length = 0;
+    this.#parked.protected.length = 0;
+    this.#writing = null;
+    for (const entry of sent) {
+      clearTimeout(entry.timer);
+      entry.parked = null;
+      this.#answered(entry);
+      entry.state = 'done';
+      entry.reject(error);
+    }
+    this.#held = { ordinary: 0, bulk: 0, control: 0, retirement: 0 };
+  }
+
+  // Ends the connection with `error`, which `entry`, already taken from its
+  // exchange, shares with every other request still held.
+  #failWith(entry, error) {
+    entry.state = 'done';
+    this.#answered(entry);
+    entry.reject(error);
+    this.#fail(error);
   }
 
   // Ends the connection after the first failure; later failures are consequences.
@@ -566,7 +1239,9 @@ class NativeWorkerConnection {
     this.#state = 'failed';
     clearTimeout(this.#startupTimer);
     this.#startupTimer = null;
-    this.#settlePending((p) => p.reject(error));
+    // The stream position is unknown: whatever of a frame was read is dropped.
+    this.#reader = new FrameReader();
+    this.#abandon(error);
     if (starting) {
       this.#startup.reject(error);
     } else {
@@ -584,10 +1259,13 @@ class NativeWorkerConnection {
   // 'exit' event, and the result reports which step the process exited after.
   async #runTermination() {
     const { gracefulExitTimeoutMs, terminateTimeoutMs, killTimeoutMs } = this.#options;
+    const graceful = this.#closeDeadline === null
+      ? gracefulExitTimeoutMs
+      : Math.max(0, Math.floor(this.#closeDeadline - this.terminationReserveMs - performance.now()));
     let escalation = 'none';
     if (!this.#exit) {
       this.#child.stdin.end();
-      if (!(await settlesWithin(this.#exited, gracefulExitTimeoutMs))) {
+      if (!(await settlesWithin(this.#exited, graceful))) {
         escalation = null;
         for (const [signal, ms] of [['SIGTERM', terminateTimeoutMs], ['SIGKILL', killTimeoutMs]]) {
           this.#child.kill(signal);
@@ -656,7 +1334,10 @@ class NativeWorkerConnection {
 // to start against any other generation, and closes the store only after its
 // jobs have settled. A database may therefore be replaced only after `close()`
 // has resolved, because only the confirmed exit proves that no native
-// connection to it remains; a later session needs the new generation.
+// connection to it remains; a later session needs the new generation. Until
+// that exit is confirmed, however late, no other session of the same database
+// path starts (`database_unreleased`), and `nativeDatabaseReleased(path)`
+// resolves only after it.
 // `recovery: { projectsRoot, nativeRoot, rootLabel }`, which requires
 // `database` and excludes `codec`, adds the recovery qualification composition:
 // native recovery of the projects beneath the absolute `projectsRoot`, whose
@@ -746,7 +1427,43 @@ export async function startNativeWorker(options = {}) {
     throw new TypeError('leadingArgs must be an array of strings');
   }
   const executable = await resolveExecutable(options.executable);
+  const databasePath = (settings.production || settings.qualifyJobs)?.database?.path;
+  const fenced = databasePath === undefined ? null : path.resolve(databasePath);
+  if (fenced !== null && unreleased.has(fenced)) {
+    throw new NativeWorkerError(
+      'database_unreleased',
+      `a native session of ${fenced} has not confirmed its exit, so no other session of it may start`,
+    );
+  }
   const connection = new NativeWorkerConnection(executable, settings);
-  await connection.start();
+  if (fenced !== null) {
+    unreleased.set(fenced, connection.exited);
+    connection.exited.then(() => {
+      if (unreleased.get(fenced) === connection.exited) unreleased.delete(fenced);
+    });
+  }
+  try {
+    await connection.start();
+  } catch (err) {
+    // A spawn that threw created no process, which no exit will ever end.
+    if (fenced !== null && connection.pid === undefined && unreleased.get(fenced) === connection.exited) {
+      unreleased.delete(fenced);
+    }
+    throw err;
+  }
   return connection;
+}
+
+// The database paths of sessions whose exit is not yet confirmed, each with
+// that session's exit. A session that may still hold a connection to a
+// database fences it against another session and against its replacement.
+const unreleased = new Map();
+
+/**
+ * Resolves once no native session of the database at `databasePath` may
+ * still hold a connection to it: at once if none was started, otherwise when
+ * its exit is confirmed. Nothing may replace or restore that database before.
+ */
+export function nativeDatabaseReleased(databasePath) {
+  return (unreleased.get(path.resolve(databasePath)) ?? Promise.resolve()).then(() => undefined);
 }

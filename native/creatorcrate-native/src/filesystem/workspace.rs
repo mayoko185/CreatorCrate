@@ -79,14 +79,42 @@ pub enum FsErrorKind {
     /// A mutation failed in a way that does not establish whether it took
     /// effect. It is never repeated blindly, and its data is kept.
     Uncertain,
+    /// Never produced by the filesystem operations: the durable layer did
+    /// not admit the effect (`crate::durable`), because another unsettled
+    /// operation's effect is incompatible with it or its admission could
+    /// not be recorded. Nothing was attempted.
+    NotAdmitted,
+}
+
+impl FsErrorKind {
+    /// The stable name a result reports the classification by, so that a
+    /// caller never parses a message to tell outcomes apart.
+    pub fn name(self) -> &'static str {
+        match self {
+            FsErrorKind::InvalidPath => "invalid_path",
+            FsErrorKind::Escape => "escape",
+            FsErrorKind::Missing => "missing",
+            FsErrorKind::Denied => "denied",
+            FsErrorKind::WrongType => "wrong_type",
+            FsErrorKind::Link => "link",
+            FsErrorKind::LimitExceeded => "limit_exceeded",
+            FsErrorKind::InvalidRange => "invalid_range",
+            FsErrorKind::Changed => "changed",
+            FsErrorKind::Residue => "residue",
+            FsErrorKind::Unavailable => "unavailable",
+            FsErrorKind::Io => "io",
+            FsErrorKind::Occupied => "occupied",
+            FsErrorKind::Unsupported => "unsupported",
+            FsErrorKind::NotEmpty => "not_empty",
+            FsErrorKind::Uncertain => "uncertain",
+            FsErrorKind::NotAdmitted => "not_admitted",
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct FsError {
-    /// The classification native operations branch on. The staging
-    /// workload reports only the message, so nothing in the worker reads it
-    /// yet.
-    #[allow(dead_code)]
+    /// The classification native operations branch on.
     pub kind: FsErrorKind,
     message: String,
     source: Option<io::Error>,
@@ -104,6 +132,34 @@ impl FsError {
     /// Adds detail to the message.
     pub(super) fn append(&mut self, detail: &str) {
         self.message.push_str(detail);
+    }
+
+    /// A failure reported after its group's first consequential effect
+    /// (AR-01): the text is written into storage obtained fallibly and
+    /// bounded by [`NOTE_BYTES`], and an operating-system error is shown by
+    /// its kind and code ([`Code`]). Storage that cannot be obtained loses
+    /// only text: the classification and the operating-system error, which
+    /// decide the outcome a caller records, never depend on an allocation.
+    pub(crate) fn after_effect(kind: FsErrorKind, text: fmt::Arguments<'_>) -> FsError {
+        FsError {
+            kind,
+            message: noted(text),
+            source: None,
+        }
+    }
+
+    /// Adds detail as [`FsError::after_effect`] writes text: at most
+    /// [`NOTE_BYTES`] more, into storage obtained fallibly.
+    pub(super) fn note(&mut self, detail: fmt::Arguments<'_>) {
+        let _ = self.message.try_reserve_exact(NOTE_BYTES);
+        let limit = self.message.len().saturating_add(NOTE_BYTES);
+        let _ = fmt::Write::write_fmt(
+            &mut Note {
+                text: &mut self.message,
+                limit,
+            },
+            detail,
+        );
     }
 
     /// The operating-system error behind this failure, if there was one.
@@ -149,11 +205,109 @@ fn is_unreachable(error: &io::Error) -> bool {
     ) || error.raw_os_error() == Some(rustix::io::Errno::HOSTDOWN.raw_os_error())
 }
 
-/// Classifies an operating-system error from operation `what`.
-pub fn classify(what: impl Display, error: io::Error) -> FsError {
-    let (kind, meaning) = if is_containment_escape(&error) {
+/// The most text a failure reported after a consequential effect is given
+/// at once ([`FsError::after_effect`], [`FsError::note`]): what an item's
+/// recorded outcome keeps of a detail.
+pub(crate) const NOTE_BYTES: usize = 1024;
+
+/// Writes into a string only within `limit` bytes and its existing
+/// capacity, so it never reallocates; text past that is cut at a character
+/// boundary, and the cut marked where the marker fits.
+struct Note<'s> {
+    text: &'s mut String,
+    limit: usize,
+}
+
+impl fmt::Write for Note<'_> {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        const CUT: &str = "...";
+        let limit = self.limit.min(self.text.capacity());
+        if part.len() <= limit.saturating_sub(self.text.len()) {
+            self.text.push_str(part);
+            return Ok(());
+        }
+        let keep = limit.saturating_sub(CUT.len());
+        if self.text.len() > keep {
+            let mut end = keep;
+            while !self.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.truncate(end);
+        } else {
+            let mut end = (keep - self.text.len()).min(part.len());
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&part[..end]);
+        }
+        if self.text.len() + CUT.len() <= limit {
+            self.text.push_str(CUT);
+        }
+        Err(fmt::Error)
+    }
+}
+
+/// `text`, written as [`FsError::after_effect`] writes it: within
+/// [`NOTE_BYTES`], into storage obtained fallibly, so a text that cannot be
+/// stored is lost alone. Also what a database refusal met after an effect
+/// reports (`persistence::records::Write::record_outcome`).
+pub(crate) fn noted(text: fmt::Arguments<'_>) -> String {
+    let mut written = String::new();
+    if written.try_reserve_exact(NOTE_BYTES).is_ok() {
+        let _ = fmt::Write::write_fmt(
+            &mut Note {
+                text: &mut written,
+                limit: NOTE_BYTES,
+            },
+            text,
+        );
+    }
+    written
+}
+
+/// An operating-system error as [`describe`] shows it, but by its code: the
+/// standard library allocates the description of an operating-system
+/// error each time it shows one.
+pub(super) struct Code<'e>(pub(super) &'e io::Error);
+
+impl Display for Code<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.raw_os_error() {
+            Some(code) => write!(f, "{:?}: os error {code}", self.0.kind()),
+            None => write!(f, "{:?}: {}", self.0.kind(), self.0),
+        }
+    }
+}
+
+/// A workspace's location, and an entry in it, shown as
+/// `Path::join` would make the path ([`Workspace::shown`]).
+pub(super) struct Shown<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    entry: Option<&'a str>,
+}
+
+impl Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dir = self.dir.as_os_str().as_encoded_bytes();
+        write!(f, "{}", self.dir.display())?;
+        let mut separated = dir.is_empty() || dir.ends_with(b"/");
+        for part in [Some(self.name), self.entry].into_iter().flatten() {
+            if !separated {
+                f.write_str("/")?;
+            }
+            f.write_str(part)?;
+            separated = part.ends_with('/');
+        }
+        Ok(())
+    }
+}
+
+/// The classification of an operating-system error and what it means.
+fn classification(error: &io::Error) -> (FsErrorKind, &'static str) {
+    if is_containment_escape(error) {
         (FsErrorKind::Escape, "leads outside its authorized root")
-    } else if is_unreachable(&error) {
+    } else if is_unreachable(error) {
         (FsErrorKind::Unavailable, "storage unavailable")
     } else {
         match error.kind() {
@@ -165,8 +319,36 @@ pub fn classify(what: impl Display, error: io::Error) -> FsError {
             ),
             _ => (FsErrorKind::Io, "failed"),
         }
-    };
+    }
+}
+
+/// Classifies an operating-system error from operation `what`.
+pub fn classify(what: impl Display, error: io::Error) -> FsError {
+    let (kind, meaning) = classification(&error);
     failure(kind, what, meaning, error)
+}
+
+/// [`classify`], for a failure reported after its group's first
+/// consequential effect ([`FsError::after_effect`]).
+pub(super) fn classify_after(what: impl Display, error: io::Error) -> FsError {
+    let (kind, meaning) = classification(&error);
+    failure_after(kind, what, meaning, error)
+}
+
+/// [`failure`], for a failure reported after its group's first
+/// consequential effect ([`FsError::after_effect`]).
+pub(super) fn failure_after(
+    kind: FsErrorKind,
+    what: impl Display,
+    meaning: &str,
+    error: io::Error,
+) -> FsError {
+    let message = noted(format_args!("{what}: {meaning} ({})", Code(&error)));
+    FsError {
+        kind,
+        message,
+        source: Some(error),
+    }
 }
 
 /// A failure of operation `what` with the given classification and meaning.
@@ -262,6 +444,12 @@ impl ContainedRoot {
 
     pub fn into_dir(self) -> Dir {
         self.dir
+    }
+
+    /// The root's own directory handle, for reading an entry of the root
+    /// itself through it (a project directory's ownership marker).
+    pub(crate) fn dir(&self) -> &Dir {
+        &self.dir
     }
 
     /// Opens the regular file at relative `path` for reading.
@@ -406,6 +594,19 @@ pub fn stream(
 /// keeps allocating. The same holds for a retention slot that holds a
 /// captured original (see `movement::capture`), and for storage that does not
 /// answer an empty-only removal of a workspace a durable record names.
+///
+/// One further exception applies only to an area marked
+/// [`expendable_residue`](WorkspaceArea::expendable_residue): the area inside
+/// an operation directory that `durable::prepare` created and bound to its
+/// operation with a marker. There, a workspace whose recursive removal failed
+/// after its name was shown to still refer to it remains at that verified
+/// private name, inside a directory whose operation accounts for whatever it
+/// holds (its recovery settles with residue rather than adopt or remove it),
+/// so the failure is reported but does not refuse later allocation. Only
+/// unretained, unrecorded workspaces, the scratch, staging and candidate
+/// material an operation discards, are ever removed recursively there. A
+/// workspace that moved away or whose location is unknown still latches the
+/// area, as everywhere.
 pub struct WorkspaceArea {
     /// Distinguishes this area value from every other in the process, so a
     /// stage is accepted only by a workspace of the area that staged it: two
@@ -417,6 +618,7 @@ pub struct WorkspaceArea {
     prefix: &'static str,
     workspace_bytes: u64,
     residue: Mutex<Option<String>>,
+    expendable: bool,
 }
 
 impl WorkspaceArea {
@@ -436,7 +638,18 @@ impl WorkspaceArea {
             prefix,
             workspace_bytes,
             residue: Mutex::new(None),
+            expendable: false,
         }
+    }
+
+    /// Marks the area as one whose operation accounts for residue left at a
+    /// verified private name, so such residue does not refuse later
+    /// allocation (see the type's documentation). Only `durable::prepare`
+    /// grants this, for the area of the operation directory it has just
+    /// created and bound with its marker.
+    pub(crate) fn expendable_residue(mut self) -> WorkspaceArea {
+        self.expendable = true;
+        self
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -709,6 +922,16 @@ impl Workspace<'_> {
         self.area.location.join(&self.name)
     }
 
+    /// [`Workspace::location`], joined with `entry` if given, shown without
+    /// allocating a path: for reports made after a consequential effect.
+    pub(super) fn shown<'s>(&'s self, entry: Option<&'s str>) -> Shown<'s> {
+        Shown {
+            dir: &self.area.location,
+            name: &self.name,
+            entry,
+        }
+    }
+
     /// Bytes counted against the workspace bound so far: everything its
     /// stage writers accepted, including bytes of a failed write.
     pub fn used(&self) -> u64 {
@@ -813,7 +1036,9 @@ impl Workspace<'_> {
 
     /// Removes the workspace and everything in it. Every stage writer has
     /// been dropped by now, since each borrows the workspace. A failure is
-    /// recorded in the area, which then refuses new workspaces. A retained
+    /// recorded in the area, which then refuses new workspaces, unless the
+    /// area accounts for residue at a verified name
+    /// ([`WorkspaceArea::expendable_residue`]). A retained
     /// workspace is left in place and reported as `Uncertain`.
     pub fn remove(mut self) -> Result<(), FsError> {
         self.remove_owned(true)
@@ -842,11 +1067,10 @@ impl Workspace<'_> {
             return Ok(());
         }
         self.removed = true;
-        let location = self.location().display().to_string();
         if let Some(why) = self.retained.get().filter(|_| recursive) {
-            return Err(FsError::new(
+            return Err(FsError::after_effect(
                 FsErrorKind::Uncertain,
-                format!("workspace kept at {location}: {why}"),
+                format_args!("workspace kept at {}: {why}", self.shown(None)),
             ));
         }
         let outcome = match self.dir.take() {
@@ -861,21 +1085,22 @@ impl Workspace<'_> {
                 other => other.map_err(Unremoved::Unlocated),
             },
         };
-        self.settle_removal(outcome, recursive, &location)
+        self.settle_removal(outcome, recursive)
     }
 
     /// Reports a removal's outcome, recording a failure as residue in the
-    /// area where it leaves something unaccounted for.
-    fn settle_removal(
-        &self,
-        outcome: Result<(), Unremoved>,
-        recursive: bool,
-        location: &str,
-    ) -> Result<(), FsError> {
+    /// area where it leaves something unaccounted for. A workspace may be
+    /// removed right after a consequential effect, such as a replacement
+    /// candidate after its publication, so a success allocates nothing and
+    /// a failure's texts are written as after an effect
+    /// ([`FsError::after_effect`]).
+    fn settle_removal(&self, outcome: Result<(), Unremoved>, recursive: bool) -> Result<(), FsError> {
+        let at_name = matches!(outcome, Err(Unremoved::AtName(_)));
+        let location = self.shown(None);
         let (report, error) = match outcome {
             Ok(()) => return Ok(()),
             Err(Unremoved::AtName(e)) if !recursive && is_not_empty(&e) => {
-                return Err(failure(
+                return Err(failure_after(
                     FsErrorKind::Changed,
                     format_args!("remove workspace {location}"),
                     "it is not empty, so it is kept with its contents",
@@ -883,29 +1108,33 @@ impl Workspace<'_> {
                 ));
             }
             Err(Unremoved::AtName(e)) => {
-                let mut error = classify(format_args!("remove workspace {location}"), e);
-                error
-                    .message
-                    .push_str("; its remaining contents stay there");
-                (format!("it remains at {location}"), error)
+                let mut error = classify_after(format_args!("remove workspace {location}"), e);
+                error.note(format_args!("; its remaining contents stay there"));
+                (noted(format_args!("it remains at {location}")), error)
             }
             Err(Unremoved::Unlocated(e)) => {
-                let detail = format!("originally created at {location}; current location unknown");
-                let report = format!("workspace {} {detail} ({})", self.name, describe(&e));
+                let report = noted(format_args!(
+                    "workspace {} originally created at {location}; current location unknown ({})",
+                    self.name,
+                    Code(&e)
+                ));
                 (
                     report,
-                    classify(format_args!("remove workspace {detail}"), e),
+                    classify_after(
+                        format_args!("remove workspace originally created at {location}; current location unknown"),
+                        e,
+                    ),
                 )
             }
             Err(Unremoved::Displaced(why)) => {
-                let detail = format!(
+                let detail = format_args!(
                     "it moved away from {location} ({why}), so it was not removed and where it is now is unknown"
                 );
-                let error = FsError::new(
+                let error = FsError::after_effect(
                     FsErrorKind::Changed,
-                    format!("remove workspace {}: {detail}", self.name),
+                    format_args!("remove workspace {}: {detail}", self.name),
                 );
-                (format!("workspace {}: {detail}", self.name), error)
+                (noted(format_args!("workspace {}: {detail}", self.name)), error)
             }
         };
         // Storage that does not answer leaves nothing unaccounted for when a
@@ -913,6 +1142,12 @@ impl Workspace<'_> {
         // repeats the empty-only removal once storage answers. Latching it
         // would refuse new workspaces in the area for good after an outage.
         if !recursive && self.recorded && error.kind == FsErrorKind::Unavailable {
+            return Err(error);
+        }
+        // Expendable material still at its verified name inside a
+        // marker-bound operation directory is accounted for by that
+        // operation; see `WorkspaceArea::expendable_residue`.
+        if self.area.expendable && recursive && !self.recorded && at_name {
             return Err(error);
         }
         self.area.residue_lock().get_or_insert(report);
@@ -985,9 +1220,152 @@ fn remove_contents(dir: &Dir) -> io::Result<()> {
 
 impl Drop for Workspace<'_> {
     // Fallback for an unwinding or abandoned workspace: the same owned
-    // removal, and a failure is still recorded as residue in the area.
+    // removal, and a failure is still recorded as residue in the area. A
+    // retained workspace is left as it is without building the report its
+    // removal would return, so dropping one never allocates: a physical
+    // call's retained candidate and slots are dropped between its effect and
+    // the recording of its outcome.
     fn drop(&mut self) {
+        if !self.removed && self.retained.get().is_some() {
+            self.removed = true;
+            return;
+        }
         let _ = self.remove_owned(true);
+    }
+}
+
+/// A workspace held open by owned state that outlives the borrow of its
+/// area, such as a resumable operation waiting for the database or a codec
+/// between two steps: its own directory handle is kept, so the capability
+/// is never reopened by name, and it is attached again only to the very area
+/// value that created or reopened it ([`HeldWorkspace::attach`]).
+///
+/// A retained workspace ([`Workspace::hold`]) is never removed by holding or
+/// dropping it. An expendable one ([`Workspace::hold_expendable`]), private
+/// staging inside a marker-bound operation directory, is removed by its
+/// owner once attached again; if it is dropped while held, its contents are
+/// removed through its own handle, and the empty directory left at its name
+/// is accounted for by that operation directory, whose recovery clears it.
+/// A privately held one ([`Workspace::hold_private`]) is removed by its
+/// holder once attached again, whenever the holder ends.
+#[derive(Debug)]
+pub struct HeldWorkspace {
+    area: u64,
+    name: String,
+    /// `None` only once attached again.
+    dir: Option<Dir>,
+    used: u64,
+    retained: Option<&'static str>,
+    recorded: bool,
+}
+
+impl<'a> Workspace<'a> {
+    /// Holds this workspace beyond the borrow of its area; a workspace that
+    /// is not retained, or no longer open, is handed back.
+    pub(crate) fn hold(self) -> Result<HeldWorkspace, Workspace<'a>> {
+        if self.retained.get().is_none() {
+            return Err(self);
+        }
+        self.held()
+    }
+
+    /// Holds this unretained workspace beyond the borrow of its area, as
+    /// private staging that its owner removes once attached again. Only a
+    /// workspace of an area whose operation accounts for what it holds
+    /// ([`WorkspaceArea::expendable_residue`]) is held so, and only while it
+    /// is open; any other is handed back.
+    pub(crate) fn hold_expendable(self) -> Result<HeldWorkspace, Workspace<'a>> {
+        if self.retained.get().is_some() || self.recorded || !self.area.expendable {
+            return Err(self);
+        }
+        self.held()
+    }
+
+    /// Holds this unretained workspace of an area whose residue nothing
+    /// accounts for, such as the native area of a staging that publishes
+    /// nothing, beyond the borrow of that area. Its holder must attach it
+    /// again and remove it, also when it is itself dropped, so that a failed
+    /// removal is recorded in the area as residue, as a workspace's own drop
+    /// records it: a held workspace dropped unattached removes only its
+    /// contents, and its empty directory then stays unaccounted for. A
+    /// workspace no longer open is handed back.
+    pub(crate) fn hold_private(self) -> Result<HeldWorkspace, Workspace<'a>> {
+        if self.retained.get().is_some() || self.recorded {
+            return Err(self);
+        }
+        self.held()
+    }
+
+    fn held(mut self) -> Result<HeldWorkspace, Workspace<'a>> {
+        if self.removed || self.dir.is_none() {
+            return Err(self);
+        }
+        let dir = self.dir.take();
+        // Nothing of the workspace is left for its own drop to act on.
+        self.removed = true;
+        Ok(HeldWorkspace {
+            area: self.area.id,
+            name: std::mem::take(&mut self.name),
+            dir,
+            used: self.used.get(),
+            retained: self.retained.get(),
+            recorded: self.recorded,
+        })
+    }
+}
+
+impl HeldWorkspace {
+    /// The heap its name holds, by the allocation model of
+    /// `crate::specification`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        crate::specification::string(&self.name)
+    }
+
+    /// The workspace again, as a workspace of `area`, which must be the area
+    /// value it was held from; otherwise it is handed back unchanged.
+    pub(crate) fn attach(mut self, area: &WorkspaceArea) -> Result<Workspace<'_>, HeldWorkspace> {
+        if area.id != self.area || self.dir.is_none() {
+            return Err(self);
+        }
+        Ok(Workspace {
+            area,
+            name: std::mem::take(&mut self.name),
+            dir: self.dir.take(),
+            used: Cell::new(self.used),
+            removed: false,
+            retained: Cell::new(self.retained),
+            recorded: self.recorded,
+        })
+    }
+
+    /// The workspace's name in its area.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether [`HeldWorkspace::attach`] would attach it to `area`.
+    pub(crate) fn belongs_to(&self, area: &WorkspaceArea) -> bool {
+        area.id == self.area && self.dir.is_some()
+    }
+
+    /// Whether it is held as expendable staging ([`Workspace::hold_expendable`]).
+    #[cfg_attr(not(test), expect(dead_code, reason = "observed by the tests of the resumable staging"))]
+    pub fn expendable(&self) -> bool {
+        self.retained.is_none()
+    }
+}
+
+impl Drop for HeldWorkspace {
+    // Only expendable staging is removed, and only through its own handle:
+    // its name can no longer be checked against its area here, so the empty
+    // directory stays for its operation's recovery.
+    fn drop(&mut self) {
+        if self.retained.is_none()
+            && let Some(dir) = self.dir.take()
+        {
+            let _ = remove_contents(&dir);
+        }
     }
 }
 
@@ -1090,6 +1468,85 @@ impl StageWriter<'_> {
     }
 }
 
+/// A stage being written, held beyond the borrow of its workspace between
+/// the steps of a resumable job ([`StageWriter::hold`]): the open file,
+/// what was written and any failure are kept, so the partly written stage
+/// is never reopened by name, and it continues only in the very workspace
+/// that created it ([`HeldStageWriter::attach`]). Dropped, it leaves the
+/// incomplete file to that workspace, as a dropped writer does.
+pub struct HeldStageWriter {
+    area: u64,
+    workspace: String,
+    /// The workspace directory's device and inode when the writer was held.
+    directory: (u64, u64),
+    file: File,
+    name: String,
+    limit: u64,
+    written: u64,
+    failure: Option<(FsErrorKind, String)>,
+}
+
+/// The device and inode of `dir`.
+fn identity(dir: &Dir) -> Result<(u64, u64), FsError> {
+    rustix::fs::fstat(dir)
+        .map(|stat| (stat.st_dev, stat.st_ino))
+        .map_err(|e| classify("observe workspace directory", e.into()))
+}
+
+impl StageWriter<'_> {
+    /// Holds this writer beyond the borrow of its workspace. Fails only if
+    /// the workspace directory cannot be observed; the writer is then
+    /// dropped, its incomplete file left to the workspace.
+    pub(crate) fn hold(self) -> Result<HeldStageWriter, FsError> {
+        let directory = identity(self.workspace.dir())?;
+        Ok(HeldStageWriter {
+            area: self.workspace.area.id,
+            workspace: self.workspace.name.clone(),
+            directory,
+            file: self.file,
+            name: self.name,
+            limit: self.limit,
+            written: self.written,
+            failure: self.failure,
+        })
+    }
+}
+
+impl HeldStageWriter {
+    /// The writer again, writing in `workspace`, which must be the workspace
+    /// it was held from: of the same area value, under the same name, and
+    /// the same directory, by device and inode. Otherwise it is handed back
+    /// unchanged.
+    pub(crate) fn attach<'w>(
+        self,
+        workspace: &'w Workspace<'w>,
+    ) -> Result<StageWriter<'w>, HeldStageWriter> {
+        let same = workspace.area.id == self.area
+            && workspace.name == self.workspace
+            && workspace
+                .dir
+                .as_ref()
+                .is_some_and(|dir| identity(dir).is_ok_and(|found| found == self.directory));
+        if !same {
+            return Err(self);
+        }
+        Ok(StageWriter {
+            workspace,
+            file: self.file,
+            name: self.name,
+            limit: self.limit,
+            written: self.written,
+            failure: self.failure,
+        })
+    }
+
+    /// The bytes written so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "observed by the tests of the resumable staging"))]
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+}
+
 /// A completed, closed private stage. It is deliberately not `Clone`:
 /// publication consumes it, so one stage cannot be given two public names.
 #[derive(Debug)]
@@ -1104,6 +1561,13 @@ pub struct Stage {
 impl Stage {
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// The heap its workspace's name and its own hold, by the allocation
+    /// model of `crate::specification`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        crate::specification::string(&self.workspace) + crate::specification::string(&self.name)
     }
 
     /// The stage's name in its workspace.
@@ -1715,7 +2179,7 @@ pub(crate) mod tests {
         let recorded = area.create_recorded("recorded").unwrap();
         for unremoved in [Unremoved::AtName(hostdown()), Unremoved::Unlocated(hostdown())] {
             let error = recorded
-                .settle_removal(Err(unremoved), false, "recorded")
+                .settle_removal(Err(unremoved), false)
                 .unwrap_err();
             assert_eq!(error.kind, FsErrorKind::Unavailable, "{error}");
         }
@@ -1748,10 +2212,62 @@ pub(crate) mod tests {
                 retained: Cell::new(recorded.then_some(RECORDED)),
                 recorded,
             };
-            assert!(workspace.settle_removal(Err(unremoved), recursive, "here").is_err());
+            assert!(workspace.settle_removal(Err(unremoved), recursive).is_err());
             assert!(area.residue().is_some());
             assert_eq!(area.create_recorded("refused").err().unwrap().kind, FsErrorKind::Residue);
         }
+    }
+
+    /// In an area whose operation accounts for residue at a verified name
+    /// (a marker-bound operation directory's area), a discarded workspace
+    /// whose recursive removal failed at its verified name is reported but
+    /// leaves the area allocating fresh workspaces and retention slots; one
+    /// that moved away, whose location is unknown, or that a record names
+    /// still latches it, and an ordinary area still latches on any failure.
+    #[test]
+    fn only_expendable_residue_at_its_verified_name_leaves_allocation_open() {
+        let failed = || io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error());
+        let settle = |area: &WorkspaceArea, recorded: bool, unremoved: Unremoved| {
+            // Marked removed, so its drop attempts nothing further.
+            let workspace = Workspace {
+                area,
+                name: "here".to_owned(),
+                dir: None,
+                used: Cell::new(0),
+                removed: true,
+                retained: Cell::new(None),
+                recorded,
+            };
+            workspace.settle_removal(Err(unremoved), true).unwrap_err()
+        };
+
+        let scratch = Scratch::new();
+        let area = area(&scratch, u64::MAX).expendable_residue();
+        let error = settle(&area, false, Unremoved::AtName(failed()));
+        assert!(error.to_string().contains("remaining contents stay there"), "{error}");
+        assert!(area.residue().is_none());
+        area.create().unwrap().remove().unwrap();
+        let slot = area.create().unwrap();
+        slot.retain("it holds a captured original");
+        assert!(slot.remove().is_err(), "a retained slot is kept");
+        assert!(area.residue().is_none());
+
+        let latching: [(bool, Unremoved); 3] = [
+            (false, Unremoved::Displaced("its name now refers to something else")),
+            (false, Unremoved::Unlocated(failed())),
+            (true, Unremoved::AtName(failed())),
+        ];
+        for (recorded, unremoved) in latching {
+            let scratch = Scratch::new();
+            let area = self::area(&scratch, u64::MAX).expendable_residue();
+            settle(&area, recorded, unremoved);
+            assert!(area.residue().is_some());
+            assert_eq!(area.create().err().unwrap().kind, FsErrorKind::Residue);
+        }
+        let scratch = Scratch::new();
+        let ordinary = self::area(&scratch, u64::MAX);
+        settle(&ordinary, false, Unremoved::AtName(failed()));
+        assert_eq!(ordinary.create().err().unwrap().kind, FsErrorKind::Residue);
     }
 
     /// An area in its own subdirectory holding one empty directory `name`.
@@ -1763,5 +2279,175 @@ pub(crate) mod tests {
             WorkspaceArea::new(dir, root.clone(), "test-ws", u64::MAX),
             root.join(name),
         )
+    }
+
+    /// An area of an operation directory that accounts for its residue, as
+    /// `durable::prepare` makes one, in the new subdirectory `name`.
+    fn expendable(scratch: &Scratch, name: &str) -> WorkspaceArea {
+        let path = scratch.subdir(name);
+        let dir = Dir::open_ambient_dir(&path, ambient_authority()).unwrap();
+        WorkspaceArea::new(dir, path, "work", u64::MAX).expendable_residue()
+    }
+
+    fn read_stage(workspace: &Workspace<'_>, stage: &Stage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        workspace.open_stage(stage).unwrap().read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Private staging held across a suspension keeps its own directory
+    /// handle and identity, and only the area value that created it takes
+    /// it back; only expendable staging of an area that accounts for its
+    /// residue may be held unretained.
+    #[test]
+    fn expendable_staging_is_held_beyond_its_area_and_attached_only_to_it() {
+        let scratch = Scratch::new();
+        let staging = expendable(&scratch, "op");
+        let other = expendable(&scratch, "other");
+        let workspace = staging.create().unwrap();
+        let name = workspace.name().to_owned();
+        let identity_before = identity(workspace.dir()).unwrap();
+        let mut writer = workspace.create_stage("s", u64::MAX).unwrap();
+        writer.write(b"staged").unwrap();
+        let stage = writer.finish().unwrap();
+        let held = workspace.hold_expendable().ok().unwrap();
+        assert!(held.expendable());
+        assert_eq!(held.name(), name);
+        // Held, it is still there and nothing was removed.
+        assert_eq!(scratch.names("op"), [name.clone()]);
+        // Another area value, even of the same directory, is refused.
+        let held = held.attach(&other).err().unwrap();
+        let same_directory = WorkspaceArea::new(
+            Dir::open_ambient_dir(scratch.path.join("op"), ambient_authority()).unwrap(),
+            scratch.path.join("op"),
+            "work",
+            u64::MAX,
+        )
+        .expendable_residue();
+        let held = held.attach(&same_directory).err().unwrap();
+        let workspace = held.attach(&staging).unwrap();
+        assert_eq!(identity(workspace.dir()).unwrap(), identity_before);
+        assert_eq!(read_stage(&workspace, &stage), b"staged");
+        assert_eq!(workspace.used(), 6);
+        workspace.remove().unwrap();
+        assert!(scratch.names("op").is_empty());
+
+        // An area that does not account for residue holds no unretained
+        // workspace, and a retained one is held only as retained.
+        let plain = area(&scratch, u64::MAX);
+        let unaccounted = plain.create().unwrap();
+        let unaccounted = unaccounted.hold_expendable().unwrap_err();
+        unaccounted.remove().unwrap();
+        let retained = staging.create().unwrap();
+        retained.retain("kept for the test");
+        let retained = retained.hold_expendable().err().unwrap().hold().ok().unwrap();
+        assert!(!retained.expendable());
+    }
+
+    /// A partly written stage held across a suspension keeps its file, what
+    /// was written and its bound, and continues only in the very workspace
+    /// that created it: not one of the same name in another area value, nor
+    /// a directory that replaced the workspace at its name.
+    #[test]
+    fn a_held_stage_writer_continues_only_in_its_own_workspace() {
+        let scratch = Scratch::new();
+        let staging = expendable(&scratch, "op");
+        let workspace = staging.create().unwrap();
+        let mut writer = workspace.create_stage("partial", 10).unwrap();
+        writer.write(b"abcd").unwrap();
+        let held = writer.hold().unwrap();
+        assert_eq!(held.written(), 4);
+        let name = workspace.name().to_owned();
+        let other_workspace = staging.create().unwrap();
+        let held = match held.attach(&other_workspace) {
+            Err(held) => held,
+            Ok(_) => panic!("a writer continued in another workspace"),
+        };
+        other_workspace.remove().unwrap();
+        let held_workspace = workspace.hold_expendable().ok().unwrap();
+
+        // The same name in another area value of another directory.
+        let elsewhere = expendable(&scratch, "elsewhere");
+        std::fs::create_dir(scratch.path.join("elsewhere").join(&name)).unwrap();
+        let impostor = elsewhere.reopen_recorded(&name).unwrap();
+        let held = match held.attach(&impostor) {
+            Err(held) => held,
+            Ok(_) => panic!("a writer continued in a workspace of another area"),
+        };
+        drop(impostor);
+
+        let workspace = held_workspace.attach(&staging).unwrap();
+        let mut writer = match held.attach(&workspace) {
+            Ok(writer) => writer,
+            Err(_) => panic!("a writer did not continue in its own workspace"),
+        };
+        writer.write(b"efgh").unwrap();
+        // Its bound is still the one it was created with.
+        assert_eq!(writer.write(b"ijk").unwrap_err().kind, FsErrorKind::LimitExceeded);
+        drop(writer);
+        let mut writer = workspace.create_stage("whole", u64::MAX).unwrap();
+        writer.write(b"one").unwrap();
+        let held = writer.hold().unwrap();
+        let mut writer = match held.attach(&workspace) {
+            Ok(writer) => writer,
+            Err(_) => panic!("a writer did not continue in its own workspace"),
+        };
+        writer.write(b" two").unwrap();
+        let stage = writer.finish().unwrap();
+        assert_eq!(stage.len(), 7);
+        assert_eq!(read_stage(&workspace, &stage), b"one two");
+        // The failed writer's incomplete file and the stage go with the
+        // workspace.
+        workspace.remove().unwrap();
+        assert!(scratch.names("op").is_empty());
+
+        // A directory that replaced the workspace at its name is not it.
+        let workspace = staging.create().unwrap();
+        let name = workspace.name().to_owned();
+        let mut writer = workspace.create_stage("partial", u64::MAX).unwrap();
+        writer.write(b"x").unwrap();
+        let held = writer.hold().unwrap();
+        let held_workspace = workspace.hold_expendable().ok().unwrap();
+        let path = scratch.path.join("op").join(&name);
+        std::fs::rename(&path, scratch.path.join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let replacement = staging.reopen_recorded(&name).unwrap();
+        let held = match held.attach(&replacement) {
+            Err(held) => held,
+            Ok(_) => panic!("a writer continued in a directory that replaced its workspace"),
+        };
+        drop((held, replacement, held_workspace));
+    }
+
+    /// Expendable staging dropped while held, as when its owner is dropped
+    /// unwinding, removes its contents through its own handle and leaves the
+    /// empty directory at its name for its operation's recovery; a retained
+    /// workspace dropped while held keeps everything.
+    #[test]
+    fn dropped_held_staging_leaves_only_an_empty_directory() {
+        let scratch = Scratch::new();
+        let staging = expendable(&scratch, "op");
+        let workspace = staging.create().unwrap();
+        let name = workspace.name().to_owned();
+        let mut writer = workspace.create_stage("stage", u64::MAX).unwrap();
+        writer.write(b"bytes").unwrap();
+        writer.finish().unwrap();
+        let mut partial = workspace.create_stage("partial", u64::MAX).unwrap();
+        partial.write(b"part").unwrap();
+        let partial = partial.hold().unwrap();
+        workspace.dir().create_dir("nested").unwrap();
+        let held = workspace.hold_expendable().ok().unwrap();
+        drop(held);
+        drop(partial);
+        assert_eq!(scratch.names("op"), [name.clone()]);
+        assert!(scratch.names(&format!("op/{name}")).is_empty());
+        assert!(staging.residue().is_none());
+
+        let retained = staging.create().unwrap();
+        let kept = retained.name().to_owned();
+        retained.create_stage("kept", u64::MAX).unwrap().finish().unwrap();
+        retained.retain("kept for the test");
+        drop(retained.hold().ok().unwrap());
+        assert_eq!(scratch.names(&format!("op/{kept}")), ["kept"]);
     }
 }

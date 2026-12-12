@@ -11,6 +11,11 @@ name = "creatorcrate-native-worker"
 path = "src/main.rs"
 
 [dependencies]
+# Already locked; declared for its deserialization traits, through which a
+# delivered specification is checked as JSON without a tree
+# (src/specification/json.rs). serde_json's raw_value feature stays off: it
+# would change how every `serde_json::Value` parses one object key.
+serde = "1.0.229"
 serde_json = "1.0.154"
 
 # Filesystem qualification is Linux-only: the only qualified native artifact is
@@ -19,11 +24,16 @@ serde_json = "1.0.154"
 cap-std = "4.0.3"
 # Already in the tree through cap-std with these features; used directly for
 # renameat2(RENAME_NOREPLACE), which cap-std does not expose, and geteuid.
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+# `event` (no dependencies of its own) provides poll and eventfd, through which
+# the protocol transport waits for stdin and stdout readiness within the
+# retirement deadline instead of blocking in a read or write.
+rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
 # Native effect state lives in the application's database. The bundled SQLite
 # is compiled into the static executable, so its version is fixed by
-# Cargo.lock rather than by the host.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+# Cargo.lock rather than by the host. `hooks` (with the `wal` it implies, both
+# without dependencies of their own) provides SQLite's progress handler, through
+# which the write owner's statements observe the retirement's drain end.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
 # Archive staging digests each output while writing it. Pure Rust; the
 # defaults (alloc, oid) are not needed.
 sha2 = { version = "0.11.3", default-features = false }
@@ -31,4 +41,4 @@ sha2 = { version = "0.11.3", default-features = false }
 # Legacy upgrade fixtures apply the production migrations, one of which calls
 # a SQL function the application registers. Tests only.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "functions"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "functions"] }

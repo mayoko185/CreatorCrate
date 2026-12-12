@@ -158,7 +158,15 @@ export const PROJECT_ASSET_CATEGORY_NOTICES = Object.freeze({
     variant: 'error',
     text: 'This category still has assets or files. Disable it instead of deleting it.',
   },
+  category_delete_in_use: {
+    variant: 'warning',
+    text: 'Files in this category are still being processed or await recovery. Try again once they are settled.',
+  },
   category_delete_failed: { variant: 'error', text: 'Could not delete the category. Please try again.' },
+  category_directory_in_use: {
+    variant: 'warning',
+    text: "This category's folder is being deleted or awaits recovery. Try again once that has settled.",
+  },
   project_default_saved: { variant: 'success', text: 'Project asset default saved.' },
 });
 

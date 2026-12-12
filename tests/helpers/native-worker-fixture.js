@@ -11,8 +11,8 @@ if (flag !== '--protocol-stdio') {
 
 const identity = { name: 'creatorcrate-native-worker', version: '0.0.0', target: 'fixture', profile: 'test' };
 const send = (message) => process.stdout.write(encodeFrame(message));
-const sendHello = (overrides = {}) => send({ type: 'hello', protocol: 2, worker: identity, ...overrides });
-const helloFrame = () => encodeFrame({ type: 'hello', protocol: 2, worker: identity });
+const sendHello = (overrides = {}) => send({ type: 'hello', protocol: 3, worker: identity, ...overrides });
+const helloFrame = () => encodeFrame({ type: 'hello', protocol: 3, worker: identity });
 const sendRaw = (text) => {
   const body = Buffer.from(text);
   const header = Buffer.alloc(4);
@@ -27,11 +27,12 @@ const onHello = {
   silent: () => {},
   incompatible: () => sendHello({ protocol: 1 }),
   'wrong-name': () => sendHello({ worker: { ...identity, name: 'some-other-worker' } }),
-  'echo-hello': () => send({ type: 'hello', protocol: 2 }),
+  'echo-hello': () => send({ type: 'hello', protocol: 3 }),
   jobs: () => sendHello({ capabilities: ['jobs'] }),
   'jobs-wrong-id': () => sendHello({ capabilities: ['jobs'] }),
   'jobs-denied': () => sendHello({ capabilities: [] }),
   'jobs-recovery': () => sendHello({ capabilities: ['jobs', 'recovery'] }),
+  'jobs-recovery-reads': () => sendHello({ capabilities: ['jobs', 'recovery'] }),
   // Never answers a job request, as a worker whose reply was lost.
   'jobs-recovery-silent': () => sendHello({ capabilities: ['jobs', 'recovery'] }),
   // A valid hello and an unsolicited pong in a single write, so the
@@ -71,6 +72,89 @@ if (mode === 'stderr-flood') {
   });
 }
 if (STAYS_AFTER_EOF.has(mode)) stayAlive();
+
+// `jobs-recovery-reads`: answers every exchange at once, as protocol 3
+// requires. A `recovery_view` is accepted pending and completes only on its
+// third query, as a slow read would; job queries meanwhile report job 1
+// waiting for a deferred database write. Each release is logged to stderr.
+const reads = new Map();
+let nextRead = 1;
+function serveReads(message) {
+  const read = (state, extra = {}) => send({ type: 'read', id: message.id, read_id: message.read_id, state, ...extra });
+  if (message.type === 'recovery_view') {
+    const readId = nextRead;
+    nextRead += 1;
+    reads.set(readId, 0);
+    send({ type: 'read', id: message.id, read_id: readId, state: 'pending' });
+  } else if (message.type === 'read_query' || message.type === 'read_release') {
+    if (!reads.has(message.read_id)) {
+      send({ type: 'error', id: message.id, code: 'read_expired', message: `read ${message.read_id} is no longer retained` });
+    } else if (message.type === 'read_release') {
+      reads.delete(message.read_id);
+      process.stderr.write(`fixture: read ${message.read_id} released\n`);
+      read('released');
+    } else {
+      const queries = reads.get(message.read_id) + 1;
+      reads.set(message.read_id, queries);
+      if (queries < 3) read('pending');
+      else read('completed', { result: { type: 'recovery_view', page: { processing_restricted: false, entries: [], next: null } } });
+    }
+  } else if (message.type === 'job_query') {
+    send({
+      type: 'job', id: message.id, job_id: message.job_id, kind: 'recovery', project: '7', state: 'running',
+      stop_requested: false, progress: { completed: 0, total: 0 },
+      write: { state: 'deferred', reason: 'contention', uncertain: false },
+    });
+  } else {
+    send({ type: 'error', id: message.id, code: 'unsupported_message', message: `unsupported message type "${message.type}"` });
+  }
+}
+// `correlated`: grants the requested capabilities, correlated exchanges
+// included, and answers each request by its id as directed by its own
+// fields: after `delay_ms`; with `reply` sent verbatim ($ID replaced by the
+// request id, $SID by the session); `hold: true` until a request with
+// `release: true` arrives; `big: n` with a reply whose failure is n bytes.
+// `engine_query` reports `max_outstanding`, the most requests it held
+// unanswered at once, and each held request is logged to stderr.
+const SESSION = '18446744073709551615';
+let outstanding = 0;
+let maxOutstanding = 0;
+const heldReplies = [];
+function correlatedHello(message) {
+  const requested = Array.isArray(message.capabilities) ? message.capabilities : [];
+  const granted = ['jobs', 'recovery', 'correlated'].filter((name) => requested.includes(name));
+  sendHello({ capabilities: granted, exchanges: { ordinary: 8, bulk: 8, control: 8, retirement: 1 }, session: SESSION });
+}
+function serveCorrelated(message) {
+  outstanding += 1;
+  maxOutstanding = Math.max(maxOutstanding, outstanding);
+  const answer = () => {
+    outstanding -= 1;
+    if (typeof message.reply === 'string') {
+      sendRaw(message.reply.replaceAll('$ID', String(message.id)).replaceAll('$SID', SESSION));
+    } else if (message.type === 'engine_query' || message.type === 'engine_shutdown') {
+      const admission = message.type === 'engine_shutdown' ? 'stopping' : 'open';
+      send({
+        type: 'engine', id: message.id, admission, queued: 0, running: 0, stopping: 0, retained: 0, settled: true,
+        max_outstanding: maxOutstanding,
+      });
+    } else {
+      send({
+        type: 'job', id: message.id, job_id: message.job_id ?? 1, kind: 'stage_file', project: 'p',
+        state: message.big ? 'failed' : 'queued', stop_requested: false, progress: { completed: 0, total: 1 },
+        ...(message.big ? { failure: 'f'.repeat(message.big) } : {}),
+        ...(message.type === 'job_submit' ? { owner: String(100 + message.submission) } : {}),
+      });
+    }
+  };
+  if (message.release) for (const held of heldReplies.splice(0)) held();
+  if (message.hold) {
+    heldReplies.push(answer);
+    process.stderr.write(`fixture: holding ${message.id}\n`);
+  } else if (message.delay_ms) setTimeout(answer, message.delay_ms);
+  else answer();
+}
+
 // Linux honours this; on Windows a SIGTERM request terminates the process regardless.
 if (mode === 'ignore-term') process.on('SIGTERM', () => {});
 
@@ -90,8 +174,13 @@ if (mode === 'close-stdin') {
     for (const message of decoder.push(chunk)) {
       if (!greeted) {
         greeted = true;
-        if (onHello[mode]) onHello[mode]();
+        if (mode === 'correlated') correlatedHello(message);
+        else if (onHello[mode]) onHello[mode]();
         else sendHello();
+        continue;
+      }
+      if (mode === 'correlated') {
+        serveCorrelated(message);
         continue;
       }
       // Canned job replies exercise the supervisor's transport only; the real
@@ -99,6 +188,10 @@ if (mode === 'close-stdin') {
       // string `reply` field is sent verbatim, with $ID replaced by the
       // request id, so tests can deliver replies JSON.stringify cannot write.
       if (mode === 'jobs-recovery-silent') continue;
+      if (mode === 'jobs-recovery-reads') {
+        serveReads(message);
+        continue;
+      }
       if (mode.startsWith('jobs') && message.type !== 'ping') {
         if (typeof message.reply === 'string') {
           sendRaw(message.reply.replaceAll('$ID', String(message.id)));

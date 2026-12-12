@@ -19,16 +19,17 @@ const GENERATION = '0123456789abcdef0123456789abcdef';
 const OP = 'ab'.repeat(16);
 
 // Answers each request with the next scripted reply for its type, recording
-// what was sent; a release is answered unscripted. `close()` is recorded and
-// confirms exit once `exit()` is called.
+// what was sent; a release is answered unscripted. A scripted records-only
+// reply is the result of a read, accepted first and then retrieved and
+// released as the worker's read service answers it. `close()` is recorded
+// and confirms exit once `exit()` is called.
 function scriptedWorker(script) {
   const sent = [];
+  const results = new Map();
+  let reads = 0;
   let exit;
   const exited = new Promise((resolve) => { exit = resolve; });
-  return {
-    sent,
-    exit: () => exit({ code: 0, signal: null }),
-    worker: {
+  const worker = {
       state: 'ready',
       recovery: true,
       exited,
@@ -36,16 +37,40 @@ function scriptedWorker(script) {
         sent.push({ type: 'close' });
         return exited;
       },
-      async jobRequest(type, fields) {
+      // As the supervisor does: the reply is handed to the caller's consume.
+      jobRequest(type, fields, { consume = (reply) => reply } = {}) {
+        return worker.answer(type, fields).then((reply) => consume(reply));
+      },
+      async answer(type, fields) {
         sent.push({ type, ...fields });
+        if (type === 'read_query') {
+          return { read_id: fields.read_id, state: 'completed', result: results.get(fields.read_id) };
+        }
+        if (type === 'read_release') {
+          results.delete(fields.read_id);
+          return { read_id: fields.read_id, state: 'released' };
+        }
         const next = script[type]?.shift();
         if (next === undefined && type === 'job_release') return job(fields.job_id, 'succeeded');
         if (next === undefined) throw new Error(`unscripted ${type}`);
-        return typeof next === 'function' ? next(fields) : next;
+        const value = typeof next === 'function' ? next(fields) : next;
+        if (type === 'recovery_view' || type === 'recovery_obligations') {
+          reads += 1;
+          results.set(reads, { type, ...value });
+          return { read_id: reads, state: 'pending' };
+        }
+        return value;
       },
-    },
+  };
+  return {
+    sent,
+    results,
+    exit: () => exit({ code: 0, signal: null }),
+    worker,
   };
 }
+
+const EMPTY_PAGE = Object.freeze({ processing_restricted: false, entries: [], next: null });
 
 function client(worker, {
   project = {}, scan, generation = GENERATION, coordinator = createProjectOperationCoordinator(), owned = () => {},
@@ -137,10 +162,33 @@ describe('native recovery client', () => {
     }
 
     // A worker refusal of the submission admitted nothing: no termination is needed.
-    const refusal = new WorkerErrorResponse({ type: 'error', id: 1, code: 'capacity_reached', message: 'the waiting queue is full' });
+    const refusal = new WorkerErrorResponse({ type: 'error', id: 1, code: 'malformed_message', message: 'no' });
     const refused = scriptedWorker({ job_submit: [() => { throw refusal; }] });
     await expect(client(refused.worker).recovery.checkAgain(7)).rejects.toBe(refusal);
     expect(refused.sent.map((request) => request.type)).toEqual(['job_submit']);
+  });
+
+  it('asks a submission refused for capacity again within its admission wait, then answers it as busy, never as lost', async () => {
+    const full = new WorkerErrorResponse({ type: 'error', id: 1, code: 'capacity_reached', message: 'the waiting queue is full' });
+    const refuse = () => { throw full; };
+    // Accepted on the third attempt, each a new submission number.
+    const later = scriptedWorker({ job_submit: [refuse, refuse, job(1, 'queued')], job_query: [job(1, 'succeeded')] });
+    expect(await client(later.worker).recovery.checkAgain(7)).toMatchObject({ jobId: 1, state: 'succeeded' });
+    expect(later.sent.filter((request) => request.type === 'job_submit').map((request) => request.submission))
+      .toEqual([1, 2, 3]);
+
+    // Never accepted within the wait: busy, with nothing admitted and the
+    // session kept, the coordination never taken.
+    const coordinator = createProjectOperationCoordinator();
+    const never = scriptedWorker({ job_submit: Array.from({ length: 200 }, () => refuse) });
+    const started = performance.now();
+    const err = await client(never.worker, { coordinator }).recovery.checkAgain(7).catch((caught) => caught);
+    expect(err).toBeInstanceOf(NativeRecoveryError);
+    expect(err).toMatchObject({ code: 'native_busy', cause: full });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(1800);
+    expect(never.sent.every((request) => request.type === 'job_submit')).toBe(true);
+    expect(nativeJobChannel(never.worker).connected()).toBe(true);
+    expect(coordinator.isActive(7)).toBe(false);
   });
 
   it('keeps a project protected through the supervisor\'s termination of a worker whose reply was lost', async () => {
@@ -173,6 +221,65 @@ describe('native recovery client', () => {
     await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
   });
 
+  it('answers status at once while a Recovery Details read is pending, and releases the read, over the real supervisor', async () => {
+    const worker = await startNativeWorker({
+      executable: process.execPath,
+      leadingArgs: [FIXTURE, 'jobs-recovery-reads'],
+      qualifyJobs: {
+        inputRoot: path.resolve('/fixture/in'),
+        workspaceRoot: path.resolve('/fixture/work'),
+        database: { path: path.resolve('/fixture/app.db'), generation: GENERATION },
+        recovery: { projectsRoot: path.resolve('/fixture/projects'), nativeRoot: path.resolve('/fixture/native'), rootLabel: 'project' },
+      },
+    });
+    try {
+      const { recovery } = client(worker);
+      const order = [];
+      const viewing = recovery.view(7).then((page) => { order.push('read'); return page; });
+      // Another delivery's status is answered while the read is still pending.
+      const status = await nativeJobChannel(worker).request('job_query', { job_id: 1 });
+      order.push('status');
+      expect(status.write).toEqual({ state: 'deferred', reason: 'contention', uncertain: false });
+      expect(await viewing).toEqual({ processing_restricted: false, entries: [], next: null });
+      expect(order).toEqual(['status', 'read']);
+      await vi.waitFor(() => expect(worker.diagnostics().stderr).toContain('fixture: read 1 released'));
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it('reports a read the worker failed with its own code, and an acknowledgement that did not commit as the worker settled it', async () => {
+    const refused = scriptedWorker({});
+    refused.worker.answer = async (type, fields) => {
+      refused.sent.push({ type, ...fields });
+      if (type === 'recovery_view') return { read_id: 4, state: 'pending' };
+      if (type === 'read_query') {
+        return { read_id: 4, state: 'failed', error: { code: 'recovery_refused', message: 'not owned' } };
+      }
+      return { read_id: 4, state: 'released' };
+    };
+    await expect(client(refused.worker).recovery.view(7)).rejects.toMatchObject({
+      name: 'WorkerErrorResponse', code: 'recovery_refused',
+    });
+    // Released even though it failed.
+    expect(refused.sent.map((request) => request.type)).toEqual(['recovery_view', 'read_query', 'read_release']);
+
+    const unsettled = { status: 'unsettled', write: 'uncertain' };
+    const { worker } = scriptedWorker({
+      job_submit: [job(1, 'queued')],
+      job_query: [job(1, 'failed', {
+        failure: 'the acknowledgement may have been recorded; the records show whether it was', result: unsettled,
+      })],
+    });
+    expect(await client(worker).recovery.acknowledge(7, OP)).toEqual({
+      jobId: 1,
+      state: 'failed',
+      refused: false,
+      result: unsettled,
+      failure: 'the acknowledgement may have been recorded; the records show whether it was',
+    });
+  });
+
   it('verifies the project\'s directory ownership inside its coordination before anything is submitted', async () => {
     const { worker, sent } = scriptedWorker({});
     const coordinator = createProjectOperationCoordinator();
@@ -187,8 +294,11 @@ describe('native recovery client', () => {
     expect(heldWhileVerifying).toBe(true);
     expect(sent).toEqual([]);
     // Records-only requests open no project storage and are not verified.
-    const view = scriptedWorker({ recovery_view: [{ page: { entries: [] } }] });
-    expect(await client(view.worker, { owned: () => { throw mismatch; } }).recovery.view(7)).toEqual({ entries: [] });
+    const view = scriptedWorker({ recovery_view: [{ page: EMPTY_PAGE }] });
+    expect(await client(view.worker, { owned: () => { throw mismatch; } }).recovery.view(7)).toEqual(EMPTY_PAGE);
+    // The read was accepted, retrieved and released.
+    expect(view.sent.map((request) => request.type)).toEqual(['recovery_view', 'read_query', 'read_release']);
+    expect(view.results.size).toBe(0);
   });
 
   it('in a gated session, takes the coordination only once the job is selected, and validates the project inside it before authorizing', async () => {
@@ -207,9 +317,9 @@ describe('native recovery client', () => {
     const coordinator = createProjectOperationCoordinator();
     const held = [];
     const relay = worker.jobRequest;
-    worker.jobRequest = (type, fields) => {
+    worker.jobRequest = (type, fields, options) => {
       held.push([type, coordinator.isActive(7)]);
-      return relay(type, fields);
+      return relay(type, fields, options);
     };
     let owned = () => {};
     const { recovery } = client(worker, { coordinator, owned: (project) => owned(project) });
@@ -242,9 +352,9 @@ describe('native recovery client', () => {
     const coordinator = createProjectOperationCoordinator();
     const submit = worker.jobRequest;
     let heldWhileSubmitting = null;
-    worker.jobRequest = (type, fields) => {
+    worker.jobRequest = (type, fields, options) => {
       heldWhileSubmitting ??= coordinator.isActive(7);
-      return submit(type, fields);
+      return submit(type, fields, options);
     };
     const { recovery } = client(worker, {
       coordinator,
@@ -304,10 +414,13 @@ describe('native recovery client', () => {
       items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png', 'src.png'] }, { ordinal: 1, state: 'uncertain', paths: ['b.png'] }],
       accepted: [['unreconciled', 1, 'b.png']],
     });
-    expect(sent.at(-3).job).toMatchObject({
+    expect(sent.at(-4).job).toMatchObject({
       action: 'settle', request_job: 1, coverage: 'rih', project_coverage: 'incomplete',
     });
-    // The worker held the request through the scan; settled, it is released.
+    // The settlement's own record is released once settled, ending its
+    // delivery owner; the worker held the request through the scan and
+    // settlement, and it is released last.
+    expect(sent.at(-2)).toEqual({ type: 'job_release', job_id: 2 });
     expect(sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
     expect(outcome.settlement).toMatchObject({ state: 'succeeded', result: { released: 1, requested: 2 } });
     expect(sent[0].job).toMatchObject({ action: 'accept_current_situation', operation_id: OP, obligations: 'c'.repeat(32) });
@@ -342,8 +455,9 @@ describe('native recovery client', () => {
     });
     const outcome = await client(refused.worker, { scan: () => { throw new Error('never'); } }).recovery.reconcile(7, OP);
     expect(outcome).toMatchObject({ request: { refused: true }, scan: null, settlement: null });
-    // A refusal retained no request, so nothing is held.
-    expect(refused.sent.map((request) => request.type)).toEqual(['job_submit', 'job_query']);
+    // A refusal retained no request, so nothing is held: its record is
+    // released only to end its delivery owner, and nothing is scanned.
+    expect(refused.sent.map((request) => request.type)).toEqual(['job_submit', 'job_query', 'job_release']);
   });
 
   it('runs one reconciliation of a project at a time, from its request until its release', async () => {
@@ -388,8 +502,10 @@ describe('native recovery client', () => {
     expect(await recovery.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
     const releases = sent.flatMap((request, index) => (request.type === 'job_release' ? [[request.job_id, index]] : []));
     const nextRequest = sent.findIndex((request) => request.type === 'job_submit' && request.submission === 3);
-    expect(releases.map(([jobId]) => jobId)).toEqual([1, 3]);
-    expect(releases[0][1]).toBeLessThan(nextRequest);
+    // Each settlement's record is released when it settles, before the
+    // request it settled; the first request before the next is submitted.
+    expect(releases.map(([jobId]) => jobId)).toEqual([2, 1, 4, 3]);
+    expect(releases[1][1]).toBeLessThan(nextRequest);
     expect(scans).toHaveLength(2);
   });
 
@@ -409,13 +525,17 @@ describe('native recovery client', () => {
         job(2, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } }),
       ],
       recovery_result: [() => { busy.push(['result', channel.busy()]); return page; }],
-      job_release: [(fields) => { busy.push(['release', channel.busy()]); return job(fields.job_id, 'succeeded'); }],
+      job_release: Array.from({ length: 2 }, () => (fields) => {
+        busy.push([`release ${fields.job_id}`, channel.busy()]);
+        return job(fields.job_id, 'succeeded');
+      }),
     });
     channel = nativeJobChannel(worker);
     const { recovery } = client(worker, { scan: (request) => { busy.push(['scan', channel.busy()]); return report(request); } });
     expect(await recovery.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
-    expect(sent.map((request) => request.type)).toEqual(['job_submit', 'job_query', 'recovery_result', 'job_submit', 'job_query', 'job_release']);
-    expect(busy).toEqual([['result', true], ['scan', true], ['release', true]]);
+    expect(sent.map((request) => request.type))
+      .toEqual(['job_submit', 'job_query', 'recovery_result', 'job_submit', 'job_query', 'job_release', 'job_release']);
+    expect(busy).toEqual([['result', true], ['scan', true], ['release 2', true], ['release 1', true]]);
     expect(channel.busy()).toBe(false);
 
     // A shutdown during the scan admits no settlement, and retires the
@@ -431,7 +551,17 @@ describe('native recovery client', () => {
     });
     await expect(stoppingRecovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'native_unavailable' });
     stopping.exit();
-    await expect(shutdown).resolves.toEqual({ code: 0, signal: null });
+    await expect(shutdown).resolves.toEqual({
+      complete: true,
+      exit: { code: 0, signal: null },
+      unconfirmed: false,
+      incomplete: false,
+      // The stand-in never answers the shutdown, and nothing waited for it.
+      answered: false,
+      retirement: null,
+      outstanding: { deliveries: 0, jobs: [], results: [] },
+      diagnostics: null,
+    });
     expect(stopping.sent.map((request) => request.type))
       .toEqual(['job_submit', 'job_query', 'recovery_result', 'engine_shutdown', 'job_release', 'close']);
   });
@@ -451,6 +581,129 @@ describe('native recovery client', () => {
       expect(sent.map((request) => request.type)).toEqual(['job_submit', 'job_query', 'job_release']);
       expect(sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
     }
+  });
+
+  it('releases the delivery owner of every job it saw settled, whatever the settlement, and keeps a reconciliation request held until its own release', async () => {
+    const owner = (jobId) => String(900 + jobId);
+    const issued = (jobId) => job(jobId, 'queued', { owner: owner(jobId) });
+    const token = 'ef'.repeat(16);
+    const waiting = (jobId) => job(jobId, 'running', { gate: { state: 'waiting', token, bytes: 0, paths: 0, received: 0 } });
+    const authorized = (fields) => job(fields.job_id, 'running', { gate: { state: 'authorized' } });
+    const presented = (worker) => {
+      const requests = [];
+      const relay = worker.jobRequest;
+      worker.jobRequest = (type, fields, options = {}) => {
+        requests.push([type, fields.job_id ?? null, options.owner ?? null]);
+        return relay(type, fields, options);
+      };
+      return requests;
+    };
+    const { worker } = scriptedWorker({
+      job_submit: [1, 2, 3, 4].map(issued),
+      job_query: [
+        waiting(1), waiting(1), job(1, 'succeeded', { result: { status: 'checked' } }),
+        waiting(2), waiting(2), job(2, 'failed', { failure: 'refused: no', result: { status: 'refused', reason: 'no' } }),
+        waiting(3), waiting(3), job(3, 'failed', { failure: 'the native database cannot be opened' }),
+        waiting(4), waiting(4), job(4, 'cancelled'),
+      ],
+      job_proceed: [authorized, authorized, authorized],
+      job_cancel: [job(4, 'running', { stop_requested: true, gate: { state: 'closed' } })],
+    });
+    worker.gated = true;
+    const requests = presented(worker);
+    let owned = () => {};
+    const { recovery } = client(worker, { owned: (project) => owned(project) });
+    const channel = nativeJobChannel(worker);
+    expect(await recovery.checkAgain(7)).toMatchObject({ jobId: 1, state: 'succeeded' });
+    expect(await recovery.keep(7, OP)).toMatchObject({ jobId: 2, refused: true });
+    expect(await recovery.acknowledge(7, OP)).toMatchObject({ jobId: 3, state: 'failed', failure: 'the native database cannot be opened' });
+    // Refused at its gate: never authorized, stopped, and released before the refusal is reported.
+    owned = () => { throw Object.assign(new Error('Project directory belongs to a different project.'), { code: 'MARKER_MISMATCH' }); };
+    await expect(recovery.dispose(7, OP, { ordinal: 0, mode: 'file' })).rejects.toMatchObject({ code: 'project_not_owned' });
+    // Each release presents the job's own owner, once, after the terminal status it settled from.
+    for (const jobId of [1, 2, 3, 4]) {
+      const mine = requests.filter(([, id]) => id === jobId);
+      expect(mine.filter(([type]) => type === 'job_release')).toEqual([['job_release', jobId, owner(jobId)]]);
+      expect(mine.at(-1)[0]).toBe('job_release');
+      expect(mine.at(-2)[0]).toBe('job_query');
+    }
+    expect(channel.communication()).toMatchObject({ owned: 0, ownerReservations: 0, peaks: { owned: 1 } });
+
+    // Many settled checks leave no owner behind: the population does not grow.
+    const checks = 300;
+    const many = scriptedWorker({
+      job_submit: Array.from({ length: checks }, (_, index) => issued(index + 1)),
+      job_query: Array.from({ length: checks }, () => (fields) => job(fields.job_id, 'succeeded', { result: { status: 'checked' } })),
+    });
+    const manyRequests = presented(many.worker);
+    const manyChannel = nativeJobChannel(many.worker);
+    const { recovery: manyRecovery } = client(many.worker);
+    const after = [];
+    for (let wave = 0; wave < checks / 50; wave += 1) {
+      await Promise.all(Array.from({ length: 50 }, () => manyRecovery.checkAgain(7)));
+      after.push(manyChannel.communication().owned);
+    }
+    expect(after).toEqual([0, 0, 0, 0, 0, 0]);
+    const releases = manyRequests.filter(([type]) => type === 'job_release');
+    expect(releases).toHaveLength(checks);
+    expect(releases.every(([, jobId, presentedOwner]) => presentedOwner === owner(jobId))).toBe(true);
+    // One project's checks run one at a time; the next may be admitted while
+    // the last one's release is still answered, never more.
+    const { peaks } = manyChannel.communication();
+    expect(peaks.owned).toBeGreaterThanOrEqual(1);
+    expect(peaks.owned).toBeLessThanOrEqual(2);
+    expect(peaks.activeOwners).toBeLessThanOrEqual(2);
+
+    // A terminal reconciliation request keeps its owner through the scan; its
+    // settlement's owner ends when it settles, the request's at its release.
+    const header = { operation_id: OP, project_id: 7, root_label: 'project', generation: GENERATION, acceptance: false,
+      items: 1, accepted: 0, paths: 1 };
+    const held = scriptedWorker({
+      job_submit: [issued(1), issued(2)],
+      job_query: [
+        job(1, 'succeeded', { result: { status: 'reconciliation' } }),
+        job(2, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } }),
+      ],
+      recovery_result: [{ job_id: 1, request: header, offset: 0,
+        items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png'] }], accepted: [], next: null }],
+    });
+    const heldRequests = presented(held.worker);
+    const heldChannel = nativeJobChannel(held.worker);
+    const during = [];
+    const { recovery: holding } = client(held.worker, {
+      scan: (request) => {
+        during.push(heldChannel.communication().owned);
+        return { nativeReconciliation: { operationId: request.operationId, acceptance: false, project: 'complete',
+          coverage: [{ path: 'a.png', coverage: 'reconciled' }] } };
+      },
+    });
+    expect(await holding.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
+    expect(during).toEqual([1]);
+    expect(heldRequests.filter(([type]) => type === 'recovery_result')).toEqual([['recovery_result', 1, owner(1)]]);
+    expect(heldRequests.filter(([type]) => type === 'job_release')).toEqual([
+      ['job_release', 2, owner(2)], ['job_release', 1, owner(1)],
+    ]);
+    expect(heldChannel.communication()).toMatchObject({ owned: 0 });
+  });
+
+  it('keeps the settlement it saw when a release is lost, and the owner whose release is unknown until the worker exits', async () => {
+    const lost = scriptedWorker({
+      job_submit: [job(1, 'queued', { owner: '901' })],
+      job_query: [job(1, 'succeeded', { result: { status: 'checked' } })],
+      job_release: [() => { throw new NativeWorkerError('closed', 'the native worker connection was closed'); }],
+    });
+    let reported = null;
+    const pending = client(lost.worker).recovery.checkAgain(7).then((outcome) => { reported = outcome; return outcome; });
+    await vi.waitFor(() => expect(lost.sent.at(-1)).toEqual({ type: 'close' }));
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    // Its reservation outlasts the release until the exit is confirmed.
+    expect(reported).toBeNull();
+    expect(nativeJobChannel(lost.worker).busy()).toBe(true);
+    lost.exit();
+    expect(await pending).toMatchObject({ jobId: 1, state: 'succeeded', result: { status: 'checked' } });
+    // Never taken as released: the owner ends only with the session.
+    expect(nativeJobChannel(lost.worker).communication()).toMatchObject({ owned: 1 });
+    expect(lost.sent.filter((request) => request.type === 'job_release')).toHaveLength(1);
   });
 
   it('keeps a reconciliation reserved until the worker confirms its request released or its exit is confirmed', async () => {
@@ -560,9 +813,12 @@ describe('native recovery client', () => {
     expect(await client(whole.worker).recovery.obligations(7, OP, 'keep')).toEqual({
       digest: 'a'.repeat(32), obligations: [['kept_stage', 0, 's'], ['unauthorized', 1, 'x']],
     });
-    expect(whole.sent.map((request) => request.offset)).toEqual([0, 1]);
+    expect(whole.sent.filter((request) => request.type === 'recovery_obligations').map((request) => request.offset))
+      .toEqual([0, 1]);
     const changed = scriptedWorker({
-      recovery_obligations: [page('a'.repeat(32), 0, [['kept_stage', 0, 's']], 1), page('b'.repeat(32), 1, [], null)],
+      recovery_obligations: [
+        page('a'.repeat(32), 0, [['kept_stage', 0, 's']], 1), page('b'.repeat(32), 1, [['unauthorized', 1, 'x']], null),
+      ],
     });
     await expect(client(changed.worker).recovery.obligations(7, OP, 'keep')).rejects.toMatchObject({ code: 'obligations_changed' });
   });

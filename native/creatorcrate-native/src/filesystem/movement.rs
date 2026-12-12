@@ -54,8 +54,8 @@ use super::publish::vacant;
 use super::read::{self, EntryKind, entry_kind};
 use super::removal::{self, Outcome, Removal};
 use super::workspace::{
-    ContainedRoot, Flow, FsError, FsErrorKind, Workspace, WorkspaceArea, classify, failure,
-    plain_name, relative_path,
+    ContainedRoot, Flow, FsError, FsErrorKind, Workspace, WorkspaceArea, classify,
+    classify_after, failure_after, plain_name, relative_path,
 };
 
 /// Renames `from` in `from_dir` to `to` in `to_dir` without replacing an
@@ -151,13 +151,17 @@ pub(crate) fn move_entry_checked(
         return Ok(None);
     }
     let Prepared { from, from_name, to, to_name, .. } = prepared?;
-    rename_no_replace(&from.dir, from_name, &to.dir, to_name)
-        .map_err(|error| rename_failure(error, &what))?;
-    Ok(Some(Moved {
+    // What a completed movement reports is made before the rename (AR-01).
+    let moved = Moved {
         kind,
         source: source_path.to_owned(),
         destination: destination_path.to_owned(),
-    }))
+    };
+    let renamed = rename_no_replace(&from.dir, from_name, &to.dir, to_name);
+    #[cfg(test)]
+    crate::allocations::issued(source_path);
+    renamed.map_err(|error| rename_failure(error, &what))?;
+    Ok(Some(moved))
 }
 
 /// Renames the `kind` entry at `path` beneath `root` to `name` in the same
@@ -559,7 +563,8 @@ pub(super) fn noun(kind: EntryKind) -> &'static str {
 /// Unlike its hard-link request, Linux CIFS does not report other rename
 /// failures as `EOPNOTSUPP`, so here it is not ambiguous. This settlement is
 /// for no-replace renames only; an overwriting rename is not settled by it
-/// (see `replacement`).
+/// (see `replacement`). The rename was issued, so the failure is written as
+/// after an effect ([`FsError::after_effect`]).
 pub(super) fn rename_failure(error: io::Error, what: &str) -> FsError {
     let Some(errno) = error.raw_os_error().map(Errno::from_raw_os_error) else {
         // The wrapper refused a name before any system call.
@@ -584,13 +589,13 @@ pub(super) fn rename_failure(error: io::Error, what: &str) -> FsError {
         | Errno::DQUOT
         | Errno::MLINK
         | Errno::NAMETOOLONG
-        | Errno::LOOP => return classify(what, error),
+        | Errno::LOOP => return classify_after(what, error),
         _ => (
             FsErrorKind::Uncertain,
             "the outcome is unknown; the source and destination are left as they are",
         ),
     };
-    failure(kind, what, meaning, error)
+    failure_after(kind, what, meaning, error)
 }
 
 const CAPTURED: &str = "it holds a captured original awaiting its disposition";
@@ -633,6 +638,20 @@ impl<'a> Retained<'a> {
     /// `<slot>/<name>`.
     pub fn relative_path(&self) -> String {
         format!("{}/{}", self.slot.name(), self.name)
+    }
+
+    /// The name of the slot that retains the entry, without allocating: what
+    /// an outcome records once the capture was issued.
+    pub fn slot_name(&self) -> &str {
+        self.slot.name()
+    }
+
+    /// Whether the retained entry is a directory that holds nothing, read
+    /// in its slot without following a link. Read-only; it authorizes
+    /// nothing, and `dispose` still decides again.
+    pub fn holds_nothing(&self) -> Result<bool, FsError> {
+        let opened = self.root.open_directory_nofollow(&self.name)?;
+        Ok(opened.entries()?.next().transpose()?.is_none())
     }
 
     /// Where the entry is kept, for reports.
@@ -690,10 +709,7 @@ impl<'a> Retained<'a> {
     fn unsettled(mut self, mut error: FsError) -> (FsError, Self) {
         self.slot.retain(UNSETTLED);
         self.settled = false;
-        error.append(&format!(
-            "; the retention slot {} is kept",
-            self.slot.location().display()
-        ));
+        error.note(format_args!("; the retention slot {} is kept", self.slot.shown(None)));
         (error, self)
     }
 
@@ -1004,7 +1020,7 @@ pub fn capture<'a>(
 }
 
 /// The outcome of `capture_checked`.
-pub(super) enum Checked<'a> {
+pub(crate) enum Checked<'a> {
     Capture(Capture<'a>),
     /// The source's own lookup established that nothing is at the source
     /// path, as `Unmoved::absent` defines it: nothing moved, and the unused
@@ -1018,7 +1034,7 @@ pub(super) enum Checked<'a> {
 
 /// `capture`, with the operation-time authorization `check` of
 /// `move_entry_checked`. A refusal by `check` is a `Refused` capture.
-pub(super) fn capture_checked<'a>(
+pub(crate) fn capture_checked<'a>(
     source: &ContainedRoot,
     source_path: &str,
     kind: EntryKind,
@@ -1042,13 +1058,16 @@ pub(super) fn capture_checked<'a>(
             return refused_before_capture(error, slot.remove_empty().err(), decide);
         }
     };
+    // Made before the capture's rename, so a capture allocates nothing for
+    // what it retains once it took effect (AR-01).
+    let source_path_kept = source_path.to_owned();
     let moved = move_entry_checked(source, source_path, &root, &name, kind, check, decide);
     let retained = Retained {
         slot,
         root,
         kind,
         name,
-        source: source_path.to_owned(),
+        source: source_path_kept,
         settled: true,
     };
     Checked::Capture(match moved {

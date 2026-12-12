@@ -17,15 +17,33 @@
 //! accepted recovery functions then decide everything else, and nothing here
 //! decides eligibility on their behalf.
 //!
-//! **Records-only requests** run on the protocol session's own connection and
-//! never open project storage ([`Session`]): the Recovery Details projection
-//! (`recovery_view`), the obligations a legacy Keep or "Accept current
-//! situation" would relinquish (`recovery_obligations`), and the pages of a
-//! reconciliation request that a recovery job retained (`recovery_result`).
+//! **Records-only requests** never open project storage ([`Session`]). The
+//! Recovery Details projection (`recovery_view`) and the obligations a legacy
+//! Keep or "Accept current situation" would relinquish
+//! (`recovery_obligations`) read the database, so the protocol thread only
+//! validates them and hands them to the session's read service
+//! (`crate::reads`), which answers them later on a read-only connection of
+//! its own; the pages of a reconciliation request that a recovery job
+//! retained (`recovery_result`) are answered at once from the engine.
 //!
-//! **Recovery jobs** ([`run`]) are jobs of their project, so the engine's
-//! project grant keeps every other job of the project out for their whole
-//! duration. Each opens its own connection for the session's database
+//! **Acknowledgement** is a database-only decision ([`Acknowledgement`]):
+//! its job owns the operation, then the session's write owner attempts the
+//! decision and its write in one transaction (`super::acknowledge_in`),
+//! holding no execution worker while it waits. A committed attempt's decision
+//! is the outcome, an attempt after one whose commit was uncertain recognizes
+//! that commit from the records, and a request that did not commit reports
+//! whether it certainly did not, may have, or was refused for its authority
+//! ([`Outcome::Unsettled`]), never as a business refusal. Every other action
+//! still runs as a synchronous body with its own connection.
+//!
+//! **Recovery jobs** ([`run`]) act on an operation only once they own it
+//! (`crate::jobs::Ownership`): an action about one operation takes its
+//! ownership before it reads the record it decides from, and a pass takes
+//! each operation's in turn (`super::recover`). An operation another job
+//! owns is answered at once with that job ([`Outcome::InProgress`]), never
+//! waited for, and nothing else is refused. They are also still jobs of
+//! their project, so the engine's project grant keeps every other job of the
+//! project out for their whole duration. Each opens its own connection for the session's database
 //! generation and closes it before it returns, so no connection is shared
 //! between threads and every write stays generation-checked; no transaction
 //! is held across storage or IPC. On an archived project every mutation, scan
@@ -50,17 +68,23 @@
 //! files" or "Accept current situation" is retained held by its job, so
 //! neither expiry nor eviction removes it during a long scan, and paged to
 //! Node, which validates it against the records under its project lock and
-//! scans. A settlement job then settles exactly that retained request with
-//! the scan's coverage, one code per requested path in request order, and
+//! scans. The request job hands its ownership of the operation to that held
+//! request (`Ownership::hand_off`), so between the request and its
+//! settlement no other decision about the operation can act, while every
+//! other operation stays free. A settlement job then takes that ownership
+//! over and settles exactly that retained request with the scan's coverage,
+//! one code per requested path in request order, and
 //! `legacy::settle_reconciled` validates it against the records once more.
 //! Node releases the hold (`job_release`) once the request is settled or
-//! abandoned; an unreleased hold ends with the session. A request with more
+//! abandoned, which ends the ownership it carried; an unreleased hold ends
+//! with the session. A request with more
 //! paths than one settlement frame carries is refused before anything is
 //! scanned.
 //!
-//! **Registration.** A registration round is delivered by the job that holds
-//! its operation's project grant ([`register`]): the job presents the round's
-//! authority at its gate and waits, holding its grants, for Node to attempt
+//! **Registration.** A registration round is delivered by the job that owns
+//! its operation ([`register`]): the job presents the round's
+//! authority at its gate and waits, parked but holding its project grant and
+//! the operation, for Node to attempt
 //! the existing registration transaction, which writes the business rows and
 //! the receipt atomically, and report how the attempt ended. The job then
 //! settles the round from the persisted receipt alone, so a lost reply, a
@@ -91,16 +115,23 @@ use crate::filesystem::workspace::{
     ContainedRoot, Flow, InputFile, WorkspaceArea, classify, flush_directory, relative_path,
 };
 use crate::jobs::{
-    Attempt, Engine, Execution, Registration, RegistrationWait, Retained, UnknownJob,
+    Attempt, Authority, Class, Completion, Continuation, Decision as WriteDecision, Disposition,
+    Engine, Execution,
+    Identity, Need, Next, Ownership, OwnershipRefused, Refusal, Registration, RegistrationWait,
+    Resource, Retained, UnknownJob, Wait, Work, WriteClass, WriteOutcome,
 };
+use crate::persistence::records::Write as Transaction;
 use crate::persistence::records::{ItemRecord, OperationId, OperationRecord, Origin, Phase};
+use crate::reads::Read;
+use crate::persistence::generated::{Registered, Unregistered, registers_natively};
 use crate::persistence::registration::{RegistrationRequest, RoundSettlement};
-use crate::persistence::{PersistenceError, Store, is_workspace_token};
+use crate::persistence::{Failure, PersistenceError, Store, is_workspace_token};
 
 use super::legacy::{
     self, Access, Coverage, DisposalTarget, ProjectCoverage, ReconciliationRequest, Relinquished,
     Settlement,
 };
+use super::generated::{Checking, Disposing, Entries, Retrying};
 use super::projection::{self, Cursor};
 use super::{Condition, Presence, Report};
 
@@ -307,7 +338,8 @@ impl Composition {
                 NATIVE_AREA_PREFIX,
                 workspace_bytes,
             ),
-        ))
+        )
+        .with_directory(project.directory.clone()))
     }
 
     /// Opens the managed Watermark at `path`, relative to the managed
@@ -322,10 +354,34 @@ impl Composition {
             .map_err(|e| format!("the managed Watermark cannot be opened: {e}"))
     }
 
+    /// The database generation the composition was opened for.
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// The label of the projects root every project scope is granted under
+    /// ([`Composition::project_scope`]).
+    pub(crate) fn root_label(&self) -> &str {
+        &self.root_label
+    }
+
+    /// How the storage of every project scope it grants compares names: the
+    /// grant's own ([`Scope::grant`]), not established, so folded.
+    pub(crate) fn names(&self) -> crate::durable::Names {
+        crate::durable::Names::default()
+    }
+
     /// A connection of the job's own, for the session's generation.
     pub(crate) fn store(&self) -> Result<Store, String> {
         Store::open_expecting(&self.database, &self.generation)
             .map_err(|e| format!("the native database cannot be opened: {e}"))
+    }
+
+    /// The composition's business dispositions, as the shared cleanup
+    /// consults them (`generated::cleanup::Disposals`).
+    pub(crate) fn disposals(self: &Arc<Self>) -> crate::generated::cleanup::Disposals {
+        let composition = Arc::clone(self);
+        Arc::new(move |record, item| (composition.dispositions)(record, item))
     }
 }
 
@@ -513,6 +569,60 @@ fn read_marker(workspace: &Dir) -> io::Result<Marker> {
     }))
 }
 
+/// The application's project directory ownership marker: `creatorcrate-owner/1
+/// <token>\n`, the token 64 lowercase hexadecimal digits
+/// (`src/storage/project-ownership-marker.js`).
+const PROJECT_MARKER_PREFIX: &str = "creatorcrate-owner/1 ";
+const PROJECT_MARKER_BYTES: usize = PROJECT_MARKER_PREFIX.len() + 64 + 1;
+
+/// The token of the ownership marker of `project`, a project directory
+/// opened beneath the projects root (F5): `Ok(Err(why))` where it is
+/// missing, a link, not a regular file or malformed, so it binds nothing.
+/// Read through the opened directory, without following a link or blocking
+/// on a special file, never more than a marker's bytes, in the application's
+/// format ([`PROJECT_MARKER_PREFIX`]); no new format is made.
+pub(crate) fn project_marker(project: &ContainedRoot) -> io::Result<Result<String, &'static str>> {
+    use io::Read as _;
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let fd = match rustix::fs::openat(
+        project.dir(),
+        WORKSPACE_MARKER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Err("is missing")),
+        Err(Errno::LOOP) => return Ok(Err("is a symbolic link")),
+        Err(e) => return Err(e.into()),
+    };
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(Err("is not a regular file"));
+    }
+    let mut bytes = [0u8; PROJECT_MARKER_BYTES + 1];
+    let mut read = 0;
+    let mut limited = file.take(PROJECT_MARKER_BYTES as u64 + 1);
+    loop {
+        match limited.read(&mut bytes[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+        if read == bytes.len() {
+            break;
+        }
+    }
+    let token = bytes[..read]
+        .strip_prefix(PROJECT_MARKER_PREFIX.as_bytes())
+        .and_then(|rest| rest.strip_suffix(b"\n"))
+        .filter(|token| token.len() == 64 && token.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+        .and_then(|token| std::str::from_utf8(token).ok());
+    Ok(token.map(str::to_owned).ok_or("is malformed"))
+}
+
 fn parse_marker(bytes: &[u8]) -> Option<&str> {
     let token = bytes
         .strip_prefix(MARKER_PREFIX.as_bytes())?
@@ -591,6 +701,12 @@ pub struct Project {
 }
 
 impl Project {
+    /// What [`Project::parse`] reads of the `scope` object.
+    pub(crate) const SHAPE: crate::specification::json::Shape = {
+        use crate::specification::json::Shape;
+        Shape::Object(&[("project_id", Shape::Leaf), ("directory", Shape::Leaf), ("archived", Shape::Leaf)])
+    };
+
     /// Parses the `scope` object a request or a specification names.
     pub(crate) fn parse(value: Option<&Value>) -> Result<Project, String> {
         let malformed = || {
@@ -613,7 +729,8 @@ impl Project {
             .ok_or_else(malformed)?;
         if !plain_component(directory) {
             return Err(format!(
-                "the project directory {directory:?} is not one plain path component"
+                "the project directory {:?} is not one plain path component",
+                crate::specification::shown(directory)
             ));
         }
         if directory.eq_ignore_ascii_case(RESERVED_WORKSPACE) {
@@ -695,6 +812,8 @@ enum Action {
         obligations: String,
     },
     Settle {
+        /// The job whose held record carries the request.
+        request_job: u64,
         request: Arc<ReconciliationRequest>,
         coverage: Vec<(String, Coverage)>,
         project: ProjectCoverage,
@@ -713,6 +832,9 @@ pub enum Outcome {
         /// fails the job: the committed rounds stay reported, and the
         /// reports are those of the last pass that completed.
         unfinished: Option<String>,
+        /// What the check entered of this generation's generated
+        /// operations (`super::generated`).
+        entries: Entries,
     },
     Kept,
     Acknowledged,
@@ -729,6 +851,25 @@ pub enum Outcome {
         requested: usize,
     },
     Refused(String),
+    /// A database-only decision that did not commit, with its write's
+    /// disposition (`crate::jobs::Disposition`): certainly not applied, with
+    /// the class of failure where one persists; uncertain until the records
+    /// are read again; or refused for its authority. Never a business
+    /// refusal, which is [`Outcome::Refused`].
+    Unsettled {
+        disposition: &'static str,
+        reason: Option<&'static str>,
+    },
+    /// Job `job` owns the operation, so nothing was done: its producer is
+    /// still running, or another decision about it is under way or carries
+    /// an outstanding request. `same_request` when that request is this very
+    /// one, whose job is then the reference to follow. Settles the job as a
+    /// refusal.
+    InProgress {
+        operation_id: OperationId,
+        job: u64,
+        same_request: bool,
+    },
 }
 
 /// The registration rounds a check delivered, and how many of them the
@@ -888,6 +1029,7 @@ fn settlement(
         }
     };
     Ok(Action::Settle {
+        request_job: job_id,
         request,
         coverage,
         project,
@@ -912,12 +1054,235 @@ fn retained_request(
     }
 }
 
-/// Runs one recovery job and retains its outcome.
+/// The job that carries out `request` with `composition`: an acknowledgement
+/// is an [`Acknowledgement`], whose decision the session's write owner
+/// attempts; every other action is a synchronous recovery body ([`run`]).
+pub fn work(composition: &Arc<Composition>, request: Request) -> Work {
+    let Request { project, action } = request;
+    match action {
+        Action::Acknowledge { id } => Work::Continuation(Box::new(Acknowledgement {
+            project: project.id,
+            root_label: composition.root_label.clone(),
+            generation: composition.generation.clone(),
+            id,
+            _authority: None,
+        })),
+        action => Work::Recovery {
+            composition: Arc::clone(composition),
+            request: Request { project, action },
+        },
+    }
+}
+
+/// The acknowledgement of one resolved notice, a database-only decision
+/// (AP-07) executed as a continuation: its first step takes the ownership of
+/// the operation, which it keeps across its waits, then it waits, holding no
+/// worker, for a database request unit and for the session's write owner to
+/// attempt [`Acknowledgement::write`]. The decision is made in that
+/// transaction from the records it reads, so a rolled-back attempt decides
+/// nothing; only the committed attempt's decision is the outcome.
+pub struct Acknowledgement {
+    project: i64,
+    root_label: String,
+    generation: String,
+    id: OperationId,
+    /// The ownership of the operation, taken by the first step and held, not
+    /// read, until the job settles: the write owner attempts the write only
+    /// for the job that owns it.
+    _authority: Option<Authority>,
+}
+
+/// What a committed acknowledgement attempt decided.
+enum Acknowledged {
+    Now,
+    /// The notice is already acknowledged: this request's own earlier
+    /// attempt did it if that attempt's commit was uncertain, since nothing
+    /// else acts on an owned operation, and otherwise a refusal.
+    Already,
+    Refused(String),
+}
+
+const NOT_A_NOTICE: &str = "it is not an unacknowledged resolved notice";
+
+impl Acknowledgement {
+    /// Retains `outcome` and ends the job, failed unless it acknowledged. A
+    /// committed acknowledgement is the job's whole work, so it is declared
+    /// complete: a stop or retirement accepted while its write waited, which
+    /// interrupted nothing of it, never turns it into `cancelled` (WP3A-R1
+    /// F1).
+    fn end(execution: &Execution<'_>, outcome: Outcome) -> Next {
+        if matches!(outcome, Outcome::Acknowledged) {
+            execution.complete();
+        }
+        let failure = match &outcome {
+            Outcome::Acknowledged => None,
+            Outcome::Refused(why) => Some(format!("refused: {why}")),
+            Outcome::InProgress { .. } => Some(format!("refused: {}", in_progress_reason(&outcome))),
+            Outcome::Unsettled { disposition, reason } => Some(match (*disposition, reason) {
+                ("uncertain", _) => {
+                    "the acknowledgement may have been recorded; the records show whether it was"
+                        .to_owned()
+                }
+                ("unauthorized", _) => {
+                    "the acknowledgement's authority is no longer valid; nothing was recorded".to_owned()
+                }
+                (_, Some(reason)) => format!("the acknowledgement was not recorded ({reason})"),
+                (_, None) => "the acknowledgement was not attempted".to_owned(),
+            }),
+            _ => None,
+        };
+        execution.retain(Arc::new(outcome));
+        Next::Done(failure.map_or(Ok(()), Err))
+    }
+
+    fn unsettled(disposition: Disposition) -> Outcome {
+        Outcome::Unsettled {
+            disposition: disposition.name(),
+            reason: match disposition {
+                Disposition::NotApplied(class) => class.map(|class| class.name()),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Continuation for Acknowledgement {
+    fn kind(&self) -> &'static str {
+        "recovery"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            generation: Some(self.generation.as_str().into()),
+            operation: Some(self.id.as_str().into()),
+            phase: "acknowledge",
+            item: None,
+        }
+    }
+
+    fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+        match completion {
+            Completion::Started | Completion::Authorized(_) => {
+                if execution.stop_requested() {
+                    return Next::Done(Ok(()));
+                }
+                match execution.own(&self.generation, self.id.as_str()) {
+                    Ok(owned) => self._authority = Some(owned.into_authority()),
+                    Err(OwnershipRefused::Held { job, .. }) => {
+                        let outcome = Outcome::InProgress {
+                            operation_id: self.id.clone(),
+                            job,
+                            same_request: false,
+                        };
+                        return Acknowledgement::end(execution, outcome);
+                    }
+                    Err(OwnershipRefused::Retired) => {
+                        let outcome = Outcome::Refused(
+                            "the worker session is ending; no recovery decision is taken".to_owned(),
+                        );
+                        return Acknowledgement::end(execution, outcome);
+                    }
+                }
+                let needs = vec![(Resource::DatabaseRequests, Need::count(1))];
+                Next::Await(
+                    self,
+                    Wait::Reserve {
+                        class: Class::Ordinary,
+                        needs,
+                    },
+                )
+            }
+            Completion::Reserved(reservation) => Next::Await(
+                self,
+                Wait::Write {
+                    class: WriteClass::Ordinary,
+                    reservation,
+                },
+            ),
+            // Nothing was attempted: a stop, or the session's retirement,
+            // ended the wait for a request unit, so it is known not applied
+            // and the job settles cancelled.
+            Completion::Stopped | Completion::Retired => {
+                execution.retain(Arc::new(Acknowledgement::unsettled(Disposition::NotApplied(None))));
+                Next::Done(Ok(()))
+            }
+            Completion::Unreservable(_)
+            | Completion::Unauthorized
+            | Completion::Claimed
+            | Completion::Settled
+            | Completion::Unowned => Acknowledgement::end(
+                execution,
+                Acknowledgement::unsettled(Disposition::NotApplied(None)),
+            ),
+            // Retirement refused the write before any attempt, or ended it
+            // unattempted at the drain deadline: known not applied, as when
+            // it ended the wait for a request unit.
+            Completion::Written(written)
+                if !written.uncertain
+                    && matches!(written.outcome, WriteOutcome::NotAttempted(Refusal::Retired)) =>
+            {
+                execution.retain(Arc::new(Acknowledgement::unsettled(Disposition::NotApplied(None))));
+                Next::Done(Ok(()))
+            }
+            Completion::Written(written) => {
+                let disposition = written.disposition();
+                let uncertain = written.uncertain;
+                let outcome = match written.outcome {
+                    WriteOutcome::Committed(decision) => match decision.take::<Acknowledged>() {
+                        Some(Acknowledged::Now) => Outcome::Acknowledged,
+                        Some(Acknowledged::Already) if uncertain => Outcome::Acknowledged,
+                        Some(Acknowledged::Already) => {
+                            Outcome::Refused(format!("{}: {NOT_A_NOTICE}", self.id.as_str()))
+                        }
+                        Some(Acknowledged::Refused(why)) => Outcome::Refused(why),
+                        None => return Next::Done(Err("the acknowledgement decided nothing".to_owned())),
+                    },
+                    _ => Acknowledgement::unsettled(disposition),
+                };
+                Acknowledgement::end(execution, outcome)
+            }
+            Completion::Resumed | Completion::Joined => {
+                Next::Done(Err("the acknowledgement resumed unexpectedly".to_owned()))
+            }
+        }
+    }
+
+    fn write(&self, w: &Transaction<'_>) -> Result<WriteDecision, PersistenceError> {
+        let mine = |record: &OperationRecord| {
+            record.project_id == Some(self.project) && record.root_label == self.root_label
+        };
+        if w
+            .operation(&self.id)?
+            .is_some_and(|record| mine(&record) && record.acknowledged_at.is_some())
+        {
+            return Ok(WriteDecision::new(Acknowledged::Already));
+        }
+        let decided = super::acknowledge_in(w, Some(self.project), &self.root_label, &self.id)?;
+        Ok(WriteDecision::new(match decided {
+            Ok(()) => Acknowledged::Now,
+            Err(DurableError::Refused(why)) => Acknowledged::Refused(why),
+            Err(other) => Acknowledged::Refused(other.to_string()),
+        }))
+    }
+}
+
+/// What a recovery body established: its outcome, or the continuation its
+/// job is handed over to (`super::generated`).
+enum Handled {
+    Done(Outcome),
+    Continue(Box<dyn Continuation>),
+}
+
+/// Runs one recovery job's synchronous body and retains its outcome, or
+/// hands the job over to the continuation that carries it on
+/// (`jobs::Work::run`): "Check again" once its synchronous part is done, and
+/// a retry or explicit disposal of this generation's generated operation
+/// (`super::generated`).
 pub fn run(
-    composition: &Composition,
+    composition: &Arc<Composition>,
     request: Request,
     execution: &Execution,
-) -> Result<(), String> {
+) -> Next {
     let mut decide = || {
         if execution.stop_requested() {
             Flow::Stop
@@ -925,15 +1290,35 @@ pub fn run(
             Flow::Continue
         }
     };
-    let mut store = composition.store()?;
-    let result = execute(composition, &mut store, request, execution, &mut decide);
+    let mut store = match composition.store() {
+        Ok(store) => store,
+        Err(error) => return Next::Done(Err(error)),
+    };
+    let identity = request_identity(&request);
+    let result = execute(
+        composition,
+        &mut store,
+        request,
+        identity.as_deref(),
+        execution,
+        &mut decide,
+    );
     let closed = store
         .close()
         .map_err(|e| format!("the native database connection did not close: {e}"));
     let failure = match result {
-        Ok(outcome) => {
+        Ok((Handled::Continue(next), _)) => {
+            return match closed {
+                Ok(()) => Next::Await(next, Wait::Yield),
+                Err(error) => Next::Done(Err(error)),
+            };
+        }
+        Ok((Handled::Done(outcome), owned)) => {
             let refused = match &outcome {
                 Outcome::Refused(why) => Some(format!("refused: {why}")),
+                Outcome::InProgress { .. } => {
+                    Some(format!("refused: {}", in_progress_reason(&outcome)))
+                }
                 Outcome::Checked {
                     unfinished: Some(error),
                     ..
@@ -942,9 +1327,13 @@ pub fn run(
             };
             // Node scans and settles a request after its job has settled, for
             // as long as the scan takes; it releases the hold once settled or
-            // abandoned.
+            // abandoned. The operation stays owned by the request meanwhile,
+            // and by nothing else.
             if matches!(outcome, Outcome::Reconciliation { .. }) {
                 execution.retain_held(Arc::new(outcome));
+                if let (Some(owned), Some(identity)) = (owned, identity) {
+                    owned.hand_off(identity);
+                }
             } else {
                 execution.retain(Arc::new(outcome));
             }
@@ -952,10 +1341,10 @@ pub fn run(
         }
         Err(error) => Some(error),
     };
-    match (failure, closed) {
+    Next::Done(match (failure, closed) {
         (Some(failure), _) => Err(failure),
         (None, closed) => closed,
-    }
+    })
 }
 
 /// What a decision of the accepted recovery functions establishes: its
@@ -992,10 +1381,192 @@ fn owned(
         .filter(|record| record.project_id == Some(project.id) && record.root_label == root_label))
 }
 
-fn execute(
+/// The identity of a request whose ownership outlives its job once handed
+/// to its held record, so the same request made again is told apart from a
+/// different decision about the same operation: the action, its arguments
+/// and the access it was granted. Only reconciliation requests have one.
+fn request_identity(request: &Request) -> Option<String> {
+    let Request { project, action } = request;
+    match action {
+        Action::Reconcile { id, accept_files } => Some(format!(
+            "{} project={} operation={} archived={}",
+            if *accept_files {
+                "accept_current_files"
+            } else {
+                "reconcile"
+            },
+            project.id,
+            id.as_str(),
+            project.archived
+        )),
+        Action::AcceptSituation { id, obligations } => Some(format!(
+            "accept_current_situation project={} operation={} obligations={obligations} archived={}",
+            project.id,
+            id.as_str(),
+            project.archived
+        )),
+        _ => None,
+    }
+}
+
+/// Runs the request's action and returns its outcome with the ownership it
+/// acted under, if it concerns one operation. That ownership is taken before
+/// anything is read, so every record the action decides from is read under
+/// it; it is not taken at all if another job owns the operation, which is
+/// answered at once.
+fn execute<'e>(
+    composition: &Arc<Composition>,
+    store: &mut Store,
+    request: Request,
+    identity: Option<&str>,
+    execution: &'e Execution<'_>,
+    decide: &mut dyn FnMut() -> Flow,
+) -> Result<(Handled, Option<Ownership<'e>>), String> {
+    if matches!(request.action, Action::Check) {
+        return check(composition, store, &request.project, execution, decide).map(|handled| (handled, None));
+    }
+    let owned = match owning(&request.action, store, identity, execution) {
+        Ok(owned) => owned,
+        Err(outcome) => return Ok((Handled::Done(outcome), None)),
+    };
+    let owned = match owned {
+        Some(owned) => match handover(composition, store, &request, owned)? {
+            Ok(next) => return Ok((Handled::Continue(next), None)),
+            Err(owned) => Some(owned),
+        },
+        None => None,
+    };
+    let outcome = act(composition, store, request, owned.as_ref(), execution, decide)?;
+    Ok((Handled::Done(outcome), owned))
+}
+
+/// The continuation a retry or a native disposal of this generation's
+/// generated operation is handed over to (`super::generated`), under the
+/// ownership the job took: only once the request passes the checks every
+/// other path makes first (archived project, the operation's project and
+/// root), so a refusal is still the synchronous body's. Any other request,
+/// and every other operation, keeps its ownership and is acted on here.
+fn handover<'e>(
+    composition: &Arc<Composition>,
+    store: &Store,
+    request: &Request,
+    owned: Ownership<'e>,
+) -> Result<Result<Box<dyn Continuation>, Ownership<'e>>, String> {
+    let Request { project, action } = request;
+    let (id, target) = match action {
+        Action::RetryRegistration { id } => (id, None),
+        Action::Dispose {
+            id,
+            ordinal,
+            mode: Some(mode),
+            copy: None,
+        } => (id, Some((*ordinal, *mode))),
+        _ => return Ok(Err(owned)),
+    };
+    if project.archived {
+        return Ok(Err(owned));
+    }
+    let Some(record) = read(self::owned(store, &composition.root_label, project, id))? else {
+        return Ok(Err(owned));
+    };
+    let Some(kind) = crate::generated::kind_of(&record.label)
+        .filter(|_| super::recovered_by_continuation(&record, store.generation()))
+    else {
+        return Ok(Err(owned));
+    };
+    let scope = Arc::new(composition.scope(project)?);
+    Ok(Ok(match target {
+        None => {
+            // Sized from the records under the job's ownership.
+            let Some(sized) = read(store.extent(id))? else {
+                return Ok(Err(owned));
+            };
+            Box::new(Retrying::new(
+                Arc::clone(composition),
+                project.id,
+                kind,
+                owned.into_authority(),
+                scope,
+                sized,
+            ))
+        }
+        Some(target) => Box::new(Disposing::new(
+            Arc::clone(composition),
+            kind,
+            owned.into_authority(),
+            scope,
+            target,
+        )),
+    }))
+}
+
+/// The ownership of the one operation `action` concerns, taken at once:
+/// `None` for "Check again", whose passes take each operation's in turn; for
+/// a settlement, the ownership its request's held record carries, taken
+/// over. An operation another job owns is not waited for.
+fn owning<'e>(
+    action: &Action,
+    store: &Store,
+    identity: Option<&str>,
+    execution: &'e Execution<'_>,
+) -> Result<Option<Ownership<'e>>, Outcome> {
+    let generation = store.generation();
+    let (id, acquired) = match action {
+        Action::Check => return Ok(None),
+        Action::Settle {
+            request_job,
+            request,
+            ..
+        } => (
+            &request.operation_id,
+            execution.take_over(generation, request.operation_id.as_str(), *request_job),
+        ),
+        Action::RetryRegistration { id }
+        | Action::Keep { id, .. }
+        | Action::Acknowledge { id }
+        | Action::Dispose { id, .. }
+        | Action::Reconcile { id, .. }
+        | Action::AcceptSituation { id, .. } => (id, execution.own(generation, id.as_str())),
+    };
+    match acquired {
+        Ok(owned) => Ok(Some(owned)),
+        Err(OwnershipRefused::Held { job, request }) => Err(Outcome::InProgress {
+            operation_id: id.clone(),
+            job,
+            same_request: request.is_some() && request.as_deref() == identity,
+        }),
+        Err(OwnershipRefused::Retired) => Err(Outcome::Refused(
+            "the worker session is ending; no recovery decision is taken".to_owned(),
+        )),
+    }
+}
+
+/// Why an [`Outcome::InProgress`] did nothing, for the job's failure.
+fn in_progress_reason(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::InProgress {
+            operation_id,
+            job,
+            same_request: true,
+        } => format!(
+            "{}: this request is already outstanding as job {job}",
+            operation_id.as_str()
+        ),
+        Outcome::InProgress {
+            operation_id, job, ..
+        } => format!(
+            "{}: job {job} is acting on this operation; nothing was done",
+            operation_id.as_str()
+        ),
+        _ => String::new(),
+    }
+}
+
+fn act(
     composition: &Composition,
     store: &mut Store,
     request: Request,
+    ownership: Option<&Ownership<'_>>,
     execution: &Execution,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<Outcome, String> {
@@ -1005,7 +1576,8 @@ fn execute(
     let refused = |why: &str| Ok(Outcome::Refused(why.to_owned()));
     let target = |store: &Store, id: &OperationId| read(owned(store, label, &project, id));
     match action {
-        Action::Check => check(composition, store, &project, execution, decide),
+        // Its body is `check`, which may hand its job over (`execute`).
+        Action::Check => Err("a check is executed by its own body".to_owned()),
         Action::RetryRegistration { id } => {
             // A retry registers business rows and, once committed, lets the
             // native pass act, so it is withheld as every mutation is.
@@ -1022,13 +1594,14 @@ fn execute(
                 Ok(_) => {
                     let scope = composition.scope(&project)?;
                     let (reports, registrations, unfinished) =
-                        native_pass(composition, store, &scope, Some(&id), execution, decide)?;
+                        native_pass(composition, store, &scope, ownership, execution, decide)?;
                     Ok(Outcome::Checked {
                         project: project.id,
                         reports,
                         native: true,
                         registrations,
                         unfinished,
+                        entries: Entries::default(),
                     })
                 }
                 // The records hold no refused round of this operation to retry.
@@ -1062,10 +1635,10 @@ fn execute(
                 }
             }
         }
-        Action::Acknowledge { id } => decided(
-            super::acknowledge(store, Some(project.id), label, &id),
-            |()| Outcome::Acknowledged,
-        ),
+        // Its one execution path is the write owner's ([`work`]).
+        Action::Acknowledge { .. } => {
+            Err("an acknowledgement is attempted only by the session's write owner".to_owned())
+        }
         Action::Dispose {
             id,
             ordinal,
@@ -1088,6 +1661,7 @@ fn execute(
                         &id,
                         ordinal,
                         mode,
+                        &*composition.dispositions,
                         RECOVERY_WORKSPACE_BYTES,
                         decide,
                     );
@@ -1151,6 +1725,7 @@ fn execute(
             }
         }
         Action::Settle {
+            request_job: _,
             request,
             coverage,
             project: covered,
@@ -1175,13 +1750,22 @@ fn execute(
 /// restores, disposes of and removes what its records authorize, and it
 /// registers, so it does not run on an archived project. The legacy pass
 /// observes one read-only.
+///
+/// This body is the check's synchronous part: the native pass over every
+/// native operation except this generation's generated ones
+/// ([`super::recover_excluding_generated`]), with the delivery of the rounds
+/// it finds due, then the legacy pass. The generated operations it leaves are
+/// enumerated here and the job is then handed over to the coordinating
+/// continuation that recovers them (`super::generated::Checking`), which
+/// reports everything together. Nothing is handed over while archived, once
+/// a stop was requested, or after the synchronous part could not finish.
 fn check(
-    composition: &Composition,
+    composition: &Arc<Composition>,
     store: &mut Store,
     project: &Project,
     execution: &Execution,
     decide: &mut dyn FnMut() -> Flow,
-) -> Result<Outcome, String> {
+) -> Result<Handled, String> {
     let scope = composition.scope(project)?;
     let (mut reports, registrations, mut unfinished) = if project.archived {
         (Vec::new(), Registrations::default(), None)
@@ -1191,20 +1775,39 @@ fn check(
     // The legacy pass also writes, so it does not run once the native pass
     // could not finish.
     if unfinished.is_none() {
-        match legacy::recover_legacy(store, &scope, project.access(), decide) {
+        match legacy::recover_legacy(store, &scope, project.access(), decide, execution) {
             Ok(legacy) => reports.extend(legacy),
             Err(error) => {
                 (reports, unfinished) = unfinished_after(reports, registrations, error)?;
             }
         }
     }
-    Ok(Outcome::Checked {
+    if !project.archived && unfinished.is_none() && !execution.stop_requested() {
+        let generation = store.generation().to_owned();
+        let candidates: Vec<OperationId> = read(store.unsettled(Some(project.id), &composition.root_label))?
+            .into_iter()
+            .filter(|record| super::recovered_by_continuation(record, &generation))
+            .map(|record| record.id)
+            .collect();
+        if !candidates.is_empty() {
+            let checking = Checking::new(
+                Arc::clone(composition),
+                project.id,
+                Arc::new(scope),
+                candidates,
+                (reports, registrations, unfinished),
+            );
+            return Ok(Handled::Continue(Box::new(checking)));
+        }
+    }
+    Ok(Handled::Done(Outcome::Checked {
         project: project.id,
         reports,
         native: !project.archived,
         registrations,
         unfinished,
-    })
+        entries: Entries::default(),
+    }))
 }
 
 /// The native pass with the composition's disposal authority, delivering
@@ -1212,8 +1815,14 @@ fn check(
 /// again after a delivery, so the reports, and anything the receipts now
 /// authorize, follow what was committed. Each pass and delivery is bounded,
 /// and every round is delivered at most once, so the job ends; a round that
-/// did not commit stays due for a later check. With `only`, the passes cover
-/// that operation alone ([`super::recover_operation`]).
+/// did not commit stays due for a later check. With `only`, the ownership of
+/// one operation the job already holds, the passes cover that operation
+/// alone ([`super::recover_operation`]). Otherwise every pass completes over
+/// all the operations it can own before any round is delivered, and each
+/// round is then delivered under its own operation's ownership alone, taken
+/// again and with the round read again under it: no other operation stays
+/// owned while it waits, and a round that another job owns or that is no
+/// longer due is left for a later check.
 ///
 /// A committed round whose operation could not then be moved on ends the
 /// pass with that error as unfinished: passing again would only meet the
@@ -1223,24 +1832,27 @@ fn native_pass(
     composition: &Composition,
     store: &mut Store,
     scope: &Scope,
-    only: Option<&OperationId>,
+    only: Option<&Ownership<'_>>,
     execution: &Execution,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<(Vec<Report>, Registrations, Option<String>), String> {
     let dispositions: super::Dispositions<'_> = &*composition.dispositions;
     let mut delivered: Vec<(OperationId, u32)> = Vec::new();
     let mut registrations = Registrations::default();
+    // The registration failures of single operations (REG-01), reported on
+    // their operations in whatever reports the check ends with.
+    let mut unresolved: Vec<(OperationId, Condition)> = Vec::new();
     let mut last = Vec::new();
     loop {
         let bytes = RECOVERY_WORKSPACE_BYTES;
         let pass = match only {
-            Some(id) => super::recover_operation(store, scope, bytes, dispositions, decide, id),
-            None => super::recover(store, scope, bytes, dispositions, decide),
+            Some(owned) => super::recover_operation(store, scope, bytes, dispositions, decide, owned),
+            None => super::recover_excluding_generated(store, scope, bytes, dispositions, decide, execution),
         };
         let reports = match pass {
-            Ok(reports) => reports,
+            Ok(reports) => annotated(reports, &unresolved),
             Err(error) => {
-                let (reports, unfinished) = unfinished_after(last, registrations, error)?;
+                let (reports, unfinished) = unfinished_after(annotated(last, &unresolved), registrations, error)?;
                 return Ok((reports, registrations, unfinished));
             }
         };
@@ -1261,27 +1873,106 @@ fn native_pass(
         }
         for request in due {
             delivered.push((request.operation_id.clone(), request.round));
-            let registered = register(store, execution, &request, Phase::Attention);
-            registrations.delivered += 1;
-            match registered {
-                Ok((RoundSettlement::Committed { unsettled, .. }, _)) => {
-                    registrations.committed += 1;
-                    if unsettled.is_some() {
-                        return Ok((reports, registrations, unsettled));
+            let acquired;
+            let owned = match only {
+                Some(owned) => owned,
+                None => match execution.own(store.generation(), request.operation_id.as_str()) {
+                    Ok(owned) => {
+                        acquired = owned;
+                        &acquired
                     }
-                }
-                Ok((RoundSettlement::Uncommitted, _)) => {}
-                Err(error) => {
+                    Err(_) => continue,
+                },
+            };
+            match still_due(store, &request) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) if super::shared_failure(&error) => {
                     let (reports, unfinished) = unfinished_after(reports, registrations, error)?;
                     return Ok((reports, registrations, unfinished));
                 }
+                Err(error) => {
+                    unresolved.push(unresolved_registration(&request, &error, false));
+                    continue;
+                }
+            }
+            let registered = attempt_registration(store, execution, owned, &request, Phase::Attention);
+            registrations.delivered += 1;
+            match registered.map(|settled| settled.round) {
+                Ok(RoundSettlement::Committed { unsettled, .. }) => {
+                    registrations.committed += 1;
+                    if unsettled.is_some() {
+                        return Ok((annotated(reports, &unresolved), registrations, unsettled));
+                    }
+                }
+                Ok(RoundSettlement::Uncommitted) => {}
+                // The store, session or generation can no longer be relied
+                // on: nothing further is decided through it.
+                Err(failed) if super::shared_failure(&failed.error) => {
+                    let (reports, unfinished) =
+                        unfinished_after(annotated(reports, &unresolved), registrations, failed.error)?;
+                    return Ok((reports, registrations, unfinished));
+                }
+                // This round's failure alone: it stays `registering` and
+                // protected, never refused, and the other operations' rounds
+                // are still delivered.
+                Err(failed) => unresolved.push(unresolved_registration(&request, &failed.error, failed.may_have_committed)),
             }
             if execution.stop_requested() {
-                return Ok((reports, registrations, None));
+                return Ok((annotated(reports, &unresolved), registrations, None));
             }
         }
         last = reports;
     }
+}
+
+/// The condition of a round whose registration attempt failed for a
+/// database reason ([`Condition::RegistrationUnresolved`]).
+fn unresolved_registration(
+    request: &RegistrationRequest,
+    error: &PersistenceError,
+    may_have_committed: bool,
+) -> (OperationId, Condition) {
+    let class = error.class();
+    (
+        request.operation_id.clone(),
+        Condition::RegistrationUnresolved {
+            round: request.round,
+            failure: class.name(),
+            recoverable: class.recoverable(),
+            uncertain: may_have_committed,
+            detail: error.to_string(),
+        },
+    )
+}
+
+/// `reports` with each unresolved registration reported on its operation, if
+/// a report of it is there.
+fn annotated(mut reports: Vec<Report>, unresolved: &[(OperationId, Condition)]) -> Vec<Report> {
+    for (id, condition) in unresolved {
+        let Condition::RegistrationUnresolved {
+            round,
+            failure,
+            recoverable,
+            uncertain,
+            detail,
+        } = condition
+        else {
+            continue;
+        };
+        if let Some(report) = reports.iter_mut().find(|report| &report.operation_id == id)
+            && !report.conditions.contains(condition)
+        {
+            report.conditions.push(Condition::RegistrationUnresolved {
+                round: *round,
+                failure,
+                recoverable: *recoverable,
+                uncertain: *uncertain,
+                detail: detail.clone(),
+            });
+        }
+    }
+    reports
 }
 
 /// What a failure leaves of a check: once a round has committed, the reports
@@ -1299,26 +1990,102 @@ fn unfinished_after(
     Ok((reports, Some(error.to_string())))
 }
 
-/// Delivers the registration round `request` of an operation this job holds
-/// the project grant of, and settles it from its receipt: the shared seam of
-/// every job that registers. The job presents the round at its gate and
-/// waits, holding its grants and no transaction, for Node's report of its
-/// registration attempt; a stop does not end the wait, only the session's
-/// retirement does. Whatever the report, or with none, the
-/// round is then settled from the receipt alone: committed, the operation
-/// moves on to `next` (`executing`, `cleanup` or `attention`); not committed,
-/// it stays `registering` for the same round under the same permit, unless
-/// Node reported a definite refusal, which moves it to `attention` with the
-/// round unconfirmed. Nothing about the round's physical effects, their
-/// protection or retained data changes here. Also returns whether a stop
-/// accepted before the presentation withheld the round, which the receipt
-/// alone cannot tell from a failed attempt.
+/// Whether the round `request` is still the one its operation's record is
+/// registering, under the same permit.
+fn still_due(store: &Store, request: &RegistrationRequest) -> Result<bool, PersistenceError> {
+    Ok(store
+        .operation(&request.operation_id)?
+        .is_some_and(|record| {
+            record.phase == Phase::Registering
+                && record.generation == request.generation
+                && record.registration_round == request.round
+                && record.permit_token.as_deref() == Some(request.permit_token.as_str())
+        }))
+}
+
+/// How [`register`] settled a round.
+#[derive(Debug)]
+pub struct Settled {
+    pub round: RoundSettlement,
+    /// Why the business registration refused a natively registered round.
+    pub refusal: Option<String>,
+}
+
+/// Registers the round `request` of an operation this job owns (`owned`),
+/// and settles it from its receipt: the shared seam of every job that
+/// registers, live or recovery. A round of an operation the job does not own
+/// is refused before anything is attempted.
+///
+/// A generated operation's round (Archive or Watermark) is registered here,
+/// in one transaction with its business rows, its receipt and its settlement
+/// (`Store::register_generated`, AP-08): committed, the operation moves on to
+/// `next` (`executing`, `cleanup` or `attention`); refused by the business
+/// registration, it moves to `attention` with the round unconfirmed; a
+/// database failure is returned as an error, the round staying `registering`
+/// for a later attempt. A stop does not withhold it: registering effects
+/// already applied is their settlement.
+///
+/// Any other round (a category deletion's, until L2) is presented at the
+/// job's gate, and the job waits, parked but holding its project grant, its
+/// ownership and no transaction, for Node's report of its registration
+/// attempt; a stop does not end the wait, only the session's retirement does.
+/// Whatever the report, or with none, the round is then settled from the
+/// receipt alone: not committed, it stays `registering` for the same round
+/// under the same permit, unless Node reported a definite refusal, which
+/// moves it to `attention` with the round unconfirmed, or, for a removal
+/// round, closes the round and moves the operation to `cleanup` for the
+/// restoration of what it captured (`Write::close_registration`).
+///
+/// Nothing about the round's physical effects, their protection or retained
+/// data changes here.
 pub fn register(
     store: &mut Store,
     execution: &Execution,
+    owned: &Ownership<'_>,
     request: &RegistrationRequest,
     next: Phase,
-) -> Result<(RoundSettlement, bool), PersistenceError> {
+) -> Result<Settled, PersistenceError> {
+    attempt_registration(store, execution, owned, request, next).map_err(|unregistered| unregistered.error)
+}
+
+/// [`register`], telling a registration failure known not to have committed
+/// apart from one whose commit may have applied (REG-01).
+fn attempt_registration(
+    store: &mut Store,
+    execution: &Execution,
+    owned: &Ownership<'_>,
+    request: &RegistrationRequest,
+    next: Phase,
+) -> Result<Settled, Unregistered> {
+    // Nothing is attempted for these, so nothing can have committed.
+    let unattempted = |error| Unregistered {
+        error,
+        may_have_committed: false,
+    };
+    if !owned.belongs_to(execution)
+        || !owned.covers(store.generation(), request.operation_id.as_str())
+    {
+        return Err(unattempted(PersistenceError::Conflict(format!(
+            "{}: a registration round is delivered only by its operation's owner",
+            request.operation_id.as_str()
+        ))));
+    }
+    let label = store
+        .operation(&request.operation_id)
+        .map_err(unattempted)?
+        .map(|record| record.label);
+    if label.as_deref().is_some_and(registers_natively) {
+        return Ok(match store.attempt_generated(request, next)? {
+            Registered::Committed { reply, .. } => Settled {
+                round: RoundSettlement::Committed { reply, unsettled: None },
+                refusal: None,
+            },
+            Registered::Refused(refusal) => Settled {
+                round: RoundSettlement::Uncommitted,
+                refusal: Some(refusal),
+            },
+        });
+    }
     let wait = execution.await_registration(Registration {
         operation_id: request.operation_id.as_str().to_owned(),
         generation: request.generation.clone(),
@@ -1326,9 +2093,18 @@ pub fn register(
         permit_token: request.permit_token.clone(),
     });
     let refused = wait == RegistrationWait::Reported(Attempt::Refused);
-    let settled =
-        store.settle_registration(&request.operation_id, request.round, next, refused)?;
-    Ok((settled, wait == RegistrationWait::Withheld))
+    // Settled through `Store::write`, whose failed commit does not say
+    // whether it applied.
+    let settled = store
+        .settle_registration(&request.operation_id, request.round, next, refused)
+        .map_err(|error| Unregistered {
+            may_have_committed: !matches!(error.class(), Failure::Conflict | Failure::Generation),
+            error,
+        })?;
+    Ok(Settled {
+        round: settled,
+        refusal: None,
+    })
 }
 
 /// Retains a reconciliation request for Node to scan, unless its coverage
@@ -1461,6 +2237,13 @@ fn condition_json(condition: &Condition) -> Value {
         Condition::UnadoptedDirectory => json!("unadopted_directory"),
         Condition::RegistrationDue(request) => json!(["registration_due", request.round]),
         Condition::RegistrationRefused { round } => json!(["registration_refused", round]),
+        Condition::RegistrationUnresolved {
+            round,
+            failure,
+            recoverable,
+            uncertain,
+            detail,
+        } => json!(["registration_unresolved", round, failure, recoverable, uncertain, bounded(detail)]),
         Condition::Uncertain { ordinal, .. } => json!(["uncertain", ordinal]),
         Condition::Retained { ordinal, .. } => json!(["retained", ordinal]),
         Condition::RestorationRefused { ordinal, error, .. } => {
@@ -1483,6 +2266,13 @@ fn condition_json(condition: &Condition) -> Value {
         Condition::AcceptanceRequired => json!("acceptance_required"),
         Condition::Unauthorized { ordinal, .. } => json!(["unauthorized", ordinal]),
         Condition::Archived => json!("archived"),
+        Condition::InProgress { job } => json!(["in_progress", job]),
+        Condition::DatabaseFailure {
+            failure,
+            recoverable,
+            detail,
+        } => json!(["database_failure", failure, recoverable, bounded(detail)]),
+        Condition::Deferred { detail, never } => json!(["deferred", never, bounded(detail)]),
     }
 }
 
@@ -1497,13 +2287,32 @@ pub fn summary(retained: &Retained) -> Option<Value> {
             reports,
             native,
             registrations,
+            entries,
             ..
         } => json!({
+            "entries": {
+                "entered": entries.entered,
+                "settled": entries.settled,
+                "deferred": entries.deferred,
+                "lost": entries.lost,
+                "issued": entries.issued,
+                "replayed": entries.replayed,
+                "conditions_omitted": entries.omitted,
+            },
             "status": "checked",
             "native_pass": if *native { "ran" } else { "withheld_archived" },
             "operations": reports.len(),
             "settled": reports.iter().filter(|report| report.phase == Phase::Settled).count(),
             "observed": reports.iter().filter(|report| report.observed).count(),
+            "in_progress": reports
+                .iter()
+                .filter(|report| {
+                    report
+                        .conditions
+                        .iter()
+                        .any(|condition| matches!(condition, Condition::InProgress { .. }))
+                })
+                .count(),
             "registrations": {
                 "delivered": registrations.delivered,
                 "committed": registrations.committed,
@@ -1534,33 +2343,68 @@ pub fn summary(retained: &Retained) -> Option<Value> {
             "outcome": settlement.outcome,
         }),
         Outcome::Refused(why) => json!({ "status": "refused", "reason": bounded(why) }),
+        Outcome::Unsettled {
+            disposition,
+            reason,
+        } => {
+            let mut unsettled = json!({ "status": "unsettled", "write": disposition });
+            if let Some(reason) = reason {
+                unsettled["reason"] = (*reason).into();
+            }
+            unsettled
+        }
+        Outcome::InProgress {
+            operation_id,
+            job,
+            same_request,
+        } => json!({
+            "status": "refused",
+            "reason": bounded(&in_progress_reason(outcome)),
+            "in_progress": {
+                "operation_id": operation_id.as_str(),
+                "job": job,
+                "same_request": same_request,
+            },
+        }),
     })
 }
 
 pub const REQUESTS: [&str; 3] = ["recovery_view", "recovery_obligations", "recovery_result"];
 
+/// The code a records-only read answers with when the database cannot be
+/// read, as before the read service answered it.
+pub const READ_FAILED: &str = "recovery_failed";
+
 /// The records-only side of a recovery session, on the protocol thread: the
-/// session's own connection, the composition and the engine whose retained
-/// outcomes it reads.
+/// composition and the engine whose retained outcomes it reads. It never
+/// reads the database itself.
 pub struct Session<'a> {
-    pub store: &'a Store,
-    pub composition: &'a Composition,
+    pub composition: &'a Arc<Composition>,
     pub engine: &'a Engine,
 }
 
+/// How a records-only request is answered.
+pub enum Answer {
+    /// At once, from the engine.
+    Now(Value),
+    /// By the session's read service, which runs the validated read later.
+    Read(Read),
+}
+
 impl Session<'_> {
-    /// Answers one records-only request; `Err` holds the error code and
+    /// Validates one records-only request and answers it, or hands its
+    /// database read to the read service; `Err` holds the error code and
     /// message.
     pub fn respond(
         &self,
         kind: &str,
         object: &Map<String, Value>,
         id: u64,
-    ) -> Result<Value, (&'static str, String)> {
+    ) -> Result<Answer, (&'static str, String)> {
         match kind {
-            "recovery_view" => self.view(object, id),
-            "recovery_obligations" => self.obligations(object, id),
-            "recovery_result" => self.result(object, id),
+            "recovery_view" => self.view(object).map(Answer::Read),
+            "recovery_obligations" => self.obligations(object).map(Answer::Read),
+            "recovery_result" => self.result(object, id).map(Answer::Now),
             other => Err((
                 "unsupported_message",
                 format!("unsupported message type \"{other}\""),
@@ -1570,8 +2414,9 @@ impl Session<'_> {
 
     /// `{ "scope", "after"?: cursor, "reports"?: job id }`: one projection
     /// page, enriched by the reports of the `check` job `reports` of the same
-    /// project, if given.
-    fn view(&self, object: &Map<String, Value>, id: u64) -> Result<Value, (&'static str, String)> {
+    /// project, if given. Which operations a job owns is read when the page
+    /// is read, so live work is not shown as interrupted.
+    pub(crate) fn view(&self, object: &Map<String, Value>) -> Result<Read, (&'static str, String)> {
         let malformed = |message: &str| ("malformed_message", message.to_owned());
         let project = Project::parse(object.get("scope")).map_err(|m| malformed(&m))?;
         let after = match object.get("after") {
@@ -1580,21 +2425,18 @@ impl Session<'_> {
                 Some(Cursor::parse(cursor).ok_or_else(|| malformed("\"after\" is not a cursor"))?)
             }
         };
-        let retained;
-        let reports: &[Report] = match object.get("reports") {
-            None | Some(Value::Null) => &[],
+        // The check job's outcome is shared with the read, not copied: it
+        // stays charged once, to that job.
+        let retained = match object.get("reports") {
+            None | Some(Value::Null) => None,
             Some(job) => {
                 let job_id = job
                     .as_u64()
                     .filter(|id| *id <= MAX_INTEGER)
                     .ok_or_else(|| malformed("\"reports\" must be a job id"))?;
-                retained = self.retained(job_id)?;
+                let retained = self.retained(job_id)?;
                 match retained.0.downcast_ref::<Outcome>() {
-                    Some(Outcome::Checked {
-                        project: of,
-                        reports,
-                        ..
-                    }) if *of == project.id => reports,
+                    Some(Outcome::Checked { project: of, .. }) if *of == project.id => {}
                     _ => {
                         return Err((
                             "no_recovery_result",
@@ -1602,30 +2444,39 @@ impl Session<'_> {
                         ));
                     }
                 }
+                Some(retained)
             }
         };
-        let page = projection::project(
-            self.store,
-            Some(project.id),
-            &self.composition.root_label,
-            project.access(),
-            reports,
-            after.as_ref(),
-            PAGE_BUDGET,
-        )
-        .map_err(|e| ("recovery_failed", e.to_string()))?;
-        Ok(json!({ "type": "recovery_view", "id": id, "page": page.to_json() }))
+        let composition = Arc::clone(self.composition);
+        let observer = self.engine.observer();
+        Ok(Box::new(move |store: &Store| {
+            let reports: &[Report] = match retained.as_ref().and_then(|r| r.0.downcast_ref::<Outcome>()) {
+                Some(Outcome::Checked { reports, .. }) => reports,
+                _ => &[],
+            };
+            // Read only: which operations a job owns now; nothing is owned
+            // for the view.
+            let live = observer.owned_operations(store.generation());
+            let page = projection::project(
+                store,
+                Some(project.id),
+                &composition.root_label,
+                project.access(),
+                reports,
+                &live,
+                after.as_ref(),
+                PAGE_BUDGET,
+            )
+            .map_err(|e| (READ_FAILED, e.to_string()))?;
+            Ok(json!({ "type": "recovery_view", "page": page.to_json() }))
+        }))
     }
 
     /// `{ "scope", "operation_id", "decision": "keep" | "accept", "offset"? }`:
     /// a page of what keeping, or accepting the current situation of, the
     /// adopted operation would relinquish now, with the digest of the
     /// complete list a confirmation names.
-    fn obligations(
-        &self,
-        object: &Map<String, Value>,
-        id: u64,
-    ) -> Result<Value, (&'static str, String)> {
+    pub(crate) fn obligations(&self, object: &Map<String, Value>) -> Result<Read, (&'static str, String)> {
         let malformed = |message: &str| ("malformed_message", message.to_owned());
         let project = Project::parse(object.get("scope")).map_err(|m| malformed(&m))?;
         let operation = object
@@ -1639,40 +2490,40 @@ impl Session<'_> {
             _ => return Err(malformed("\"decision\" must be \"keep\" or \"accept\"")),
         };
         let offset = offset(object)?;
-        let failed = |e: PersistenceError| ("recovery_failed", e.to_string());
-        let record = owned(
-            self.store,
-            &self.composition.root_label,
-            &project,
-            &operation,
-        )
-        .map_err(failed)?
-        .ok_or_else(|| ("recovery_refused", NOT_OWNED.to_owned()))?;
-        let derived = match decision {
-            Decision::Keep => legacy::keepable(self.store, &operation),
-            Decision::Accept => legacy::acceptable(self.store, &operation, project.access()),
-        };
-        let obligations = match derived {
-            Ok(obligations) => obligations,
-            Err(DurableError::Refused(why)) => return Err(("recovery_refused", why)),
-            Err(error) => return Err(("recovery_failed", error.to_string())),
-        };
-        let total = obligations.len();
-        if offset > total {
-            return Err(malformed("\"offset\" is beyond the obligations"));
-        }
-        let digest = obligations_digest(self.store, &record, decision, &obligations);
-        let (page, next) = paged(obligations.iter().map(relinquished_json), offset, total);
-        Ok(json!({
-            "type": "recovery_obligations",
-            "id": id,
-            "operation_id": operation.as_str(),
-            "decision": decision.as_str(),
-            "digest": digest,
-            "total": total,
-            "offset": offset,
-            "obligations": page,
-            "next": next,
+        let composition = Arc::clone(self.composition);
+        Ok(Box::new(move |store: &Store| {
+            let failed = |e: PersistenceError| (READ_FAILED, e.to_string());
+            let record = owned(store, &composition.root_label, &project, &operation)
+                .map_err(failed)?
+                .ok_or_else(|| ("recovery_refused", NOT_OWNED.to_owned()))?;
+            let derived = match decision {
+                Decision::Keep => legacy::keepable(store, &operation),
+                Decision::Accept => legacy::acceptable(store, &operation, project.access()),
+            };
+            let obligations = match derived {
+                Ok(obligations) => obligations,
+                Err(DurableError::Refused(why)) => return Err(("recovery_refused", why)),
+                Err(error) => return Err((READ_FAILED, error.to_string())),
+            };
+            let total = obligations.len();
+            if offset > total {
+                return Err((
+                    "malformed_message",
+                    "\"offset\" is beyond the obligations".to_owned(),
+                ));
+            }
+            let digest = obligations_digest(store, &record, decision, &obligations);
+            let (page, next) = paged(obligations.iter().map(relinquished_json), offset, total);
+            Ok(json!({
+                "type": "recovery_obligations",
+                "operation_id": operation.as_str(),
+                "decision": decision.as_str(),
+                "digest": digest,
+                "total": total,
+                "offset": offset,
+                "obligations": page,
+                "next": next,
+            }))
         }))
     }
 
@@ -1683,9 +2534,24 @@ impl Session<'_> {
         object: &Map<String, Value>,
         id: u64,
     ) -> Result<Value, (&'static str, String)> {
-        let job_id = object
-            .get("job_id")
-            .and_then(Value::as_u64)
+        self.result_at(
+            object.get("job_id").and_then(Value::as_number),
+            object.get("offset").map(Value::as_number),
+            id,
+        )
+    }
+
+    /// [`Session::result`] of its members as any decoding of the request
+    /// reads them: `job_id`, the number it is if it is one, and `offset`,
+    /// absent (`None`) or present as the number it is if it is one.
+    pub(crate) fn result_at(
+        &self,
+        job_id: Option<&serde_json::Number>,
+        offset: Option<Option<&serde_json::Number>>,
+        id: u64,
+    ) -> Result<Value, (&'static str, String)> {
+        let job_id = job_id
+            .and_then(serde_json::Number::as_u64)
             .filter(|id| *id <= MAX_INTEGER)
             .ok_or_else(|| {
                 (
@@ -1693,7 +2559,18 @@ impl Session<'_> {
                     "\"job_id\" must be a job id".to_owned(),
                 )
             })?;
-        let offset = offset(object)?;
+        let offset = match offset {
+            None => 0,
+            Some(number) => number
+                .and_then(serde_json::Number::as_u64)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| {
+                    (
+                        "malformed_message",
+                        "\"offset\" must be a non-negative integer".to_owned(),
+                    )
+                })?,
+        };
         let retained = self.retained(job_id)?;
         let Some(Outcome::Reconciliation { project, request }) =
             retained.0.downcast_ref::<Outcome>()
@@ -1787,6 +2664,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// The label of the fixture operations whose rounds are registered by the
+    /// client at the job's gate (as a category deletion's are until L2): a
+    /// generated operation's rounds are registered natively instead.
+    const CLIENT_REGISTERED: &str = "Client-registered fixture";
     use crate::filesystem::workspace::tests::Scratch;
     use crate::jobs::{GateView, JobState, Limits, Snapshot, Work};
     use crate::persistence::records::{Effect, ItemOutcome, ItemState, NewItem, NewOperation, RetainedKind};
@@ -1807,6 +2689,7 @@ mod tests {
         db: PathBuf,
         composition: Arc<Composition>,
         engine: Engine,
+        reads: crate::reads::Reads,
         submission: u64,
     }
 
@@ -1820,6 +2703,38 @@ mod tests {
         /// With `production`, the composition's area is the reserved
         /// workspace of the projects root.
         fn composed(threads: usize, production: bool) -> Fixture {
+            let fx = Fixture::unowned(threads, production);
+            fx.engine.start_writer(&fx.db, GENERATION).unwrap();
+            fx
+        }
+
+        /// As `new`, with an engine that admits gated specifications of up to
+        /// 1 MiB, as the production composition's engine admits larger ones,
+        /// so a gated continuation's specification claim can be selected.
+        fn specified(threads: usize) -> Fixture {
+            let limits = Limits {
+                execution_threads: threads,
+                specification_bytes: 1 << 20,
+                affected_paths: 100,
+                ..Limits::QUALIFICATION
+            };
+            let fx = Fixture::limited(false, limits);
+            fx.engine.start_writer(&fx.db, GENERATION).unwrap();
+            fx
+        }
+
+        /// As `composed`, without the write owner, which the test starts.
+        fn unowned(threads: usize, production: bool) -> Fixture {
+            Fixture::limited(
+                production,
+                Limits {
+                    execution_threads: threads,
+                    ..Limits::QUALIFICATION
+                },
+            )
+        }
+
+        fn limited(production: bool, limits: Limits) -> Fixture {
             let scratch = Scratch::new();
             let db = database(&scratch, "app.db", Some(SCHEMA));
             let projects = scratch.subdir("projects");
@@ -1832,16 +2747,17 @@ mod tests {
                 let native = scratch.subdir("native");
                 Composition::open(&db, GENERATION, &projects, &native, "projects").unwrap()
             };
-            let engine = Engine::new(Limits {
-                execution_threads: threads,
-                ..Limits::QUALIFICATION
-            })
-            .unwrap();
+            let engine = Engine::new(limits).unwrap();
+            // As the compositions do, the read service answers records-only
+            // requests.
+            let reads =
+                crate::reads::Reads::start(&db, GENERATION, Arc::clone(engine.resources())).unwrap();
             Fixture {
                 _scratch: scratch,
                 db,
                 composition: Arc::new(composition),
                 engine,
+                reads,
                 submission: 0,
             }
         }
@@ -1851,7 +2767,8 @@ mod tests {
         }
 
         /// An interrupted native operation of `project`: `executing`, its
-        /// items planned, nothing of it on storage.
+        /// items planned and pending, as a record written before admission
+        /// existed shows them, nothing of it on storage.
         fn seed(&self, n: u8, project: i64, items: u32, path: &str) -> OperationId {
             let id = OperationId::parse(&format!("{n:032x}")).unwrap();
             let mut store = self.store();
@@ -1859,7 +2776,7 @@ mod tests {
                 .write(|w| {
                     w.insert_operation(&NewOperation {
                         id: id.clone(),
-                        label: "Watermark".to_owned(),
+                        label: CLIENT_REGISTERED.to_owned(),
                         project_id: Some(project),
                         root_label: "projects".to_owned(),
                         private_dir: crate::durable::private_dir(&id),
@@ -1877,6 +2794,7 @@ mod tests {
                                 registration_context: None,
                             },
                         )?;
+                        w.admit_item(&id, ordinal)?;
                     }
                     Ok(())
                 })
@@ -1907,10 +2825,7 @@ mod tests {
             let grant = job["project"].as_str().unwrap().to_owned();
             let request = parse(&job, &grant, &self.engine).unwrap();
             self.submission += 1;
-            let work = Work::Recovery {
-                composition: Arc::clone(&self.composition),
-                request,
-            };
+            let work = work(&self.composition, request);
             self.engine.submit(self.submission, &grant, work).unwrap().id
         }
 
@@ -1980,26 +2895,25 @@ mod tests {
             let grant = job["project"].as_str().unwrap().to_owned();
             let request = parse(&job, &grant, &self.engine)?;
             self.submission += 1;
-            let work = Work::Recovery {
-                composition: Arc::clone(&self.composition),
-                request,
-            };
+            let work = work(&self.composition, request);
             let admitted = self.engine.submit(self.submission, &grant, work).unwrap();
             assert!(self.engine.wait_settled(Duration::from_secs(30)).settled());
             Ok(self.engine.status(admitted.id).unwrap())
         }
 
+        /// A `recovery_view`, validated as the protocol thread validates it
+        /// and read here, as the read service reads it.
         fn view(&self, fields: Value) -> Result<Value, (&'static str, String)> {
-            let store = self.store();
             let session = Session {
-                store: &store,
                 composition: &self.composition,
                 engine: &self.engine,
             };
             let Value::Object(object) = fields else {
                 panic!("not an object");
             };
-            let reply = session.respond("recovery_view", &object, 1);
+            let read = session.view(&object)?;
+            let store = Store::open_reader(&self.db, GENERATION).unwrap();
+            let reply = store.read(read).unwrap();
             store.close().unwrap();
             reply
         }
@@ -2076,41 +2990,86 @@ mod tests {
         gated: bool,
         frames: &[Value],
     ) -> Vec<Value> {
-        let store = fx.store();
+        let frames = frames
+            .iter()
+            .map(|value| -> Box<dyn FnMut() -> Value + '_> { Box::new(|| value.clone()) })
+            .collect();
+        serve_paced(fx, staging, codec, with_recovery, gated, frames)
+    }
+
+    /// A session whose frames are built as they are delivered, each once the
+    /// read service has served every read accepted before it, so a frame can
+    /// wait for engine state and name what the session reported.
+    fn serve_paced<'a>(
+        fx: &'a Fixture,
+        staging: Option<&Arc<crate::staging::Staging>>,
+        codec: Option<&Arc<crate::codec::Codec>>,
+        with_recovery: bool,
+        gated: bool,
+        frames: std::collections::VecDeque<Box<dyn FnMut() -> Value + 'a>>,
+    ) -> Vec<Value> {
         let jobs = Jobs {
             engine: &fx.engine,
             staging,
             codec,
             recovery: with_recovery.then(|| protocol::Recovery {
-                store: &store,
+                reads: &fx.reads,
                 composition: &fx.composition,
             }),
             gated,
+            retires: false,
         };
-        let input: Vec<u8> = frames.iter().flat_map(frame).collect();
+        let mut input = Paced {
+            frames,
+            current: Vec::new(),
+            position: 0,
+            reads: &fx.reads,
+        };
         let mut out = Vec::new();
-        let code = protocol::serve(
-            &mut &input[..],
-            &mut out,
-            &mut io::sink(),
-            &IDENTITY,
-            Some(&jobs),
-        );
+        let code = protocol::serve(&mut input, &mut out, &mut io::sink(), &IDENTITY, Some(&jobs));
         assert_eq!(code, 0);
         drop(jobs);
-        store.close().unwrap();
         decode(&out)
+    }
+
+    struct Paced<'a> {
+        frames: std::collections::VecDeque<Box<dyn FnMut() -> Value + 'a>>,
+        current: Vec<u8>,
+        position: usize,
+        reads: &'a crate::reads::Reads,
+    }
+
+    impl io::Read for Paced<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.position == self.current.len() {
+                let Some(mut next) = self.frames.pop_front() else {
+                    return Ok(0);
+                };
+                assert!(self.reads.wait_idle(Duration::from_secs(30)));
+                self.current = frame(&next());
+                self.position = 0;
+            }
+            let n = buf.len().min(self.current.len() - self.position);
+            buf[..n].copy_from_slice(&self.current[self.position..self.position + n]);
+            self.position += n;
+            Ok(n)
+        }
     }
 
     /// Archive and Watermark plans arrive at the gate, so `archive_staging`,
     /// `archive_create` and `watermark_create` exist only where every job is
-    /// gated and the composition grants the roots and the codec.
+    /// gated and the composition grants the roots and the codec. As this
+    /// composition maps them, the private Archive staging
+    /// executes as continuation steps, which wait for codec capacity holding
+    /// no worker, while `archive_create` and `watermark_create` are still the
+    /// outgoing synchronous bodies, which keep their workers while they wait:
+    /// the composition is not yet one to accept with codec continuations.
     #[test]
     fn archive_jobs_are_admitted_only_by_the_gated_composition_with_its_codec() {
         let codec = Arc::new(crate::codec::tests::script("exit 64", Duration::from_secs(30)));
-        let hello = json!({ "type": "hello", "protocol": 2, "capabilities": ["jobs"] });
-        for kind in ["archive_staging", "archive_create", "watermark_create"] {
-            let fx = Fixture::new(0);
+        let hello = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs"] });
+        for (kind, continuation) in [("archive_staging", true), ("archive_create", false), ("watermark_create", false)] {
+            let fx = Fixture::specified(0);
             let submit = json!({
                 "type": "job_submit", "id": 2, "submission": 1,
                 "job": { "kind": kind, "project": "7" },
@@ -2126,6 +3085,38 @@ mod tests {
             let replies = serve_frames(&fx, None, Some(&codec), true, true, &[hello.clone(), submit]);
             assert_eq!(replies[1]["state"], "queued");
             assert_eq!(fx.engine.status(1).unwrap().kind, kind);
+            assert_eq!(fx.engine.executes_as_continuation(1), Some(continuation), "{kind}");
+        }
+    }
+
+    /// A recovery request, view or obligations request refuses a long scope
+    /// directory with its first bytes quoted, the truncation stated
+    /// (`crate::specification::shown`) and its reason whole.
+    #[test]
+    fn a_long_scope_directory_is_quoted_bounded_in_each_refusal() {
+        let fx = Fixture::new(0);
+        let directory = format!("{}/x", "é".repeat(700));
+        let hello = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery"] });
+        let long = scope(7, &directory, false);
+        let requests = [
+            hello,
+            json!({
+                "type": "job_submit", "id": 2, "submission": 1,
+                "job": recovery(7, false, json!({ "action": "check", "scope": long })),
+            }),
+            json!({ "type": "recovery_view", "id": 3, "scope": long }),
+            json!({ "type": "recovery_obligations", "id": 4, "scope": long }),
+        ];
+        let replies = session(&fx, true, &requests);
+        let expected = format!(
+            "the project directory {:?} (truncated: the first 512 of 1402 bytes) is not one plain path component",
+            "é".repeat(256)
+        );
+        for (reply, id) in replies[1..].iter().zip(2..) {
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["code"], "malformed_message");
+            assert_eq!(reply["message"], expected);
         }
     }
 
@@ -2133,7 +3124,7 @@ mod tests {
     fn recovery_is_offered_only_by_its_composition_and_only_with_jobs() {
         let fx = Fixture::new(0);
         fx.seed(1, 7, 2, "out/a");
-        let hello = |capabilities: Value| json!({ "type": "hello", "protocol": 2, "capabilities": capabilities });
+        let hello = |capabilities: Value| json!({ "type": "hello", "protocol": 3, "capabilities": capabilities });
         // A records-only view never opens the project directory.
         let view = |id: u64, directory: &str| json!({ "type": "recovery_view", "id": id, "scope": scope(7, directory, false) });
         let submit = json!({
@@ -2160,22 +3151,42 @@ mod tests {
         assert_eq!(alone[1]["code"], "unsupported_message");
         assert_eq!(alone[2]["code"], "unsupported_message");
 
+        let read = |kind: &str, id: u64, read_id: u64| json!({ "type": kind, "id": id, "read_id": read_id });
         let requests = [
             hello(json!(["recovery", "jobs"])),
             view(2, "no-such-directory"),
+            read("read_query", 3, 1),
             view(4, ".."),
+            read("read_release", 5, 1),
+            read("read_query", 6, 1),
+            read("read_query", 7, 9),
         ];
         let granted = session(&fx, true, &requests);
         assert_eq!(granted[0]["capabilities"], json!(["jobs", "recovery"]));
-        let page = &granted[1]["page"];
-        assert_eq!(granted[1]["type"], "recovery_view");
-        assert_eq!(granted[1]["id"], 2);
+        // Accepted at once; the page is the read's result.
+        assert_eq!(
+            granted[1],
+            json!({ "type": "read", "id": 2, "read_id": 1, "state": "pending" })
+        );
+        assert_eq!(granted[2]["type"], "read");
+        assert_eq!(granted[2]["id"], 3);
+        assert_eq!(granted[2]["state"], "completed");
+        assert_eq!(granted[2]["result"]["type"], "recovery_view");
+        let page = &granted[2]["result"]["page"];
         assert_eq!(page["entries"].as_array().unwrap().len(), 1);
         let entry = &page["entries"][0];
         assert_eq!(entry["storage"], json!({ "state": "not_observed" }));
         assert_eq!(entry["items"].as_array().unwrap().len(), 2);
-        assert_eq!(granted[2]["code"], "malformed_message");
-        assert_eq!(granted[2]["id"], 4);
+        // Validation still refuses at once, before any read is accepted.
+        assert_eq!(granted[3]["code"], "malformed_message");
+        assert_eq!(granted[3]["id"], 4);
+        assert_eq!(
+            granted[4],
+            json!({ "type": "read", "id": 5, "read_id": 1, "state": "released" })
+        );
+        assert_eq!(granted[5]["code"], "read_expired");
+        assert_eq!(granted[6]["code"], "unknown_read");
+        assert_eq!(fx.engine.resources().in_use(crate::jobs::Resource::Reads), crate::jobs::Need::default());
     }
 
     #[test]
@@ -2200,8 +3211,12 @@ mod tests {
             summary_of(&checked),
             json!({
                 "status": "checked", "native_pass": "ran",
-                "operations": 1, "settled": 0, "observed": 1,
+                "operations": 1, "settled": 0, "observed": 1, "in_progress": 0,
                 "registrations": { "delivered": 0, "committed": 0 },
+                "entries": {
+                    "entered": 0, "settled": 0, "deferred": 0, "lost": 0,
+                    "issued": 0, "replayed": 0, "conditions_omitted": 0,
+                },
             })
         );
         assert_eq!(fx.phase(&id), (Phase::Attention, None));
@@ -2640,11 +3655,228 @@ mod tests {
         assert_eq!(tree(&reserved), before);
     }
 
+    /// An admitted job executes and records through the session's write
+    /// owner while nothing reads the session's stdout: its authorization
+    /// reached the engine from a protected exchange, and neither its
+    /// execution nor its database write waited for output.
+    #[test]
+    fn an_admitted_job_executes_and_records_while_the_session_output_is_stalled() {
+        use crate::protocol::wire::{FdInput, FdOutput};
+        use std::io::{Read as _, Write as _};
+        let fx = Fixture::composed(1, true);
+        let id = fx.seed(1, 7, 1, "out/a");
+        let jobs = Jobs {
+            engine: &fx.engine,
+            staging: None,
+            codec: None,
+            recovery: Some(protocol::Recovery {
+                reads: &fx.reads,
+                composition: &fx.composition,
+            }),
+            gated: true,
+            retires: false,
+        };
+        let (session_input, mut requests) = io::pipe().unwrap();
+        let (mut replies, session_output) = io::pipe().unwrap();
+        let send = |requests: &mut io::PipeWriter, value: Value| {
+            let payload = serde_json::to_vec(&value).unwrap();
+            requests.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+            requests.write_all(&payload).unwrap();
+        };
+        let mut receive = || {
+            let mut header = [0u8; 4];
+            replies.read_exact(&mut header).unwrap();
+            let mut payload = vec![0u8; u32::from_be_bytes(header) as usize];
+            replies.read_exact(&mut payload).unwrap();
+            serde_json::from_slice::<Value>(&payload).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let session = scope.spawn(|| {
+                let mut input = FdInput(session_input);
+                let mut output = FdOutput::over(session_output).unwrap();
+                protocol::serve(&mut input, &mut output, &mut io::sink(), &IDENTITY, Some(&jobs))
+            });
+            send(&mut requests, json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery", "correlated"] }));
+            assert_eq!(receive()["capabilities"], json!(["jobs", "recovery", "correlated"]));
+            send(&mut requests, json!({
+                "type": "job_submit", "id": 2, "submission": 1,
+                "job": recovery(7, false, json!({ "action": "check" })),
+            }));
+            let admitted = receive();
+            let owner = admitted["owner"].as_str().unwrap().to_owned();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let token = loop {
+                if let Some(crate::jobs::GateView::Waiting { token, .. }) = fx.engine.status(1).unwrap().gate {
+                    break token;
+                }
+                assert!(std::time::Instant::now() < deadline, "job 1 never waited");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            // Two replies that fill the pipe: the writer stalls in the second.
+            for id in [3, 4] {
+                send(&mut requests, json!({ "type": "ping", "id": id, "payload": "x".repeat(60_000) }));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            send(&mut requests, json!({
+                "type": "job_proceed", "id": 5, "job_id": 1, "owner": owner,
+                "token": token, "offset": 0, "proceed": true,
+            }));
+            assert!(fx.engine.wait_settled(Duration::from_secs(30)).settled());
+            assert_eq!(fx.engine.status(1).unwrap().state, JobState::Succeeded);
+            assert_eq!(fx.phase(&id), (Phase::Attention, None), "recorded by the write owner");
+            let summary = fx.engine.summary();
+            assert_eq!((summary.running, summary.writing, summary.issuing), (0, 0, 0));
+            // Only now is the output read: the stalled replies, then the
+            // authorization's own reply. The two filling replies were built
+            // side by side, so either may come first.
+            let mut filling = [receive()["id"].as_u64(), receive()["id"].as_u64()];
+            filling.sort_unstable();
+            assert_eq!(filling, [Some(3), Some(4)]);
+            let proceeded = receive();
+            assert_eq!(proceeded["id"], 5);
+            assert_eq!(proceeded["gate"], json!({ "state": "authorized" }));
+            drop(requests);
+            assert_eq!(session.join().unwrap(), 0);
+        });
+    }
+
+    /// An owned recovery job's retained reconciliation request is paged as
+    /// protected bulk while all eight ordinary exchanges are held (the next
+    /// ordinary request is refused as overload), and its page is exactly
+    /// the one the records-only answer gives; unowned paging stays
+    /// ordinary, and another job's owner is refused.
+    #[test]
+    fn owned_recovery_paging_is_served_while_every_ordinary_exchange_is_held() {
+        use crate::protocol::wire::{FdInput, FdOutput};
+        use std::io::{Read as _, Write as _};
+        let fx = Fixture::composed(1, true);
+        let id = fx.seed(1, 7, 3, "out/a");
+        // Recorded in another generation: a historical native operation,
+        // which "accept current situation" reconciles.
+        let other = "f".repeat(32);
+        assert_ne!(other, GENERATION);
+        rusqlite::Connection::open(&fx.db)
+            .unwrap()
+            .execute(
+                "UPDATE native_operations SET generation = ?1 WHERE operation_id = ?2",
+                rusqlite::params![other, id.as_str()],
+            )
+            .unwrap();
+        let records = Session {
+            composition: &fx.composition,
+            engine: &fx.engine,
+        };
+        let obligations = json!({ "scope": scope(7, "7-p", false), "operation_id": id.as_str(), "decision": "accept" });
+        let read = records.obligations(obligations.as_object().unwrap()).unwrap();
+        let store = Store::open_reader(&fx.db, GENERATION).unwrap();
+        let page = store.read(read).unwrap().unwrap();
+        store.close().unwrap();
+        let digest = page["digest"].as_str().unwrap().to_owned();
+
+        let jobs = Jobs {
+            engine: &fx.engine,
+            staging: None,
+            codec: None,
+            recovery: Some(protocol::Recovery {
+                reads: &fx.reads,
+                composition: &fx.composition,
+            }),
+            gated: true,
+            retires: false,
+        };
+        let (session_input, mut requests) = io::pipe().unwrap();
+        let (mut replies, session_output) = io::pipe().unwrap();
+        let send = |requests: &mut io::PipeWriter, value: Value| {
+            let payload = serde_json::to_vec(&value).unwrap();
+            requests.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+            requests.write_all(&payload).unwrap();
+        };
+        let mut receive = || {
+            let mut header = [0u8; 4];
+            replies.read_exact(&mut header).unwrap();
+            let mut payload = vec![0u8; u32::from_be_bytes(header) as usize];
+            replies.read_exact(&mut payload).unwrap();
+            serde_json::from_slice::<Value>(&payload).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let session = scope.spawn(|| {
+                let mut input = FdInput(session_input);
+                let mut output = FdOutput::over(session_output).unwrap();
+                protocol::serve(&mut input, &mut output, &mut io::sink(), &IDENTITY, Some(&jobs))
+            });
+            send(&mut requests, json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery", "correlated"] }));
+            assert_eq!(receive()["capabilities"], json!(["jobs", "recovery", "correlated"]));
+            let accept = json!({ "action": "accept_current_situation", "operation_id": id.as_str(), "obligations": digest });
+            send(&mut requests, json!({ "type": "job_submit", "id": 2, "submission": 1, "job": recovery(7, false, accept) }));
+            let admitted = receive();
+            let owner = admitted["owner"].as_str().unwrap().to_owned();
+            let job = admitted["job_id"].as_u64().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let token = loop {
+                if let Some(GateView::Waiting { token, .. }) = fx.engine.status(job).unwrap().gate {
+                    break token;
+                }
+                assert!(std::time::Instant::now() < deadline, "the job never waited");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            send(&mut requests, json!({
+                "type": "job_proceed", "id": 3, "job_id": job, "owner": owner,
+                "token": token, "offset": 0, "proceed": true,
+            }));
+            assert_eq!(receive()["id"], 3);
+            assert!(fx.engine.wait_settled(Duration::from_secs(30)).settled());
+            assert_eq!(fx.engine.status(job).unwrap().state, JobState::Succeeded);
+            let Answer::Now(expected) = records
+                .respond("recovery_result", json!({ "job_id": job }).as_object().unwrap(), 30)
+                .unwrap()
+            else {
+                panic!("answered at once")
+            };
+            assert_eq!(expected["type"], "recovery_result");
+            assert!(expected["request"]["items"].as_u64().unwrap() > 0, "{expected}");
+
+            // Hold every ordinary exchange: a filling reply is written, the
+            // next stalls the writer inside it, seven more wait behind it.
+            for id in [10, 11] {
+                send(&mut requests, json!({ "type": "ping", "id": id, "payload": "x".repeat(60_000) }));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            for id in 12..=18 {
+                send(&mut requests, json!({ "type": "ping", "id": id }));
+            }
+            send(&mut requests, json!({ "type": "ping", "id": 19 }));
+            std::thread::sleep(Duration::from_millis(200));
+            send(&mut requests, json!({ "type": "recovery_result", "id": 30, "job_id": job, "owner": owner }));
+            std::thread::sleep(Duration::from_millis(300));
+            let mut order: Vec<Value> = (0..11).map(|_| receive()).collect();
+            let mut filling = [order[0]["id"].as_u64(), order[1]["id"].as_u64()];
+            filling.sort_unstable();
+            assert_eq!(filling, [Some(10), Some(11)]);
+            assert_eq!((&order[2]["code"], &order[2]["exchange"]), (&json!("exchange_capacity"), &json!(19)));
+            assert_eq!(order[3], expected, "the protected page, exactly, before any held ordinary reply");
+            let mut ordinary: Vec<u64> = order.drain(4..).map(|reply| reply["id"].as_u64().unwrap()).collect();
+            ordinary.sort_unstable();
+            assert_eq!(ordinary, (12..=18).collect::<Vec<_>>());
+
+            // Unowned paging stays ordinary and answers the same page;
+            // another job's owner is refused, never served.
+            send(&mut requests, json!({ "type": "recovery_result", "id": 31, "job_id": job }));
+            let mut unowned = receive();
+            assert_eq!(unowned["id"], 31);
+            unowned["id"] = json!(30);
+            assert_eq!(unowned, expected);
+            send(&mut requests, json!({ "type": "recovery_result", "id": 32, "job_id": job + 1, "owner": owner }));
+            assert_eq!(receive()["code"], "owner_mismatch");
+            drop(requests);
+            assert_eq!(session.join().unwrap(), 0);
+        });
+    }
+
     #[test]
     fn a_gated_recovery_job_acts_only_once_it_is_proceeded() {
         let fx = Fixture::composed(1, true);
         let id = fx.seed(1, 7, 1, "out/a");
-        let hello = json!({ "type": "hello", "protocol": 2, "capabilities": ["jobs", "recovery"] });
+        let hello = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery"] });
         let submit = |request: u64, submission: u64, extra: Value| {
             let mut frame = json!({
                 "type": "job_submit", "id": request, "submission": submission,
@@ -2929,7 +4161,7 @@ mod tests {
             .write(|w| {
                 w.insert_operation(&NewOperation {
                     id: id.clone(),
-                    label: "Watermark".to_owned(),
+                    label: CLIENT_REGISTERED.to_owned(),
                     project_id: Some(7),
                     root_label: "projects".to_owned(),
                     private_dir: crate::durable::private_dir(&id),
@@ -2982,5 +4214,603 @@ mod tests {
         let entry = &view["page"]["entries"][0];
         assert_eq!(entry["actions"], json!(["check_again", "keep", "dispose"]));
         assert_eq!(entry["items"][0]["disposable"], true);
+    }
+
+    /// Polls until job `job` is terminal, without waiting for the engine's
+    /// other jobs to settle.
+    fn finished(engine: &Engine, job: u64) -> Snapshot {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = engine.status(job).unwrap();
+            if !matches!(status.state, JobState::Queued | JobState::Running) {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "job {job} did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Admits `body` under the engine grant `grant`. The engine's project
+    /// grant still keeps two jobs of one project apart, so a body that must
+    /// run beside a recovery job of project 7 is granted under another label:
+    /// a test seam, past that grant, for the ownership that does not rely on
+    /// it.
+    fn beside(fx: &mut Fixture, grant: &str, body: impl FnOnce(&Execution) -> Result<(), String> + Send + 'static) -> u64 {
+        fx.submission += 1;
+        fx.engine
+            .submit(fx.submission, grant, Work::Test(Box::new(body)))
+            .unwrap()
+            .id
+    }
+
+    fn in_progress_of(job: &Snapshot) -> Value {
+        assert!(
+            matches!(&job.state, JobState::Failed(message) if message.starts_with("refused:")),
+            "{job:?}"
+        );
+        summary_of(job)["in_progress"].clone()
+    }
+
+    #[test]
+    fn recovery_leaves_a_live_preparation_alone_and_recovers_its_interrupted_sibling() {
+        let mut fx = Fixture::new(3);
+        let check = || recovery(7, false, json!({ "action": "check" }));
+        let interrupted = fx.seed(1, 7, 1, "out/b");
+
+        // A live producer owns its operation before recording it, then holds
+        // it with its `preparing` record and bound private directory visible.
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let composition = Arc::clone(&fx.composition);
+        let producer = beside(&mut fx, "producer", move |execution| {
+            let project = Project {
+                id: 7,
+                directory: "7-p".to_owned(),
+                archived: false,
+            };
+            let scope = composition.project_scope(&project, u64::MAX)?;
+            let mut store = composition.store()?;
+            let id = store
+                .write(|w| w.random_operation_id())
+                .map_err(|e| e.to_string())?;
+            let owned = execution
+                .own(store.generation(), id.as_str())
+                .map_err(|e| format!("{e:?}"))?;
+            let spec = crate::durable::OperationSpec {
+                id: id.clone(),
+                label: "Watermark".to_owned(),
+                registration_context: None,
+            };
+            let (prepared, dir) = crate::durable::prepare(&mut store, &scope, spec, u64::MAX, &owned)
+                .map_err(|e| e.to_string())?;
+            prepared_tx.send(id).unwrap();
+            go_rx.recv().unwrap();
+            prepared.abandon(dir).map_err(|e| e.to_string())?;
+            drop(owned);
+            store.close().map_err(|e| e.to_string())
+        });
+        let live = prepared_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let private = fx._scratch.path.join("native").join(crate::durable::private_dir(&live));
+        assert!(private.is_dir());
+
+        // "Check again" passes over both: the live operation is reported in
+        // progress and left exactly as it is, while its sibling is reconciled.
+        let job = fx.start(check());
+        let checked = finished(&fx.engine, job);
+        assert_eq!(checked.state, JobState::Succeeded);
+        let summary = summary_of(&checked);
+        assert_eq!((&summary["operations"], &summary["in_progress"]), (&json!(2), &json!(1)));
+        assert_eq!(fx.phase(&live), (Phase::Preparing, None));
+        assert!(private.is_dir());
+        assert_eq!(fx.phase(&interrupted), (Phase::Attention, None));
+        let Some(Outcome::Checked { reports, .. }) = checked
+            .result
+            .as_ref()
+            .and_then(|retained| retained.0.downcast_ref::<Outcome>())
+        else {
+            panic!("{checked:?}");
+        };
+        let report = reports.iter().find(|report| report.operation_id == live).unwrap();
+        assert_eq!(report.conditions, [Condition::InProgress { job: producer }]);
+
+        // Keeping an unfinished preparation is a decision its records support,
+        // but not while its producer owns it: answered at once with that job,
+        // and nothing changes.
+        let keep = json!({ "action": "keep", "operation_id": live.as_str() });
+        let job = fx.start(recovery(7, false, keep.clone()));
+        let kept = finished(&fx.engine, job);
+        assert_eq!(
+            in_progress_of(&kept),
+            json!({ "operation_id": live.as_str(), "job": producer, "same_request": false })
+        );
+        assert_eq!(fx.phase(&live), (Phase::Preparing, None));
+
+        // Recovery Details shows it in progress, offering nothing, without
+        // owning anything; the sibling keeps its decisions.
+        let view = fx.view(json!({ "scope": scope(7, "7-p", false) })).unwrap();
+        let entries = view["page"]["entries"].as_array().unwrap();
+        let entry = |id: &OperationId| {
+            entries
+                .iter()
+                .find(|entry| entry["operation_id"] == id.as_str())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(entry(&live)["conditions"], json!(["in_progress"]));
+        assert_eq!(entry(&live)["actions"], json!([]));
+        assert_eq!(entry(&interrupted)["actions"], json!(["check_again", "keep"]));
+
+        // Once the producer is done, its operation is its own outcome, and
+        // the same decision is no longer answered in progress.
+        go_tx.send(()).unwrap();
+        assert_eq!(finished(&fx.engine, producer).state, JobState::Succeeded);
+        assert_eq!(fx.phase(&live), (Phase::Settled, Some("abandoned".to_owned())));
+        assert!(!private.exists());
+        let job = fx.start(recovery(7, false, keep));
+        let kept = finished(&fx.engine, job);
+        assert_eq!(summary_of(&kept)["status"], "refused");
+        assert_eq!(summary_of(&kept)["in_progress"], Value::Null);
+        let view = fx.view(json!({ "scope": scope(7, "7-p", false) })).unwrap();
+        assert!(!view.to_string().contains("in_progress"), "{view}");
+    }
+
+    #[test]
+    fn a_due_round_of_an_owned_operation_is_left_due_while_independent_rounds_are_delivered() {
+        let mut fx = Fixture::new(3);
+        let owned_op = fx.seed(1, 7, 1, "out/a");
+        fx.apply(&owned_op, 0..1);
+        let free = fx.seed(2, 7, 1, "out/b");
+        fx.apply(&free, 0..1);
+
+        let (owning_tx, owning_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let composition = Arc::clone(&fx.composition);
+        let (owned_id, free_id) = (owned_op.clone(), free.clone());
+        let owner = beside(&mut fx, "owner", move |execution| {
+            let owned = execution
+                .own(GENERATION, owned_id.as_str())
+                .map_err(|e| format!("{e:?}"))?;
+            // A round is presented only by its own operation's owner: never
+            // under another operation's ownership, and nothing is presented.
+            let mut store = composition.store()?;
+            let foreign = RegistrationRequest {
+                operation_id: free_id,
+                generation: GENERATION.to_owned(),
+                round: 1,
+                permit_token: "0".repeat(64),
+            };
+            let refused = register(&mut store, execution, &owned, &foreign, Phase::Attention);
+            assert!(matches!(refused, Err(PersistenceError::Conflict(_))), "{refused:?}");
+            store.close().map_err(|e| e.to_string())?;
+            owning_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            Ok(())
+        });
+        owning_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        // The check delivers the independent round and settles it; the owned
+        // operation is neither reconciled nor presented, and nothing waits
+        // for its owner.
+        let job = fx.start(recovery(7, false, json!({ "action": "check" })));
+        let (_, registration) = fx.presented(job);
+        assert_eq!(registration.operation_id, free.as_str());
+        fx.commit(&registration);
+        fx.report(job, Attempt::Committed);
+        let checked = finished(&fx.engine, job);
+        assert_eq!(checked.state, JobState::Succeeded);
+        assert_eq!(registrations(&checked), (1, 1));
+        assert_eq!(summary_of(&checked)["in_progress"], 1);
+        assert_eq!(fx.phase(&free), (Phase::Settled, Some("resolved".to_owned())));
+        assert_eq!(fx.phase(&owned_op), (Phase::Executing, None));
+
+        // Released, its round becomes due and is delivered by the next check.
+        go_tx.send(()).unwrap();
+        assert_eq!(finished(&fx.engine, owner).state, JobState::Succeeded);
+        let job = fx.start(recovery(7, false, json!({ "action": "check" })));
+        assert_eq!(fx.presented(job).1.operation_id, owned_op.as_str());
+        fx.report(job, Attempt::Failed);
+        assert_eq!(registrations(&finished(&fx.engine, job)), (1, 0));
+        assert_eq!(fx.phase(&owned_op), (Phase::Registering, None));
+    }
+
+    #[test]
+    fn a_request_handed_off_to_its_held_record_keeps_its_operation_until_released() {
+        let mut fx = Fixture::new(3);
+        let requested = fx.seed(1, 7, 1, "out/a");
+        let sibling = fx.seed(2, 7, 1, "out/b");
+        let check = fx.job(recovery(7, false, json!({ "action": "check" }))).unwrap();
+        assert_eq!(check.state, JobState::Succeeded);
+        assert_eq!(fx.phase(&requested), (Phase::Attention, None));
+
+        // A terminal job whose held record carries an outstanding request
+        // about the operation, exactly as a reconciliation request job hands
+        // its ownership off.
+        let identity = format!("reconcile project=7 operation={} archived=false", requested.as_str());
+        let handed = identity.clone();
+        let id = requested.clone();
+        let request = beside(&mut fx, "request", move |execution| {
+            let owned = execution
+                .own(GENERATION, id.as_str())
+                .map_err(|e| format!("{e:?}"))?;
+            execution.retain_held(Arc::new(()));
+            owned.hand_off(handed);
+            Ok(())
+        });
+        assert_eq!(finished(&fx.engine, request).state, JobState::Succeeded);
+
+        // A contradictory decision is answered at once with the request's job;
+        // the same request again is told apart from it; and a decision about
+        // another operation of the project is unaffected.
+        let keep = |id: &OperationId| recovery(7, false, json!({ "action": "keep", "operation_id": id.as_str() }));
+        let refused = fx.job(keep(&requested)).unwrap();
+        assert_eq!(
+            in_progress_of(&refused),
+            json!({ "operation_id": requested.as_str(), "job": request, "same_request": false })
+        );
+        let again = recovery(7, false, json!({ "action": "reconcile", "operation_id": requested.as_str() }));
+        assert_eq!(
+            in_progress_of(&fx.job(again).unwrap()),
+            json!({ "operation_id": requested.as_str(), "job": request, "same_request": true })
+        );
+        assert_eq!(fx.job(keep(&sibling)).unwrap().state, JobState::Succeeded);
+        assert_eq!(fx.phase(&sibling), (Phase::Settled, Some("kept".to_owned())));
+        assert_eq!(fx.phase(&requested), (Phase::Attention, None));
+
+        // Releasing the record ends the ownership it carried.
+        fx.engine.release(request).unwrap();
+        assert_eq!(fx.job(keep(&requested)).unwrap().state, JobState::Succeeded);
+        assert_eq!(fx.phase(&requested), (Phase::Settled, Some("kept".to_owned())));
+    }
+
+    /// Waits until `check` holds.
+    fn until(what: &str, mut check: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A native operation of project 7, checked into `attention` and kept:
+    /// a resolved notice awaiting acknowledgement.
+    fn kept_notice(fx: &mut Fixture, n: u8) -> OperationId {
+        let id = fx.seed(n, 7, 1, &format!("out/kept{n}-"));
+        fx.job(recovery(7, false, json!({ "action": "check" }))).unwrap();
+        assert_eq!(fx.phase(&id), (Phase::Attention, None));
+        let kept = fx
+            .job(recovery(7, false, json!({ "action": "keep", "operation_id": id.as_str() })))
+            .unwrap();
+        assert_eq!(kept.state, JobState::Succeeded);
+        id
+    }
+
+    fn acknowledge_job(id: &OperationId) -> Value {
+        recovery(7, false, json!({ "action": "acknowledge", "operation_id": id.as_str() }))
+    }
+
+    fn acknowledged_at(fx: &Fixture, id: &OperationId) -> Option<i64> {
+        fx.store().operation(id).unwrap().unwrap().acknowledged_at
+    }
+
+    /// Holds the database's write lock from another connection, as the
+    /// application's own writers can, until dropped or released.
+    struct Contender(rusqlite::Connection);
+
+    impl Contender {
+        fn hold(db: &Path) -> Contender {
+            let connection = rusqlite::Connection::open(db).unwrap();
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            Contender(connection)
+        }
+
+        fn release(self) {
+            self.0.execute_batch("COMMIT").unwrap();
+        }
+    }
+
+    /// The acknowledgement is a continuation whose decision the write owner
+    /// attempts: under real contention from another connection it waits
+    /// deferred, holding no worker; it commits while the only worker is
+    /// occupied by another project's job, and its job settles once a worker
+    /// is free.
+    #[test]
+    fn an_acknowledgement_commits_through_the_write_owner_while_every_worker_is_occupied() {
+        let mut fx = Fixture::new(1);
+        let id = kept_notice(&mut fx, 1);
+        let contender = Contender::hold(&fx.db);
+        let job = fx.start(acknowledge_job(&id));
+        until("the write is deferred for contention", || {
+            fx.engine.status(job).unwrap().write
+                == Some(crate::jobs::WriteView::Deferred {
+                    reason: "contention",
+                    uncertain: false,
+                    reopening: false,
+                })
+        });
+        // The one worker runs another project's job meanwhile.
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        fx.submission += 1;
+        let occupying = fx
+            .engine
+            .submit(
+                fx.submission,
+                "9",
+                Work::Test(Box::new(move |_| {
+                    started_tx.send(()).unwrap();
+                    let _ = finish.recv();
+                    Ok(())
+                })),
+            )
+            .unwrap()
+            .id;
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(fx.engine.status(job).unwrap().state, JobState::Running);
+        assert_eq!(acknowledged_at(&fx, &id), None);
+        contender.release();
+        // The write owner commits with no worker free.
+        until("the acknowledgement commits", || acknowledged_at(&fx, &id).is_some());
+        assert_eq!(fx.engine.status(job).unwrap().state, JobState::Running);
+        assert_eq!(fx.engine.status(job).unwrap().write, None);
+        finish_tx.send(()).unwrap();
+        let settled = fx.settled(job);
+        assert_eq!(settled.state, JobState::Succeeded);
+        assert_eq!(summary_of(&settled), json!({ "status": "acknowledged" }));
+        assert_eq!(fx.engine.status(occupying).unwrap().state, JobState::Succeeded);
+        let stats = fx.engine.writer_stats().unwrap();
+        assert!(stats.deferred >= 1 && stats.committed == 1, "{stats:?}");
+        // Its request unit and started-continuation unit are back.
+        for resource in [crate::jobs::Resource::DatabaseRequests, crate::jobs::Resource::Continuations] {
+            assert_eq!(fx.engine.resources().in_use(resource), crate::jobs::Need::default());
+        }
+    }
+
+    /// Over the production protocol, while the database is held by another
+    /// connection: the gated acknowledgement is admitted, authorized and
+    /// reported deferred, and status, control and a compatible read are all
+    /// answered at once; once the database is free the job settles
+    /// acknowledged.
+    #[test]
+    fn the_protocol_answers_at_once_while_an_acknowledgement_waits_for_the_database() {
+        let mut fx = Fixture::composed(1, true);
+        let id = kept_notice(&mut fx, 2);
+        let contender = std::cell::RefCell::new(Some(Contender::hold(&fx.db)));
+        let held_since = std::cell::Cell::new(None);
+        let fx = &fx;
+        let mut frames: std::collections::VecDeque<Box<dyn FnMut() -> Value + '_>> =
+            std::collections::VecDeque::new();
+        let fixed = |value: Value| -> Box<dyn FnMut() -> Value + '_> { Box::new(move || value.clone()) };
+        frames.push_back(fixed(json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery"] })));
+        frames.push_back(fixed(json!({
+            "type": "job_submit", "id": 2, "submission": 3, "job": acknowledge_job(&id),
+        })));
+        let token = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let gate = std::rc::Rc::clone(&token);
+        frames.push_back(Box::new(move || {
+            until("the job waits at its gate", || {
+                matches!(fx.engine.status(3).unwrap().gate, Some(GateView::Waiting { .. }))
+            });
+            let Some(GateView::Waiting { token, .. }) = fx.engine.status(3).unwrap().gate else {
+                unreachable!()
+            };
+            *gate.borrow_mut() = token.clone();
+            json!({ "type": "job_proceed", "id": 3, "job_id": 3, "token": token, "offset": 0, "proceed": true })
+        }));
+        frames.push_back(Box::new(|| {
+            until("the write is deferred", || {
+                matches!(fx.engine.status(3).unwrap().write, Some(crate::jobs::WriteView::Deferred { .. }))
+            });
+            held_since.set(Some(std::time::Instant::now()));
+            json!({ "type": "job_query", "id": 4, "job_id": 3 })
+        }));
+        frames.push_back(fixed(json!({ "type": "engine_query", "id": 5 })));
+        frames.push_back(fixed(json!({ "type": "recovery_view", "id": 6, "scope": scope(7, "7-p", false) })));
+        frames.push_back(fixed(json!({ "type": "read_query", "id": 7, "read_id": 1 })));
+        frames.push_back(fixed(json!({ "type": "read_release", "id": 8, "read_id": 1 })));
+        frames.push_back(Box::new(|| {
+            // Everything above was answered while the database stayed held.
+            let elapsed = held_since.get().unwrap().elapsed();
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+            contender.borrow_mut().take().unwrap().release();
+            until("the job settles", || fx.engine.status(3).unwrap().state != JobState::Running);
+            json!({ "type": "job_query", "id": 9, "job_id": 3 })
+        }));
+        let replies = serve_paced(fx, None, None, true, true, frames);
+        assert_eq!(replies[1]["state"], "queued");
+        assert_eq!(replies[2]["gate"], json!({ "state": "authorized" }));
+        assert_eq!(replies[3]["state"], "running");
+        assert_eq!(
+            replies[3]["write"],
+            json!({ "state": "deferred", "reason": "contention", "uncertain": false, "reopening": false })
+        );
+        assert_eq!(replies[4]["type"], "engine");
+        assert_eq!(replies[5]["state"], "pending");
+        assert_eq!(replies[6]["state"], "completed");
+        assert_eq!(replies[6]["result"]["type"], "recovery_view");
+        assert_eq!(replies[7]["state"], "released");
+        assert_eq!(replies[8]["state"], "succeeded");
+        assert_eq!(replies[8]["result"], json!({ "status": "acknowledged" }));
+        assert!(replies[8].get("write").is_none());
+        assert!(!token.borrow().is_empty());
+        assert!(acknowledged_at(fx, &id).is_some());
+    }
+
+    /// A commit whose confirmation is lost is attempted again on a reopened
+    /// store, and that attempt recognizes the committed acknowledgement as
+    /// its own; a new request about the acknowledged notice is refused.
+    #[test]
+    fn a_lost_confirmation_is_replayed_as_the_commit_it_was() {
+        let mut fx = Fixture::unowned(1, false);
+        let id = kept_notice(&mut fx, 3);
+        let mut store = Store::open_expecting(&fx.db, GENERATION).unwrap();
+        store.lose_confirmations(&[true]);
+        fx.engine.start_writer_with(store).unwrap();
+        let acknowledged = fx.job(acknowledge_job(&id)).unwrap();
+        assert_eq!(acknowledged.state, JobState::Succeeded);
+        assert_eq!(summary_of(&acknowledged), json!({ "status": "acknowledged" }));
+        let stats = fx.engine.writer_stats().unwrap();
+        assert_eq!((stats.reopens, stats.committed), (1, 1), "{stats:?}");
+        let again = fx.job(acknowledge_job(&id)).unwrap();
+        assert!(matches!(&again.state, JobState::Failed(why) if why.starts_with("refused:")));
+        assert_eq!(summary_of(&again)["status"], "refused");
+    }
+
+    /// A store that cannot be written (SQLITE_READONLY) and a database of
+    /// another generation are infrastructure and authority failures, never
+    /// business refusals, and nothing is attempted again blindly.
+    #[test]
+    fn read_only_storage_and_a_retired_generation_are_reported_as_such() {
+        let mut fx = Fixture::unowned(1, false);
+        let id = kept_notice(&mut fx, 4);
+        // The write owner is handed a store SQLite refuses writes through.
+        fx.engine
+            .start_writer_with(Store::open_reader(&fx.db, GENERATION).unwrap())
+            .unwrap();
+        let read_only = fx.job(acknowledge_job(&id)).unwrap();
+        assert!(matches!(&read_only.state, JobState::Failed(why) if why.contains("not recorded")));
+        assert_eq!(
+            summary_of(&read_only),
+            json!({ "status": "unsettled", "write": "not_applied", "reason": "read_only" })
+        );
+        assert_eq!(fx.engine.writer_stats().unwrap().deferred, 0);
+        assert_eq!(acknowledged_at(&fx, &id), None);
+
+        let mut fx = Fixture::new(1);
+        let id = kept_notice(&mut fx, 5);
+        rusqlite::Connection::open(&fx.db)
+            .unwrap()
+            .execute(
+                "UPDATE app_meta SET value = 'fedcba9876543210fedcba9876543210'
+                 WHERE key = 'creation_operation_generation'",
+                [],
+            )
+            .unwrap();
+        let retired = fx.job(acknowledge_job(&id)).unwrap();
+        assert!(matches!(&retired.state, JobState::Failed(why) if why.contains("authority")));
+        assert_eq!(
+            summary_of(&retired),
+            json!({ "status": "unsettled", "write": "unauthorized" })
+        );
+    }
+
+    /// A retirement whose database stays held by another connection past its
+    /// drain: the acknowledgement held by the write owner is attempted
+    /// throughout the drain, then ended unsettled and reported abandoned with
+    /// its operation, never as done, cancelled or refused; the records show
+    /// that it was not applied, and the retirement is incomplete, within its
+    /// deadline.
+    #[test]
+    fn retirement_reports_a_waiting_acknowledgement_exactly() {
+        let mut fx = Fixture::new(1);
+        let id = kept_notice(&mut fx, 6);
+        let contender = Contender::hold(&fx.db);
+        let job = fx.start(acknowledge_job(&id));
+        until("the write is deferred", || {
+            matches!(fx.engine.status(job).unwrap().write, Some(crate::jobs::WriteView::Deferred { .. }))
+        });
+        let deferred = fx.engine.writer_stats().unwrap().deferred;
+        let began = std::time::Instant::now();
+        let retired = fx.engine.join_by(began + Duration::from_secs(1));
+        assert!(began.elapsed() < Duration::from_millis(1400), "{:?}", began.elapsed());
+        assert!(fx.engine.writer_stats().unwrap().deferred > deferred, "attempted during the drain");
+        assert!(retired.settled() && !retired.complete(), "{retired:?}");
+        assert_eq!(retired.abandoned.len(), 1);
+        assert_eq!(retired.abandoned[0].operation.as_deref(), Some(id.as_str()));
+        assert_eq!(retired.abandoned[0].phase, "acknowledge");
+        assert_eq!(retired.abandoned[0].last, Some(crate::persistence::Failure::Contention));
+        let settled = fx.engine.status(job).unwrap();
+        assert!(matches!(&settled.state, JobState::Failed(why) if why.contains("not recorded")));
+        assert_eq!(
+            summary_of(&settled),
+            json!({ "status": "unsettled", "write": "not_applied", "reason": "contention" })
+        );
+        contender.release();
+        assert_eq!(acknowledged_at(&fx, &id), None);
+    }
+
+    /// WP3A-R1 F1: a stop, here the session's retirement and an explicit
+    /// cancellation, accepted while the acknowledgement's write waited for a
+    /// genuinely held database never overrides its authoritative commit: the
+    /// write commits during the drain, and the job reports exactly what the
+    /// records hold, acknowledged and succeeded, never cancelled.
+    #[test]
+    fn a_stop_while_the_write_waits_never_turns_its_commit_into_cancellation() {
+        let mut fx = Fixture::new(1);
+        let id = kept_notice(&mut fx, 7);
+        let contender = Contender::hold(&fx.db);
+        let job = fx.start(acknowledge_job(&id));
+        until("the write is deferred", || {
+            matches!(fx.engine.status(job).unwrap().write, Some(crate::jobs::WriteView::Deferred { .. }))
+        });
+        fx.engine.shutdown_within(Duration::from_secs(30));
+        fx.engine.cancel(job).unwrap();
+        let waiting = fx.engine.status(job).unwrap();
+        assert!(waiting.stop_requested && waiting.state == JobState::Running);
+        contender.release();
+        until("the job settles", || fx.engine.status(job).unwrap().state != JobState::Running);
+        let settled = fx.engine.status(job).unwrap();
+        assert_eq!(settled.state, JobState::Succeeded);
+        assert_eq!(summary_of(&settled), json!({ "status": "acknowledged" }));
+        assert!(acknowledged_at(&fx, &id).is_some());
+        assert!(fx.engine.join().complete());
+    }
+
+    /// An attempt whose commit is uncertain during the retirement's drain is
+    /// reconciled from the records by the next attempt, on a reopened store,
+    /// within the drain: its own commit is recognized, so the job reports it
+    /// acknowledged, not cancelled, not refused and not uncertain.
+    #[test]
+    fn an_uncertain_attempt_during_retirement_is_reconciled_within_the_drain() {
+        let mut fx = Fixture::unowned(1, false);
+        let id = kept_notice(&mut fx, 8);
+        let mut store = Store::open_expecting(&fx.db, GENERATION).unwrap();
+        // The first attempt meets contention; the second commits and its
+        // confirmation is lost.
+        store.lose_confirmations(&[false, true]);
+        fx.engine.start_writer_with(store).unwrap();
+        let contender = Contender::hold(&fx.db);
+        let job = fx.start(acknowledge_job(&id));
+        until("the write is deferred", || {
+            matches!(fx.engine.status(job).unwrap().write, Some(crate::jobs::WriteView::Deferred { .. }))
+        });
+        fx.engine.shutdown_within(Duration::from_secs(30));
+        contender.release();
+        until("the job settles", || fx.engine.status(job).unwrap().state != JobState::Running);
+        let settled = fx.engine.status(job).unwrap();
+        assert_eq!(settled.state, JobState::Succeeded);
+        assert_eq!(summary_of(&settled), json!({ "status": "acknowledged" }));
+        assert!(acknowledged_at(&fx, &id).is_some());
+        let stats = fx.engine.writer_stats().unwrap();
+        assert_eq!((stats.reopens, stats.committed), (1, 1), "{stats:?}");
+        assert!(fx.engine.join().complete());
+    }
+
+    /// An accepted acknowledgement whose attempt retirement prevents, while
+    /// it still waits for a database request unit, is known not applied:
+    /// reported so, as a cancelled job, never as refused or done, and
+    /// nothing is recorded.
+    #[test]
+    fn an_acknowledgement_retirement_prevents_is_known_not_applied() {
+        let mut fx = Fixture::new(1);
+        let id = kept_notice(&mut fx, 9);
+        let ordinary = {
+            let requests = fx.engine.resources().capacities().get(Resource::DatabaseRequests);
+            requests.total.count - requests.protected.count
+        };
+        let held = fx
+            .engine
+            .resources()
+            .reserve(Class::Ordinary, &[(Resource::DatabaseRequests, Need::count(ordinary))])
+            .unwrap();
+        let job = fx.start(acknowledge_job(&id));
+        until("it waits for a request unit", || fx.engine.continuations().0 == 1);
+        fx.engine.shutdown_within(Duration::from_secs(30));
+        until("the job settles", || fx.engine.status(job).unwrap().state != JobState::Running);
+        let settled = fx.engine.status(job).unwrap();
+        assert_eq!(settled.state, JobState::Cancelled);
+        assert_eq!(summary_of(&settled), json!({ "status": "unsettled", "write": "not_applied" }));
+        assert_eq!(acknowledged_at(&fx, &id), None);
+        drop(held);
+        assert!(fx.engine.join().complete());
     }
 }

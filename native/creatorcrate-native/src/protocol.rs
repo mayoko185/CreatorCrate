@@ -26,14 +26,38 @@
 //! engine, not this module, owns every job transition. `job_release` ends the
 //! hold of a terminal record whose result the client no longer needs.
 //!
-//! The `recovery` capability exists only in the recovery qualification
-//! composition, which adds the native effect store and the recovery roots to
-//! a job session, and is granted only together with `jobs`. It adds the
-//! `recovery` job kind and the records-only `recovery_view`,
-//! `recovery_obligations` and `recovery_result` requests
+//! The `recovery` capability exists only in the compositions with the
+//! session's database and the recovery roots (the recovery qualification
+//! composition and the production composition), and is granted only together
+//! with `jobs`. It adds the `recovery` job kind and the records-only
+//! `recovery_view`, `recovery_obligations` and `recovery_result` requests
 //! (`crate::recovery::job`); without the grant they are `unsupported_job` and
 //! `unsupported_message`. A job reply carries the bounded summary of a
 //! terminal recovery job's retained outcome as `result`.
+//!
+//! **Prompt exchanges (AR-02).** Every exchange is answered promptly: this
+//! thread never reads or writes the database. A request whose answer needs a
+//! database read (`recovery_view`, `recovery_obligations`) is validated, then
+//! accepted at once for the session's read service (`crate::reads`) with
+//! `{ "type": "read", "id", "read_id", "state": "pending" }`, or refused at
+//! once (`read_capacity`, `read_unavailable`). Acceptance is not completion:
+//! `read_query` (`{ "read_id" }`) reports the read `pending`, `completed`
+//! with its `result` (the reply the request names, such as `{ "type":
+//! "recovery_view", "page" }`) or `failed` with its `error` (`{ "code",
+//! "message" }`, the code the request would have been refused with), and
+//! `read_release` (`{ "read_id" }`) ends it, `released`. A read number this
+//! session never issued is `unknown_read`; one no longer retained (released,
+//! or completed and unreleased for longer than its retention) is
+//! `read_expired`. Database writes are jobs: admission is acceptance, and
+//! while a job's continuation waits for the session's write owner its reply
+//! carries `write`: `{ "state": "accepted" }` until attempted, then `{
+//! "state": "deferred", "reason", "uncertain", "reopening" }` while a
+//! recoverable failure of class `reason` defers it, to be attempted again
+//! automatically, `reopening` once that failure closed the write owner's
+//! connection to be opened again, `uncertain` once an attempt's commit may
+//! have taken effect. A write that will never be attempted again is not
+//! reported: the job settles with its typed result. That is engine state,
+//! never what the database holds.
 //!
 //! In the production composition every admitted job is gated
 //! (`crate::jobs`): `job_submit` stays bounded, naming only the kind, project
@@ -47,7 +71,8 @@
 //! nothing. The production composition offers none of the qualification
 //! workloads. Its `archive_staging` kind (`{ "kind", "project" }`) receives
 //! its Archive plans as that specification and stages every planned archive
-//! privately; it publishes nothing. Its `archive_create` kind receives the
+//! privately, as continuation steps that wait for codec capacity holding no
+//! worker; it publishes nothing. Its `archive_create` kind receives the
 //! same plans, with registration context and replacement authority, and
 //! performs Archive as one durable native operation: staging, publication
 //! or authorized replacement, registration and cleanup; its
@@ -73,21 +98,71 @@
 //! "token", "progress"?: { "completed", "total" }, "outcome"?: "succeeded" |
 //! "failed" }`) reports its progress and, once it has finished, its outcome,
 //! after which the gate reports `reported` until the job settles from it.
+//!
+//! **Retirement.** `engine_shutdown` (`{ "budget_ms"? }`) is the connected
+//! beginning of the session's one retirement (`crate::jobs`): `budget_ms` is
+//! what remains of its client's own retirement deadline, less what the
+//! client keeps for its escalation, and becomes the session's deadline on the
+//! worker's monotonic clock; a later `engine_shutdown`, poll or the end of
+//! input may shorten that deadline, never extend it. Without `budget_ms` the
+//! worker's provisional default applies. Every `engine` reply once retirement
+//! has begun carries `retirement`: `{ "remaining_ms", "issuing", "writing" }`,
+//! the physical calls still issued and the writes still waiting. The end of
+//! input retires the session within the same deadline; the process's exit
+//! status says how it ended (`main`).
+//!
+//! **Compact status and complete results (correlated sessions).**
+//! `job_status` (`{ "job_id", "owner"? }`) answers one coherent observation
+//! of a job (`jobs::Engine::observe`): its identity, state, stop, progress
+//! (canonical decimal strings), compact failure, gate and write, and
+//! `result`: `null` for a job that bears no owned result, else its exact
+//! identity (`{ "session", "job" }`, canonical decimal strings) and `state`
+//! `pending`, `available` or `released` with `how` (`acknowledged` or
+//! `surrendered`). It never reads a result's payload. The delivery owner of
+//! a terminal result-bearing job passes its ownership to the result's
+//! retained-result owner by `job_release`, whose reply carries that owner.
+//! With it, `result_read` (`{ "job_id", "result", "owner", "start"?,
+//! "restart"? }`) delivers the result's next page of typed segments
+//! (`cursor`; protected bulk), the last page again when `start` names it,
+//! or the first page again with `"restart": true`; and `result_release`
+//! (`{ "job_id", "result", "owner", "how" }`; protected control)
+//! acknowledges the result as consumed or surrenders it unconsumed, ending
+//! its ownership. A release repeated once the owner has ended answers the
+//! recorded disposition while the job's record lasts; a result no longer
+//! recorded establishes nothing about its consumption (`result_unknown`).
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::Write;
 
 use serde_json::{Map, Value, json};
+
+mod cursor;
+pub(crate) mod encode;
+mod fields;
+mod owners;
+mod transport;
+pub mod wire;
+
+#[cfg(all(test, target_os = "linux"))]
+mod results_tests;
+
+use encode::{Backing, WithMember};
+use fields::{Field, Fields, Hello, HelloType, NotObject, Requested, Typed};
+use owners::{Bound, Owners, Pool, Refusal, Transfer};
+use transport::{Class, Head, Key, Session};
+#[cfg(test)]
+pub use transport::Occupancy;
 
 #[cfg(target_os = "linux")]
 use crate::archive::{ArchiveEntry, ArchiveJob, Container, MAX_ENTRIES};
 #[cfg(target_os = "linux")]
 use crate::codec::Codec;
 use crate::jobs::{
-    AdmissionError, Attempt, Declared, Engine, GateView, JobState, LegacyOperation,
-    LegacyOutcome, ProceedError, Progress, Snapshot, Summary, UnknownJob, Work,
+    AdmissionError, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
+    Passing, ProceedError, Progress, Released, ResultId, ResultRefused, Snapshot, Summary, UnknownJob, Work,
+    WriteView,
 };
 #[cfg(target_os = "linux")]
-use crate::persistence::Store;
+use crate::reads::{self, Reads};
 #[cfg(target_os = "linux")]
 use crate::recovery::job as recovery;
 #[cfg(target_os = "linux")]
@@ -97,10 +172,12 @@ use crate::watermark::WatermarkJob;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-/// Version 2 adds the execution gate (`job_proceed`, `job_registration` and
-/// the `gate` of a job reply). Node and the worker ship together, so only the
+/// Version 2 added the execution gate (`job_proceed`, `job_registration` and
+/// the `gate` of a job reply); version 3 answers database reads by
+/// acceptance and later completion (`read_query`, `read_release`) and adds
+/// the `write` of a job reply. Node and the worker ship together, so only the
 /// exact version is spoken.
-pub const PROTOCOL_VERSION: u64 = 2;
+pub const PROTOCOL_VERSION: u64 = 3;
 pub const HEADER_BYTES: usize = 4;
 /// Upper bound on a frame payload in either direction. The length is checked
 /// before any payload buffer is allocated.
@@ -109,13 +186,20 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_ID: u64 = (1 << 53) - 1;
 pub const JOBS_CAPABILITY: &str = "jobs";
 pub const RECOVERY_CAPABILITY: &str = "recovery";
-const MAX_REQUESTED_CAPABILITIES: usize = 16;
+/// The permanent correlated interface (D3-DEC11): bounded exchanges answered
+/// by id as each completes, protected ownership and reader-side retirement
+/// (`transport`). Offered by every composition; a client that does not ask
+/// for it keeps the original strictly ordered request/reply contract.
+pub const CORRELATED_CAPABILITY: &str = "correlated";
+const MAX_REQUESTED_CAPABILITIES: usize = Hello::MAX_REQUESTED;
+const _: () = assert!(MAX_REQUESTED_CAPABILITIES == 16);
 
 /// What the handshake granted.
-#[derive(Clone, Copy, Default)]
-struct Granted {
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Granted {
     jobs: bool,
     recovery: bool,
+    correlated: bool,
 }
 
 pub struct Identity {
@@ -125,11 +209,7 @@ pub struct Identity {
     pub profile: &'static str,
 }
 
-enum Frame {
-    Message(Vec<u8>),
-    End,
-}
-
+#[derive(Debug)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -146,76 +226,6 @@ impl Failure {
     }
 }
 
-enum ReadError {
-    Fatal(Failure),
-    Io(io::Error),
-}
-
-/// Fills `buf` completely, tolerating short reads. Returns how many bytes were
-/// read before end of input, so a partial frame can be told apart from a clean
-/// end at a frame boundary.
-fn read_full(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
-fn read_frame(input: &mut impl Read) -> Result<Frame, ReadError> {
-    let mut header = [0u8; HEADER_BYTES];
-    match read_full(input, &mut header).map_err(ReadError::Io)? {
-        0 => return Ok(Frame::End),
-        HEADER_BYTES => {}
-        n => {
-            return Err(ReadError::Fatal(Failure::new(
-                "truncated_message",
-                format!("input ended after {n} of {HEADER_BYTES} frame header bytes"),
-            )));
-        }
-    }
-    let len = u32::from_be_bytes(header) as usize;
-    if len > MAX_MESSAGE_BYTES {
-        return Err(ReadError::Fatal(Failure::new(
-            "message_too_large",
-            format!("frame of {len} bytes exceeds the {MAX_MESSAGE_BYTES}-byte limit"),
-        )));
-    }
-    let mut payload = vec![0u8; len];
-    let got = read_full(input, &mut payload).map_err(ReadError::Io)?;
-    if got < len {
-        return Err(ReadError::Fatal(Failure::new(
-            "truncated_message",
-            format!("input ended after {got} of {len} frame payload bytes"),
-        )));
-    }
-    Ok(Frame::Message(payload))
-}
-
-/// Writes one frame. A response that would exceed the limit is replaced by an
-/// error so the peer never receives a frame it must reject.
-fn write_frame(output: &mut impl Write, message: &Value) -> io::Result<()> {
-    let mut payload = serde_json::to_vec(message).map_err(io::Error::other)?;
-    if payload.len() > MAX_MESSAGE_BYTES {
-        payload = serde_json::to_vec(&error_message(&Failure {
-            code: "message_too_large",
-            message: "response exceeds the frame limit".into(),
-            id: message.get("id").and_then(Value::as_u64),
-        }))
-        .map_err(io::Error::other)?;
-    }
-    let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
-    output.write_all(&frame)?;
-    output.flush()
-}
-
 fn error_message(failure: &Failure) -> Value {
     json!({
         "type": "error",
@@ -225,24 +235,22 @@ fn error_message(failure: &Failure) -> Value {
     })
 }
 
-fn parse_object(payload: &[u8]) -> Result<Map<String, Value>, Failure> {
-    match serde_json::from_slice::<Value>(payload) {
-        Ok(Value::Object(object)) => Ok(object),
-        Ok(_) => Err(Failure::new(
-            "malformed_message",
-            "message is not a JSON object",
-        )),
-        Err(e) => Err(Failure::new(
-            "malformed_message",
-            format!("message is not valid JSON: {e}"),
-        )),
+/// Why a frame holds no request object, as every decoding reports it.
+fn not_object(refused: NotObject) -> Failure {
+    match refused {
+        NotObject::Shape => Failure::new("malformed_message", "message is not a JSON object"),
+        NotObject::Invalid(e) => Failure::new("malformed_message", format!("message is not valid JSON: {e}")),
     }
 }
 
-fn message_type(object: &Map<String, Value>) -> Result<&str, Failure> {
+/// The request object of a frame decoded typed and borrowed.
+fn parse_typed(payload: &[u8]) -> Result<Typed<'_>, Failure> {
+    Typed::decode(payload).map_err(not_object)
+}
+
+fn message_type(object: &dyn Fields) -> Result<&str, Failure> {
     object
-        .get("type")
-        .and_then(Value::as_str)
+        .text("type")
         .ok_or_else(|| Failure::new("malformed_message", "message has no string \"type\""))
 }
 
@@ -251,42 +259,48 @@ fn message_type(object: &Map<String, Value>) -> Result<&str, Failure> {
 /// floats, which `as_u64` refuses. The Node decoder enforces the same spelling
 /// on the source text, because JavaScript would round `9007199254740990.5` to
 /// an integer.
-fn request_id(object: &Map<String, Value>) -> Option<u64> {
+fn request_id(object: &dyn Fields) -> Option<u64> {
     integer_field(object, "id")
 }
 
 /// Request ids, job ids and submission numbers share the request-id spelling
 /// and range.
-fn integer_field(object: &Map<String, Value>, name: &str) -> Option<u64> {
-    object
-        .get(name)
-        .and_then(Value::as_u64)
-        .filter(|value| *value <= MAX_REQUEST_ID)
+fn integer_field(object: &dyn Fields, name: &str) -> Option<u64> {
+    object.integer(name, MAX_REQUEST_ID)
 }
 
 /// Returns the reply and the capabilities granted. `available` is what the
-/// composition offers.
+/// composition offers; every composition offers the correlated interface.
+/// A correlated session's reply names the session's identity, the engine's
+/// own (the identity its results carry), as a canonical decimal, and its
+/// exchange limits.
 fn handshake(
     payload: &[u8],
     identity: &Identity,
     available: Granted,
+    jobs: Option<&Jobs>,
 ) -> Result<(Value, Granted), Failure> {
-    let object = parse_object(payload)?;
-    if message_type(&object)? != "hello" {
-        return Err(Failure::new(
-            "handshake_required",
-            "the first message must be \"hello\"",
-        ));
+    // Decoded on the reader, against the session's shared allowance: typed,
+    // with no tree and nothing of the frame kept (`fields::Hello`).
+    let object = Hello::decode(payload).map_err(not_object)?;
+    match object.kind {
+        HelloType::Missing => {
+            return Err(Failure::new("malformed_message", "message has no string \"type\""));
+        }
+        HelloType::Other => {
+            return Err(Failure::new(
+                "handshake_required",
+                "the first message must be \"hello\"",
+            ));
+        }
+        HelloType::Hello => {}
     }
-    let protocol = object
-        .get("protocol")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            Failure::new(
-                "malformed_message",
-                "\"hello\" requires a non-negative integer \"protocol\"",
-            )
-        })?;
+    let protocol = object.protocol.ok_or_else(|| {
+        Failure::new(
+            "malformed_message",
+            "\"hello\" requires a non-negative integer \"protocol\"",
+        )
+    })?;
     if protocol != PROTOCOL_VERSION {
         return Err(Failure::new(
             "incompatible_protocol",
@@ -295,14 +309,14 @@ fn handshake(
             ),
         ));
     }
-    let requested = match object.get("capabilities") {
-        None => None,
-        Some(Value::Array(names))
-            if names.len() <= MAX_REQUESTED_CAPABILITIES && names.iter().all(Value::is_string) =>
-        {
-            Some(names)
-        }
-        Some(_) => {
+    let requested = match object.capabilities {
+        Requested::Absent => None,
+        Requested::Names {
+            jobs,
+            recovery,
+            correlated,
+        } => Some((jobs, recovery, correlated)),
+        Requested::Invalid => {
             return Err(Failure::new(
                 "malformed_message",
                 format!(
@@ -322,13 +336,13 @@ fn handshake(
         },
     });
     let mut granted = Granted::default();
-    if let Some(names) = requested {
+    if let Some((jobs_asked, recovery_asked, correlated_asked)) = requested {
         // Unknown names are not granted, so a newer client can ask for
         // capabilities this worker does not have. Recovery runs as jobs, so
         // it is granted only together with them.
-        let asked = |capability: &str| names.iter().any(|name| name == capability);
-        granted.jobs = available.jobs && asked(JOBS_CAPABILITY);
-        granted.recovery = granted.jobs && available.recovery && asked(RECOVERY_CAPABILITY);
+        granted.jobs = available.jobs && jobs_asked;
+        granted.recovery = granted.jobs && available.recovery && recovery_asked;
+        granted.correlated = correlated_asked;
         let mut names = Vec::new();
         if granted.jobs {
             names.push(JOBS_CAPABILITY);
@@ -336,11 +350,225 @@ fn handshake(
         if granted.recovery {
             names.push(RECOVERY_CAPABILITY);
         }
+        if granted.correlated {
+            names.push(CORRELATED_CAPABILITY);
+            hello["exchanges"] = json!({
+                "ordinary": transport::ORDINARY,
+                "bulk": transport::BULK,
+                "control": transport::CONTROL,
+                "retirement": transport::RETIREMENT,
+            });
+            if let Some(jobs) = jobs.filter(|_| granted.jobs) {
+                hello["session"] = owners::decimal(jobs.engine.session()).into();
+            }
+        }
         hello["capabilities"] = json!(names);
     }
     Ok((hello, granted))
 }
 
+/// A reply, before it is encoded into its exchange's frame storage.
+enum Reply {
+    Tree(Value),
+    /// A job reply; `owner` is the delivery ownership its admission or
+    /// release issued, in a correlated session.
+    Job {
+        id: u64,
+        job: Snapshot,
+        owner: Option<u64>,
+    },
+    /// `read_query`: encoded from the read service's own result, under its
+    /// lock, without a copy of the result.
+    #[cfg(target_os = "linux")]
+    ReadQuery { id: u64, read_id: u64 },
+    /// `result_read`: one page of a retained result, encoded from the
+    /// cursor checked out of its descriptor `token`, which it returns to.
+    #[cfg(target_os = "linux")]
+    Page {
+        header: cursor::Header,
+        token: u64,
+        cursor: cursor::Cursor,
+        request: cursor::Request,
+    },
+    /// `report_read`: one report page, its items written into the frame as
+    /// the page encoded them ([`report_page_frame`]).
+    #[cfg(target_os = "linux")]
+    ReportPage {
+        id: u64,
+        job_id: u64,
+        result: ResultId,
+        summary: crate::reports::ReportSummary,
+        page: crate::reports::Page,
+    },
+}
+
+/// A report page's frame, written once into the exchange's storage: its
+/// envelope (`type`, `id`, `job_id`, `result`), then `report` last, which is
+/// the page's `section`, `total`, `next` and `summary`, then its `items`
+/// last, copied as the page encoded them (a JSON array), never parsed back.
+/// The page's content is at most `PAGE_CONTENT_BYTES` and the rest bounded,
+/// so it fits one frame; the client relies on the fixed member order to take
+/// `report` without decoding `items`.
+#[cfg(target_os = "linux")]
+fn report_page_frame(
+    backing: &mut Backing,
+    id: u64,
+    job_id: u64,
+    result: ResultId,
+    summary: &crate::reports::ReportSummary,
+    page: &crate::reports::Page,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    encode::open(backing)?;
+    let next = page
+        .next
+        .map(|next| json!({ "position": next.position, "offset": next.offset }));
+    write!(backing, "{{\"type\":\"report_page\",\"id\":{id},\"job_id\":{job_id},\"result\":")?;
+    serde_json::to_writer(&mut *backing, &result_reply(result)).map_err(std::io::Error::other)?;
+    write!(
+        backing,
+        ",\"report\":{{\"section\":\"{}\",\"total\":{},\"next\":",
+        page.section.name(),
+        page.total
+    )?;
+    serde_json::to_writer(&mut *backing, &next).map_err(std::io::Error::other)?;
+    backing.write_all(b",\"summary\":")?;
+    serde_json::to_writer(&mut *backing, &summary.json()).map_err(std::io::Error::other)?;
+    backing.write_all(b",\"items\":")?;
+    backing.write_all(&page.items)?;
+    backing.write_all(b"}}")?;
+    encode::close(backing)
+}
+
+/// Encodes `reply` as one complete frame.
+fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
+    match reply {
+        Reply::Tree(value) => {
+            let id = value.get("id").and_then(Value::as_u64);
+            encode::frame(backing, &value, id);
+        }
+        Reply::Job { id, job, owner } => {
+            let mut envelope = job_reply(id, &job);
+            if let Some(owner) = owner {
+                envelope["owner"] = owners::decimal(owner).into();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(result) = &job.result {
+                if let Some(summary) = recovery::summary(result).or_else(|| crate::category::summary(result)) {
+                    envelope["result"] = summary;
+                } else if let Some(summary) = crate::generated::summary_view(result)
+                    && let Value::Object(members) = &envelope
+                {
+                    let streamed = WithMember {
+                        members,
+                        name: "result",
+                        value: &summary,
+                    };
+                    return encode::frame(backing, &streamed, Some(id));
+                }
+            }
+            encode::frame(backing, &envelope, Some(id));
+        }
+        #[cfg(target_os = "linux")]
+        Reply::ReadQuery { id, read_id } => {
+            let Some(reads) = session
+                .granted_jobs()
+                .and_then(|jobs| jobs.recovery.as_ref())
+                .map(|recovery| recovery.reads)
+            else {
+                return encode::frame(backing, &read_reply(id, read_id, "pending"), Some(id));
+            };
+            let encoded = reads.query_with(read_id, |viewed| match viewed {
+                reads::Viewed::Pending => encode::frame(backing, &read_reply(id, read_id, "pending"), Some(id)),
+                reads::Viewed::Completed(result) => {
+                    let envelope = read_reply(id, read_id, "completed");
+                    if let Value::Object(members) = &envelope {
+                        let completed = WithMember {
+                            members,
+                            name: "result",
+                            value: result,
+                        };
+                        encode::frame(backing, &completed, Some(id));
+                    }
+                }
+                reads::Viewed::Failed(code, message) => {
+                    let mut reply = read_reply(id, read_id, "failed");
+                    reply["error"] = json!({ "code": code, "message": message });
+                    encode::frame(backing, &reply, Some(id));
+                }
+            });
+            if let Err(unknown) = encoded {
+                let failure = read_unknown(id, read_id, unknown);
+                encode::frame(backing, &error_message(&failure), Some(id));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Reply::Page {
+            header,
+            token,
+            mut cursor,
+            request,
+        } => {
+            if let Err(refused) = cursor::page(backing, &header, &mut cursor, request, cursor::CONTENT_BYTES) {
+                encode::frame(backing, &error_message(&page_refused(&header, refused)), Some(header.id));
+            }
+            // A cursor whose owner ended meanwhile is dropped here, with no
+            // lock held: its reader takes the engine's lock.
+            let returned = session.owners.and_then(|owners| owners.put_cursor(token, cursor));
+            drop(returned);
+        }
+        #[cfg(target_os = "linux")]
+        Reply::ReportPage {
+            id,
+            job_id,
+            result,
+            summary,
+            page,
+        } => {
+            if report_page_frame(backing, id, job_id, result, &summary, &page).is_err() {
+                let replacement = json!({
+                    "type": "error",
+                    "id": id,
+                    "code": "message_too_large",
+                    "message": "response exceeds the frame limit",
+                });
+                encode::frame(backing, &replacement, Some(id));
+            }
+        }
+    }
+}
+
+/// Why no page was delivered.
+#[cfg(target_os = "linux")]
+fn page_refused(header: &cursor::Header, refused: cursor::PageRefused) -> Failure {
+    let job = header.job_id;
+    let (code, message) = match refused {
+        cursor::PageRefused::CursorRequired => (
+            "cursor_required",
+            format!("job {job}'s result has delivered a page: \"start\" must name the next page or the last one, or \"restart\" be true"),
+        ),
+        cursor::PageRefused::CursorMismatch => (
+            "cursor_mismatch",
+            format!("\"start\" names neither the next page of job {job}'s result nor its last page"),
+        ),
+        cursor::PageRefused::Unrepresentable => (
+            "result_unrepresentable",
+            format!("job {job}'s result holds a payload the result schema does not represent"),
+        ),
+        cursor::PageRefused::Encoding => (
+            "result_encoding",
+            format!("a page of job {job}'s result could not be encoded within its frame"),
+        ),
+    };
+    Failure {
+        code,
+        message,
+        id: Some(header.id),
+    }
+}
+
+/// The reply of job `id`'s snapshot `job`, without its retained result,
+/// which [`encode_reply`] adds.
 fn job_reply(id: u64, job: &Snapshot) -> Value {
     let mut reply = json!({
         "type": "job",
@@ -356,54 +584,121 @@ fn job_reply(id: u64, job: &Snapshot) -> Value {
         reply["failure"] = message.as_str().into();
     }
     if let Some(gate) = &job.gate {
-        reply["gate"] = match gate {
-            GateView::Waiting {
-                token,
-                declared,
-                received,
-            } => {
-                let mut waiting = json!({
-                    "state": "waiting",
-                    "token": token,
-                    "received": received,
-                });
-                if let Some(declared) = declared {
-                    waiting["bytes"] = declared.bytes.into();
-                    waiting["paths"] = declared.paths.into();
-                }
-                waiting
-            }
-            GateView::Authorized => json!({ "state": "authorized" }),
-            GateView::Closed => json!({ "state": "closed" }),
-            GateView::Registration {
-                token,
-                registration,
-            } => json!({
-                "state": "registration",
-                "token": token,
-                "operation_id": registration.operation_id,
-                "generation": registration.generation,
-                "round": registration.round,
-                "permit_token": registration.permit_token,
-            }),
-            GateView::Attempted => json!({ "state": "attempted" }),
-            GateView::Executing { token } => json!({ "state": "executing", "token": token }),
-            GateView::Reported => json!({ "state": "reported" }),
-        };
+        reply["gate"] = gate_reply(gate);
     }
-    #[cfg(target_os = "linux")]
-    if let Some(summary) = job
-        .result
-        .as_ref()
-        .and_then(|result| recovery::summary(result).or_else(|| crate::generated::summary(result)))
-    {
-        reply["result"] = summary;
+    if let Some(write) = job.write {
+        reply["write"] = write_reply(write);
+    }
+    reply
+}
+
+fn gate_reply(gate: &GateView) -> Value {
+    match gate {
+        GateView::Waiting {
+            token,
+            declared,
+            received,
+        } => {
+            let mut waiting = json!({
+                "state": "waiting",
+                "token": token,
+                "received": received,
+            });
+            if let Some(declared) = declared {
+                waiting["bytes"] = declared.bytes.into();
+                waiting["paths"] = declared.paths.into();
+            }
+            waiting
+        }
+        GateView::Authorized => json!({ "state": "authorized" }),
+        GateView::Closed => json!({ "state": "closed" }),
+        GateView::Registration {
+            token,
+            registration,
+        } => json!({
+            "state": "registration",
+            "token": token,
+            "operation_id": registration.operation_id,
+            "generation": registration.generation,
+            "round": registration.round,
+            "permit_token": registration.permit_token,
+        }),
+        GateView::Attempted => json!({ "state": "attempted" }),
+        GateView::Executing { token } => json!({ "state": "executing", "token": token }),
+        GateView::Reported => json!({ "state": "reported" }),
+    }
+}
+
+fn write_reply(write: WriteView) -> Value {
+    match write {
+        WriteView::Accepted => json!({ "state": "accepted" }),
+        WriteView::Deferred {
+            reason,
+            uncertain,
+            reopening,
+        } => {
+            json!({ "state": "deferred", "reason": reason, "uncertain": uncertain, "reopening": reopening })
+        }
+    }
+}
+
+/// A result's identity on the wire: both components as canonical decimal
+/// strings, exact at full width.
+fn result_reply(result: ResultId) -> Value {
+    json!({ "session": owners::decimal(result.session), "job": owners::decimal(result.job) })
+}
+
+fn released_name(how: Released) -> &'static str {
+    match how {
+        Released::Acknowledged => "acknowledged",
+        Released::Surrendered => "surrendered",
+    }
+}
+
+/// The compact status of one coherent observation ([`Engine::observe`]):
+/// no retained outcome or payload of any result, and every full-width
+/// counter as a canonical decimal string.
+fn status_reply(id: u64, job: &Snapshot, owned: Option<(ResultId, OwnedView)>) -> Value {
+    let mut reply = json!({
+        "type": "job_status",
+        "id": id,
+        "job_id": job.id,
+        "kind": job.kind,
+        "project": job.project,
+        "state": job.state.name(),
+        "stop_requested": job.stop_requested,
+        "progress": {
+            "completed": owners::decimal(job.progress.completed),
+            "total": owners::decimal(job.progress.total),
+        },
+        "result": null,
+    });
+    if let JobState::Failed(message) = &job.state {
+        reply["failure"] = message.as_str().into();
+    }
+    if let Some(gate) = &job.gate {
+        reply["gate"] = gate_reply(gate);
+    }
+    if let Some(write) = job.write {
+        reply["write"] = write_reply(write);
+    }
+    if let Some((result, view)) = owned {
+        let mut disposition = result_reply(result);
+        match view {
+            OwnedView::Pending => disposition["state"] = "pending".into(),
+            OwnedView::Available => disposition["state"] = "available".into(),
+            OwnedView::Released(how) => {
+                disposition["state"] = "released".into();
+                disposition["how"] = released_name(how).into();
+            }
+        }
+        reply["result"] = disposition;
     }
     reply
 }
 
 fn engine_reply(id: u64, summary: &Summary) -> Value {
-    json!({
+    let mut reply = json!({
         "type": "engine",
         "id": id,
         "admission": summary.admission.name(),
@@ -413,8 +708,23 @@ fn engine_reply(id: u64, summary: &Summary) -> Value {
         "retained": summary.retained,
         "codec_active": summary.codec,
         "settled": summary.settled(),
-    })
+    });
+    // Once retirement began: what may still be under way, and the time left
+    // until its deadline, as the worker's own monotonic clock measures it.
+    if let Some(remaining) = summary.retiring {
+        reply["retirement"] = json!({
+            "remaining_ms": u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+            "issuing": summary.issuing,
+            "writing": summary.writing,
+        });
+    }
+    reply
 }
+
+/// The longest retirement budget a client may give `engine_shutdown`: an
+/// hour, far beyond any deployment's stop allowance, so a malformed budget
+/// is refused rather than holding the session open indefinitely.
+const MAX_RETIREMENT_BUDGET_MS: u64 = 60 * 60 * 1000;
 
 /// The job side of a session: the engine, the staging roots a qualification
 /// composition authorized for its workloads and, if configured, the codec
@@ -431,14 +741,23 @@ pub struct Jobs<'a> {
     pub recovery: Option<Recovery<'a>>,
     /// Every job is admitted gated: the production composition.
     pub gated: bool,
+    /// The session owns the engine's retirement: however the session ends
+    /// (end of input, failed input or output, a fatal framing or contract
+    /// failure), its end at once fences admission and begins the engine's
+    /// retirement within the deadline already in force, or one budget from
+    /// then, before its remaining output is drained; the composition's own
+    /// retirement afterwards reuses that deadline. Every worker composition
+    /// sets it; only fixtures that run several sessions over one engine
+    /// leave it unset.
+    pub retires: bool,
 }
 
-/// The recovery side of a session: the session's own connection, used only
-/// for records-only requests on this thread, and the composition every
-/// recovery job is granted.
+/// The recovery side of a session: the session's read service, which reads
+/// the database for records-only requests, and the composition every
+/// recovery job is granted. This thread holds no database connection.
 #[cfg(target_os = "linux")]
 pub struct Recovery<'a> {
-    pub store: &'a Store,
+    pub reads: &'a Reads,
     pub composition: &'a Arc<recovery::Composition>,
 }
 
@@ -450,6 +769,7 @@ impl Jobs<'_> {
             recovery: self.recovery.is_some(),
             #[cfg(not(target_os = "linux"))]
             recovery: false,
+            correlated: false,
         }
     }
 }
@@ -526,12 +846,22 @@ fn submitted_work(
         .get("kind")
         .and_then(Value::as_str)
         .ok_or_else(|| malformed("a job requires a string \"kind\""))?;
+    // The kind is request-supplied: quoted bounded, so refusing it never
+    // builds a message larger than any reply carries.
     let unsupported = || {
         Err((
             "unsupported_job",
-            format!("unsupported job kind \"{kind}\""),
+            format!("unsupported job kind {:?}", crate::specification::shown(kind)),
         ))
     };
+    #[cfg(all(test, target_os = "linux"))]
+    if kind == results_tests::BEARING_KIND {
+        let project = job
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+        return Ok((project.to_owned(), results_tests::bearing(project)));
+    }
     if let Some(operation) = LegacyOperation::from_kind(kind) {
         // Ungated, the legacy body could start before the client holds the
         // coordination the grant must precede.
@@ -560,6 +890,10 @@ fn submitted_work(
             Arc::clone(codec),
             project.to_owned(),
         );
+        // `archive_create` and `watermark_create` are still the outgoing
+        // synchronous bodies, which keep their workers while they wait for a
+        // codec unit; this composition is not to be accepted or activated
+        // with them beside codec continuations (see `crate::jobs`).
         let work = if kind == "archive_create" {
             Work::ArchiveCreate {
                 composition,
@@ -573,13 +907,31 @@ fn submitted_work(
                 project: grant,
             }
         } else {
-            Work::ArchiveStaging {
+            Work::Continuation(Box::new(crate::archive::resumable::StagePrivately::new(
                 composition,
                 codec,
-                project: grant,
-            }
+                grant,
+            )))
         };
         return Ok((project.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == "category_delete" {
+        // Its category arrives at the gate, so only the production
+        // composition, which gates every job and grants the projects root,
+        // has it.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        let grant = job
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+        let work = Work::CategoryDelete {
+            composition: Arc::clone(recovery.composition),
+            grant: grant.to_owned(),
+        };
+        return Ok((grant.to_owned(), work));
     }
     let recovery = kind == "recovery" && granted.recovery;
     #[cfg(target_os = "linux")]
@@ -596,11 +948,7 @@ fn submitted_work(
     #[cfg(target_os = "linux")]
     if let (true, Some(composition)) = (recovery, &jobs.recovery) {
         let request = recovery::parse(job, project, jobs.engine)?;
-        let work = Work::Recovery {
-            composition: Arc::clone(composition.composition),
-            request,
-        };
-        return Ok((project.to_owned(), work));
+        return Ok((project.to_owned(), recovery::work(composition.composition, request)));
     }
     #[cfg(target_os = "linux")]
     let Some(staging) = jobs.staging else {
@@ -655,6 +1003,19 @@ fn submitted_work(
     }
 }
 
+/// Whether `work` is admitted result-bearing ([`Engine::submit_result_bearing`]):
+/// its complete result is then owned until acknowledged or surrendered, and
+/// delivered by the result cursor. No activated kind bears one: the live
+/// generated compositions are not activated. Verification admits its own.
+fn bears_result(work: &Work) -> bool {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Work::Continuation(continuation) = work {
+        return continuation.kind() == results_tests::BEARING_KIND;
+    }
+    let _ = work;
+    false
+}
+
 /// A record pruned once terminal (`job_expired`) is ordinary retention; an ID
 /// this session never issued (`unknown_job`) contradicts any client that
 /// holds it from an admission, so the two are never reported alike.
@@ -666,13 +1027,251 @@ fn unknown_job(job_id: u64, unknown: UnknownJob) -> (&'static str, String) {
     }
 }
 
-fn job_request(
-    kind: &str,
-    object: &Map<String, Value>,
-    id: u64,
-    jobs: &Jobs,
-    granted: Granted,
-) -> Result<Value, Failure> {
+/// The transitions of one job, which a correlated session keeps in arrival
+/// order and, for a job with a delivery owner, serves only to that owner.
+const JOB_TRANSITIONS: [&str; 5] = ["job_proceed", "job_cancel", "job_registration", "job_report", "job_release"];
+/// The retrieval and release of one job's retained result, which a
+/// correlated session keeps in arrival order with that job's transitions,
+/// and serves only to the result's owner.
+const RESULT_REQUESTS: [&str; 3] = ["result_read", "result_release", "result_publish_report"];
+/// Protected control: an owner's gate progression, queued cancellation,
+/// registration reports, legacy reports, a result's report publication
+/// (D3-DEC15) and its acknowledgement or surrender.
+const CONTROL_REQUESTS: [&str; 6] = [
+    "job_proceed",
+    "job_cancel",
+    "job_registration",
+    "job_report",
+    "result_release",
+    "result_publish_report",
+];
+/// Protected bulk: an owner's status and record retrieval and release, its
+/// result's pages, an owned recovery job's retained reconciliation request
+/// (`recovery_result`, in a session granted recovery), and an accepted
+/// read's query and release.
+const BULK_REQUESTS: [&str; 7] = [
+    "job_query",
+    "job_status",
+    "job_release",
+    "result_read",
+    "recovery_result",
+    "read_query",
+    "read_release",
+];
+
+fn owner_failure(id: u64, refusal: Refusal) -> Failure {
+    let (code, message) = match refusal {
+        Refusal::Malformed => (
+            "malformed_message",
+            "\"owner\" must be a canonical decimal owner token".to_owned(),
+        ),
+        Refusal::Unknown => (
+            "owner_unknown",
+            "the owner token names no delivery owner of this worker session".to_owned(),
+        ),
+        Refusal::Mismatch => (
+            "owner_mismatch",
+            "the owner token owns another job or read than the request names".to_owned(),
+        ),
+    };
+    Failure {
+        code,
+        message,
+        id: Some(id),
+    }
+}
+
+/// The delivery owner a request presents, checked against what it names:
+/// `Ok(None)` without one, an error for one that owns nothing it names.
+fn presented_owner(object: &dyn Fields, session: &Session, id: u64, names: Bound) -> Result<Option<u64>, Failure> {
+    let Some(owners) = session.owners else {
+        return Ok(None);
+    };
+    match object.field("owner") {
+        Field::Absent => Ok(None),
+        Field::Text(owner) => owners
+            .check(owner, |bound| bound == names)
+            .map(|_| owners::parse_decimal(owner))
+            .map_err(|refusal| owner_failure(id, refusal)),
+        _ => Err(owner_failure(id, Refusal::Malformed)),
+    }
+}
+
+/// Passes the delivery ownership `token` of job `job_id` to a
+/// retained-result owner of `result`, the sealed result it bears, under the
+/// engine's lock ([`Engine::release_passing`], whose `live` this is). When
+/// every retained-result descriptor is held, those whose result is no longer
+/// live are reclaimed first; one of a live result never is. The
+/// retained-result invariant (`owners`) then leaves one free, so a refusal
+/// for want of one is a broken invariant, never a capacity of accepted work:
+/// it changes nothing and is reported as such.
+fn pass_result(
+    owners: &Owners,
+    token: u64,
+    job_id: u64,
+    result: ResultId,
+    live: &dyn Fn(ResultId) -> bool,
+) -> Result<u64, Transfer> {
+    owners.transfer(token, job_id, result).or_else(|refused| match refused {
+        Transfer::Exhausted => {
+            owners.sweep(Pool::Retained, |bound| matches!(bound, Bound::Result(held) if !live(held)));
+            owners.transfer(token, job_id, result)
+        }
+        Transfer::NotOwner => Err(refused),
+    })
+}
+
+/// The canonical identity a result request names: `"result": { "session",
+/// "job" }`, both canonical decimal strings within `u64`.
+fn result_identity(object: &dyn Fields) -> Result<ResultId, String> {
+    let malformed = || {
+        "\"result\" must be { \"session\", \"job\" } written as canonical decimal strings from 0 to 18446744073709551615"
+            .to_owned()
+    };
+    let Field::Object(result) = object.field("result") else {
+        return Err(malformed());
+    };
+    let part = |name: &str| result.text(name).and_then(owners::parse_decimal);
+    match (part("session"), part("job")) {
+        (Some(session), Some(job)) => Ok(ResultId { session, job }),
+        _ => Err(malformed()),
+    }
+}
+
+/// Why a request about job `job_id`'s owned result was refused.
+fn result_refused(job_id: u64, refused: ResultRefused) -> (&'static str, String) {
+    match refused {
+        ResultRefused::Unknown => (
+            "result_unknown",
+            format!(
+                "job {job_id}'s result is no longer recorded; this establishes nothing about whether it was consumed"
+            ),
+        ),
+        ResultRefused::WrongSession => (
+            "result_wrong_session",
+            "the result identity names another worker session".to_owned(),
+        ),
+        ResultRefused::Mismatch => (
+            "result_mismatch",
+            format!("the result identity is not the owned result of job {job_id}"),
+        ),
+        ResultRefused::Pending => ("result_pending", format!("job {job_id}'s result is not sealed yet")),
+        ResultRefused::Released(how) => (
+            "result_released",
+            format!("job {job_id}'s result was {}", released_name(how)),
+        ),
+        ResultRefused::Reading => (
+            "result_reading",
+            format!("job {job_id}'s result has its one reader outstanding"),
+        ),
+    }
+}
+
+/// The retained-result owner a result request presents, validated against
+/// the result it names: its token and the result it owns. The identity is
+/// checked before ownership is granted: syntax, then the owner, then the
+/// identity's session and job against what the owner holds.
+fn owned_result(
+    object: &dyn Fields,
+    session: &Session,
+    job_id: u64,
+) -> Result<(u64, ResultId), (&'static str, String)> {
+    let Some(owners) = session.owners else {
+        return Err((
+            "unsupported_message",
+            format!("result requests require the negotiated \"{CORRELATED_CAPABILITY}\" capability"),
+        ));
+    };
+    let presented = result_identity(object).map_err(|message| ("malformed_message", message))?;
+    let owner = match object.field("owner") {
+        Field::Text(owner) => owner,
+        Field::Absent => {
+            return Err((
+                "owner_required",
+                format!("job {job_id}'s result is its retained-result owner's; the request must present its \"owner\""),
+            ));
+        }
+        _ => return Err(owner_parts(Refusal::Malformed)),
+    };
+    let held = owners
+        .check(owner, |bound| matches!(bound, Bound::Result(held) if held.job == job_id))
+        .map_err(owner_parts)?;
+    let Bound::Result(held) = held else {
+        unreachable!("checked to be a result owner");
+    };
+    let token = owners::parse_decimal(owner).ok_or_else(|| owner_parts(Refusal::Malformed))?;
+    if presented.session != held.session {
+        return Err(result_refused(job_id, ResultRefused::WrongSession));
+    }
+    if presented != held {
+        return Err(result_refused(job_id, ResultRefused::Mismatch));
+    }
+    Ok((token, held))
+}
+
+/// A result request whose owner names nothing live. The presented identity
+/// is checked first, as `Engine::owned_result` checks it, whatever became of
+/// the job's record: another session is `result_wrong_session`, another job
+/// `result_mismatch`. Then: the recorded released disposition of exactly
+/// that result, while its job's record lasts; `result_unknown` once no
+/// record remains, which establishes nothing about consumption;
+/// `result_mismatch` for a job that bears no result; and for a result still
+/// held, the owner's own refusal, `unknown`, which serves nothing of it.
+fn ended_owner(
+    object: &dyn Fields,
+    engine: &Engine,
+    job_id: u64,
+    unknown: (&'static str, String),
+) -> Result<(ResultId, Released), (&'static str, String)> {
+    let presented = result_identity(object).map_err(|message| ("malformed_message", message))?;
+    if presented.session != engine.session() {
+        return Err(result_refused(job_id, ResultRefused::WrongSession));
+    }
+    if presented.job != job_id {
+        return Err(result_refused(job_id, ResultRefused::Mismatch));
+    }
+    match engine.result_status(job_id) {
+        Ok(Some((held, OwnedView::Released(recorded)))) if held == presented => Ok((held, recorded)),
+        Ok(Some((_, OwnedView::Released(_))) | None) => Err(result_refused(job_id, ResultRefused::Mismatch)),
+        Ok(Some((_, OwnedView::Pending | OwnedView::Available))) => Err(unknown),
+        Err(UnknownJob { .. }) => Err(result_refused(job_id, ResultRefused::Unknown)),
+    }
+}
+
+fn owner_parts(refusal: Refusal) -> (&'static str, String) {
+    let failure = owner_failure(0, refusal);
+    (failure.code, failure.message)
+}
+
+/// Which page a `result_read` asks for: the first, by `"start"` the next or
+/// the last again, or by `"restart": true` the first again.
+#[cfg(target_os = "linux")]
+fn page_request(object: &dyn Fields) -> Result<cursor::Request, String> {
+    let restart = match object.field("restart") {
+        Field::Absent => false,
+        Field::Bool(restart) => restart,
+        _ => return Err("\"restart\" must be a boolean".to_owned()),
+    };
+    match (object.field("start"), restart) {
+        (Field::Absent, false) => Ok(cursor::Request::First),
+        (Field::Absent, true) => Ok(cursor::Request::Restart),
+        (Field::Text(start), false) => cursor::Position::parse(start).map(cursor::Request::From).ok_or_else(|| {
+            "\"start\" must be a cursor position: eight canonical decimals separated by '.', then ':' and a canonical decimal offset".to_owned()
+        }),
+        (Field::Text(_), true) => Err("a restart names no \"start\"".to_owned()),
+        _ => Err("\"start\" must be a cursor position string".to_owned()),
+    }
+}
+
+fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> Result<Reply, Failure> {
+    let Some(jobs) = session.granted_jobs() else {
+        return Err(Failure {
+            code: "unsupported_message",
+            message: format!("\"{kind}\" requires the negotiated \"{JOBS_CAPABILITY}\" capability"),
+            id: Some(id),
+        });
+    };
+    let granted = session.granted;
     let fail = |(code, message): (&'static str, String)| Failure {
         code,
         message,
@@ -686,8 +1285,27 @@ fn job_request(
             ))
         })
     };
+    let snapshot = |job: Snapshot| Reply::Job { id, job, owner: None };
+    // In a correlated session, the transitions of a job with a delivery
+    // owner are its owner's alone; any request may still query it.
+    let owner = match (session.owners, integer_field(object, "job_id")) {
+        (Some(owners), Some(job)) if JOB_TRANSITIONS.contains(&kind) || kind == "job_query" => {
+            let presented = presented_owner(object, session, id, Bound::Job(job))?;
+            if presented.is_none() && kind != "job_query" && owners.holder(Bound::Job(job)).is_some() {
+                return Err(fail((
+                    "owner_required",
+                    format!("job {job}'s transitions are its delivery owner's; \"{kind}\" must present its \"owner\""),
+                )));
+            }
+            presented
+        }
+        _ => None,
+    };
     match kind {
         "job_submit" => {
+            let Some(object) = object.tree() else {
+                return Err(fail(("malformed_message", "\"job_submit\" is decoded only whole".into())));
+            };
             let submission = integer_field(object, "submission").ok_or_else(|| {
                 fail((
                     "malformed_message",
@@ -706,13 +1324,40 @@ fn job_request(
                 )));
             }
             let (project, work) = submitted_work(object, jobs, granted).map_err(fail)?;
-            let admitted = if jobs.gated {
+            // The delivery ownership of its communication is reserved before
+            // the job is accepted, and bound to the job it was accepted as.
+            let delivery = match session.owners {
+                None => None,
+                Some(owners) => Some(reserve(owners, Pool::Active, |bound| match bound {
+                    Bound::Job(job) => jobs.engine.status(job).is_err(),
+                    _ => false,
+                })
+                .ok_or_else(|| {
+                    fail((
+                        "delivery_capacity",
+                        "every delivery owner of the session is held; try again once one is released".into(),
+                    ))
+                })?),
+            };
+            let admitted = if bears_result(&work) {
+                jobs.engine.submit_result_bearing(submission, &project, work)
+            } else if jobs.gated {
                 jobs.engine.submit_gated(submission, &project, work)
             } else {
                 jobs.engine.submit(submission, &project, work)
             };
+            if let (Some(owners), Some(token)) = (session.owners, delivery) {
+                match &admitted {
+                    Ok(job) => owners.bind(token, Bound::Job(job.id)),
+                    Err(_) => owners.free(token),
+                }
+            }
             match admitted {
-                Ok(job) => Ok(job_reply(id, &job)),
+                Ok(job) => Ok(Reply::Job {
+                    id,
+                    job,
+                    owner: delivery,
+                }),
                 Err(AdmissionError::Invalid(message)) => {
                     Err(fail(("malformed_message", message.into())))
                 }
@@ -733,23 +1378,316 @@ fn job_request(
         "job_query" => {
             let job_id = job_id()?;
             match jobs.engine.status(job_id) {
-                Ok(job) => Ok(job_reply(id, &job)),
-                Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
+                Ok(job) => Ok(snapshot(job)),
+                Err(unknown) => {
+                    // A record no longer retained ends its owner's delivery.
+                    if let (Some(owners), Some(token)) = (session.owners, owner) {
+                        owners.free(token);
+                    }
+                    Err(fail(unknown_job(job_id, unknown)))
+                }
             }
         }
         "job_cancel" => {
             let job_id = job_id()?;
             match jobs.engine.cancel(job_id) {
-                Ok(job) => Ok(job_reply(id, &job)),
+                Ok(job) => Ok(snapshot(job)),
                 Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
             }
         }
         "job_release" => {
             let job_id = job_id()?;
-            match jobs.engine.release(job_id) {
-                Ok(job) => Ok(job_reply(id, &job)),
+            let (Some(owners), Some(token)) = (session.owners, owner) else {
+                return match jobs.engine.release(job_id) {
+                    Ok(job) => Ok(snapshot(job)),
+                    Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
+                };
+            };
+            // Its delivery ends with its terminal record's release. The owned
+            // result a terminal job bears passes to a retained-result owner
+            // in the same critical section that ends the hold, so a job that
+            // turns terminal meanwhile cannot have its hold ended without
+            // its result passed on; the reply carries that owner, which lasts
+            // until the result's acknowledgement or surrender.
+            let mut passed = Err(Transfer::NotOwner);
+            let released = jobs.engine.release_passing(job_id, |result, live| {
+                passed = pass_result(owners, token, job_id, result, live);
+                passed.is_ok()
+            });
+            match released {
+                Ok((job, Passing::Passed)) => Ok(Reply::Job {
+                    id,
+                    job,
+                    owner: passed.ok(),
+                }),
+                Ok((job, Passing::NoResult)) => {
+                    // A terminal record released without a result to pass
+                    // on ends its delivery; a job still running keeps it.
+                    if !matches!(job.state, JobState::Queued | JobState::Running) {
+                        owners.free(token);
+                    }
+                    Ok(snapshot(job))
+                }
+                Ok((_, Passing::Kept)) => Err(fail(match passed {
+                    Err(Transfer::Exhausted) => (
+                        "result_owner_invariant",
+                        format!(
+                            "internal invariant failure: no retained-result owner is free although each live one owns a distinct held result; job {job_id}'s record, its result and its owner are kept unchanged"
+                        ),
+                    ),
+                    _ => owner_parts(Refusal::Unknown),
+                })),
+                Err(unknown) => {
+                    owners.free(token);
+                    Err(fail(unknown_job(job_id, unknown)))
+                }
+            }
+        }
+        "job_status" => {
+            let job_id = job_id()?;
+            let Some(owners) = session.owners else {
+                return Err(fail((
+                    "unsupported_message",
+                    format!("\"job_status\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"),
+                )));
+            };
+            // An owner it presents must own this job or its result; none is
+            // needed: status grants no authority.
+            match object.field("owner") {
+                Field::Absent => {}
+                Field::Text(owner) => {
+                    owners
+                        .check(owner, |bound| {
+                            bound == Bound::Job(job_id) || matches!(bound, Bound::Result(held) if held.job == job_id)
+                        })
+                        .map_err(|refusal| owner_failure(id, refusal))?;
+                }
+                _ => return Err(owner_failure(id, Refusal::Malformed)),
+            }
+            match jobs.engine.observe(job_id) {
+                Ok((job, owned)) => Ok(Reply::Tree(status_reply(id, &job, owned))),
                 Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
             }
+        }
+        #[cfg(target_os = "linux")]
+        "result_read" => {
+            let job_id = job_id()?;
+            let (token, result) = match owned_result(object, session, job_id) {
+                Ok(owned) => owned,
+                Err(refused @ ("owner_unknown", _)) => {
+                    let refused = match ended_owner(object, jobs.engine, job_id, refused) {
+                        Ok((_, recorded)) => result_refused(job_id, ResultRefused::Released(recorded)),
+                        Err(refused) => refused,
+                    };
+                    return Err(fail(refused));
+                }
+                Err(refused) => return Err(fail(refused)),
+            };
+            let request = page_request(object).map_err(|message| fail(("malformed_message", message)))?;
+            let Some(owners) = session.owners else {
+                unreachable!("an owned result is a correlated session's");
+            };
+            let Some(checked) = owners.take_cursor(token) else {
+                return Err(owner_failure(id, Refusal::Unknown));
+            };
+            // Dropped with no lock held: a reader takes the engine's lock.
+            drop(checked.stale);
+            let cursor = match checked.cursor {
+                Some(cursor) if cursor.result() == result => cursor,
+                other => {
+                    drop(other);
+                    match jobs.engine.read_result(job_id, result) {
+                        Ok(reader) => cursor::Cursor::new(reader),
+                        Err(refused) => return Err(fail(result_refused(job_id, refused))),
+                    }
+                }
+            };
+            Ok(Reply::Page {
+                header: cursor::Header { id, job_id, result },
+                token,
+                cursor,
+                request,
+            })
+        }
+        #[cfg(target_os = "linux")]
+        "result_publish_report" => {
+            let job_id = job_id()?;
+            let (_, result) = match owned_result(object, session, job_id) {
+                Ok(owned) => owned,
+                Err(refused @ ("owner_unknown", _)) => {
+                    let refused = match ended_owner(object, jobs.engine, job_id, refused) {
+                        Ok((_, recorded)) => result_refused(job_id, ResultRefused::Released(recorded)),
+                        Err(refused) => refused,
+                    };
+                    return Err(fail(refused));
+                }
+                Err(refused) => return Err(fail(refused)),
+            };
+            let published = |summary: &crate::reports::ReportSummary, replayed: bool| {
+                let mut reply = json!({
+                    "type": "report_published",
+                    "id": id,
+                    "job_id": job_id,
+                    "replayed": replayed,
+                    "summary": summary.json(),
+                });
+                reply["result"] = result_reply(result);
+                Reply::Tree(reply)
+            };
+            match jobs.engine.publish_report(job_id, result) {
+                Ok(crate::jobs::Published::Published(summary)) => Ok(published(&summary, false)),
+                Ok(crate::jobs::Published::Replayed(summary)) => Ok(published(&summary, true)),
+                Err(crate::jobs::PublishRefused::Result(refused)) => Err(fail(result_refused(job_id, refused))),
+                Err(crate::jobs::PublishRefused::Absent) => Err(fail((
+                    "report_absent",
+                    format!("job {job_id} reserved no report: it ended before its physical authorization, and its terminal state is its whole outcome"),
+                ))),
+                Err(crate::jobs::PublishRefused::Failed(why) | crate::jobs::PublishRefused::Exceeded(_, why)) => {
+                    Err(fail(("report_failed", format!("job {job_id}'s report was not published: {why}"))))
+                }
+                Err(crate::jobs::PublishRefused::Exists) => Err(fail((
+                    "report_failed",
+                    format!("job {job_id}'s report was not published: a report of its result already exists"),
+                ))),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        "report_read" | "report_release" => {
+            let job_id = job_id()?;
+            let result = result_identity(object).map_err(|message| fail(("malformed_message", message)))?;
+            if result.job != job_id {
+                return Err(fail(result_refused(job_id, ResultRefused::Mismatch)));
+            }
+            let refused = |refused: crate::reports::ReportRefused| {
+                fail(match refused {
+                    crate::reports::ReportRefused::Unknown => (
+                        "report_unknown",
+                        format!("no report of job {job_id}'s result is retained: never published, expired or evicted"),
+                    ),
+                    crate::reports::ReportRefused::WrongSession => result_refused(job_id, ResultRefused::WrongSession),
+                    crate::reports::ReportRefused::Cursor => {
+                        ("report_cursor", "\"cursor\" is not a position of that section".to_owned())
+                    }
+                    crate::reports::ReportRefused::Ineligible => (
+                        "report_ineligible",
+                        format!(
+                            "job {job_id}'s report is not eligible for expiry: its result is not acknowledged, or a page of it is being read"
+                        ),
+                    ),
+                })
+            };
+            if kind == "report_release" {
+                jobs.engine.expire_report(result).map_err(refused)?;
+                let mut reply = json!({ "type": "report_released", "id": id, "job_id": job_id });
+                reply["result"] = result_reply(result);
+                return Ok(Reply::Tree(reply));
+            }
+            let section = object
+                .text("section")
+                .and_then(crate::reports::Section::parse)
+                .ok_or_else(|| {
+                    fail((
+                        "malformed_message",
+                        "\"section\" must be \"sources\", \"artifacts\", \"members\", \"identities\" or \"diagnostics\""
+                            .to_owned(),
+                    ))
+                })?;
+            // A cursor names both of its parts as non-negative integers, or
+            // is absent (the section's start): nothing else is read as a
+            // position, so a malformed one never restarts the section.
+            let malformed = || {
+                fail((
+                    "malformed_message",
+                    "\"cursor\" must be { \"position\", \"offset\" } of non-negative integers".to_owned(),
+                ))
+            };
+            let cursor = match object.field("cursor") {
+                Field::Absent => crate::reports::Cursor::default(),
+                Field::Object(cursor) => {
+                    let part = |name: &str| match cursor.field(name) {
+                        Field::Number(_) => integer_field(cursor, name),
+                        _ => None,
+                    };
+                    match (part("position"), part("offset")) {
+                        (Some(position), Some(offset)) => crate::reports::Cursor { position, offset },
+                        _ => return Err(malformed()),
+                    }
+                }
+                _ => return Err(malformed()),
+            };
+            let (summary, page) = jobs.engine.report_page(result, section, cursor).map_err(refused)?;
+            Ok(Reply::ReportPage {
+                id,
+                job_id,
+                result,
+                summary,
+                page,
+            })
+        }
+        "result_release" => {
+            let job_id = job_id()?;
+            let how = match object.text("how") {
+                Some("acknowledged") => Released::Acknowledged,
+                Some("surrendered") => Released::Surrendered,
+                _ => {
+                    return Err(fail((
+                        "malformed_message",
+                        "\"how\" must be \"acknowledged\" or \"surrendered\"".to_owned(),
+                    )));
+                }
+            };
+            let released = |result: ResultId, how: Released, repeated: bool| {
+                let mut reply = json!({
+                    "type": "result_released",
+                    "id": id,
+                    "job_id": job_id,
+                    "how": released_name(how),
+                    "repeated": repeated,
+                });
+                reply["result"] = result_reply(result);
+                Reply::Tree(reply)
+            };
+            let (token, result) = match owned_result(object, session, job_id) {
+                Ok(owned) => owned,
+                // An owner that ended with an earlier release of exactly this
+                // result: the recorded disposition, while the record lasts.
+                Err(refused @ ("owner_unknown", _)) => {
+                    return match ended_owner(object, jobs.engine, job_id, refused) {
+                        Ok((held, recorded)) => Ok(released(held, recorded, true)),
+                        Err(refused) => Err(fail(refused)),
+                    };
+                }
+                Err(refused) => return Err(fail(refused)),
+            };
+            let Some(owners) = session.owners else {
+                unreachable!("an owned result is a correlated session's");
+            };
+            // The descriptor's cursor and its reader are taken out first and
+            // dropped once nothing is locked; the ownership then ends.
+            let checked = owners.take_cursor(token);
+            let answer = match jobs.engine.release_result(job_id, result, how) {
+                Ok(how) => {
+                    owners.free(token);
+                    Ok(released(result, how, false))
+                }
+                Err(ResultRefused::Released(recorded)) => {
+                    owners.free(token);
+                    Ok(released(result, recorded, true))
+                }
+                Err(ResultRefused::Unknown) => {
+                    owners.free(token);
+                    Err(fail(result_refused(job_id, ResultRefused::Unknown)))
+                }
+                Err(refused) => {
+                    // Nothing was released: the cursor returns to its owner.
+                    if let Some(owners::CheckedOut { cursor: Some(cursor), .. }) = checked {
+                        drop(owners.put_cursor(token, cursor));
+                    }
+                    return Err(fail(result_refused(job_id, refused)));
+                }
+            };
+            drop(checked);
+            answer
         }
         "job_proceed" => {
             let job_id = job_id()?;
@@ -775,7 +1713,7 @@ fn job_request(
                 page.proceed,
             );
             match answer {
-                Ok(job) => Ok(job_reply(id, &job)),
+                Ok(job) => Ok(snapshot(job)),
                 Err(refused) => Err(fail(refused_page(job_id, refused))),
             }
         }
@@ -791,7 +1729,7 @@ fn job_request(
                 report.attempt,
             );
             match answer {
-                Ok(job) => Ok(job_reply(id, &job)),
+                Ok(job) => Ok(snapshot(job)),
                 Err(ProceedError::NotWaiting) => Err(fail((
                     "gate_unavailable",
                     format!("job {job_id} is not waiting for a registration"),
@@ -810,7 +1748,7 @@ fn job_request(
                 .engine
                 .report(job_id, report.token, report.progress, report.outcome)
             {
-                Ok(job) => Ok(job_reply(id, &job)),
+                Ok(job) => Ok(snapshot(job)),
                 Err(ProceedError::NotWaiting) => Err(fail((
                     "gate_unavailable",
                     format!("job {job_id} is not executing a legacy body"),
@@ -822,9 +1760,27 @@ fn job_request(
                 Err(refused) => Err(fail(refused_page(job_id, refused))),
             }
         }
-        "engine_query" => Ok(engine_reply(id, &jobs.engine.summary())),
-        "engine_drain" => Ok(engine_reply(id, &jobs.engine.drain())),
-        "engine_shutdown" => Ok(engine_reply(id, &jobs.engine.shutdown())),
+        "engine_query" => Ok(Reply::Tree(engine_reply(id, &jobs.engine.summary()))),
+        "engine_drain" => Ok(Reply::Tree(engine_reply(id, &jobs.engine.drain()))),
+        "engine_shutdown" => {
+            let summary = match object.field("budget_ms") {
+                Field::Absent => jobs.engine.shutdown(),
+                _ => {
+                    let budget = integer_field(object, "budget_ms")
+                        .filter(|ms| *ms <= MAX_RETIREMENT_BUDGET_MS)
+                        .ok_or_else(|| {
+                            fail((
+                                "malformed_message",
+                                format!(
+                                    "\"budget_ms\" must be an integer from 0 to {MAX_RETIREMENT_BUDGET_MS}"
+                                ),
+                            ))
+                        })?;
+                    jobs.engine.shutdown_within(std::time::Duration::from_millis(budget))
+                }
+            };
+            Ok(Reply::Tree(engine_reply(id, &summary)))
+        }
         other => Err(fail((
             "unsupported_message",
             format!("unsupported message type \"{other}\""),
@@ -834,17 +1790,18 @@ fn job_request(
 
 /// What a `job_proceed` page declares in `"specification": { "bytes",
 /// "paths" }`, both optional counts defaulting to 0, or `None` without it.
-fn declaration(object: &Map<String, Value>) -> Result<Option<Declared>, String> {
-    let Some(value) = object.get("specification") else {
-        return Ok(None);
-    };
-    let Value::Object(specification) = value else {
-        return Err(
-            "\"specification\" must be { \"bytes\", \"paths\" } of non-negative integers".into(),
-        );
+fn declaration(object: &dyn Fields) -> Result<Option<Declared>, String> {
+    let specification = match object.field("specification") {
+        Field::Absent => return Ok(None),
+        Field::Object(specification) => specification,
+        _ => {
+            return Err(
+                "\"specification\" must be { \"bytes\", \"paths\" } of non-negative integers".into(),
+            );
+        }
     };
     let count = |name: &str| {
-        if !specification.contains_key(name) {
+        if !specification.present(name) {
             return Ok(0);
         }
         integer_field(specification, name)
@@ -868,23 +1825,22 @@ struct Page<'a> {
     proceed: bool,
 }
 
-fn proceed_page(object: &Map<String, Value>) -> Result<Page<'_>, String> {
+fn proceed_page(object: &dyn Fields) -> Result<Page<'_>, String> {
     let token = object
-        .get("token")
-        .and_then(Value::as_str)
+        .text("token")
         .ok_or("\"job_proceed\" requires the string \"token\" of the job's gate")?;
     let offset = integer_field(object, "offset")
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("\"job_proceed\" requires an integer \"offset\" from 0 to 2^53-1")?;
-    let data = match object.get("data") {
-        None => "",
-        Some(Value::String(data)) => data,
-        Some(_) => return Err("\"data\" must be a string".into()),
+    let data = match object.field("data") {
+        Field::Absent => "",
+        Field::Text(data) => data,
+        _ => return Err("\"data\" must be a string".into()),
     };
-    let proceed = match object.get("proceed") {
-        None => false,
-        Some(Value::Bool(proceed)) => *proceed,
-        Some(_) => return Err("\"proceed\" must be a boolean".into()),
+    let proceed = match object.field("proceed") {
+        Field::Absent => false,
+        Field::Bool(proceed) => proceed,
+        _ => return Err("\"proceed\" must be a boolean".into()),
     };
     Ok(Page {
         token,
@@ -904,18 +1860,17 @@ struct RegistrationReport<'a> {
     attempt: Attempt,
 }
 
-fn registration_report(object: &Map<String, Value>) -> Result<RegistrationReport<'_>, String> {
+fn registration_report(object: &dyn Fields) -> Result<RegistrationReport<'_>, String> {
     let text = |name: &str| {
         object
-            .get(name)
-            .and_then(Value::as_str)
+            .text(name)
             .ok_or_else(|| format!("\"job_registration\" requires the string \"{name}\""))
     };
     let round = integer_field(object, "round")
         .and_then(|n| u32::try_from(n).ok())
         .filter(|round| *round > 0)
         .ok_or("\"job_registration\" requires the positive integer \"round\"")?;
-    let attempt = match object.get("attempt").and_then(Value::as_str) {
+    let attempt = match object.text("attempt") {
         Some("committed") => Attempt::Committed,
         Some("refused") => Attempt::Refused,
         Some("failed") => Attempt::Failed,
@@ -938,14 +1893,13 @@ struct LegacyReport<'a> {
     outcome: Option<LegacyOutcome>,
 }
 
-fn legacy_report(object: &Map<String, Value>) -> Result<LegacyReport<'_>, String> {
+fn legacy_report(object: &dyn Fields) -> Result<LegacyReport<'_>, String> {
     let token = object
-        .get("token")
-        .and_then(Value::as_str)
+        .text("token")
         .ok_or("\"job_report\" requires the string \"token\" of the job's gate")?;
-    let progress = match object.get("progress") {
-        None => None,
-        Some(Value::Object(progress)) => {
+    let progress = match object.field("progress") {
+        Field::Absent => None,
+        Field::Object(progress) => {
             let count = |name| integer_field(progress, name);
             match (count("completed"), count("total")) {
                 (Some(completed), Some(total)) if completed <= total => {
@@ -959,13 +1913,13 @@ fn legacy_report(object: &Map<String, Value>) -> Result<LegacyReport<'_>, String
                 }
             }
         }
-        Some(_) => return Err("\"progress\" must be an object".into()),
+        _ => return Err("\"progress\" must be an object".into()),
     };
-    let outcome = match object.get("outcome") {
-        None => None,
-        Some(Value::String(outcome)) if outcome == "succeeded" => Some(LegacyOutcome::Succeeded),
-        Some(Value::String(outcome)) if outcome == "failed" => Some(LegacyOutcome::Failed),
-        Some(_) => return Err("\"outcome\" must be \"succeeded\" or \"failed\"".into()),
+    let outcome = match object.field("outcome") {
+        Field::Absent => None,
+        Field::Text("succeeded") => Some(LegacyOutcome::Succeeded),
+        Field::Text("failed") => Some(LegacyOutcome::Failed),
+        _ => return Err("\"outcome\" must be \"succeeded\" or \"failed\"".into()),
     };
     if progress.is_none() && outcome.is_none() {
         return Err("\"job_report\" requires \"progress\" or \"outcome\"".into());
@@ -1018,11 +1972,17 @@ fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
     }
 }
 
-const JOB_REQUESTS: [&str; 10] = [
+const JOB_REQUESTS: [&str; 16] = [
     "job_submit",
     "job_query",
+    "job_status",
     "job_cancel",
     "job_release",
+    "result_read",
+    "result_release",
+    "result_publish_report",
+    "report_read",
+    "report_release",
     "job_proceed",
     "job_registration",
     "job_report",
@@ -1031,16 +1991,201 @@ const JOB_REQUESTS: [&str; 10] = [
     "engine_shutdown",
 ];
 
-/// `jobs` is present only when the session was granted the capability.
-fn respond(payload: &[u8], jobs: Option<&Jobs>, granted: Granted) -> Result<Value, Failure> {
-    let object = parse_object(payload)?;
-    let id = request_id(&object);
+/// Retrieval and release of the reads the session's read service accepted.
+#[cfg(target_os = "linux")]
+const READ_REQUESTS: [&str; 2] = ["read_query", "read_release"];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_reply(id: u64, read_id: u64, state: &str) -> Value {
+    json!({ "type": "read", "id": id, "read_id": read_id, "state": state })
+}
+
+// Every result the read service accepts fits a reply within one frame.
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    crate::jobs::resources::READ_RESULT_BYTES + crate::jobs::resources::READ_ENVELOPE_BYTES
+        <= MAX_MESSAGE_BYTES as u64
+);
+
+#[cfg(target_os = "linux")]
+fn read_unknown(id: u64, read_id: u64, unknown: reads::Unknown) -> Failure {
+    let (code, message) = if unknown.expired {
+        ("read_expired", format!("read {read_id} is no longer retained"))
+    } else {
+        ("unknown_read", format!("read {read_id} was not issued by this worker session"))
+    };
+    Failure {
+        code,
+        message,
+        id: Some(id),
+    }
+}
+
+/// `read_query` and `read_release` of `{ "read_id" }`. In a correlated
+/// session an accepted read is its owner's: its query and release present
+/// its `owner`, and its release ends that ownership.
+#[cfg(target_os = "linux")]
+fn read_request(kind: &str, object: &dyn Fields, id: u64, reads: &Reads, session: &Session) -> Result<Reply, Failure> {
+    let read_id = integer_field(object, "read_id").ok_or_else(|| Failure {
+        code: "malformed_message",
+        message: format!("\"{kind}\" requires an integer \"read_id\" from 0 to 2^53-1"),
+        id: Some(id),
+    })?;
+    let owner = match session.owners {
+        None => None,
+        Some(owners) => {
+            let presented = presented_owner(object, session, id, Bound::Read(read_id))?;
+            if presented.is_none() && owners.holder(Bound::Read(read_id)).is_some() {
+                return Err(Failure {
+                    code: "owner_required",
+                    message: format!("read {read_id} is its owner's; \"{kind}\" must present its \"owner\""),
+                    id: Some(id),
+                });
+            }
+            presented.map(|token| (owners, token))
+        }
+    };
+    if kind == "read_release" {
+        let released = reads.release(read_id);
+        if let Some((owners, token)) = owner {
+            owners.free(token);
+        }
+        released.map_err(|unknown| read_unknown(id, read_id, unknown))?;
+        return Ok(Reply::Tree(read_reply(id, read_id, "released")));
+    }
+    // A read no longer retained ends its owner's ownership.
+    if let Some((owners, token)) = owner
+        && reads.query_with(read_id, |_| ()).is_err()
+    {
+        owners.free(token);
+    }
+    Ok(Reply::ReadQuery { id, read_id })
+}
+
+/// `recovery_result` (`{ "job_id", "offset"? }`), from its typed or whole
+/// decoding alike. In a correlated session an `owner` it presents must be
+/// the live delivery owner of exactly that job: that ownership is what
+/// classified it protected bulk, and it is checked again here.
+#[cfg(target_os = "linux")]
+fn recovery_result(
+    object: &dyn Fields,
+    id: u64,
+    recovery: &recovery::Session,
+    session: &Session,
+) -> Result<Value, (&'static str, String)> {
+    let number = |name: &str| match object.field(name) {
+        Field::Number(number) => Some(number),
+        _ => None,
+    };
+    let offset = match object.field("offset") {
+        Field::Absent => None,
+        _ => Some(number("offset")),
+    };
+    if let Some(job_id) = integer_field(object, "job_id") {
+        presented_owner(object, session, id, Bound::Job(job_id))
+            .map_err(|failure| (failure.code, failure.message))?;
+    }
+    recovery.result_at(number("job_id"), offset, id)
+}
+
+/// Accepts a records-only read for the read service; in a correlated
+/// session its delivery ownership is reserved first and its token returned
+/// with the acceptance.
+#[cfg(target_os = "linux")]
+fn accept_read(reads: &Reads, read: reads::Read, id: u64, session: &Session) -> Result<Reply, Failure> {
+    let failed = |(code, message): (&'static str, String)| Failure {
+        code,
+        message,
+        id: Some(id),
+    };
+    let capacity = || {
+        failed((
+            "read_capacity",
+            "the session holds as many reads as it can; try again once one is released".to_owned(),
+        ))
+    };
+    let token = match session.owners {
+        None => None,
+        Some(owners) => Some(
+            reserve(owners, Pool::Reads, |bound| {
+                matches!(bound, Bound::Read(read_id) if reads.query_with(read_id, |_| ()).is_err())
+            })
+            .ok_or_else(capacity)?,
+        ),
+    };
+    match reads.submit(recovery::READ_FAILED, read) {
+        Ok(read_id) => {
+            let mut reply = read_reply(id, read_id, "pending");
+            if let (Some(owners), Some(token)) = (session.owners, token) {
+                owners.bind(token, Bound::Read(read_id));
+                reply["owner"] = owners::decimal(token).into();
+            }
+            Ok(Reply::Tree(reply))
+        }
+        Err(refused) => {
+            if let (Some(owners), Some(token)) = (session.owners, token) {
+                owners.free(token);
+            }
+            Err(match refused {
+                reads::Refused::Capacity => capacity(),
+                reads::Refused::Retired => failed((
+                    "read_unavailable",
+                    "the worker session is ending; no read is accepted".to_owned(),
+                )),
+            })
+        }
+    }
+}
+
+/// A descriptor of `pool`; when every one is held, those whose job or read
+/// is `gone` are freed first.
+fn reserve(owners: &Owners, pool: Pool, gone: impl Fn(Bound) -> bool) -> Option<u64> {
+    owners.reserve(pool).or_else(|| {
+        owners.sweep(pool, gone);
+        owners.reserve(pool)
+    })
+}
+
+/// The requests whose validation reads members whole, as object trees: the
+/// members each reads whole, and those whose presence alone it reads.
+const WHOLE: [(&str, &[&str], &[&str]); 3] = [
+    ("job_submit", &["type", "id", "submission", "job"], &["specification"]),
+    ("recovery_view", &["type", "id", "scope", "after", "reports"], &[]),
+    ("recovery_obligations", &["type", "id", "scope", "operation_id", "decision", "offset"], &[]),
+];
+
+/// An ordinary request, accepting every shape each request kind has always
+/// accepted, with the same codes and messages. Decoded typed and borrowed
+/// ([`Typed`]) unless its kind reads members whole ([`WHOLE`]); then only
+/// those members become trees, every other member being validated and
+/// skipped, so no ignored member of any size or depth is ever built.
+fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
+    let typed = parse_typed(payload)?;
+    let whole = (&typed as &dyn Fields)
+        .text("type")
+        .and_then(|kind| WHOLE.iter().find(|(whole, ..)| *whole == kind));
+    let Some((_, keep, presence)) = whole else {
+        return dispatch(&typed, session);
+    };
+    drop(typed);
+    let tree = fields::kept(payload, keep, presence).map_err(not_object)?;
+    dispatch(&tree, session)
+}
+
+/// A protected or retirement request, decoded typed and borrowed.
+fn respond_typed(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
+    let typed = parse_typed(payload)?;
+    dispatch(&typed, session)
+}
+
+fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
+    let id = request_id(object);
     let fail = |code, message: &str| Failure {
         code,
         message: message.into(),
         id,
     };
-    let kind = message_type(&object).map_err(|failure| fail(failure.code, &failure.message))?;
+    let kind = message_type(object).map_err(|failure| fail(failure.code, &failure.message))?;
     let required = |capability: &str| {
         fail(
             "unsupported_message",
@@ -1055,33 +2200,46 @@ fn respond(payload: &[u8], jobs: Option<&Jobs>, granted: Granted) -> Result<Valu
             )
         })
     };
+    let jobs = session.granted_jobs();
     if JOB_REQUESTS.contains(&kind) {
-        let Some(jobs) = jobs else {
+        if jobs.is_none() {
             return Err(required(JOBS_CAPABILITY));
-        };
-        return job_request(kind, &object, request_id()?, jobs, granted);
+        }
+        return job_request(kind, object, request_id()?, session);
     }
     #[cfg(target_os = "linux")]
-    if recovery::REQUESTS.contains(&kind) {
-        let (Some(jobs), true) = (jobs, granted.recovery) else {
+    if recovery::REQUESTS.contains(&kind) || READ_REQUESTS.contains(&kind) {
+        let (Some(jobs), true) = (jobs, session.granted.recovery) else {
             return Err(required(RECOVERY_CAPABILITY));
         };
         let Some(composition) = &jobs.recovery else {
             return Err(required(RECOVERY_CAPABILITY));
         };
         let id = request_id()?;
-        let session = recovery::Session {
-            store: composition.store,
+        let failed = |(code, message): (&'static str, String)| Failure {
+            code,
+            message,
+            id: Some(id),
+        };
+        if READ_REQUESTS.contains(&kind) {
+            return read_request(kind, object, id, composition.reads, session);
+        }
+        let recovery_session = recovery::Session {
             composition: composition.composition,
             engine: jobs.engine,
         };
-        return session
-            .respond(kind, &object, id)
-            .map_err(|(code, message)| Failure {
-                code,
-                message,
-                id: Some(id),
-            });
+        if kind == "recovery_result" {
+            return recovery_result(object, id, &recovery_session, session)
+                .map(Reply::Tree)
+                .map_err(failed);
+        }
+        let Some(tree) = object.tree() else {
+            return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+        };
+        return match recovery_session.respond(kind, tree, id).map_err(failed)? {
+            recovery::Answer::Now(reply) => Ok(Reply::Tree(reply)),
+            recovery::Answer::Read(read) => accept_read(composition.reads, read, id, session),
+        };
     }
     match kind {
         "ping" => {
@@ -1092,16 +2250,16 @@ fn respond(payload: &[u8], jobs: Option<&Jobs>, granted: Granted) -> Result<Valu
                 )
             })?;
             let mut pong = json!({ "type": "pong", "id": id });
-            match object.get("payload") {
-                None => {}
-                Some(Value::String(text)) => {
-                    pong["payload"] = Value::String(text.clone());
+            match object.field("payload") {
+                Field::Absent => {}
+                Field::Text(text) => {
+                    pong["payload"] = Value::String(text.to_owned());
                 }
-                Some(_) => {
+                _ => {
                     return Err(fail("malformed_message", "\"payload\" must be a string"));
                 }
             }
-            Ok(pong)
+            Ok(Reply::Tree(pong))
         }
         "hello" => Err(fail(
             "unsupported_message",
@@ -1109,18 +2267,114 @@ fn respond(payload: &[u8], jobs: Option<&Jobs>, granted: Granted) -> Result<Valu
         )),
         other => Err(fail(
             "unsupported_message",
-            &format!("unsupported message type \"{other}\""),
+            &format!("unsupported message type {:?}", crate::specification::shown(other)),
         )),
     }
 }
 
-/// Runs one protocol session and returns the process exit status. `jobs` is
-/// the job side of the job-qualification composition; the caller owns its
-/// engine and shuts it down after the session ends.
+/// Routes one request of a correlated session: its class, from the
+/// delivery ownership it presents and what it names, and the key it stays
+/// ordered by. Decoded typed: whatever else the frame holds is skipped. A
+/// request that cannot be classified is ordinary, and is answered with the
+/// error its compatibility decoding finds.
+fn classify(payload: &[u8], session: &Session) -> Head {
+    let ordinary = Head {
+        class: Class::Ordinary,
+        key: Key::None,
+        id: None,
+    };
+    let Ok(typed) = Typed::decode(payload) else {
+        return ordinary;
+    };
+    let object: &dyn Fields = &typed;
+    let id = request_id(object);
+    let Some(kind) = object.text("type") else {
+        return Head { id, ..ordinary };
+    };
+    let job_id = integer_field(object, "job_id");
+    let read_id = integer_field(object, "read_id");
+    let reads = matches!(kind, "read_query" | "read_release");
+    let key = match kind {
+        "job_submit" => Key::Submission,
+        kind if JOB_TRANSITIONS.contains(&kind) || RESULT_REQUESTS.contains(&kind) => {
+            job_id.map_or(Key::None, Key::Job)
+        }
+        _ if reads => read_id.map_or(Key::None, Key::Read),
+        _ => Key::None,
+    };
+    let class = if kind == "engine_shutdown" && session.granted_jobs().is_some() && id.is_some() {
+        Class::Retirement
+    } else if let (Some(owners), Some(owner), Some(_)) = (session.owners, object.text("owner"), id) {
+        // A result's owner owns its retrieval and release; a job's status
+        // is protected for the owner of the job or of its result.
+        let result_of = |bound: Bound| matches!((bound, job_id), (Bound::Result(held), Some(job)) if held.job == job);
+        let owned = if RESULT_REQUESTS.contains(&kind) {
+            owners.check(owner, result_of).is_ok()
+        } else if kind == "job_status" {
+            owners.check(owner, |bound| result_of(bound) || job_id.map(Bound::Job) == Some(bound)).is_ok()
+        } else {
+            let names = if reads { read_id.map(Bound::Read) } else { job_id.map(Bound::Job) };
+            names.is_some_and(|names| owners.check(owner, |bound| bound == names).is_ok())
+        };
+        // Recovery paging is protected only where it can be answered.
+        let applicable = kind != "recovery_result" || session.granted.recovery;
+        if owned && CONTROL_REQUESTS.contains(&kind) {
+            Class::Control
+        } else if owned && applicable && BULK_REQUESTS.contains(&kind) {
+            Class::Bulk
+        } else {
+            Class::Ordinary
+        }
+    } else {
+        Class::Ordinary
+    };
+    Head { class, key, id }
+}
+
+/// Builds one exchange's reply into `backing`: decoded typed for the
+/// protected and retirement classes, whole for ordinary requests.
+fn build(payload: &[u8], session: &Session, backing: &mut Backing, typed: bool, mut rejected: impl FnMut(&Failure)) {
+    #[cfg(test)]
+    occupy_for_test(payload);
+    let answer = if typed {
+        respond_typed(payload, session)
+    } else {
+        respond(payload, session)
+    };
+    match answer {
+        Ok(reply) => encode_reply(reply, session, backing),
+        Err(failure) => {
+            rejected(&failure);
+            encode::frame(backing, &error_message(&failure), failure.id);
+        }
+    }
+}
+
+/// Verification only: a request carrying `"test_hold_ms": n` occupies the
+/// builder that builds it for `n` milliseconds first, so a test can hold a
+/// builder busy deterministically.
+#[cfg(test)]
+fn occupy_for_test(payload: &[u8]) {
+    const MARK: &[u8] = b"\"test_hold_ms\":";
+    if let Some(at) = payload.windows(MARK.len()).position(|window| window == MARK) {
+        let digits: String = payload[at + MARK.len()..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .map(|byte| char::from(*byte))
+            .collect();
+        if let Ok(ms) = digits.parse::<u64>() {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
+/// Runs one protocol session over `input` and `output` and returns the
+/// process exit status. `jobs` is the job side of the composition; the
+/// caller owns its engine and retires it after the session ends.
 pub fn serve(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    diagnostics: &mut impl Write,
+    input: &mut (impl wire::Input + ?Sized),
+    output: &mut (impl wire::Output + ?Sized),
+    diagnostics: &mut (impl Write + Send),
     identity: &Identity,
     jobs: Option<&Jobs>,
 ) -> u8 {
@@ -1130,63 +2384,21 @@ pub fn serve(
         "{}: protocol session started (protocol {PROTOCOL_VERSION})",
         identity.name
     );
-    // `None` until the handshake; then what it granted.
-    let mut session: Option<Granted> = None;
-    let available = jobs.map(Jobs::offers).unwrap_or_default();
-    loop {
-        let fatal = match read_frame(input) {
-            Ok(Frame::End) => {
-                let _ = writeln!(diagnostics, "{}: input ended; exiting", identity.name);
-                return 0;
-            }
-            Ok(Frame::Message(payload)) if session.is_none() => {
-                match handshake(&payload, identity, available) {
-                    Ok((hello, granted)) => {
-                        session = Some(granted);
-                        match write_frame(output, &hello) {
-                            Ok(()) => continue,
-                            Err(e) => return output_failed(diagnostics, identity, &e),
-                        }
-                    }
-                    Err(failure) => failure,
-                }
-            }
-            Ok(Frame::Message(payload)) => {
-                let granted = session.unwrap_or_default();
-                let granted_jobs = jobs.filter(|_| granted.jobs);
-                let reply = respond(&payload, granted_jobs, granted).unwrap_or_else(|failure| {
-                    let _ = writeln!(
-                        diagnostics,
-                        "{}: rejected message: {}: {}",
-                        identity.name, failure.code, failure.message
-                    );
-                    error_message(&failure)
-                });
-                match write_frame(output, &reply) {
-                    Ok(()) => continue,
-                    Err(e) => return output_failed(diagnostics, identity, &e),
-                }
-            }
-            Err(ReadError::Fatal(failure)) => failure,
-            Err(ReadError::Io(e)) => {
-                let _ = writeln!(diagnostics, "{}: input failed: {e}", identity.name);
-                return 1;
-            }
-        };
-        let _ = writeln!(
-            diagnostics,
-            "{}: protocol session failed: {}: {}",
-            identity.name, fatal.code, fatal.message
-        );
-        // The peer may already be gone; the exit status still reports the failure.
-        let _ = write_frame(output, &error_message(&fatal));
-        return 1;
-    }
+    transport::run(input, output, diagnostics, identity, jobs, None)
 }
 
-fn output_failed(diagnostics: &mut impl Write, identity: &Identity, e: &io::Error) -> u8 {
-    let _ = writeln!(diagnostics, "{}: output failed: {e}", identity.name);
-    1
+/// [`serve`], reporting what the transport held.
+#[cfg(test)]
+pub fn serve_observed(
+    input: &mut (impl wire::Input + ?Sized),
+    output: &mut (impl wire::Output + ?Sized),
+    diagnostics: &mut (impl Write + Send),
+    identity: &Identity,
+    jobs: Option<&Jobs>,
+) -> (u8, Occupancy) {
+    let mut occupancy = Occupancy::default();
+    let code = transport::run(input, output, diagnostics, identity, jobs, Some(&mut occupancy));
+    (code, occupancy)
 }
 
 #[cfg(test)]
@@ -1194,6 +2406,15 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::jobs::Limits;
+    use std::io::{self, Read};
+
+    /// Encodes one reply frame as every session does.
+    fn write_frame(out: &mut Vec<u8>, message: &Value) -> io::Result<()> {
+        let mut backing = Backing::default();
+        encode::frame(&mut backing, message, message.get("id").and_then(Value::as_u64));
+        out.extend_from_slice(backing.bytes());
+        Ok(())
+    }
 
     const IDENTITY: Identity = Identity {
         name: "creatorcrate-native-worker",
@@ -1283,6 +2504,7 @@ mod tests {
             codec,
             recovery: None,
             gated: false,
+            retires: false,
         };
         let code = serve(
             &mut &input[..],
@@ -1297,7 +2519,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn jobs_hello() -> Vec<u8> {
-        json_frame(json!({ "type": "hello", "protocol": 2, "capabilities": ["other", "jobs"] }))
+        json_frame(json!({ "type": "hello", "protocol": 3, "capabilities": ["other", "jobs"] }))
     }
 
     #[cfg(target_os = "linux")]
@@ -1334,7 +2556,7 @@ mod tests {
             messages,
             [json!({
                 "type": "hello",
-                "protocol": 2,
+                "protocol": 3,
                 "worker": {
                     "name": "creatorcrate-native-worker",
                     "version": "0.1.0",
@@ -1356,8 +2578,9 @@ mod tests {
 
     #[test]
     fn incompatible_protocol_is_fatal() {
-        // Protocol 1 lacked the execution gate; only the exact version is spoken.
-        for protocol in [0, 1, 3] {
+        // Protocol 1 lacked the execution gate and protocol 2 answered reads
+        // synchronously; only the exact version is spoken.
+        for protocol in [0, 1, 2, 4] {
             let input = concat(&[
                 json_frame(json!({ "type": "hello", "protocol": protocol })),
                 hello(),
@@ -1488,7 +2711,7 @@ mod tests {
             json_frame(json!({ "type": "ping", "id": MAX_REQUEST_ID + 1 })),
             json_frame(json!({ "type": "ping", "id": 5, "payload": 9 })),
             json_frame(json!({ "type": "frobnicate", "id": 6 })),
-            json_frame(json!({ "type": "hello", "protocol": 2 })),
+            json_frame(json!({ "type": "hello", "protocol": 3 })),
             json_frame(json!({ "type": "ping", "id": 8 })),
         ]);
         let (code, messages, err) = session(&input);
@@ -1593,7 +2816,7 @@ mod tests {
         assert_eq!(messages[2], json!({ "type": "pong", "id": 2 }));
 
         let unrelated =
-            json_frame(json!({ "type": "hello", "protocol": 2, "capabilities": ["other"] }));
+            json_frame(json!({ "type": "hello", "protocol": 3, "capabilities": ["other"] }));
         let (_, messages) = job_session(&concat(&[unrelated, query.clone()]), 16);
         assert_eq!(messages[0]["capabilities"], json!([]));
         assert_error(&messages[1], "unsupported_message", json!(1));
@@ -1609,7 +2832,7 @@ mod tests {
     #[test]
     fn malformed_capabilities_fail_the_handshake() {
         for capabilities in [json!("jobs"), json!([1]), json!({}), json!(vec!["x"; 17])] {
-            let request = json!({ "type": "hello", "protocol": 2, "capabilities": capabilities });
+            let request = json!({ "type": "hello", "protocol": 3, "capabilities": capabilities });
             let (code, messages) = job_session(&json_frame(request), 16);
             assert_eq!(code, 1);
             assert_eq!(messages.len(), 1);
@@ -1671,6 +2894,41 @@ mod tests {
         assert_eq!(messages[11]["settled"], true);
         assert_eq!(messages[12]["state"], "cancelled");
         assert_eq!(messages[13], json!({ "type": "pong", "id": 13 }));
+    }
+
+    /// AR-04: `engine_shutdown` takes the client's remaining budget as the
+    /// session's deadline; a malformed budget is refused and begins nothing;
+    /// every later reply reports the retirement, and a later, longer budget
+    /// never extends it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn engine_shutdown_takes_the_clients_budget_and_never_extends_it() {
+        let request = |value: Value| json_frame(value);
+        let input = concat(&[
+            jobs_hello(),
+            request(json!({ "type": "engine_shutdown", "id": 1, "budget_ms": -1 })),
+            request(json!({ "type": "engine_shutdown", "id": 2, "budget_ms": 3_600_001 })),
+            request(json!({ "type": "engine_shutdown", "id": 3, "budget_ms": "5" })),
+            request(json!({ "type": "engine_query", "id": 4 })),
+            request(json!({ "type": "engine_shutdown", "id": 5, "budget_ms": 30_000 })),
+            request(json!({ "type": "engine_shutdown", "id": 6, "budget_ms": 3_600_000 })),
+            request(json!({ "type": "engine_query", "id": 7 })),
+        ]);
+        let (code, messages) = job_session(&input, 2);
+        assert_eq!(code, 0);
+        for (index, id) in [(1, 1), (2, 2), (3, 3)] {
+            assert_error(&messages[index], "malformed_message", json!(id));
+        }
+        assert_eq!(messages[4]["admission"], "open");
+        assert!(messages[4].get("retirement").is_none());
+        let remaining = |message: &Value| message["retirement"]["remaining_ms"].as_u64().unwrap();
+        for message in &messages[5..=7] {
+            assert_eq!(message["admission"], "stopping");
+            assert_eq!(message["retirement"]["issuing"], 0);
+            assert_eq!(message["retirement"]["writing"], 0);
+            assert!(remaining(message) <= 30_000, "{message}");
+        }
+        assert!(remaining(&messages[7]) <= remaining(&messages[5]));
     }
 
     #[cfg(target_os = "linux")]
@@ -1903,6 +3161,52 @@ mod tests {
         assert_error(&messages[1], "unsupported_job", json!(1));
     }
 
+    /// A synchronous refusal quotes a long request value by its first bytes
+    /// (`crate::specification::shown`), states the truncation, and keeps its
+    /// classification and reason whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_job_refusals_quote_long_values_bounded() {
+        let submit = |n: u64, job: Value| {
+            json_frame(json!({ "type": "job_submit", "id": n, "submission": n, "job": job }))
+        };
+        let format = format!("r{}", "é".repeat(600));
+        let directory = format!("{}/", "頁".repeat(400));
+        let first = format!("P{}.jpg", "頁".repeat(400));
+        let second = format!("p{}.JPG", "頁".repeat(400));
+        let input = concat(&[
+            jobs_hello(),
+            submit(1, archive_job(json!({ "format": format }))),
+            submit(2, archive_job(json!({ "entries": [{ "input": "a", "name": directory }] }))),
+            submit(3, archive_job(json!({ "entries": [{ "input": "a", "name": first }, { "input": "b", "name": second }] }))),
+        ]);
+        let (code, messages) = job_session_with(&input, 16, Some(&codec()));
+        assert_eq!(code, 0);
+        for n in 1..=3 {
+            assert_error(&messages[n], "malformed_message", json!(n));
+        }
+        let prefix = |text: &str, bytes: usize| format!("{:?}", &text[..bytes]);
+        assert_eq!(
+            messages[1]["message"],
+            format!("unsupported archive format {} (truncated: the first 511 of 1201 bytes)", prefix(&format, 511))
+        );
+        assert_eq!(
+            messages[2]["message"],
+            format!(
+                "entry name {} (truncated: the first 510 of 1201 bytes) is invalid: it has an empty, \".\" or \"..\" component",
+                prefix(&directory, 510)
+            )
+        );
+        assert_eq!(
+            messages[3]["message"],
+            format!(
+                "entry names {} (truncated: the first 511 of 1205 bytes) and {} (truncated: the first 511 of 1205 bytes) collide ignoring case",
+                prefix(&first, 511),
+                prefix(&second, 511)
+            )
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn watermark_jobs_are_admitted_only_with_a_codec_and_validated_first() {
@@ -1964,6 +3268,7 @@ mod tests {
             progress: Default::default(),
             result: None,
             gate: None,
+            write: None,
         };
         let reply = job_reply(9, &job);
         assert_eq!(reply["state"], "failed");
@@ -2023,7 +3328,7 @@ mod tests {
         };
         let spec = json!({ "bytes": 9, "paths": 2 });
         let input = concat(&[
-            json_frame(json!({ "type": "hello", "protocol": 2, "capabilities": ["jobs"] })),
+            json_frame(json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs"] })),
             json_frame(json!({ "type": "job_query", "id": 1, "job_id": 1 })),
             proceed(2, json!({ "token": "0".repeat(32), "specification": spec, "offset": 0, "data": "{\"a\":" })),
             proceed(3, json!({ "token": token, "offset": 0, "data": "{\"a\":" })),
@@ -2055,6 +3360,7 @@ mod tests {
             codec: None,
             recovery: None,
             gated: true,
+            retires: false,
         };
         let mut out = Vec::new();
         let code = serve(
@@ -2065,6 +3371,12 @@ mod tests {
             Some(&jobs),
         );
         assert_eq!(code, 0);
+        // The authorization was accepted (message 13); the body executes on
+        // its own thread afterwards. The job is followed to its settlement
+        // before the session retires, since a retirement that wins over an
+        // authorization not yet taken rightly keeps the body from starting.
+        assert!(engine.wait_settled(Duration::from_secs(30)).settled());
+        assert_eq!(engine.status(1).unwrap().state, JobState::Succeeded);
         engine.join();
         let messages = decode(&out);
         assert_eq!(messages.len(), 17);
@@ -2096,7 +3408,8 @@ mod tests {
             ran.lock().unwrap().take(),
             Some(Some(Specification {
                 declared,
-                bytes: b"{\"a\":[1]}".to_vec()
+                bytes: b"{\"a\":[1]}".to_vec(),
+                reservation: None,
             }))
         );
     }
@@ -2116,6 +3429,7 @@ mod tests {
             codec: None,
             recovery: None,
             gated,
+            retires: false,
         };
         let submitted = |gated, job: Value| {
             let request = json!({ "job": job });
@@ -2213,5 +3527,203 @@ mod tests {
         assert_error(&answers[3], "unknown_job", json!(1_003));
         assert_eq!(answers[4]["state"], "cancelled");
         assert_error(&answers[5], "job_expired", json!(1_005));
+    }
+
+    /// WP3A-R1 F3: a completed read whose result fills all the bytes the read
+    /// service accepts, with escaped and multibyte text and identifiers at
+    /// their maximum, is delivered in one frame as itself; so is a failed read
+    /// with the longest message the service keeps, escaped. A larger result is
+    /// never accepted (`reads`' tests): it is answered as a failed read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_read_answer_the_service_keeps_fits_one_frame() {
+        use crate::jobs::resources::{READ_ENVELOPE_BYTES, READ_RESULT_BYTES};
+        const MAX_ID: u64 = 9_007_199_254_740_991;
+        let mut text = "\"quoted\" \\ é漢字\u{1}\n".to_owned();
+        let filled = |text: &str| serde_json::to_vec(&json!({ "detail": text })).unwrap().len() as u64;
+        while filled(&text) < READ_RESULT_BYTES {
+            text.push('x');
+        }
+        let result = json!({ "detail": text });
+        assert_eq!(filled(&text), READ_RESULT_BYTES);
+
+        let mut completed = read_reply(MAX_ID, MAX_ID, "completed");
+        completed["result"] = result;
+        let mut failed = read_reply(MAX_ID, MAX_ID, "failed");
+        let message = "\u{1}".repeat(crate::reads::MAX_ERROR_BYTES);
+        failed["error"] = json!({ "code": recovery::READ_FAILED, "message": message });
+        for reply in [&completed, &failed] {
+            let mut out = Vec::new();
+            write_frame(&mut out, reply).unwrap();
+            assert_eq!(&decode(&out)[0], reply);
+        }
+        let envelope = serde_json::to_vec(&completed).unwrap().len() as u64 - READ_RESULT_BYTES;
+        assert!(envelope <= READ_ENVELOPE_BYTES, "{envelope}");
+    }
+
+    /// A whole frame of `prefix`, single-key object chains as deep as the
+    /// decoder allows beside `levels` enclosing levels, and `suffix`: the
+    /// costliest object-tree shape per input byte.
+    fn chained(prefix: &str, suffix: &str, levels: usize) -> Vec<u8> {
+        let depth = 127 - levels;
+        let chain = format!("{}0{}", r#"{"":"#.repeat(depth), "}".repeat(depth));
+        let mut text = prefix.to_owned();
+        while text.len() + chain.len() + 1 + suffix.len() + 1 <= MAX_MESSAGE_BYTES {
+            text.push_str(&chain);
+            text.push(',');
+        }
+        text.push('0');
+        text.push_str(suffix);
+        assert!(text.len() <= MAX_MESSAGE_BYTES && text.len() + chain.len() + 2 > MAX_MESSAGE_BYTES);
+        text.into_bytes()
+    }
+
+    fn bare_session(granted: Granted) -> Session<'static, 'static> {
+        Session {
+            jobs: None,
+            identity: &IDENTITY,
+            owners: None,
+            granted,
+        }
+    }
+
+    /// Ordinary decoding builds no tree of what a request ignores: the
+    /// costliest shape in an ignored member of any request costs no tree;
+    /// only the members the three whole-member requests read become trees.
+    /// Measured on this thread by the test allocator, raw and charged by the
+    /// specification allocation model; the whole-tree decoding of the same
+    /// frames (the decoding before this correction) is measured beside.
+    #[test]
+    fn ordinary_decoding_builds_no_tree_of_ignored_members() {
+        let session = bare_session(Granted::default());
+        let measured = |payload: &[u8]| {
+            let ((answer, peak, _), charged) = crate::allocations::measure_charged(|| {
+                crate::allocations::measure(|| respond(payload, &session).map(drop).map_err(|f| f.code))
+            });
+            (answer, peak, charged)
+        };
+        let tree = |payload: &[u8]| {
+            let ((parsed, peak, _), charged) = crate::allocations::measure_charged(|| {
+                crate::allocations::measure(|| serde_json::from_slice::<Value>(payload).map(drop).is_ok())
+            });
+            assert!(parsed);
+            (peak, charged)
+        };
+        let ignored = [
+            ("ping", chained(r#"{"type":"ping","id":1,"junk":["#, "]}", 2)),
+            ("job_query", chained(r#"{"type":"job_query","id":1,"job_id":1,"junk":["#, "]}", 2)),
+            ("job_submit", chained(r#"{"type":"job_submit","id":1,"submission":1,"junk":["#, r#"],"job":{}}"#, 2)),
+            ("specification", chained(r#"{"type":"job_submit","id":1,"job":{},"specification":["#, "]}", 2)),
+            ("unknown", chained(r#"{"type":"anything","id":1,"junk":["#, "]}", 2)),
+        ];
+        for (shape, payload) in &ignored {
+            let (answer, peak, charged) = measured(payload);
+            let (tree_peak, tree_charged) = tree(payload);
+            println!(
+                "N3 ignored {shape}: {} bytes; decoded peak {peak} raw / {charged} charged; whole tree {tree_peak} raw / {tree_charged} charged",
+                payload.len()
+            );
+            let expected = if *shape == "ping" { Ok(()) } else { Err("unsupported_message") };
+            assert_eq!(answer, expected, "{shape}");
+            assert!(peak < 16 * 1024, "{shape}: {peak}");
+        }
+        // The members the whole-member requests read stay trees: their
+        // worst case must fit the approved charged allowance of one ordinary
+        // decoding workspace (D3-DEC20), both as measured and extrapolated in
+        // proportion to a full frame, which the chains cannot fill exactly.
+        let allowance = super::transport::ORDINARY_DECODING_BYTES;
+        let read = [
+            ("job_submit job", chained(r#"{"type":"job_submit","id":1,"submission":1,"job":{"kind":"legacy_convert","project":"p","junk":["#, "]}}", 3)),
+            ("recovery_view scope", chained(r#"{"type":"recovery_view","id":1,"scope":{"junk":["#, "]}}", 3)),
+        ];
+        for (shape, payload) in &read {
+            let (_, peak, charged) = measured(payload);
+            let (tree_peak, tree_charged) = tree(payload);
+            let full = charged * MAX_MESSAGE_BYTES as u64 / payload.len() as u64;
+            println!(
+                "N3 read {shape}: {} bytes; decoded peak {peak} raw / {charged} charged; whole tree {tree_peak} raw / {tree_charged} charged; full frame {full} charged; allowance {allowance}",
+                payload.len()
+            );
+            assert!(charged <= allowance, "{shape}: charged {charged} > {allowance}");
+            assert!(full <= allowance, "{shape}: full frame {full} > {allowance}");
+        }
+    }
+
+    /// Every supported ordinary request shape still answers as before,
+    /// whichever decoding serves it.
+    #[test]
+    fn typed_ordinary_decoding_keeps_codes_and_messages() {
+        let (code, replies, _) = session(&concat(&[
+            hello(),
+            json_frame(json!({ "type": "ping", "id": 1, "payload": "p\u{e9}", "ignored": { "deep": [[[{}]]] } })),
+            json_frame(json!({ "type": "ping", "id": 2, "payload": 3 })),
+            json_frame(json!({ "id": 3 })),
+            json_frame(json!({ "type": "hello", "id": 4 })),
+            json_frame(json!({ "type": "job_query", "id": 5, "job_id": 1 })),
+            frame(br#"{"type":"ping","id":6,"x":"\ud800"}"#),
+            frame(b"[1]"),
+        ]));
+        assert_eq!(code, 0);
+        assert_eq!(replies[1], json!({ "type": "pong", "id": 1, "payload": "p\u{e9}" }));
+        let codes: Vec<(Value, Value)> = replies[2..].iter().map(|r| (r["id"].clone(), r["code"].clone())).collect();
+        assert_eq!(
+            codes,
+            [
+                (json!(2), json!("malformed_message")),
+                (json!(3), json!("malformed_message")),
+                (json!(4), json!("unsupported_message")),
+                (json!(5), json!("unsupported_message")),
+                (Value::Null, json!("malformed_message")),
+                (Value::Null, json!("malformed_message")),
+            ]
+        );
+        assert_eq!(replies[4]["message"], "the handshake has already completed");
+        assert!(replies[6]["message"].as_str().unwrap().starts_with("message is not valid JSON"));
+        assert_eq!(replies[7]["message"], "message is not a JSON object");
+    }
+
+    /// Request-supplied names are quoted bounded in refusals: the message
+    /// and what building it holds stay small whatever the name's size.
+    #[test]
+    fn refusals_quote_request_supplied_names_bounded() {
+        let long = "k".repeat(60_000);
+        let payload = serde_json::to_vec(&json!({ "type": long, "id": 1 })).unwrap();
+        let session = bare_session(Granted::default());
+        let (answer, peak, _) = crate::allocations::measure(|| respond(&payload, &session).map(drop));
+        let Err(failure) = answer else { panic!("refused") };
+        assert_eq!(failure.code, "unsupported_message");
+        assert!(failure.message.len() < 700, "{}", failure.message.len());
+        assert!(failure.message.contains("(truncated: the first 512 of 60000 bytes)"), "{}", failure.message);
+        assert!(peak < 8 * 1024, "{peak}");
+        assert_eq!(
+            format!("unsupported message type {:?}", crate::specification::shown("custom")),
+            "unsupported message type \"custom\"",
+            "a short name reads as before"
+        );
+    }
+
+    /// The largest supported handshake frames negotiate as before, and the
+    /// requested-capability bound holds on the wire.
+    #[test]
+    fn the_largest_handshake_frames_negotiate() {
+        let nested = chained(r#"{"type":"hello","protocol":3,"capabilities":["correlated"],"junk":["#, "]}", 2);
+        let (code, replies, _) = session(&concat(&[
+            frame(&nested),
+            json_frame(json!({ "type": "ping", "id": 1 })),
+        ]));
+        assert_eq!(code, 0);
+        assert_eq!(replies[0]["capabilities"], json!(["correlated"]));
+        assert_eq!(replies[1], json!({ "type": "pong", "id": 1 }));
+        let names = |count: usize| -> Vec<String> {
+            (0..count).map(|n| if n == 0 { "correlated".to_owned() } else { format!("n{n}") }).collect()
+        };
+        let (code, replies, _) = session(&json_frame(
+            json!({ "type": "hello", "protocol": PROTOCOL_VERSION, "capabilities": names(MAX_REQUESTED_CAPABILITIES) }),
+        ));
+        assert_eq!((code, &replies[0]["capabilities"]), (0, &json!(["correlated"])));
+        let (code, replies, _) = session(&json_frame(
+            json!({ "type": "hello", "protocol": PROTOCOL_VERSION, "capabilities": names(MAX_REQUESTED_CAPABILITIES + 1) }),
+        ));
+        assert_eq!((code, &replies[0]["code"]), (1, &json!("malformed_message")));
     }
 }
