@@ -919,7 +919,9 @@ fn submitted_work(
     if kind == "category_delete" {
         // Its category arrives at the gate, so only the production
         // composition, which gates every job and grants the projects root,
-        // has it.
+        // has it. The deletion runs as continuation steps under the
+        // category's own grant (`crate::category::grant`) and registers
+        // natively (L2).
         let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
             return unsupported();
         };
@@ -927,10 +929,10 @@ fn submitted_work(
             .get("project")
             .and_then(Value::as_str)
             .ok_or_else(|| malformed("a job requires a string \"project\""))?;
-        let work = Work::CategoryDelete {
-            composition: Arc::clone(recovery.composition),
-            grant: grant.to_owned(),
-        };
+        let work = Work::Continuation(Box::new(crate::category::Deleting::new(
+            Arc::clone(recovery.composition),
+            grant.to_owned(),
+        )));
         return Ok((grant.to_owned(), work));
     }
     let recovery = kind == "recovery" && granted.recovery;

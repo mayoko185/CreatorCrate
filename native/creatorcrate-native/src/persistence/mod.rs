@@ -34,6 +34,7 @@
 //! None of them stops operating-system or storage I/O already under way.
 
 pub mod catalogue;
+pub mod category;
 pub mod generated;
 pub mod legacy;
 pub mod records;

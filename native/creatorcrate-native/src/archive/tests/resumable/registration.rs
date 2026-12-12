@@ -942,11 +942,12 @@ fn a_refusal_whose_confirmation_is_lost_is_recognized_from_its_record() {
     }
 }
 
-/// A read of one entry of project 7's directory, held by [`Reading`].
-struct Read {
-    path: &'static str,
-    names: crate::durable::Names,
-    released: std::sync::atomic::AtomicBool,
+/// A read of one entry of project 7's directory, held by [`Reading`]; the
+/// category deletion tests hold it against a deletion's vacating claim.
+pub(crate) struct Read {
+    pub(crate) path: &'static str,
+    pub(crate) names: crate::durable::Names,
+    pub(crate) released: std::sync::atomic::AtomicBool,
 }
 
 impl crate::jobs::Footprint for Read {
@@ -990,10 +991,10 @@ impl crate::jobs::Footprint for Read {
 
 /// A phased job of project 7 holding [`Read`] with one outcome unit until
 /// `release` ends; it reports once it holds them.
-struct Reading {
-    footprint: Arc<Read>,
-    held: Sender<()>,
-    release: Receiver<()>,
+pub(crate) struct Reading {
+    pub(crate) footprint: Arc<Read>,
+    pub(crate) held: Sender<()>,
+    pub(crate) release: Receiver<()>,
 }
 
 impl Continuation for Reading {

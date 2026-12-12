@@ -807,7 +807,7 @@ enum Establish {
 /// What one committed attempt decided: the registration's own decision, or
 /// the request's standing where nothing was registered (every reconciliation,
 /// and an attempt whose standing allowed no registration).
-enum Decided {
+pub(crate) enum Decided {
     Registered(Registered),
     Standing(Standing),
 }
@@ -816,7 +816,7 @@ enum Decided {
 /// failure's class and text, kept if nothing settles it, and what it is
 /// known to be if the records show that nothing of it committed.
 #[derive(Debug)]
-struct Reconciling {
+pub(crate) struct Reconciling {
     failure: Option<Failure>,
     detail: String,
     unapplied: Settlement,
@@ -824,7 +824,7 @@ struct Reconciling {
 
 /// What the write's completion established before any reconciliation.
 #[derive(Debug)]
-enum Settled {
+pub(crate) enum Settled {
     Settled(Settlement),
     Uncertain(Reconciling),
 }
@@ -946,7 +946,7 @@ fn current_failure(outcome: &WriteOutcome) -> Option<(Option<Failure>, bool)> {
 }
 
 /// What the completed write (its `outcome` and `disposition`) established.
-fn settle(outcome: WriteOutcome, disposition: Disposition) -> Settled {
+pub(crate) fn settle(outcome: WriteOutcome, disposition: Disposition) -> Settled {
     let known = unapplied(&outcome);
     let (failure, detail) = match outcome {
         WriteOutcome::Committed(decision) => {
@@ -989,7 +989,7 @@ fn settle(outcome: WriteOutcome, disposition: Disposition) -> Settled {
 /// records. A reading that itself failed is classified as its own current
 /// failure (E2C2-C1-R1 M3), never reduced to text, and the attempt's
 /// failure is kept in the detail.
-fn reconcile(outcome: WriteOutcome, disposition: Disposition, pending: Reconciling) -> Settlement {
+pub(crate) fn reconcile(outcome: WriteOutcome, disposition: Disposition, pending: Reconciling) -> Settlement {
     let Reconciling {
         failure,
         detail,
@@ -1358,7 +1358,21 @@ impl Register {
             // A receipt whose settlement was not moved on is registered
             // again only to settle it from that receipt.
             match w.registration_standing(&request)? {
-                Standing::Registering | Standing::Committed(_) => (request, false),
+                // Malformed category evidence on any member is never
+                // registered (RC-02 Finding 3), decided before the attempt;
+                // a receipt already committed is still settled from.
+                Standing::Registering => match w.identified(id)? {
+                    Some(crate::persistence::category::Identified::Malformed(why)) => {
+                        let reason = format!("{}: {why}", id.as_str());
+                        let unauthorized = Standing::Unauthorized {
+                            authority: Authority::Operation,
+                            reason,
+                        };
+                        return found(Establish::Standing(unauthorized), Some(standings));
+                    }
+                    _ => (request, false),
+                },
+                Standing::Committed(_) => (request, false),
                 other => return found(Establish::Standing(other), Some(standings)),
             }
         } else {

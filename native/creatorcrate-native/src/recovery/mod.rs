@@ -100,10 +100,19 @@
 //! paths is settled only by "Accept current situation", through the covering
 //! scanner reconciliation [`legacy`] shares for both origins; Keep, which
 //! releases protection without a scan, applies to it only once nothing of it
-//! is pending other than standalone captures. A standalone capture (a
-//! category deletion's) protects a vacated directory, which no scan covers;
-//! its operation can never register or restore in this generation, and Keep
-//! leaves whatever it retained in its slot, so Keep is its resolution.
+//! is pending other than the standalone capture of a positively identified
+//! category deletion (`crate::persistence::category::identify`). That capture protects a
+//! vacated directory, which no scan covers; its operation can never register
+//! or restore in this generation, and Keep leaves whatever it retained in its
+//! slot, so Keep is its resolution. A generic standalone capture keeps the
+//! generic policy, and malformed category evidence is left unresolved.
+//!
+//! **Category deletions** of the current generation are never acted on by
+//! this synchronous pass: "Check again" enters each as a child job of the
+//! writer-owned category settlement (`crate::category::Settling`), which
+//! checks its original binding, completes its eligibility, registers its
+//! round and hands it to the shared resumable cleanup. This pass reports
+//! malformed category evidence and leaves it exactly as it is.
 
 use rustix::fs::Stat;
 
@@ -316,13 +325,14 @@ pub fn recover_excluding_generated(
     pass_over(store, scope, workspace_bytes, dispositions, decide, Ownerships::Each(owners), true)
 }
 
-/// Whether `record` is one of this generation's native generated
-/// operations, which [`recover_excluding_generated`] leaves to the shared
-/// continuations.
+/// Whether `record` is one of this generation's native generated operations
+/// or category deletions (any operation labelled one, so malformed category
+/// evidence is reported by the settlement that withholds it), which
+/// [`recover_excluding_generated`] leaves to the shared continuations.
 pub(crate) fn recovered_by_continuation(record: &OperationRecord, generation: &str) -> bool {
     record.origin == Origin::Native
         && record.generation == generation
-        && crate::persistence::generated::registers_natively(&record.label)
+        && (crate::persistence::generated::registers_natively(&record.label) || record.label == crate::category::LABEL)
 }
 
 /// The pass of [`recover`] over the one native operation `owned` names, if
@@ -512,8 +522,12 @@ fn keep_refusal(
         return Ok(Some("the operation is already settled"));
     }
     if record.generation != store.generation() {
+        // Only an identified category deletion's capture protects a vacated
+        // directory no scan covers (RC-02 Finding 3); a generic standalone
+        // capture awaits its scan like any other protected path.
+        let category = crate::persistence::category::identify(record, items).category().is_some();
         let scanned = (0..items.len())
-            .any(|index| items[index].pending && !standalone_capture(items, index));
+            .any(|index| items[index].pending && !(category && standalone_capture(items, index)));
         return Ok(scanned.then_some(
             "its protected paths await reconciliation by a scan; accept the current situation instead",
         ));
@@ -584,6 +598,12 @@ pub fn dispose(
             "an adopted legacy record holds no native retention",
         ));
     }
+    // Malformed category evidence anywhere in the operation is never
+    // disposed of, on any authority (RC-02 Finding 3); a bounded query
+    // decides it before anything is read whole.
+    if let Some(crate::persistence::category::Identified::Malformed(why)) = store.identified(id)? {
+        return Err(refused(&why));
+    }
     let items = store.items(id)?;
     let standings = store.standings(id)?;
     if let Some(why) = withholding(&standings) {
@@ -641,6 +661,12 @@ struct Pass<'p, 'a> {
 enum Next {
     Again,
     Done,
+}
+
+/// The category authority a pass found an operation under (`Pass::category`).
+enum Category {
+    Generic,
+    Withheld,
 }
 
 /// What one restoration attempt established, whichever recorded location
@@ -768,6 +794,9 @@ impl<'p, 'a> Pass<'p, 'a> {
             return Ok(());
         }
         let mut record = record;
+        if let Category::Withheld = self.category(&record)? {
+            return Ok(());
+        }
         loop {
             let next = match record.phase {
                 Phase::Preparing => self.preparation(&record)?,
@@ -839,6 +868,29 @@ impl<'p, 'a> Pass<'p, 'a> {
                 .write(|w| w.settle(&record.id, Phase::Preparing, ABANDONED))?;
         }
         Ok(Next::Done)
+    }
+
+    /// What category authority the operation is under (RC-02 Finding 3):
+    /// generic, which this pass recovers; or withheld, reported and left
+    /// exactly as it is. A category deletion of this generation is recovered
+    /// only by its writer-owned settlement (`crate::category::Settling`,
+    /// entered by "Check again"), never mutated by this synchronous pass, and
+    /// malformed category evidence is never acted on by anyone.
+    fn category(&mut self, record: &OperationRecord) -> Result<Category, PersistenceError> {
+        use crate::persistence::category::Identified;
+        match self.store.identified(&record.id)? {
+            None | Some(Identified::Generic) => Ok(Category::Generic),
+            Some(Identified::Malformed(why)) => {
+                self.condition(Condition::Refused(why));
+                Ok(Category::Withheld)
+            }
+            Some(Identified::Category(_)) => {
+                self.condition(Condition::Refused(
+                    "a category deletion is recovered by its own settlement, entered by Check again".to_owned(),
+                ));
+                Ok(Category::Withheld)
+            }
+        }
     }
 
     /// An `executing` record is an interrupted operation: the call that may
@@ -1522,6 +1574,19 @@ fn observe(scope: &Scope, private_dir: &str) -> Presence {
 /// are read ([`crate::durable::Classifier`]): what it holds does not grow
 /// with the operation's size (D2-READ01).
 pub(crate) fn classify_interrupted(w: &Write<'_>, id: &OperationId) -> Result<bool, PersistenceError> {
+    classify_items(w, id)?;
+    if w.issue_registration(id)?.is_some() {
+        return Ok(true);
+    }
+    w.advance(id, Phase::Executing, Phase::Attention)?;
+    Ok(false)
+}
+
+/// The classification of [`classify_interrupted`] alone, in the transaction
+/// `w`, the operation staying `executing`: for a category deletion governed
+/// by the eligibility contract, whose round only its eligibility transition
+/// issues (`Pass::eligibility`).
+pub(crate) fn classify_items(w: &Write<'_>, id: &OperationId) -> Result<(), PersistenceError> {
     use crate::persistence::records::{At, Kept};
     let mut classifier = crate::durable::Classifier::new(Phase::Executing);
     let mut at = At::From(0);
@@ -1548,11 +1613,7 @@ pub(crate) fn classify_interrupted(w: &Write<'_>, id: &OperationId) -> Result<bo
         };
         w.record_item(id, item.ordinal, &outcome)?;
     }
-    if w.issue_registration(id)?.is_some() {
-        return Ok(true);
-    }
-    w.advance(id, Phase::Executing, Phase::Attention)?;
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn none() -> ItemOutcome {

@@ -35,9 +35,9 @@ import {
 export { AssetCategoryValidationError, AssetCategoryNotFoundError, ProjectNotFoundError };
 
 /**
- * The label of a native category deletion operation, which routes its
- * registration round to {@link registerNativeDeletion}
- * (native/creatorcrate-native/src/category.rs, `LABEL`).
+ * The label of a native category deletion operation, whose registration the
+ * worker performs natively (native/creatorcrate-native/src/category.rs,
+ * `LABEL`; `persistence::category`).
  */
 export const NATIVE_CATEGORY_DELETION_LABEL = 'Category deletion';
 
@@ -247,16 +247,18 @@ export function createProjectAssetCategoryService({
   }
 
   /**
-   * The native deletion of a category's directory (WP3-D5). The worker
+   * The native deletion of a category (WP3-D5, L2). The worker binds the
+   * deletion to the project, its directory ownership and the category,
    * admits the directory's capture under the project's durable effects and
    * the catalogue's current facts in one transaction, refuses it at once if
    * another operation holds the directory or the category, captures it only
-   * while empty, and has the round registered by {@link registerNativeDeletion},
-   * which deletes the row; the retained directory is removed only after that
-   * commits. A directory found absent is settled by the same round, records
-   * only, under the same protection (C1B-D2). A round definitively refused is
-   * closed and the directory restored by the worker (C1B-D1): the deletion
-   * fails with the category and its directory as they were.
+   * while empty and registers the deletion itself: the preference reset, the
+   * row's deletion and the order's compaction, atomically with its receipt;
+   * the retained directory is removed only after that commits. A directory
+   * found absent is settled by the same round, records only, under the same
+   * protection (C1B-D2). A round definitively refused is closed and the
+   * directory restored by the worker (C1B-D1): the deletion fails with the
+   * category and its directory as they were.
    */
   async function deleteNatively(projectId, categoryId) {
     const project = requireMutableProject(projectId);
@@ -283,8 +285,8 @@ export function createProjectAssetCategoryService({
         switch (outcome.refusal) {
           case 'has_assets': throw hasAssets(slug, assetRepository.countByCategoryId(projectId, categoryId));
           case 'not_registered': {
-            // The category transaction refused the round; the worker kept the
-            // row and put the directory back. Report why, as of now.
+            // The worker's category transaction refused the round, kept the row
+            // and put the directory back. Report why, as of now.
             const count = assetRepository.countByCategoryId(projectId, categoryId);
             if (count > 0) throw hasAssets(slug, count);
             throw refusal('NOT_DELETED', `Category "${slug}" could not be deleted. Its directory was kept.`);
@@ -726,46 +728,6 @@ export function createProjectAssetCategoryService({
 
       logActivity('asset_category.deleted', projectId, { categoryId });
       return true;
-    },
-
-    /**
-     * The domain registration of a native category deletion's round, run
-     * synchronously inside the native registration receipt transaction. The
-     * round's one member is the category directory's capture: `applied`, the
-     * directory captured, or `not_applied`, the directory established absent
-     * and nothing moved (C1B-D2). Either way committing it deletes the
-     * category row with the existing preference reset and order compaction,
-     * and no retained material is needed here. The native side removes a
-     * retained directory, empty-only, only once this commits; a refusal
-     * closes the round and the native side restores the directory (C1B-D1).
-     * A category already gone has nothing left to delete, so the round
-     * commits deleting nothing.
-     */
-    registerNativeDeletion({ operation, items }) {
-      const member = items?.length === 1 && items[0].effect === 'capture'
-        && (items[0].state === 'applied' || items[0].state === 'not_applied') ? items[0] : null;
-      let deletion = null;
-      try {
-        deletion = member ? JSON.parse(member.context)?.category_deletion : null;
-      } catch {
-        deletion = null;
-      }
-      const { project_id: projectId, category_id: categoryId, slug } = deletion ?? {};
-      if (!Number.isSafeInteger(categoryId) || categoryId <= 0 || typeof slug !== 'string'
-        || projectId !== operation?.projectId || member.path !== slug) {
-        throw new ProjectAssetCategoryError('The category deletion round is malformed.', { code: 'INVALID_ROUND' });
-      }
-      const category = assetCategoryRepository.findProjectCategoryById(projectId, categoryId);
-      if (!category) return { deleted: 0 };
-      if (category.directory_slug !== slug) {
-        throw new ProjectAssetCategoryError(
-          `Category ${categoryId} no longer names directory "${slug}".`, { code: 'INVALID_ROUND' }
-        );
-      }
-      const assetCount = assetRepository.countByCategoryId(projectId, categoryId);
-      if (assetCount > 0) throw hasAssets(slug, assetCount);
-      deleteCategoryRows(projectId, categoryId);
-      return { deleted: 1 };
     },
   };
 }

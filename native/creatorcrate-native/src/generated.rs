@@ -222,6 +222,10 @@ pub struct Kind {
     pub output: &'static str,
     /// Its outputs, as its messages and its result's member name them.
     pub outputs: &'static str,
+    /// Whether its operation has one registration round, issued before its
+    /// cleanup by a transition of its own (a category deletion's eligibility,
+    /// L2-D1): its cleanup then never issues a further round.
+    pub single_round: bool,
 }
 
 /// The kind whose durable operation records `label`: a recovered generated

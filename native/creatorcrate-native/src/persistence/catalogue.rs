@@ -3,10 +3,14 @@
 //! `generated_artifacts`, `watermarks` and `project_asset_categories`, and of
 //! the category references recorded in unsettled native operations, issued
 //! only inside the generation-guarded admission transaction so that the
-//! decision and the admission it authorizes see the same rows. Rust never
-//! writes the catalogue tables; Node.js keeps their registration transaction.
-//! What the rows authorize is decided by the caller (`crate::generated`,
-//! `crate::category`), not here.
+//! decision and the admission it authorizes see the same rows. Nothing here
+//! writes the catalogue: the native registration transactions do
+//! (`super::generated`, `super::category`). What the rows authorize is
+//! decided by the caller (`crate::generated`, `crate::category`), not here.
+//!
+//! [`Write::pending_category_deletion`] reads any capture recording a
+//! category context, identified or not: where the evidence is malformed, the
+//! category stays protected, which only refuses outputs requiring it.
 
 use rusqlite::{OptionalExtension, params};
 

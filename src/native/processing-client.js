@@ -454,9 +454,11 @@ export function createNativeProcessingClient({
      * or null if it never ran. The job is submitted under the category's own
      * grant and served without the project's coordination, so it waits
      * neither for the project's processing nor for another category; its
-     * durable admission decides what conflicts. Its registration round, the
-     * category's deletion, is attempted through `registration` as any other.
-     * The project is validated again once the job is selected.
+     * durable admission decides what conflicts. The worker registers the
+     * category's deletion itself (L2); no registration round is presented.
+     * The project is validated here once the job is selected, and the worker
+     * binds the deletion to the project, its ownership and the category
+     * again before anything physical.
      */
     async deleteCategory({ projectId, categoryId, slug }) {
       assertProjectId(projectId);

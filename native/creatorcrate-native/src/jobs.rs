@@ -618,17 +618,6 @@ pub enum Work {
         codec: Arc<crate::codec::Codec>,
         project: String,
     },
-    /// Deletion of one project category's directory, admitted only by the
-    /// production composition under that category's own grant `grant`
-    /// (`crate::category::grant`), never the project's: it is kept apart from
-    /// every conflicting effect by its durable admission, so it neither waits
-    /// behind the project's processing nor holds it up
-    /// (`crate::category::run_delete`).
-    #[cfg(target_os = "linux")]
-    CategoryDelete {
-        composition: Arc<crate::recovery::job::Composition>,
-        grant: String,
-    },
     /// Native recovery of one project, admitted only by the recovery
     /// qualification composition, which supplies the database and the roots.
     #[cfg(target_os = "linux")]
@@ -982,8 +971,6 @@ impl Work {
             #[cfg(target_os = "linux")]
             Work::WatermarkCreate { .. } => "watermark_create",
             #[cfg(target_os = "linux")]
-            Work::CategoryDelete { .. } => "category_delete",
-            #[cfg(target_os = "linux")]
             Work::Recovery { .. } => "recovery",
             Work::LegacyBody(operation) => operation.kind(),
             Work::Continuation(ref continuation) => continuation.kind(),
@@ -1049,10 +1036,6 @@ impl Work {
                 codec,
                 project,
             } => crate::watermark::production::run_create(&composition, &codec, &project, execution),
-            #[cfg(target_os = "linux")]
-            Work::CategoryDelete { composition, grant } => {
-                crate::category::run_delete(&composition, &grant, execution)
-            }
             #[cfg(target_os = "linux")]
             Work::Recovery { .. } => Err("a recovery body is run by `Work::run`".to_owned()),
             Work::LegacyBody(_) => match execution.await_legacy_body() {
@@ -2712,11 +2695,17 @@ impl Table {
     /// more, for a job holding its project's grant, and for a job whose held
     /// claimed write is the same entry. A footprint to install that names
     /// another project than the job's is refused as unauthorized.
+    ///
+    /// A granted job installing a footprint that names no project (a
+    /// binding-scoped claim, such as a category deletion's capture under its
+    /// category's own grant) is not covered by that grant: a grant narrower
+    /// than its project's excludes no reader of the project, so the claim is
+    /// decided against every other footprint of the binding as any claim is.
     fn try_claim(&mut self, id: u64, index: usize, installing: Option<&Arc<dyn Footprint>>) -> Result<(), ClaimRefused> {
         let Some(job) = self.jobs.get(&id) else {
             fail_stop("a running job has no record");
         };
-        if job.grant {
+        if job.grant && installing.is_none_or(|installing| !installing.binding().project.is_empty()) {
             return Ok(());
         }
         // As for a wait for authority: a footprint bound to another project
@@ -13798,6 +13787,64 @@ mod tests {
         assert_eq!(next(&events), "r2 held 1");
         eventually("the parent settles", || !matches!(state(&engine, parent), JobState::Queued | JobState::Running));
         end_all(&engine, &[(r, &read), (r2, &reads2)]);
+    }
+
+    /// A job holding a grant narrower than its project's (a category
+    /// deletion's own grant) is not covered by it for a binding-scoped write
+    /// claim naming no project: the vacating of a directory waits while a
+    /// live reader holds an entry beneath it, is granted once the read is
+    /// released, and while held excludes a later reader beneath it until the
+    /// job ends. A reader of an unrelated entry of the same binding is never
+    /// excluded.
+    #[test]
+    fn a_narrow_grants_vacating_claim_and_a_live_reader_exclude_each_other_in_both_orders() {
+        let engine = engine_with(6, 16, capacities(8, 10, 0));
+        let (events_tx, events) = mpsc::channel();
+        let (r, read) = drive(&engine, 1, Paths::new("p", &["cat/x.png"], &[]).shared(), 1, "r", &events_tx);
+        assert_eq!(next(&events), "r prepared");
+        assert_eq!(next(&events), "r held 1");
+
+        let (hold_tx, hold) = mpsc::channel::<()>();
+        let claimer = events_tx.clone();
+        let vacating: Arc<dyn Footprint> = Arc::new(Paths {
+            project: "",
+            directory: "p",
+            ..Paths::new("p", &[], &[("cat", true)])
+        });
+        let granted = engine
+            .submit(
+                2,
+                "category:p:1",
+                Work::Continuation(Box::new(Stepped {
+                    step: move |_: &Execution<'_>, completion: Completion| match completion {
+                        Completion::Started => Ok(Some(Wait::Claim {
+                            index: 0,
+                            footprint: Some(Arc::clone(&vacating)),
+                        })),
+                        other => {
+                            claimer.send(format!("c {other:?}")).unwrap();
+                            let _ = hold.recv_timeout(WAIT);
+                            Ok(None)
+                        }
+                    },
+                })),
+            )
+            .unwrap()
+            .id;
+        eventually("the claim waits for the live read", || engine.authority_waiters().0 == 1);
+        assert!(events.try_recv().is_err(), "never claimed beside the read");
+        let (u, unrelated) = drive(&engine, 3, Paths::new("p", &["other/y.png"], &[]).shared(), 1, "u", &events_tx);
+        assert_eq!(two(&events), ["u held 1".to_owned(), "u prepared".to_owned()]);
+
+        read.send(Act::Unread).unwrap();
+        assert_eq!(two(&events), ["c Claimed".to_owned(), "r unread".to_owned()]);
+        let (r2, reads2) = drive(&engine, 4, Paths::new("p", &["cat/z.png"], &[]).shared(), 1, "r2", &events_tx);
+        assert_eq!(next(&events), "r2 prepared");
+        eventually("r2 waits", || engine.eligible(r2) == Some(false));
+        drop(hold_tx);
+        assert_eq!(next(&events), "r2 held 1");
+        eventually("the granted job settles", || !matches!(state(&engine, granted), JobState::Queued | JobState::Running));
+        end_all(&engine, &[(r, &read), (u, &unrelated), (r2, &reads2)]);
     }
 
     /// F3: authority given up judges again only the waiters the job giving

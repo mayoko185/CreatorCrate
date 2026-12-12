@@ -504,6 +504,12 @@ impl Write<'_> {
             self.settle_round(id, request.round, next, false, &mut None)?;
             return Ok(Registered::Committed { reply, replayed: true });
         }
+        // A receipt already committed stays authoritative (above); nothing
+        // new is registered for malformed category evidence, recorded on any
+        // member, whatever the operation's label (RC-02 Finding 3).
+        if let Some(why) = super::category::withheld(self.conn, id)? {
+            return Err(PersistenceError::Conflict(why));
+        }
         if state.round != request.round || state.permit_token.as_deref() != Some(request.permit_token.as_str()) {
             return Err(PersistenceError::Conflict(format!(
                 "round {} of {} is not its current round under this permit",
@@ -716,7 +722,14 @@ impl Write<'_> {
             Standing::Unconfirmed if self.removal_round(id, round)? => {
                 unauthorized("a removal round is closed and what it captured restored, never requested again")
             }
-            Standing::Unconfirmed => Ok(Reattempt::Eligible(request)),
+            Standing::Unconfirmed => match super::category::withheld(self.conn, id)? {
+                // Already names the operation.
+                Some(reason) => Ok(Reattempt::Ineligible(Standing::Unauthorized {
+                    authority: Authority::Operation,
+                    reason,
+                })),
+                None => Ok(Reattempt::Eligible(request)),
+            },
             standing => Ok(Reattempt::Ineligible(standing)),
         }
     }

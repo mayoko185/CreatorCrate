@@ -4788,10 +4788,12 @@ nothing, rather than racing a concurrent creator. Only in the isolated native
 acceptance composition (dormant in production), a category directory's
 deletion is instead the native category deletion, which captures the
 directory under durable admission, or establishes it absent under the same
-protection, and has Node delete the row as its registration; Node then
-performs no filesystem step for it. A registration that is definitively
-refused is closed and the directory restored by the worker, never over
-another entry. In that composition, creating a category directory (adding an
+protection, and registers the deletion itself (preference reset, row deleted,
+order compacted) in one native transaction with its receipt; Node then
+performs neither a filesystem step nor a catalogue write for it. A
+registration that is definitively refused, or a directory found no longer
+empty once captured, is closed and the directory restored by the worker,
+never over another entry. In that composition, creating a category directory (adding an
 enabled category, or enabling one whose directory is missing) runs its
 existing `mkdir` and catalogue write inside one transaction with the native
 pending-path check, so it is refused while a native deletion holds the path;

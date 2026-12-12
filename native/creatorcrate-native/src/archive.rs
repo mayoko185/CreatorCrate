@@ -1610,6 +1610,7 @@ pub(crate) const CREATE: generated::Kind = generated::Kind {
     operation: "archive_create",
     output: "archive",
     outputs: "archives",
+    single_round: false,
 };
 
 /// The validated execution-time specification of an `archive_create` job:
@@ -2116,7 +2117,7 @@ impl Crc32 {
 #[cfg(test)]
 pub(crate) mod tests {
     mod decoding;
-    mod resumable;
+    pub(crate) mod resumable;
 
     use super::*;
     use crate::filesystem::movement::DisposalMode;
@@ -3699,22 +3700,6 @@ pub(crate) mod tests {
         id
     }
 
-    /// The registration round job `id` waits for, with its gate token.
-    pub(crate) fn presented(engine: &Engine, id: u64) -> (String, crate::jobs::Registration) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            match engine.status(id).unwrap().gate {
-                Some(GateView::Registration {
-                    token,
-                    registration,
-                }) => return (token, registration),
-                _ => {
-                    assert!(Instant::now() < deadline, "job {id} presented nothing");
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
-    }
 
     fn result(snapshot: &Snapshot) -> Value {
         summary(snapshot.result.as_ref().expect("a retained outcome")).expect("an Archive outcome")

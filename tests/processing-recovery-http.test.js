@@ -697,13 +697,14 @@ describe('Recovery Details HTTP API', () => {
       expect(built).toHaveLength(2);
       const [recovery, native] = built;
       expect(recovery.scanner).toBe(instance.locals.assetScanner);
-      expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator, register: recovery.register });
-      // Both register only a category deletion's round: the worker registers
-      // native Archive and Watermark rounds itself, so no generated registration
-      // remains in the application and such a round is refused as malformed.
+      expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator });
+      // The worker registers native Archive, Watermark and category deletion
+      // rounds itself (L2), so no domain registration remains in the
+      // application for either client.
       expect(instance.locals.assetProcessingService.registerNativeProcessing).toBeUndefined();
-      expect(() => native.register({ operation: { label: 'Archive', projectId: projectA.id }, round: 1, items: [] }))
-        .toThrow(expect.objectContaining({ code: 'INVALID_ROUND' }));
+      expect(instance.locals.projectAssetCategoryService.registerNativeDeletion).toBeUndefined();
+      expect(native.register).toBeUndefined();
+      expect(recovery.register).toBeUndefined();
       const polled = await request(instance).get('/processing/jobs/native-job').expect(200);
       expect(polled.body.job).toEqual({ id: 'native-job', state: 'queued', progress: null, result: null, error: null });
       expect(processing.getJob).toHaveBeenCalledWith('native-job');

@@ -8,8 +8,8 @@
 //! can never pick up an item that became eligible later. Round membership is
 //! not registration: a round is committed only when its registration
 //! transaction has written its receipt, atomically with the business rows: the
-//! native one for a generated operation (`super::generated`, AP-08), the
-//! Node.js one for a category deletion until L2.
+//! native one for a generated operation (`super::generated`, AP-08) and for
+//! a category deletion (`super::category`, L2).
 //! A member's state never changes afterwards (`Write::record_item`).
 //!
 //! An applied item is eligible unless it is the capture half of a public
@@ -29,20 +29,26 @@
 //! (`native_registration_refusals`, REG-02): only that record, never the
 //! `attention` phase alone, establishes it (`super::generated`).
 //!
-//! **Removal rounds** (RC-02-WP3-C2B, decision C1B-D1). A round whose every
-//! member is a standalone capture (no replacement takes the captured path:
-//! the category deletion's) registers the removal of what it captured. Its
+//! **Removal rounds** (RC-02-WP3-C2B, decision C1B-D1). A round of a
+//! positively identified category deletion (`super::category::identify`)
+//! whose every member is a standalone capture (no replacement takes the
+//! captured path) registers the removal of what it captured; a generic
+//! standalone capture's round is not one (RC-02 Finding 3). Its
 //! definitive refusal is not left for a retry: the round is **closed** in the
 //! transaction that establishes that it has no committed receipt
 //! (`Write::close_registration`). Closing withdraws the round's permit,
 //! replacing it with [`CLOSED_PERMIT`], which no registration transaction
-//! accepts, and moves the operation to `cleanup`, where recovery restores the
-//! captured entries (`recovery::Pass::restore`). From then on no request,
+//! accepts, and moves the operation to `cleanup`, where the category
+//! deletion's settlement hands it to the shared resumable cleanup, which
+//! restores the captured entries (`crate::category::Settling`,
+//! `crate::generated::cleanup`). From then on no request,
 //! delayed or retried, can commit the round: the Node.js transaction requires
 //! the operation to be `registering` under the request's permit, and nothing
 //! moves a closed operation back to `registering` (`issue_registration`
 //! needs the previous round's receipt, `retry_registration` refuses a removal
-//! round, and `settle_round` acts only on a `registering` one). A receipt
+//! round, and `settle_round` acts only on a `registering` one). The native
+//! category registration (`Write::register_category`) closes a round it
+//! refuses in its own transaction. A receipt
 //! already committed is never affected: closing refuses a round that has one.
 //! Only a closed round's members may record a later physical outcome of their
 //! entry (`Write::record_item`), such as an uncertain restoration.
@@ -221,10 +227,18 @@ impl Write<'_> {
     /// earlier round becomes a member ([`ELIGIBLE`]), under a new permit token. Returns
     /// `None`, changing nothing, when no item is eligible. Refused while the
     /// previous round has no committed receipt.
+    ///
+    /// Refused, changing nothing, for malformed category evidence and for a
+    /// category deletion, versioned or historical (RC-02 Finding 3, L2-D1):
+    /// only its eligibility transition (`Write::complete_category`) issues
+    /// its round.
     pub fn issue_registration(
         &self,
         id: &OperationId,
     ) -> Result<Option<RegistrationRequest>, PersistenceError> {
+        if let Some(why) = super::category::withheld(self.conn, id)? {
+            return Err(PersistenceError::Conflict(why));
+        }
         let state = self.operation_state(id)?;
         let from = match state.phase.as_str() {
             "executing" => Phase::Executing,
@@ -236,6 +250,24 @@ impl Write<'_> {
                 )));
             }
         };
+        self.issue_round(id, from)
+    }
+
+    /// [`Write::issue_registration`] from `from`, without the eligibility
+    /// guard: for the category eligibility transition, which establishes it.
+    pub(super) fn issue_round(
+        &self,
+        id: &OperationId,
+        from: Phase,
+    ) -> Result<Option<RegistrationRequest>, PersistenceError> {
+        let state = self.operation_state(id)?;
+        if state.phase != from.as_str() {
+            return Err(PersistenceError::Conflict(format!(
+                "{} left phase {}",
+                id.as_str(),
+                from.as_str()
+            )));
+        }
         if state.round > 0 && self.receipt(id, state.round)?.is_none() {
             return Err(PersistenceError::Conflict(format!(
                 "round {} of {} has no committed receipt",
@@ -412,6 +444,11 @@ impl Write<'_> {
                 id.as_str()
             )));
         }
+        // Malformed category evidence is never requested again, whatever
+        // its operation's label (RC-02 Finding 3).
+        if let Some(why) = super::category::withheld(self.conn, id)? {
+            return Err(PersistenceError::Conflict(why));
+        }
         if let Some((refused, _)) = self.refusal(id, state.round)? {
             if refused != permit_token {
                 return Err(PersistenceError::Conflict(format!(
@@ -483,7 +520,7 @@ impl Write<'_> {
         self.close_round(id, &state, from)
     }
 
-    fn close_round(
+    pub(super) fn close_round(
         &self,
         id: &OperationId,
         state: &OperationState,
@@ -1159,6 +1196,13 @@ fn removal_round(
     id: &OperationId,
     round: u32,
 ) -> Result<bool, PersistenceError> {
+    // Only a positively identified category deletion registers a removal
+    // (RC-02 Finding 3): a generic standalone capture keeps the generic
+    // refusal, retry and attention rules, and malformed category evidence is
+    // never closed and restored on the category's authority.
+    if !super::category::is_category(conn, id)? {
+        return Ok(false);
+    }
     let (members, standalone): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(item.effect = 'capture' AND NOT EXISTS (
              SELECT 1 FROM native_operation_items AS replacement

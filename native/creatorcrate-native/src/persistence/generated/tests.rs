@@ -977,18 +977,15 @@ fn historical_attention_is_unconfirmed_and_may_be_requested_again() {
     assert!(matches!(reattempt(&mut fx, &id), Reattempt::Ineligible(Standing::Committed(_))));
     assert_eq!(fx.count("SELECT count(*) FROM generated_artifacts"), 1);
 
-    // A removal round (only standalone captures) is closed and restored,
-    // never requested again.
-    let removal = fx.round(2, ARCHIVE_LABEL, ARCHIVES_V2(), &[(Effect::Capture, "out/old.zip", None)]);
+    // Only a category deletion's round of standalone captures is a removal
+    // round (RC-02 Finding 3): a generated operation's standalone capture
+    // keeps the generic rule, an unconfirmed round requested again.
+    let standalone = fx.round(2, ARCHIVE_LABEL, ARCHIVES_V2(), &[(Effect::Capture, "out/old.zip", None)]);
     fx.conn()
-        .execute("UPDATE native_operations SET phase = 'attention' WHERE operation_id = ?1", [removal.operation_id.as_str()])
+        .execute("UPDATE native_operations SET phase = 'attention' WHERE operation_id = ?1", [standalone.operation_id.as_str()])
         .unwrap();
-    assert!(matches!(
-        reattempt(&mut fx, &removal.operation_id),
-        Reattempt::Ineligible(Standing::Unauthorized { authority: Authority::Operation, .. })
-    ));
-    assert!(fx.store.write(|w| w.reattempt_registration(&removal.operation_id)).is_err());
-    assert_eq!(fx.phase(&removal), Phase::Attention);
+    assert!(!fx.store.removal_round(&standalone.operation_id, standalone.round).unwrap());
+    assert_eq!(reattempt(&mut fx, &standalone.operation_id), Reattempt::Eligible(standalone.clone()));
 }
 
 /// Contradictory refusal evidence is reported, never overwritten or acted

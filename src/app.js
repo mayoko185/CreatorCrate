@@ -815,11 +815,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     : null);
   // The graph's one native recovery client and, where the composition offers
   // it, its one native processing client, over this graph's scanner,
-  // coordination and ownership. Both attempt a native category deletion's
-  // registration round with `register` until category deletion registers
-  // natively (L2). The worker registers native Archive and Watermark rounds
-  // itself and never presents them; the category registration refuses any
-  // other round as malformed.
+  // coordination and ownership. The worker registers native Archive,
+  // Watermark and category deletion rounds itself and presents none, so no
+  // domain registration is given to either client.
   // Recovery Details presents native recovery instead of legacy evidence.
   const nativeCollaborators = nativeRecoveryComposition ? {
     db,
@@ -827,7 +825,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     projects: projectRepository,
     projectOperationCoordinator,
     projectDirectoryOwnershipRepository,
-    register: (round) => projectAssetCategoryService.registerNativeDeletion(round),
     applicationLogger,
   } : null;
   const nativeRecovery = nativeRecoveryComposition

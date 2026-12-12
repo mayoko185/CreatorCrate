@@ -1,12 +1,10 @@
-// The Node.js side of the native category deletion (WP3-D5, C1B-D1 to D3):
-// the existing category transaction as the native round's registration,
-// written with its receipt, for a captured or an absent directory; a closed
-// round that no delayed request can commit; the mapping of native outcomes to
-// the existing category refusals, with no filesystem step of Node.js's own;
-// and category directory creation refused while a native effect holds its
-// path, with compatible category management unaffected. The native capture,
-// admission, closure, restoration and recovery are covered by the worker's own
-// tests (`category::tests`).
+// The Node.js side of the native category deletion (WP3-D5, C1B-D3, L2): the
+// mapping of native outcomes to the existing category refusals, with no
+// filesystem step and no business registration of Node.js's own; and category
+// directory creation refused while a native effect holds its path, with
+// compatible category management unaffected. The native binding, capture,
+// admission, eligibility, registration, closure, restoration and recovery are
+// covered by the worker's own tests (`category::tests`).
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +21,6 @@ import { createProjectDirectoryOwnershipRepository } from '../src/data/project-d
 import { createProjectService } from '../src/services/project-service.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
-import { CLOSED_PERMIT, attemptRegistration, createRegistrationReceipts } from '../src/native/registration-receipts.js';
 import {
   NATIVE_CATEGORY_DELETION_LABEL,
   AssetCategoryNotFoundError,
@@ -115,90 +112,13 @@ afterEach(() => {
 });
 
 describe('native category deletion registration', () => {
-  it('deletes the category row with its preference reset atomically with the receipt, once', () => {
-    const [category, other] = categories.listProjectCategories(project.id);
-    preferences.upsertProjectPreference(project.id, 'category', category.id);
-    const id = nativeOperation({
-      label: NATIVE_CATEGORY_DELETION_LABEL, phase: 'registering', round: true,
-      items: [['capture', category.directory_slug, true, deletionContext(category)]],
-    });
-    const receipts = createRegistrationReceipts(db);
-    const register = (round) => service(native).registerNativeDeletion(round);
-    const gate = { operation_id: id, generation: readCreationGeneration(db), round: 1, permit_token: PERMIT };
-
-    expect(attemptRegistration(receipts, gate, register)).toBe('committed');
-    expect(categories.findProjectCategoryById(project.id, category.id)).toBeUndefined();
-    const receipt = () => db.prepare('SELECT reply FROM native_registration_receipts').pluck().all();
-    expect(categories.findProjectCategoryById(project.id, other.id).display_order).toBe(0);
-    expect(preferences.findProjectPreference(project.id)).toMatchObject({
-      default_category_mode: 'inherit', default_category_id: null,
-    });
-    expect(receipt()).toEqual(['{"deleted":1}']);
-    // A lost reply: the same request replays the recorded reply.
-    expect(attemptRegistration(receipts, gate, register)).toBe('committed');
-    // Native records are the worker's: the transaction only read them.
-    expect(db.prepare('SELECT state, pending FROM native_operation_items').get()).toEqual({ state: 'applied', pending: 1 });
-    // Closing a later round (as the worker does) never touches a committed
-    // receipt, which still replays.
-    db.prepare('UPDATE native_operations SET phase = ? WHERE operation_id = ?').run('cleanup', id);
-    expect(attemptRegistration(receipts, gate, register)).toBe('committed');
-    expect(receipt()).toEqual(['{"deleted":1}']);
-  });
-
-  it('deletes the row records-only for an absent directory, its member recorded not applied', () => {
-    const [category] = categories.listProjectCategories(project.id);
-    const id = nativeOperation({
-      label: NATIVE_CATEGORY_DELETION_LABEL, phase: 'registering', round: true,
-      items: [['capture', category.directory_slug, true, deletionContext(category), 'not_applied']],
-    });
-    const gate = { operation_id: id, generation: readCreationGeneration(db), round: 1, permit_token: PERMIT };
-    const register = (round) => service(native).registerNativeDeletion(round);
-    expect(attemptRegistration(createRegistrationReceipts(db), gate, register)).toBe('committed');
-    expect(categories.findProjectCategoryById(project.id, category.id)).toBeUndefined();
-    expect(db.prepare('SELECT state, pending FROM native_operation_items').get()).toEqual({ state: 'not_applied', pending: 1 });
-  });
-
-  it('refuses every request for a closed round, delayed or carrying the closed permit, deleting nothing', () => {
-    const [category] = categories.listProjectCategories(project.id);
-    const id = nativeOperation({
-      label: NATIVE_CATEGORY_DELETION_LABEL, phase: 'registering', round: true,
-      items: [['capture', category.directory_slug, true, deletionContext(category)]],
-    });
-    // The worker's closure: the permit withdrawn and the operation moved on.
-    db.prepare('UPDATE native_operations SET phase = ?, permit_token = ? WHERE operation_id = ?')
-      .run('cleanup', CLOSED_PERMIT, id);
-    const receipts = createRegistrationReceipts(db);
-    const register = vi.fn((round) => service(native).registerNativeDeletion(round));
-    const generation = readCreationGeneration(db);
-    for (const permit of [PERMIT, CLOSED_PERMIT]) {
-      const gate = { operation_id: id, generation, round: 1, permit_token: permit };
-      expect(attemptRegistration(receipts, gate, register)).toBe('refused');
-    }
-    // Even if the operation were registering again, the old permit is not its own.
-    db.prepare('UPDATE native_operations SET phase = ? WHERE operation_id = ?').run('registering', id);
-    expect(attemptRegistration(receipts, { operation_id: id, generation, round: 1, permit_token: PERMIT }, register))
-      .toBe('refused');
-    expect(register).not.toHaveBeenCalled();
-    expect(categories.findProjectCategoryById(project.id, category.id)).toBeDefined();
-    expect(db.prepare('SELECT count(*) FROM native_registration_receipts').pluck().get()).toBe(0);
-  });
-
-  it('refuses a round whose category is referenced again, deleting nothing', () => {
-    const [category] = categories.listProjectCategories(project.id);
-    db.prepare(`INSERT INTO assets (project_id, relative_path, filename, category_id)
-      VALUES (?, ?, 'a.png', ?)`).run(project.id, `${category.directory_slug}/a.png`, category.id);
-    const id = nativeOperation({
-      label: NATIVE_CATEGORY_DELETION_LABEL, phase: 'registering', round: true,
-      items: [['capture', category.directory_slug, true, deletionContext(category)]],
-    });
-    const gate = { operation_id: id, generation: readCreationGeneration(db), round: 1, permit_token: PERMIT };
-    const attempt = attemptRegistration(createRegistrationReceipts(db), gate, (round) => service(native).registerNativeDeletion(round));
-    expect(attempt).toBe('refused');
-    expect(categories.findProjectCategoryById(project.id, category.id)).toBeDefined();
-    expect(db.prepare('SELECT count(*) FROM native_registration_receipts').pluck().get()).toBe(0);
+  it('leaves the registration to the worker: the service has no business registration of its own', () => {
+    // The preference reset, the row's deletion, the order's compaction, the
+    // receipt and every refusal are the worker's native transaction (L2,
+    // `persistence::category`), covered by `category::tests`.
+    expect(service(native).registerNativeDeletion).toBeUndefined();
   });
 });
-
 describe('native category deletion outcomes', () => {
   it('maps native outcomes to the existing refusals, never touching the directory itself', async () => {
     const [category] = categories.listProjectCategories(project.id);
@@ -209,6 +129,7 @@ describe('native category deletion outcomes', () => {
       [{ outcome: 'refused', refusal: 'has_assets' }, 'HAS_ASSETS'],
       [{ outcome: 'refused', refusal: 'not_empty' }, 'NOT_EMPTY'],
       [{ outcome: 'refused', refusal: 'link' }, 'PATH_UNSAFE'],
+      [{ outcome: 'refused', refusal: 'changed' }, 'CONCURRENT_MODIFICATION'],
       [{ outcome: 'refused', refusal: 'not_registered' }, 'NOT_DELETED'],
       [{ outcome: 'unregistered' }, 'NATIVE_UNSETTLED'],
       [{ outcome: 'uncertain' }, 'NATIVE_UNSETTLED'],

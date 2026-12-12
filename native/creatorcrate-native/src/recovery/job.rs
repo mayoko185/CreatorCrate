@@ -131,7 +131,7 @@ use super::legacy::{
     self, Access, Coverage, DisposalTarget, ProjectCoverage, ReconciliationRequest, Relinquished,
     Settlement,
 };
-use super::generated::{Checking, Disposing, Entries, Retrying};
+use super::generated::{Checking, Disposing, Entries, Refusing, Retrying};
 use super::projection::{self, Cursor};
 use super::{Condition, Presence, Report};
 
@@ -1469,6 +1469,38 @@ fn handover<'e>(
     let Some(record) = read(self::owned(store, &composition.root_label, project, id))? else {
         return Ok(Err(owned));
     };
+    // Malformed category evidence, on any member and whatever the label, is
+    // neither retried nor disposed of (RC-02 Finding 3): refused here, before
+    // any continuation could reach a registration or a disposal.
+    if super::recovered_by_continuation(&record, store.generation())
+        && let Some(crate::persistence::category::Identified::Malformed(why)) = read(store.identified(id))?
+    {
+        return Ok(Ok(Box::new(Refusing::new(format!("{}: {why}", id.as_str())))));
+    }
+    // A category deletion of this generation (any operation labelled one) is
+    // never retried or disposed of through the synchronous path: its round
+    // is never requested again, and its disposal is the shared targeted
+    // cleanup, only under its verified binding.
+    if record.label == crate::category::LABEL && super::recovered_by_continuation(&record, store.generation()) {
+        let scope = Arc::new(composition.scope(project)?);
+        let next: Box<dyn Continuation> = match target {
+            None => Box::new(Refusing::new(format!(
+                "{}: a category deletion's round is never requested again; Check again registers or restores it",
+                id.as_str()
+            ))),
+            Some(target) => match read(crate::category::recovered_authority(store, &scope, id))? {
+                Ok(()) => Box::new(Disposing::new(
+                    Arc::clone(composition),
+                    &crate::category::KIND,
+                    owned.into_authority(),
+                    scope,
+                    target,
+                )),
+                Err(why) => Box::new(Refusing::new(why)),
+            },
+        };
+        return Ok(Ok(next));
+    }
     let Some(kind) = crate::generated::kind_of(&record.label)
         .filter(|_| super::recovered_by_continuation(&record, store.generation()))
     else {
@@ -2025,8 +2057,11 @@ pub struct Settled {
 /// for a later attempt. A stop does not withhold it: registering effects
 /// already applied is their settlement.
 ///
-/// Any other round (a category deletion's, until L2) is presented at the
-/// job's gate, and the job waits, parked but holding its project grant, its
+/// A category deletion's round is refused here unattempted: it is registered
+/// only by its writer-owned settlement (`crate::category::Settling`). Any
+/// other round
+/// (none in the production composition) is presented at the job's gate, and
+/// the job waits, parked but holding its project grant, its
 /// ownership and no transaction, for Node's report of its registration
 /// attempt; a stop does not end the wait, only the session's retirement does.
 /// Whatever the report, or with none, the round is then settled from the
@@ -2074,6 +2109,15 @@ fn attempt_registration(
         .operation(&request.operation_id)
         .map_err(unattempted)?
         .map(|record| record.label);
+    // A category deletion's round is registered only by its writer-owned
+    // settlement (`crate::category::Settling`); it never falls through to the
+    // presented gate below.
+    if label.as_deref() == Some(crate::category::LABEL) {
+        return Err(unattempted(PersistenceError::Conflict(format!(
+            "{}: a category deletion's round is registered only by its own settlement",
+            request.operation_id.as_str()
+        ))));
+    }
     if label.as_deref().is_some_and(registers_natively) {
         return Ok(match store.attempt_generated(request, next)? {
             Registered::Committed { reply, .. } => Settled {

@@ -1770,4 +1770,4 @@ fn large_selection(fx: &Staging7, count: i64) -> Vec<u8> {
 }
 
 mod physical;
-mod registration;
+pub(crate) mod registration;

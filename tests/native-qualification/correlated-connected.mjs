@@ -1119,9 +1119,15 @@ async function sectionR() {
   fs.mkdirSync(path.join(projectsRoot, 'p1', 'art'), { recursive: true });
   fs.mkdirSync(path.join(projectsRoot, 'p1', 'kept'), { recursive: true });
   fs.writeFileSync(path.join(projectsRoot, 'p1', 'kept', 'a.txt'), 'a');
+  // A category deletion is bound to its project's catalogue row, directory
+  // and ownership: the worker refuses one whose binding does not hold.
+  const token = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(path.join(projectsRoot, 'p1', '.creatorcrate-owner'), `creatorcrate-owner/1 ${token}\n`);
   const database = path.join(base, 'app.db');
   const generation = crypto.randomBytes(16).toString('hex');
   const db = applicationDatabase(database, generation);
+  db.prepare("INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES (1, 'p1', 'p1', 'tbd', 'images', 'p1')").run();
+  db.prepare("INSERT INTO project_directory_ownership (project_id, token, state) VALUES (1, ?, 'bound')").run(token);
   const category = db.prepare(`INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled)
     VALUES (?, 1, ?, ?, ?, 1)`);
   category.run(5, 'art', 'art', 5);
@@ -1209,11 +1215,12 @@ async function sectionR() {
   const shown = ({ outcome, err }) => (err ? `${err.code}: ${err.message}` : JSON.stringify(outcome).slice(0, 300));
   const refusedDeletion = await outcomeOf(processing.deleteCategory({ projectId: 1, categoryId: 6, slug: 'kept' }));
   check('a category deletion the worker refuses is delivered with its retained refusal',
-    refusedDeletion.outcome?.outcome === 'refused' && fs.existsSync(path.join(projectsRoot, 'p1', 'kept', 'a.txt')), shown(refusedDeletion));
+    refusedDeletion.outcome?.outcome === 'refused' && refusedDeletion.outcome?.operation_id !== null
+    && fs.existsSync(path.join(projectsRoot, 'p1', 'kept', 'a.txt')), shown(refusedDeletion));
   const ownedBefore = channel.communication().owned;
   const deletion = await outcomeOf(processing.deleteCategory({ projectId: 1, categoryId: 5, slug: 'art' }));
-  check('a category deletion is admitted, authorized, tracked and delivered to its terminal outcome',
-    deletion.outcome !== undefined && deletion.outcome !== null, shown(deletion));
+  check('a category deletion is admitted, registered by the worker and delivered to its terminal outcome',
+    deletion.outcome?.outcome === 'deleted' && deletion.outcome?.phase === 'settled', shown(deletion));
   note(`category directory after the job: ${fs.existsSync(path.join(projectsRoot, 'p1', 'art')) ? 'present' : 'removed'}`);
   check('a delivered category deletion releases its delivery ownership', channel.communication().owned === ownedBefore,
     `${ownedBefore} then ${channel.communication().owned}`);

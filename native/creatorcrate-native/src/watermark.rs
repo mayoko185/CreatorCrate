@@ -1396,6 +1396,7 @@ pub mod production {
         operation: "watermark_create",
         output: "image",
         outputs: "images",
+        single_round: false,
     };
 
     /// Runs a `watermark_create` job of project grant `grant`: the planned
@@ -1531,8 +1532,8 @@ pub mod production {
         use crate::codec::tests::script;
         use crate::durable::{self, OperationSpec};
         use crate::filesystem::workspace::tests::Scratch;
-        use crate::archive::tests::{gated_engine, operations, presented, waiting_token};
-        use crate::jobs::{Attempt, Declared, Engine, JobState, Limits as EngineLimits, Snapshot, Work};
+        use crate::archive::tests::{gated_engine, operations, waiting_token};
+        use crate::jobs::{Declared, Engine, JobState, Limits as EngineLimits, Snapshot, Work};
         use crate::persistence::records::{Effect, OperationId};
         use crate::persistence::tests::{GENERATION, application_database};
         use std::io::Read as _;
@@ -2764,8 +2765,13 @@ pub mod production {
         /// catalogue.
         #[test]
         fn a_category_deletion_and_its_outputs_exclude_each_other_in_either_order() {
-            use crate::category::tests::{connection, deletion, register_deletion, submit_deletion, terminal};
+            use crate::category::tests::{at_eligibility, connection, deletion, submit_deletion, terminal};
             let fx = Fixture::new();
+            // The project bound as the application binds it, which a
+            // category deletion verifies before anything physical (L2-D2).
+            connection(&fx.database()).execute("UPDATE projects SET project_dir = '7-p' WHERE id = 7", []).unwrap();
+            crate::category::tests::bind_project(&fx.database());
+            fx.write(&format!("7-p/.creatorcrate-owner"), format!("creatorcrate-owner/1 {}\n", crate::category::tests::OWNER).as_bytes());
             fx.write("watermarks/logo.png", &[PNG, b" mark"].concat());
             for source in ["a", "b", "c"] {
                 fx.write(&format!("7-p/{source}.png"), format!("source {source}").as_bytes());
@@ -2788,6 +2794,9 @@ pub mod production {
                 planned
             };
             let engine = gated_engine();
+            // The session's write owner, which a category deletion and the
+            // recovery check's native registration use.
+            crate::recovery::generated::writing(&engine, &fx.database());
             // Rendering waits while `hold` exists.
             let hold = fx.scratch.path.join("hold");
             let codec = fx.codec(&format!("while [ -e '{}' ]; do sleep 0.01; done", hold.display()));
@@ -2822,7 +2831,6 @@ pub mod production {
             assert_eq!(refusal["reason"], "not_admitted");
             assert!(fx.path("7-p/wm/a_wm.png").is_file(), "nothing was moved");
             let spare = submit_deletion(&fx.composition, &engine, 3, 41, "spare");
-            register_deletion(&engine, &fx.database(), spare);
             assert_eq!(deletion(&terminal(&engine, spare))["outcome"], "deleted");
             assert!(!fx.path("7-p/spare").exists());
             // A recovery check registers the output's round natively.
@@ -2833,7 +2841,6 @@ pub mod production {
                 "action": "check",
             });
             let request = crate::recovery::job::parse(check.as_object().unwrap(), "7", &engine).unwrap();
-            crate::recovery::generated::writing(&engine, &fx.database());
             let work = Work::Recovery { composition: Arc::clone(&fx.composition), request };
             let check = engine.submit(4, "7", work).unwrap().id;
             assert_eq!(terminal(&engine, check).state, JobState::Succeeded);
@@ -2860,8 +2867,15 @@ pub mod production {
                 assert!(Instant::now() < deadline, "the job never rendered");
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // Held once captured, before its eligibility and registration.
+            let (release, waiting) = std::sync::mpsc::channel::<()>();
+            let (entered, held) = std::sync::mpsc::channel::<()>();
+            at_eligibility("gone", move || {
+                entered.send(()).unwrap();
+                waiting.recv_timeout(WAIT).unwrap();
+            });
             let deleting = submit_deletion(&fx.composition, &engine, 6, 43, "gone");
-            let (token, registration) = presented(&engine, deleting);
+            held.recv_timeout(WAIT).unwrap();
             assert!(!fx.path("7-p/gone").exists(), "captured");
             std::fs::remove_file(&hold).unwrap();
             let done = terminal(&engine, rendering);
@@ -2873,15 +2887,7 @@ pub mod production {
             );
             assert_eq!(batch["images"][0]["reason"], "not_admitted");
             assert!(!fx.path("7-p/gone").exists(), "a refused output recreates no directory");
-            crate::category::tests::commit_deletion(
-                &fx.database(),
-                &registration.operation_id,
-                registration.round,
-                &registration.permit_token,
-            );
-            engine
-                .registered(deleting, &token, &registration.operation_id, registration.round, Attempt::Committed)
-                .unwrap();
+            release.send(()).unwrap();
             assert_eq!(deletion(&terminal(&engine, deleting))["outcome"], "deleted");
             assert_eq!(rows(43), 0);
 

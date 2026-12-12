@@ -547,7 +547,11 @@ impl Checking {
                 return Tried::Done;
             }
         };
-        let kind = match kind_of(&extent.label) {
+        // A category deletion is settled by its own writer-owned settlement
+        // (`crate::category::Settling`), which ends in the same shared
+        // cleanup and delivers the same result.
+        let category = extent.label == crate::category::LABEL;
+        let kind = match kind_of(&extent.label).or(category.then_some(&crate::category::KIND)) {
             Some(kind) if extent.native && extent.current_generation && extent.phase != Phase::Settled.as_str() => kind,
             _ => return Tried::Done,
         };
@@ -586,6 +590,17 @@ impl Checking {
             let Ok(request) = reservation.split(Resource::DatabaseRequests, Need::count(1)) else {
                 unreachable!("an entry is sized with its request unit");
             };
+            if category {
+                let settling: Box<dyn Continuation> = Box::new(crate::category::Settling::recovered(
+                    entered_operation,
+                    authority,
+                    scope,
+                    dispositions,
+                    (request, reservation),
+                    report,
+                ));
+                return settling;
+            }
             recovering(
                 kind,
                 entered_operation,
@@ -1031,8 +1046,42 @@ fn unsettled(disposition: Disposition) -> Outcome {
     }
 }
 
+/// A retry or disposal request about a category deletion that is refused
+/// before anything is acted on (malformed or unbound category evidence, or
+/// a category round, which is never requested again): its job is handed
+/// over all the same, so a recognized category operation never reaches the
+/// synchronous mutation path, and ends refused.
+pub struct Refusing {
+    why: String,
+}
+
+impl Refusing {
+    pub(super) fn new(why: String) -> Refusing {
+        Refusing { why }
+    }
+}
+
+impl Continuation for Refusing {
+    fn kind(&self) -> &'static str {
+        "recovery"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            phase: "refuse",
+            ..Identity::default()
+        }
+    }
+
+    fn resume(self: Box<Self>, execution: &Execution<'_>, _: Completion) -> Next {
+        let failure = format!("refused: {}", self.why);
+        execution.retain(Arc::new(Outcome::Refused(self.why)));
+        Next::Done(Err(failure))
+    }
+}
+
 /// The explicit disposal of one retained original of a generated operation
-/// the job owns (see "Retry and Dispose").
+/// or a category deletion the job owns (see "Retry and Dispose").
 pub struct Disposing {
     composition: Arc<Composition>,
     kind: &'static Kind,

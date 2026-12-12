@@ -601,7 +601,26 @@ impl Builder<'_> {
                 // evidence contradicting it anywhere offers no retry,
                 // restoration or disposal.
                 let standings = store.standings(&record.id)?;
-                if mutable && withholding(&standings).is_none() {
+                // Malformed category evidence offers no retry, restoration or
+                // disposal: nothing acts on it (RC-02 Finding 3). A category
+                // deletion offers, from the records alone, only what its
+                // binding (L2-D2) still authorizes: a versioned one whose
+                // original directory or ownership the catalogue no longer
+                // holds offers no restoration and no disposal, and a
+                // historical one, which recorded no binding, never a
+                // restoration (its committed disposal acts in its own
+                // private directory). The contained marker is the executed
+                // action's to verify.
+                use crate::persistence::category::Identified;
+                let (malformed, restorable_binding, disposable_binding) = match store.identified(&record.id)? {
+                    Some(Identified::Malformed(_)) => (true, false, false),
+                    Some(Identified::Category(binding)) => match store.original_bound(&binding)? {
+                        Some(bound) => (false, bound, bound),
+                        None => (false, false, true),
+                    },
+                    Some(Identified::Generic) | None => (false, true, true),
+                };
+                if mutable && !malformed && withholding(&standings).is_none() {
                     let committed = |round: u32| standings.committed(round);
                     // Outside `registering`, an unconfirmed round is one that
                     // was definitively refused, and only it is retried; a
@@ -618,10 +637,10 @@ impl Builder<'_> {
                         eligibility.actions.push(Action::RetryRegistration);
                     }
                     for (index, item) in items.iter().enumerate() {
-                        if restorable(items, index) || returned(item, reversed) {
+                        if restorable_binding && (restorable(items, index) || returned(item, reversed)) {
                             eligibility.restore.push(item.ordinal);
                         }
-                        if disposable_under(item, &committed) {
+                        if disposable_binding && disposable_under(item, &committed) {
                             eligibility.dispose.push(item.ordinal);
                         }
                     }

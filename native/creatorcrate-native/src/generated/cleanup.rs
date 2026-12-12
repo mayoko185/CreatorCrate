@@ -1288,6 +1288,12 @@ impl Cleanup {
         if record.label != self.kind.label {
             return withheld(format!("{}: an operation of another kind ({})", id.as_str(), record.label));
         }
+        // Malformed category evidence anywhere in the operation is never
+        // acted on, neither on the category's authority nor on the generic
+        // one (RC-02 Finding 3); a bounded query decides it.
+        if let Some(crate::persistence::category::Identified::Malformed(why)) = w.identified(id)? {
+            return withheld(format!("{}: {why}", id.as_str()));
+        }
         match record.phase {
             Phase::Settled => {
                 return Ok(conditions.plan(Planned::Settled(record.outcome.clone())));
@@ -1358,7 +1364,10 @@ impl Cleanup {
                 .ok_or_else(|| PersistenceError::Conflict(format!("{} is gone", id.as_str())))?;
             standings = self.standings(w)?;
         }
+        // A category deletion's one round is issued only by its eligibility
+        // transition (`Write::complete_category`), before its cleanup.
         if self.acting()
+            && !self.kind.single_round
             && record.phase == Phase::Attention
             && !record.registration_closed()
             && (round == 0 || standings.committed(round))
