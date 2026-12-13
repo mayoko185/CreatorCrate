@@ -39,7 +39,7 @@
  * request the delivery channel cannot take now is refused as `native_busy`:
  * temporary, with nothing admitted.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   PROCESSING_FAILURE, PROCESSING_JOB_STATES, assertProgress, clientFailureFor, logProcessingJobLifecycle,
 } from '../services/processing-job-service.js';
@@ -66,6 +66,19 @@ export class NativeProcessingError extends Error {
     this.name = 'NativeProcessingError';
     this.code = code;
   }
+}
+
+/**
+ * The worker's grant of an enabled Add of `slug` in project `projectId`
+ * (`crate::category::creation::grant`): the lowercase hexadecimal SHA-256 of
+ * the slug's exact UTF-8 bytes, so it stays within the worker's 128-byte
+ * project bound for a slug of any length. A coordination key only: the
+ * specification carries the exact slug, and the worker refuses one its grant
+ * does not name. `slug` is well-formed text, so its UTF-8 bytes are the ones
+ * the worker decodes from the specification.
+ */
+export function categoryAddGrant(projectId, slug) {
+  return `category-create:${projectId}:${createHash('sha256').update(slug, 'utf8').digest('hex')}`;
 }
 
 function assertProjectId(projectId) {
@@ -354,6 +367,59 @@ export function createNativeProcessingClient({
     return entry.id;
   }
 
+  /**
+   * Admits and follows one category job (`category_catalogue` or
+   * `category_create`) under its own `grant`, with no project coordination:
+   * its transactions and durable admission alone keep it apart from
+   * conflicting work. `plan()` builds the specification once the job is
+   * selected. Resolves with `reply.result[key]` of the terminal reply, or
+   * null. Every failure tells whether the job can have run:
+   * - `native_busy`, `native_unavailable` or a worker refusal: not admitted;
+   * - `not_executed`: admitted but never authorized (refused at its gate,
+   *   stopped, or the session ended before), so it did nothing;
+   * - `outcome_unknown`: authorized, then the delivery lost it; what it did
+   *   is unknown and is never asked again here.
+   */
+  async function deliverCategoryJob({ projectId, kind, grant, key, plan }) {
+    const held = reserve(projectId);
+    const delivery = {
+      cancelRequested: false, authorizing: null, authorized: false, refusal: undefined, release: true,
+    };
+    try {
+      let jobId;
+      try {
+        jobId = await channel.admit(projectId, { kind, project: grant });
+      } catch (err) {
+        throw refusal(err);
+      }
+      let summary;
+      try {
+        summary = await channel.follow(delivery, {
+          projectId,
+          jobId,
+          projectOperationCoordinator: null,
+          consume: (reply) => reply.result?.[key] ?? null,
+          prepare: async () => plan(),
+          registration,
+          pollMs,
+        });
+      } catch (err) {
+        if (!delivery.authorized) {
+          throw new NativeProcessingError('not_executed', `The native ${kind} job did not run.`, { cause: err });
+        }
+        throw new NativeProcessingError(
+          'outcome_unknown', `The outcome of the native ${kind} job is unknown.`, { cause: err },
+        );
+      }
+      if (delivery.refusal !== undefined) {
+        throw new NativeProcessingError('not_executed', `The native ${kind} job did not run.`, { cause: delivery.refusal });
+      }
+      return summary;
+    } finally {
+      held.release();
+    }
+  }
+
   return {
     /**
      * Accounts for a submission from before its planning. `submit` or
@@ -509,6 +575,68 @@ export function createNativeProcessingClient({
       } finally {
         held.release();
       }
+    },
+
+    /**
+     * Delivers one database-only category catalogue decision of project
+     * `projectId` (`category_catalogue`, L3-D2): a rename, disablement,
+     * complete-set reorder, adjacent move, project preference or keyed
+     * disabled creation, as the typed `specification` names it. Resolves
+     * with the worker's retained summary (`category_catalogue` of the job
+     * result), or null if the job ended without one. The job is phased and
+     * takes no project grant or coordination, so it neither waits for nor
+     * holds up any other work. See `deliverCategoryJob` for failures.
+     */
+    async manageCategoryCatalogue({ projectId, specification }) {
+      assertProjectId(projectId);
+      if (specification === null || typeof specification !== 'object' || specification.project !== projectId) {
+        throw new TypeError('A category catalogue specification names its own project.');
+      }
+      const text = JSON.stringify(specification);
+      return deliverCategoryJob({
+        projectId, kind: 'category_catalogue', grant: `category-catalogue:${projectId}`, key: 'category_catalogue',
+        plan: () => ({ text, paths: 0 }),
+      });
+    },
+
+    /**
+     * Delivers one physical category directory creation of project
+     * `projectId` (`category_create`, L3-D1): `{ mode: 'add', displayName,
+     * slug }` (an enabled Add, under `categoryAddGrant`) or `{ mode:
+     * 'enable', categoryId, slug }` (under its category's own grant).
+     * Once the job is selected the project's record supplies the storage
+     * binding the worker binds the request to (its directory and archived
+     * state); the worker validates the request, binds the project, its
+     * ownership and the category again, and decides, creates, registers and
+     * settles everything itself. Resolves with the worker's retained summary
+     * (`category_create`), or null if the job ended without one.
+     */
+    async createCategoryDirectory({ projectId, target }) {
+      assertProjectId(projectId);
+      let creation;
+      let grant;
+      if (target?.mode === 'add' && typeof target.displayName === 'string' && typeof target.slug === 'string') {
+        creation = { mode: 'add', display_name: target.displayName, slug: target.slug };
+        grant = categoryAddGrant(projectId, target.slug);
+      } else if (target?.mode === 'enable' && Number.isSafeInteger(target.categoryId) && target.categoryId > 0
+        && typeof target.slug === 'string') {
+        creation = { mode: 'enable', category_id: target.categoryId, slug: target.slug };
+        grant = `category-enable:${projectId}:${target.categoryId}`;
+      } else {
+        throw new TypeError('A category directory creation is an Add or an enablement of one category.');
+      }
+      return deliverCategoryJob({
+        projectId, kind: 'category_create', grant, key: 'category_create',
+        plan: () => {
+          const project = projects.findById(projectId);
+          if (!project) throw new NativeProcessingError('project_not_found', `Project ${projectId} does not exist.`);
+          const text = JSON.stringify({
+            scope: { project_id: projectId, directory: project.project_dir, archived: isProjectArchived(project) },
+            creation,
+          });
+          return { text, paths: 1 };
+        },
+      });
     },
 
     /** The job as the worker reports it now, in the public contract; null once unknown. */

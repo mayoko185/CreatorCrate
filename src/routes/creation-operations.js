@@ -243,6 +243,43 @@ export function runCreationDelivery({
 }
 
 /**
+ * L3-D2 — `runCreationDelivery` for a type the native worker admits and
+ * completes (`completion: 'native'`). The transport, ticket, owner and
+ * presentation contract are the same; between them the orchestrator only
+ * verifies the delivery (no ledger transaction), and `deliverNatively`
+ * (`orchestrator.completeNatively`'s `deliver`) awaits the worker's two
+ * transactions. Nothing here retries: a keyed delivery whose outcome is
+ * unknown is answered as such and may be replayed by its client with the
+ * same ticket, which the worker's ledger decides.
+ */
+export async function runNativeCreationDelivery({
+  orchestrator, req, res, operationType, scope, input, deliverNatively, context = {},
+  presentation = null, afterDelivery = null,
+}) {
+  const adapter = orchestrator.getAdapter(operationType);
+  const extracted = extractCreationTicket(req);
+  if (!extracted.present) {
+    return sendCreationDisposition(req, res, { disposition: adapter ? 'key-required' : 'unavailable' });
+  }
+  if (extracted.error) return sendCreationDisposition(req, res, { disposition: 'ticket-invalid', code: extracted.error });
+  if (!adapter || !orchestrator.isAvailable()) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+  const ownerKey = requestCreationOwner(orchestrator, req, res);
+  if (!ownerKey) return sendCreationDisposition(req, res, { disposition: 'no-owner' });
+  const verified = orchestrator.verifyNativeDelivery({
+    ticket: extracted.ticket, ownerKey, operationType, scope, input, context: { ...context, auth: res.locals.auth },
+  });
+  const disposition = verified.disposition === 'verified'
+    ? await orchestrator.completeNatively(verified.delivery, deliverNatively)
+    : verified;
+  if (afterDelivery) {
+    try {
+      afterDelivery(disposition);
+    } catch { /* Best-effort work must never change the delivered outcome. */ }
+  }
+  return sendCreationDisposition(req, res, disposition, { presentation });
+}
+
+/**
  * ID-03 — native create form integration hook. A future server-rendered
  * create form calls this while rendering, so the page already carries its
  * operation identity (hidden `_creationOperation`) before the browser can

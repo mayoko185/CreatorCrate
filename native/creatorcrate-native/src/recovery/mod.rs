@@ -207,6 +207,11 @@ pub enum Condition {
     },
     /// A private stage is kept for an item that is not resolved.
     KeptStage { ordinal: u32, path: String },
+    /// The directory an exclusive creation made is kept, protected, after
+    /// its registration round was definitively refused and closed: its
+    /// empty-only compensation (L3-D1) is still due, or did not succeed
+    /// (not empty, refused or not answering), so nothing of it is removed.
+    CompensationDue { ordinal: u32, path: String },
     /// The candidate stage of a replacement whose original was restored is
     /// still to be removed, by a later pass if this one did not; nothing
     /// public is protected for it. `stage` is its recorded location.
@@ -332,7 +337,9 @@ pub fn recover_excluding_generated(
 pub(crate) fn recovered_by_continuation(record: &OperationRecord, generation: &str) -> bool {
     record.origin == Origin::Native
         && record.generation == generation
-        && (crate::persistence::generated::registers_natively(&record.label) || record.label == crate::category::LABEL)
+        && (crate::persistence::generated::registers_natively(&record.label)
+            || record.label == crate::category::LABEL
+            || record.label == crate::category::creation::LABEL)
 }
 
 /// The pass of [`recover`] over the one native operation `owned` names, if
@@ -887,6 +894,12 @@ impl<'p, 'a> Pass<'p, 'a> {
             Some(Identified::Category(_)) => {
                 self.condition(Condition::Refused(
                     "a category deletion is recovered by its own settlement, entered by Check again".to_owned(),
+                ));
+                Ok(Category::Withheld)
+            }
+            Some(Identified::Creation(_)) => {
+                self.condition(Condition::Refused(
+                    "a category creation is recovered by its own settlement, entered by Check again".to_owned(),
                 ));
                 Ok(Category::Withheld)
             }
@@ -1532,6 +1545,14 @@ pub(crate) fn protect_one(
                 condition(Condition::KeptStage { ordinal, path });
                 true
             }
+            // A created directory of a closed round keeps its protection
+            // until its compensation is recorded, which alone releases it.
+            ItemState::Applied if created_in_closed(item, reversed) => {
+                if item.pending {
+                    condition(Condition::CompensationDue { ordinal, path });
+                }
+                item.pending
+            }
             // A closed round's member registers nothing any more: once its
             // entry is restored it protects nothing.
             ItemState::Applied => item
@@ -1816,6 +1837,25 @@ pub(crate) fn withholding(standings: &Standings) -> Option<String> {
 /// round's does (`Standings::committed`).
 pub(crate) fn disposable_under(item: &ItemRecord, committed: &dyn Fn(u32) -> bool) -> bool {
     item.state == ItemState::Applied && holds_entry(item) && item.registered_round.is_some_and(committed)
+}
+
+/// The directory an exclusive creation made (an applied `create_directory`)
+/// that is a member of the closed round `reversed`: its registration was
+/// definitively refused, and no receipt can commit it any more.
+pub(crate) fn created_in_closed(item: &ItemRecord, reversed: Option<u32>) -> bool {
+    item.effect == Effect::CreateDirectory
+        && item.state == ItemState::Applied
+        && reversed.is_some()
+        && item.registered_round == reversed
+}
+
+/// A created directory of a closed round whose empty-only compensation is
+/// still due (L3-D1): it is still protected, which only the recorded
+/// compensation releases. Its removal is repeatable while protected: the
+/// exclusive admission keeps every other effect off the entry, so the
+/// directory at the path is the one the operation created, or nothing.
+pub(crate) fn compensable(item: &ItemRecord, reversed: Option<u32>) -> bool {
+    created_in_closed(item, reversed) && item.pending
 }
 
 /// A slot recorded without a kind: it holds no authorized entry.

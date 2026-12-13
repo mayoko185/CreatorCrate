@@ -22,7 +22,7 @@ use super::wire::{FdInput, FdOutput};
 use super::{HEADER_BYTES, Identity, Jobs, MAX_MESSAGE_BYTES, serve_observed};
 use crate::durable::resumable::UnrecordedOutcome;
 use crate::filesystem::workspace::FsErrorKind;
-use crate::generated::cleanup::{Cleaned, End, Rounds};
+use crate::generated::cleanup::{Cleaned, Compensation, End, Rounds};
 use crate::generated::registration::{Ineligible, Settlement, Shortfall};
 use crate::generated::result::{Generated, structure_bytes};
 use crate::generated::{CreateOutcome, OutputResult, OutputState};
@@ -423,6 +423,8 @@ fn cleaned(settlement: Settlement, end: End, outputs: Option<Vec<OutputResult>>,
             delivered: 2,
             committed: 1,
         },
+        compensation: Compensation::NotIssued,
+        phase: None,
         structure: None,
     })
 }
@@ -640,6 +642,7 @@ fn action(action: CleanupAction) -> Value {
         CleanupAction::RemoveSlot => "remove_slot",
         CleanupAction::RemoveDirectory => "remove_directory",
         CleanupAction::ClearPreparation => "clear_preparation",
+        CleanupAction::Compensate => "compensate",
     })
 }
 
@@ -740,6 +743,7 @@ fn reference_condition(condition: &Condition) -> Value {
             vec![("ordinal", u(*ordinal)), ("path", text(path)), ("error", text(error))],
         ),
         Condition::KeptStage { ordinal, path } => located("kept_stage", *ordinal, "path", path),
+        Condition::CompensationDue { ordinal, path } => located("compensation_due", *ordinal, "path", path),
         Condition::CandidateDue { ordinal, stage } => located("candidate_due", *ordinal, "stage", stage),
         Condition::PrivateDataMissing => reference_object(Some("private_data_missing"), Vec::new()),
         Condition::OtherGeneration(presence) => {

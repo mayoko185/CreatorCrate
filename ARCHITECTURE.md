@@ -4220,7 +4220,15 @@ conditionally) and one optional (`releases.signature.create`).
 
 "Conditional" means the route decides after its existing parser which
 creation the submission is (ID-12.1c); the excluded mode is a deferred
-operation below. Creation routes not listed here (Project creation, scans,
+operation below. In the isolated native composition only,
+`projects.asset-category.disabled.create` is registered with `completion:
+'native'` and no `create`: its admission and completion are the native
+worker's two ledger transactions in the same `creation_operations` row, and
+the orchestrator only verifies the delivery (`verifyNativeDelivery`, no
+transaction) and presents the worker's decision (`completeNatively`, with
+`runNativeCreationDelivery` as the route helper); issuance, status, recovery,
+Close and listing are unchanged and coordinate with the native transitions
+through the row's guarded state (L3-D2). Creation routes not listed here (Project creation, scans,
 uploads, Book bundle import, processing jobs and the like) are outside the
 rollout and stay unkeyed.
 
@@ -4793,24 +4801,46 @@ order compacted) in one native transaction with its receipt; Node then
 performs neither a filesystem step nor a catalogue write for it. A
 registration that is definitively refused, or a directory found no longer
 empty once captured, is closed and the directory restored by the worker,
-never over another entry. In that composition, creating a category directory (adding an
-enabled category, or enabling one whose directory is missing) runs its
-existing `mkdir` and catalogue write inside one transaction with the native
-pending-path check, so it is refused while a native deletion holds the path;
-catalogue-only category changes are not affected
+never over another entry. In that composition every other existing-project
+category mutation is the worker's too (L3; DBF-L3-WP3 as corrected by
+DBF-L3-WP3-C1, accepted with the bounded DBF-L3 acceptance): the
+enabled Add and the enablement are native category creations
+(`category_create`), which create or accept the directory and register the
+category themselves with no write transaction spanning filesystem work; the
+rename, disablement, complete-set reorder, adjacent move and project browser
+preference are native catalogue decisions (`category_catalogue`); and the
+keyed disabled Add (`projects.asset-category.disabled.create`) is admitted and
+completed by the worker's own two ledger transactions. Node keeps routing,
+authentication, CSRF, ticket verification, the canonical fingerprint, the
+typed request and the existing responses and activity
+(`services/native-category-management.js`); the outgoing Node mutations,
+`createGuarded`, directory creation, rollback and the adapter's
+transaction-scoped completion are not reachable from those routes, and a
+native failure never falls back to them
 ([NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation),
-"Category directory deletion").
+"Category directory deletion" and "Existing-project category management").
+An enabled Add's worker grant names its slug by digest, so slugs of any
+supported length are accepted; requests the worker refuses before anything is
+issued (invalid fields, a slug longer than any supported path, unreachable
+project storage) are presented as definitely not saved. That composition is
+not yet complete mixed-backend acceptance: native category creation does not
+share physical issue authority with the outgoing Conversion (its hardcoded
+originals directory), root-level asset actions and Scan, whose native
+migrations receive those dependencies (user decision D2); until then only
+category component and connected category qualification are in scope.
 
 **Known defect: database writes blocked during category directory creation
-(current transitional behavior).** Holding a SQLite write transaction across
-the directory `mkdir` and `lstat` calls blocks every other database writer
-for as long as that filesystem work takes, which on SMB storage can be long.
-A retained two-connection probe shows this in the native acceptance
-composition above and, for adding an enabled category, in the ordinary
-production (legacy) composition. It is not corrected. The permanent
-correction is native category creation, with filesystem work outside
-database write transactions; no further Node.js transaction workaround is
-made, and the legacy path is disclosed rather than repaired
+(ordinary production legacy behavior).** Holding a SQLite write transaction
+across the directory `mkdir` and `lstat` calls blocks every other database
+writer for as long as that filesystem work takes, which on SMB storage can be
+long. A retained two-connection probe shows this, for adding an enabled
+category, in the ordinary production (legacy) composition; it is not
+corrected there. The permanent correction is native category creation, with
+filesystem work outside database write transactions, which the isolated
+native composition now delivers for every migrated category route (its
+scope-specific closure awaits connected qualification); no further Node.js
+transaction workaround is made, and the legacy path is disclosed rather than
+repaired
 ([NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#outstanding-rc-02-findings-and-receiving-packages),
 Finding 1).
 

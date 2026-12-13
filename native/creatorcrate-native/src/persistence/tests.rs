@@ -469,6 +469,11 @@ fn the_prior_schema_is_upgraded_only_by_its_generations_writers() {
         .expect("the candidate carries its upgrade marker");
     assert!(upgrade.contains("CREATE TABLE native_registration_identities"));
     assert!(!prior.contains("CREATE TABLE native_registration_identities"));
+    // A database from before registration identities also predates the
+    // `create_directory` effect (L3-D1): its item CHECK is the earlier list.
+    let earlier = prior.replacen(", 'create_directory'", "", 1);
+    assert_ne!(earlier, prior);
+    let prior = earlier.as_str();
     let identities = |path: &Path| -> i64 {
         Connection::open(path)
             .unwrap()

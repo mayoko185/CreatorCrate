@@ -795,6 +795,11 @@ fn cleaned(walk: &mut Walk<'_>, cleaned: &Cleaned) -> Flow {
         observed,
         submitted,
         rounds,
+        // Delivered by a category creation's own outcome
+        // (`category::creation`): a generated output is never compensated,
+        // and a result's settlement is its `end`.
+        compensation: _,
+        phase: _,
         structure: _,
     } = cleaned;
     walk.object("payload", Some("cleaned"), 12, |walk, at| match at {
@@ -1042,6 +1047,7 @@ fn action_name(action: CleanupAction) -> &'static str {
         CleanupAction::RemoveSlot => "remove_slot",
         CleanupAction::RemoveDirectory => "remove_directory",
         CleanupAction::ClearPreparation => "clear_preparation",
+        CleanupAction::Compensate => "compensate",
     }
 }
 
@@ -1168,6 +1174,7 @@ fn condition(walk: &mut Walk<'_>, condition: &Condition) -> Flow {
             })
         }
         Condition::KeptStage { ordinal, path } => located(walk, "kept_stage", *ordinal, "path", path),
+        Condition::CompensationDue { ordinal, path } => located(walk, "compensation_due", *ordinal, "path", path),
         Condition::CandidateDue { ordinal, stage } => located(walk, "candidate_due", *ordinal, "stage", stage),
         Condition::PrivateDataMissing => walk.object(MEMBER, Some("private_data_missing"), 0, none),
         Condition::OtherGeneration(presence) => walk.object(MEMBER, Some("other_generation"), 1, |walk, _| match presence {

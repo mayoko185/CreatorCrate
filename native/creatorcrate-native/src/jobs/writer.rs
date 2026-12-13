@@ -21,7 +21,9 @@
 //! a rolled-back attempt leaves nothing behind. An attempt is made again only
 //! when its failure is recoverable, and must then recognize its own committed
 //! effect from the authoritative records, so a commit whose confirmation was
-//! lost is reconciled by the next attempt.
+//! lost is reconciled by the next attempt; a write that cannot is never
+//! attempted again after such a commit ("Uncertain commits of writes without
+//! a record of their own").
 //!
 //! **Infrastructure failures** (AP-09) are classified (`Failure`). Contention
 //! is attempted again after a pause that doubles up to [`PAUSE_MAX`]. A
@@ -82,6 +84,20 @@
 //! session wherever the authority is still valid. Nothing is kept
 //! unattempted: the in-memory outcome survives only as that job's retained
 //! result, never the process.
+//!
+//! **Uncertain commits of writes without a record of their own.** A write
+//! whose continuation cannot recognize its own committed effect from the
+//! records (`Continuation::retries_uncertain` is `false`: an unkeyed
+//! relative or overwriting change, such as a category rename or move) is
+//! attempted again only after a failure known to precede its commit. Once
+//! an attempt's commit itself fails, so that it may have taken effect, the
+//! request is delivered at once ([`WriteOutcome::Failed`], disposition
+//! [`Disposition::Uncertain`]) and never attempted again: a repetition could
+//! apply it twice or overwrite a later change, and no later read can tell
+//! its own effect from another request's. The store is closed and reopened
+//! as after any such failure, so the owner keeps serving every other
+//! request; nothing waits for the uncertainty to be resolved. Every other
+//! write keeps the default and is reconciled by its next attempt as above.
 //!
 //! **Order and fairness.** Pending requests are served oldest eligible first
 //! within their class ([`WriteClass`]); while both classes have an eligible
@@ -382,7 +398,9 @@ impl Unrecorded {
             WriteOutcome::Committed(_) => return None,
             // A request the owner's latch ended is the authority's, whatever
             // failed before it; a recoverable class is delivered as failed
-            // only in that way.
+            // only in that way for a known outcome's recording, which is
+            // always attempted again after an uncertain commit
+            // (`Continuation::retries_uncertain`).
             WriteOutcome::Failed(fault) => (
                 if fault.earlier.is_some() || fault.class.invalidates_authority() || fault.class.recoverable() {
                     Unresolved::Authority
@@ -1129,11 +1147,19 @@ impl Writer {
     /// the delivery, then ends every use of the store
     /// ([`Writer::invalidate`]).
     fn failed(&self, engine: &Weak<Shared>, shared: &Shared, connection: &mut Connection, mut entry: Pending, fault: Fault) {
-        if fault.class.recoverable() {
+        if fault.uncertain && !entry.continuation.retries_uncertain() {
+            // A write that cannot recognize its own committed effect is never
+            // attempted again once its commit may have applied: it is
+            // delivered below, uncertain. The store is still closed to be
+            // reopened where the failure calls for it, so the owner stays
+            // usable for every other request.
+            if (fault.class.recoverable() && fault.class.reopens()) || fault.class == Failure::Locked {
+                self.close_for_reopening(connection);
+            }
+        } else if fault.class.recoverable() {
             let reopening = fault.class.reopens() && self.close_for_reopening(connection);
             return self.hold_again(shared, entry, fault, reopening);
-        }
-        if fault.class == Failure::Locked && !entry.locked {
+        } else if fault.class == Failure::Locked && !entry.locked {
             // The connection's lock, not the database's: attempted again on
             // a reopened connection, where the same failure is the request's.
             entry.locked = true;

@@ -163,6 +163,9 @@ pub enum ItemCondition {
     KeptStage,
     CandidateDue,
     Unauthorized,
+    /// The directory a category creation made awaits, or did not complete,
+    /// its empty-only compensation after its registration was refused.
+    CompensationDue,
 }
 
 /// A preliminarily eligible explicit decision. Which items a restoration or
@@ -618,6 +621,9 @@ impl Builder<'_> {
                         Some(bound) => (false, bound, bound),
                         None => (false, false, true),
                     },
+                    // A category creation retains nothing to restore or
+                    // dispose of: its settlement registers or compensates it.
+                    Some(Identified::Creation(_)) => (false, false, false),
                     Some(Identified::Generic) | None => (false, true, true),
                 };
                 if mutable && !malformed && withholding(&standings).is_none() {
@@ -756,6 +762,7 @@ fn operation_conditions(conditions: &[Condition]) -> Vec<OperationCondition> {
             | Condition::Retained { .. }
             | Condition::RestorationRefused { .. }
             | Condition::KeptStage { .. }
+            | Condition::CompensationDue { .. }
             | Condition::CandidateDue { .. }
             | Condition::Unauthorized { .. }
             | Condition::Deferred { .. } => continue,
@@ -783,6 +790,9 @@ fn item_conditions(conditions: &[Condition], ordinal: u32) -> Vec<ItemCondition>
             } if *of == ordinal => Some(ItemCondition::RestorationRefused(bounded(error))),
             Condition::KeptStage { ordinal: of, .. } if *of == ordinal => {
                 Some(ItemCondition::KeptStage)
+            }
+            Condition::CompensationDue { ordinal: of, .. } if *of == ordinal => {
+                Some(ItemCondition::CompensationDue)
             }
             Condition::CandidateDue { ordinal: of, .. } if *of == ordinal => {
                 Some(ItemCondition::CandidateDue)
@@ -937,6 +947,7 @@ impl ItemView {
                 ItemCondition::KeptStage => json!("kept_stage"),
                 ItemCondition::CandidateDue => json!("candidate_due"),
                 ItemCondition::Unauthorized => json!("unauthorized"),
+                ItemCondition::CompensationDue => json!("compensation_due"),
             }).collect::<Vec<_>>(),
         })
     }
@@ -1072,6 +1083,7 @@ mod tests {
                 ItemCondition::KeptStage,
                 ItemCondition::CandidateDue,
                 ItemCondition::Unauthorized,
+                ItemCondition::CompensationDue,
             ],
         }
     }

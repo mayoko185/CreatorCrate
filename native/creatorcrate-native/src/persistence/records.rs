@@ -61,6 +61,9 @@ text_enum!(Effect {
     Replace => "replace",
     Capture => "capture",
     Remove => "remove",
+    // The exclusive creation of one direct-child directory (L3-D1): applied
+    // only when this operation's own `mkdir` created it.
+    CreateDirectory => "create_directory",
 });
 
 text_enum!(ItemState {

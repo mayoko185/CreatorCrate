@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use crate::durable::{self, Scope};
 use crate::filesystem::workspace::FsErrorKind;
-use crate::generated::cleanup::{Cleaned, Cleanup, Disposals, End, Report, Rounds};
+use crate::generated::cleanup::{Cleaned, Cleanup, Compensation, Disposals, End, Report, Rounds};
 use crate::generated::registration::{
     self, Decided, Establishment, RECOVERED_AFTER_REGISTRATION, Reattempted, Reconciling, Recovered, Round, Settled,
     Settlement,
@@ -301,6 +301,8 @@ impl Settling {
             observed: false,
             submitted: self.attempted,
             rounds,
+            compensation: Compensation::NotIssued,
+            phase: None,
             structure,
         };
         // Delivered in a step of its own, which has the execution the report
@@ -483,7 +485,7 @@ impl Settling {
         let binding = match identified {
             Identified::Category(binding) => binding,
             Identified::Malformed(why) => return withheld(why),
-            Identified::Generic => return withheld("not a category deletion".to_owned()),
+            Identified::Generic | Identified::Creation(_) => return withheld("not a category deletion".to_owned()),
         };
         let Some(record) = w.operation(id)? else {
             return withheld("no such operation".to_owned());

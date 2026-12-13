@@ -786,6 +786,120 @@ fn an_uncertain_commit_is_reconciled_by_its_replay_on_a_reopened_store() {
     assert!(engine.join().settled());
 }
 
+/// A continuation whose write recognizes nothing of its own effect: each
+/// attempt records another operation (`20 + attempt`), as an unkeyed change
+/// that cannot tell its own commit from another request's would apply
+/// again. With `again` false it declines a repetition after an uncertain
+/// commit (`Continuation::retries_uncertain`).
+struct Unkeyed {
+    again: bool,
+    attempts: AtomicUsize,
+    reports: Sender<(String, Disposition)>,
+}
+
+impl Continuation for Unkeyed {
+    fn kind(&self) -> &'static str {
+        "unkeyed"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity::default()
+    }
+
+    fn resume(self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+        match completion {
+            Completion::Started => {
+                let reservation = execution
+                    .reserve(Class::Ordinary, &[(Resource::DatabaseRequests, Need::count(1))])
+                    .unwrap();
+                Next::Await(
+                    self,
+                    Wait::Write {
+                        class: WriteClass::Ordinary,
+                        reservation,
+                    },
+                )
+            }
+            Completion::Written(written) => {
+                let disposition = written.disposition();
+                let outcome = match &written.outcome {
+                    WriteOutcome::Committed(_) => "committed".to_owned(),
+                    other => outcome_name(other),
+                };
+                self.reports.send((outcome, disposition)).unwrap();
+                Next::Done(Ok(()))
+            }
+            other => Next::Done(Err(format!("unexpected {other:?}"))),
+        }
+    }
+
+    fn write(&self, write: &Write<'_>) -> Result<Decision, PersistenceError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        write.insert_operation(&NewOperation {
+            id: operation_id(20 + attempt as u8),
+            label: "Archive".to_owned(),
+            project_id: Some(7),
+            root_label: "projects".to_owned(),
+            private_dir: format!("op-unkeyed-{attempt}"),
+            registration_context: None,
+        })?;
+        Ok(Decision::none())
+    }
+
+    fn retries_uncertain(&self) -> bool {
+        self.again
+    }
+}
+
+/// F-02: a write that cannot recognize its own committed effect is never
+/// attempted again after an uncertain commit. Its first attempt commits but
+/// its confirmation is lost (an actual commit reported as an I/O failure):
+/// it is delivered at once, uncertain, neither a commit nor a failure known
+/// not applied, and attempted no more (one record, one attempt); the store
+/// is reopened and the owner commits the next request at once, holding
+/// nothing. The same write keeping the default is attempted again, and so
+/// applies twice: the policy is the continuation's alone, and every other
+/// write is reconciled by its next attempt exactly as before.
+#[test]
+fn an_uncertain_commit_of_a_write_without_its_own_record_is_never_attempted_again() {
+    for again in [false, true] {
+        let scratch = Scratch::new();
+        let path = database(&scratch, "app.db", Some(EFFECTS_SQL));
+        let mut startup = Store::open_expecting(&path, GENERATION).unwrap();
+        startup.lose_confirmations(&[true]);
+        let engine = Engine::new(limits(1)).unwrap();
+        engine.start_writer_with(startup).unwrap();
+        let (sent, delivered) = mpsc::channel();
+        let unkeyed = Unkeyed {
+            again,
+            attempts: AtomicUsize::new(0),
+            reports: sent,
+        };
+        engine.submit(1, "a", Work::Continuation(Box::new(unkeyed))).unwrap();
+        let (outcome, disposition) = delivered.recv_timeout(WAIT).unwrap();
+        let before = stats(&engine);
+        if again {
+            assert_eq!((outcome.as_str(), disposition), ("committed", Disposition::Committed));
+            assert!(recorded(&path, 20) && recorded(&path, 21), "the default repeats a write that recognizes nothing");
+            assert_eq!((before.attempts, before.reopens, before.committed), (2, 1, 1));
+        } else {
+            assert_eq!((outcome.as_str(), disposition), ("failed: io", Disposition::Uncertain));
+            assert!(recorded(&path, 20) && !recorded(&path, 21), "applied exactly once");
+            assert_eq!(
+                (before.attempts, before.deferred, before.reopens, before.failed, before.committed),
+                (1, 0, 1, 1, 0)
+            );
+        }
+        let (reports, received) = mpsc::channel();
+        engine.submit(2, "b", Recording::work(1, &reports).into_work()).unwrap();
+        assert_eq!(received.recv_timeout(WAIT).unwrap().outcome, "committed");
+        assert!(engine.join().settled());
+        assert_eq!(stats(&engine).attempts, before.attempts + 1, "the uncertain write was never attempted again");
+        assert!(!recorded(&path, 22));
+        assert_eq!(engine.resources().in_use(Resource::DatabaseRequests), Need::default());
+    }
+}
+
 /// A continuation that decides from its attempt: each attempt records its
 /// own operation; the first then fails for contention, so it rolls back.
 struct Deciding {

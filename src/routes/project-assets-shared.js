@@ -168,6 +168,55 @@ export const PROJECT_ASSET_CATEGORY_NOTICES = Object.freeze({
     text: "This category's folder is being deleted or awaits recovery. Try again once that has settled.",
   },
   project_default_saved: { variant: 'success', text: 'Project asset default saved.' },
+  // Native category outcomes (services/native-category-management.js) that
+  // are neither a success nor an existing refusal.
+  category_outcome_unknown: {
+    variant: 'warning',
+    text: 'The change could not be confirmed. Reload the categories to see whether it was saved before trying again.',
+  },
+  category_create_unconfirmed: {
+    variant: 'warning',
+    text: 'Whether this change was saved could not be confirmed. Its folder stays protected; open Recovery Details for this project and use Check again before trying again.',
+  },
+  category_create_unsettled: {
+    variant: 'warning',
+    text: 'The category folder was handled, but recording the change has not finished. The folder stays protected; open Recovery Details for this project and use Check again to finish it.',
+  },
+  category_create_refused_unsettled: {
+    variant: 'warning',
+    text: 'The change was not saved, and a folder it created has not been cleaned up yet. It stays protected; open Recovery Details for this project and use Check again.',
+  },
+  // Only where the removal's recording certainly did not commit.
+  category_create_removal_unrecorded: {
+    variant: 'warning',
+    text: 'The change was not saved. The folder it created was removed, but that is not recorded yet, so its path stays protected; open Recovery Details for this project and use Check again.',
+  },
+  // The removal is known; whether its recording or the settlement committed is not.
+  category_create_removed_unconfirmed: {
+    variant: 'warning',
+    text: 'The change was not saved. The folder it created was removed, but whether that was recorded and settled could not be confirmed. Open Recovery Details for this project to see its current standing before trying again.',
+  },
+  category_create_removed_unsettled: {
+    variant: 'warning',
+    text: 'The change was not saved. The folder it created was removed, but the change has not finished settling; open Recovery Details for this project and use Check again.',
+  },
+  // A removal was issued and its outcome is not known.
+  category_create_removal_uncertain: {
+    variant: 'warning',
+    text: 'The change was not saved, and whether the folder it created was removed could not be confirmed. Open Recovery Details for this project and use Check again before trying again.',
+  },
+  // A settled operation that established no disposition and issued no removal.
+  category_create_folder_unestablished: {
+    variant: 'warning',
+    text: 'The change was not saved. Its operation has settled, but what became of the folder it created could not be established. Check the project folder before trying again.',
+  },
+  // Says nothing about a folder: the native standing did not establish one.
+  category_create_unfinished: {
+    variant: 'warning',
+    text: 'The change was not saved, and it has not finished settling. Open Recovery Details for this project and use Check again before trying again.',
+  },
+  category_native_busy: { variant: 'warning', text: 'CreatorCrate is busy. Nothing was changed; try again shortly.' },
+  category_native_unavailable: { variant: 'error', text: 'Category changes are unavailable right now. Nothing was changed.' },
 });
 
 export function parseId(value) {

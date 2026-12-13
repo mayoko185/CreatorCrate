@@ -75,7 +75,7 @@ use super::{
     decide_admission, marker_text, next_phase, open_directory, record_completion,
     record_intent, record_outcomes, record_preparation, split,
 };
-use crate::filesystem::directory::create_directories;
+use crate::filesystem::directory::{Exclusive, create_directories, create_exclusive};
 use crate::filesystem::movement::{self, Checked, Hop, OrderedMoves};
 use crate::filesystem::publish::{Publication, Unpublished};
 use crate::filesystem::read::EntryKind;
@@ -209,6 +209,35 @@ impl Returned {
                 captured: true,
             },
             Replacement::Uncertain { error, .. } => Returned::Uncertain(error.kind),
+        }
+    }
+}
+
+/// What one exclusive directory creation established
+/// ([`Operation::create_directory`]), beside the outcome it records: a
+/// copied classification, so reading it after the call allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// This call's own `mkdir` created the directory.
+    Created,
+    /// An existing entry already took the name; nothing was created.
+    Occupied(FsErrorKind),
+    /// Definitely not created, for the reason given.
+    Refused(FsErrorKind),
+    /// Stopped before the `mkdir` was issued.
+    Stopped,
+    /// The `mkdir` was issued with an outcome that is not known.
+    Uncertain(FsErrorKind),
+}
+
+impl Made {
+    fn of(created: &Exclusive) -> Made {
+        match created {
+            Exclusive::Created => Made::Created,
+            Exclusive::Occupied(error) => Made::Occupied(error.kind),
+            Exclusive::Refused(error) => Made::Refused(error.kind),
+            Exclusive::Stopped => Made::Stopped,
+            Exclusive::Uncertain(error) => Made::Uncertain(error.kind),
         }
     }
 }
@@ -690,6 +719,32 @@ impl Operation {
         drop(issue);
         self.rehold(dir, &path);
         Ok(interpreted)
+    }
+
+    /// Exclusively creates the directory at the admitted next item's path,
+    /// one plain component directly beneath the operation's root
+    /// (`directory::create_exclusive`, L3-D1), and keeps its recorded
+    /// outcome for [`Command::Record`]. With `folded`, an existing entry
+    /// whose name differs only by case collides first, as the business
+    /// caller's preflight decides. `issue` is the job's permit for exactly
+    /// this call ([`Operation::issue_scope`]), consumed by it and held until
+    /// it returns. The outcome's storage is allocated before the call, so
+    /// recording what it returns allocates nothing; a database retry of the
+    /// recording never issues the `mkdir` again, as nothing issues a call
+    /// twice.
+    pub fn create_directory(
+        &mut self,
+        issue: Issue<'_>,
+        folded: bool,
+        decide: impl FnOnce() -> Flow,
+    ) -> Result<Made, DurableError> {
+        let start = self.take_admitted(&issue, &[Effect::CreateDirectory])?;
+        let reserved = Reserved::new(1);
+        let created = create_exclusive(&self.scope.root, &self.items[start].path, folded, decide);
+        let made = Made::of(&created);
+        self.issued = Some(reserved.directory(&created));
+        drop(issue);
+        Ok(made)
     }
 
     /// Executes `hops`, the admitted next items, beneath the operation's root

@@ -478,7 +478,7 @@ impl Store {
             self.close()?;
             return Err(PersistenceError::GenerationMismatch);
         }
-        if shape == schema::Shape::Prior {
+        if shape != schema::Shape::Current {
             schema::upgrade(&mut self.conn, generation)?;
         }
         Ok(self)

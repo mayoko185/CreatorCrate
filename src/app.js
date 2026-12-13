@@ -77,6 +77,7 @@ import { createChapterCreationAdapters } from './services/chapter-creation-opera
 import { createReleaseSignatureCreationAdapters } from './services/release-signature-creation-operations.js';
 import { createSettingsCreationAdapters } from './services/settings-creation-operations.js';
 import { createProjectAssetCategoryCreationAdapters } from './services/project-asset-category-creation-operations.js';
+import { createNativeCategoryManagement } from './services/native-category-management.js';
 import { createProjectOptionCreationAdapters } from './services/project-option-creation-operations.js';
 import { createProcessingPresetCreationAdapters } from './services/processing-preset-creation-operations.js';
 import { createSocialPrepCreationAdapters } from './services/social-prep-creation-operations.js';
@@ -620,8 +621,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       ...createProcessingPresetCreationAdapters(),
       ...createSocialPrepCreationAdapters(opts.now ? { now: opts.now } : {}),
       // ID-07.2c: disabled Project categories (database-only), registered
-      // with the Project category routes they serve.
-      ...(projectsRoot ? createProjectAssetCategoryCreationAdapters({ projectsRoot }) : []),
+      // with the Project category routes they serve. In the native
+      // composition the worker admits and completes the type (L3-D2).
+      ...(projectsRoot ? createProjectAssetCategoryCreationAdapters({
+        projectsRoot, completion: nativeProcessing ? 'native' : 'node',
+      }) : []),
       ...(opts.creationOperationAdapters || []),
     ],
     applicationLogger,
@@ -671,6 +675,20 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     })
     : null);
   app.locals.projectAssetCategoryService = projectAssetCategoryService;
+  // In the native composition every other existing-project category
+  // mutation is the worker's too (L3): the routes deliver it through this,
+  // never through the service above. The client is constructed below.
+  const nativeCategoryManagement = nativeProcessing && projectAssetCategoryService
+    ? createNativeCategoryManagement({
+      processing: {
+        manageCategoryCatalogue: (request) => nativeProcessingClient.manageCategoryCatalogue(request),
+        createCategoryDirectory: (request) => nativeProcessingClient.createCategoryDirectory(request),
+      },
+      projects: projectService.repository,
+      categories: assetCategoryRepository,
+      applicationLogger,
+    })
+    : null;
 
 
 
@@ -1301,6 +1319,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectAssetCategoryService,
       assetBrowserPreferenceService,
       creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
+      nativeCategoryManagement,
     }));
 
     if (typeof workflowQueryService.getProjectAssetViewer === 'function') {

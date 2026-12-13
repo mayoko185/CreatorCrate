@@ -13,7 +13,8 @@ import { StorageError } from '../storage/path-manager.js';
 import { buildProjectAssetBrowserPreferenceModel } from '../services/asset-browser-preference-presenter.js';
 import { isProjectArchived } from '../services/project-state.js';
 import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
-import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { runCreationDelivery, runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { NativeCategoryOutcomeError } from '../services/native-category-management.js';
 import {
   RELEASE_CATEGORY_CREATE_OPERATION,
   releaseCategoryCreationScope,
@@ -35,6 +36,17 @@ import {
   resolveProjectAssetCategoryNotice,
 } from './project-assets-shared.js';
 
+/**
+ * In the native composition (`nativeCategoryManagement`,
+ * services/native-category-management.js) every existing-project category
+ * mutation below except deletion, which the service already delivers
+ * natively (L2), is decided by the native worker: these handlers parse the
+ * request, await the worker's outcome and present it with the existing
+ * responses. The outgoing service's mutations, and the keyed type's
+ * outgoing completion, are then never called; a native failure is presented
+ * as it is and never retried through them. Without it (ordinary
+ * production) the existing service code runs unchanged.
+ */
 export function createProjectAssetCategoryManagementRouter({
   appName,
   projectService,
@@ -43,6 +55,7 @@ export function createProjectAssetCategoryManagementRouter({
   projectAssetCategoryService,
   assetBrowserPreferenceService,
   creationOperationOrchestrator = null,
+  nativeCategoryManagement = null,
 } = {}) {
   if (!assetBrowserPreferenceService || typeof assetBrowserPreferenceService.resolveEffectiveCategory !== 'function') {
     throw new Error('createProjectAssetCategoryManagementRouter requires an assetBrowserPreferenceService dependency.');
@@ -175,6 +188,7 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
   values,
   categoryId,
   focus,
+  native,
 } = {}) {
   return renderCategoryManagementFragment(req, res, project, {
     notice,
@@ -196,18 +210,31 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
     if (values) response.values = values;
     if (categoryId !== undefined) response.categoryId = categoryId;
     if (focus !== undefined) response.focus = focus;
+    if (native) response.native = native;
     return res.status(status).json(response);
   });
 }
 
-router.post('/:projectId/asset-categories/default', (req, res, next) => {
+// The existing notice of a native outcome that is neither a success nor an
+// existing refusal (services/native-category-management.js).
+function nativeOutcomeNotice(err) {
+  return resolveProjectAssetCategoryNotice(err.notice) ?? resolveProjectAssetCategoryNotice('category_outcome_unknown');
+}
+
+function nativeOutcomeText(err) {
+  return (PROJECT_ASSET_CATEGORY_NOTICES[err.notice] ?? PROJECT_ASSET_CATEGORY_NOTICES.category_outcome_unknown).text;
+}
+
+router.post('/:projectId/asset-categories/default', async (req, res, next) => {
   const project = loadCategoryProject(req, next);
   if (!project) return;
 
   const submittedValue = typeof req.body?.defaultCategory === 'string' ? req.body.defaultCategory : '';
   const enhanced = isEnhancedAssetRequest(req);
 
-  if (isProjectArchived(project)) {
+  // A refusal only: in the native composition the worker decides the
+  // archived state again in its own transaction.
+  const refuseArchived = () => {
     if (enhanced) {
       return res.status(409).json({
         status: 'error',
@@ -215,10 +242,12 @@ router.post('/:projectId/asset-categories/default', (req, res, next) => {
       });
     }
     return renderCategoryAssetsPage(req, res, next, project, { status: 409 });
-  }
+  };
+  if (isProjectArchived(project)) return refuseArchived();
 
   try {
-    assetBrowserPreferenceService.setProjectPreference(project.id, submittedValue);
+    if (nativeCategoryManagement) await nativeCategoryManagement.setProjectPreference(project.id, submittedValue);
+    else assetBrowserPreferenceService.setProjectPreference(project.id, submittedValue);
     if (enhanced) {
       const preference = buildProjectAssetBrowserPreferenceModel({
         projectId: project.id,
@@ -250,6 +279,11 @@ router.post('/:projectId/asset-categories/default', (req, res, next) => {
       });
     }
     if (err instanceof ProjectNotFoundError) return next(createNotFound());
+    if (err instanceof ProjectArchivedError) return refuseArchived();
+    if (err instanceof NativeCategoryOutcomeError) {
+      if (enhanced) return res.status(err.status).json({ status: 'error', message: nativeOutcomeText(err) });
+      return renderCategoryAssetsPage(req, res, next, project, { status: err.status, notice: nativeOutcomeNotice(err) });
+    }
     if (enhanced) {
       return res.status(500).json({
         status: 'error',
@@ -346,26 +380,40 @@ function deliverDisabledCategoryCreation(req, res, next, projectId) {
     }
     return res;
   };
+  const delivery = {
+    orchestrator: creationOperationOrchestrator,
+    req,
+    res,
+    operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
+    scope: projectDisabledCategoryCreationScope(projectId),
+    input: separateCreationTransport(req.body || {}),
+    presentation: disabledCategoryCreationPresentation(req),
+    afterDelivery: (disposition) => {
+      if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+      if (disposition.result?.state !== 'available') return;
+      projectAssetCategoryService.recordCategoryCreatedActivity?.(projectId, disposition.result.result);
+    },
+  };
+  const failed = (error) => {
+    res.json = sendJson;
+    return next(error);
+  };
+  // Native composition: the worker admits and completes the type (L3-D2);
+  // the outgoing transaction-scoped completion is never entered.
+  if (nativeCategoryManagement) {
+    return runNativeCreationDelivery({
+      ...delivery,
+      deliverNatively: (verified) => nativeCategoryManagement.createDisabled(projectId, verified),
+    }).catch(failed);
+  }
   try {
     return runCreationDelivery({
-      orchestrator: creationOperationOrchestrator,
-      req,
-      res,
-      operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
-      scope: projectDisabledCategoryCreationScope(projectId),
-      input: separateCreationTransport(req.body || {}),
-      presentation: disabledCategoryCreationPresentation(req),
-      afterDelivery: (disposition) => {
-        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
-        if (disposition.result?.state !== 'available') return;
-        projectAssetCategoryService.recordCategoryCreatedActivity?.(projectId, disposition.result.result);
-      },
+      ...delivery,
       // Not reached: this path runs only for a request that carries a key.
       legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
     });
   } catch (error) {
-    res.json = sendJson;
-    return next(error);
+    return failed(error);
   }
 }
 
@@ -383,7 +431,7 @@ function refuseUnkeyedDisabledCategory(req, res, project, enhanced) {
 // Without one, only an enabled category (the Enabled value, omitted meaning
 // enabled) runs the existing code below; its directory work is outside the
 // creation transaction.
-router.post('/:projectId/asset-categories', (req, res, next) => {
+router.post('/:projectId/asset-categories', async (req, res, next) => {
   if (extractCreationTicket(req).present) {
     const projectId = parseId(req.params.projectId);
     if (projectId === null) return next(createNotFound());
@@ -402,15 +450,22 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
   try {
     addValues.enabled = parseEnabledField(req.body?.enabled, { defaultValue: true });
     if (!addValues.enabled) return refuseUnkeyedDisabledCategory(req, res, project, enhanced);
-    const addedCategory = projectAssetCategoryService.add(project.id, {
-      displayName: req.body?.displayName,
-      directorySlug: req.body?.directorySlug,
-      enabled: addValues.enabled,
-    });
+    // Native: the worker validates, creates the directory exclusively and
+    // registers the category (its append position included).
+    const addedCategoryId = nativeCategoryManagement
+      ? (await nativeCategoryManagement.add(project.id, {
+        displayName: req.body?.displayName,
+        directorySlug: req.body?.directorySlug,
+      })).categoryId
+      : projectAssetCategoryService.add(project.id, {
+        displayName: req.body?.displayName,
+        directorySlug: req.body?.directorySlug,
+        enabled: addValues.enabled,
+      })?.id;
     if (enhanced) {
       return sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_added.text,
-        categoryId: addedCategory?.id,
+        categoryId: addedCategoryId,
         focus: 'add-displayName',
       });
     }
@@ -479,7 +534,7 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
         addErrors,
       });
     }
-    if (err instanceof StorageError) {
+    if (err instanceof StorageError || (err instanceof ProjectAssetCategoryError && err.code === 'DESTINATION_OCCUPIED')) {
       const addErrors = { directorySlug: 'That directory slug conflicts with an existing item in the project folder.' };
       if (enhanced) {
         return sendEnhancedCategoryManagementResponse(req, res, next, project, {
@@ -496,6 +551,24 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
         status: 422,
         addValues,
         addErrors,
+      });
+    }
+    if (err instanceof NativeCategoryOutcomeError) {
+      if (enhanced) {
+        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+          status: err.status,
+          message: nativeOutcomeText(err),
+          notice: nativeOutcomeNotice(err),
+          addValues,
+          values: addValues,
+          focus: 'add-displayName',
+          native: err.outcome,
+        });
+      }
+      return renderCategoryAssetsPage(req, res, next, project, {
+        status: err.status,
+        addValues,
+        notice: nativeOutcomeNotice(err),
       });
     }
     if (enhanced) {
@@ -517,9 +590,11 @@ router.post('/:projectId/asset-categories', (req, res, next) => {
 
 // Registered before the '/:categoryId/...' routes below so the literal
 // "reorder" segment is never captured as a dynamic category ID.
-router.post('/:projectId/asset-categories/reorder', (req, res, next) => {
+router.post('/:projectId/asset-categories/reorder', async (req, res, next) => {
   const project = loadCategoryProject(req, next);
   if (!project) return;
+  // A refusal only: in the native composition the worker decides the
+  // archived state again in its own transaction.
   if (isProjectArchived(project)) {
     return renderCategoryAssetsPage(req, res, next, project, {
       status: 409,
@@ -529,9 +604,13 @@ router.post('/:projectId/asset-categories/reorder', (req, res, next) => {
 
   try {
     const orderedIds = parseOrderedCategoryIds(req.body?.orderedCategoryIds);
-    projectAssetCategoryService.reorder(project.id, orderedIds);
+    // Native: the worker validates the complete set (duplicates, foreign,
+    // missing and stale identifiers) against the membership it reads.
+    if (nativeCategoryManagement) await nativeCategoryManagement.reorder(project.id, orderedIds);
+    else projectAssetCategoryService.reorder(project.id, orderedIds);
     return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
   } catch (err) {
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
     if (err instanceof ProjectNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       return renderCategoryAssetsPage(req, res, next, project, {
@@ -625,7 +704,7 @@ router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res
   });
 });
 
-router.post('/:projectId/asset-categories/:categoryId/name', (req, res, next) => {
+router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, next) => {
   const project = loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
@@ -635,7 +714,10 @@ router.post('/:projectId/asset-categories/:categoryId/name', (req, res, next) =>
   const nameValues = { displayName: req.body?.displayName };
 
   try {
-    projectAssetCategoryService.editDisplayName(project.id, categoryId, { displayName: req.body?.displayName });
+    // Native: the worker trims and validates the name and keeps the slug,
+    // order, enabled state and directory.
+    if (nativeCategoryManagement) await nativeCategoryManagement.rename(project.id, categoryId, req.body?.displayName);
+    else projectAssetCategoryService.editDisplayName(project.id, categoryId, { displayName: req.body?.displayName });
     if (enhanced) {
       return sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_name_updated.text,
@@ -678,6 +760,18 @@ router.post('/:projectId/asset-categories/:categoryId/name', (req, res, next) =>
         nameEdit,
       });
     }
+    if (err instanceof NativeCategoryOutcomeError) {
+      if (enhanced) {
+        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+          status: err.status,
+          message: nativeOutcomeText(err),
+          notice: nativeOutcomeNotice(err),
+          categoryId,
+          native: err.outcome,
+        });
+      }
+      return renderCategoryAssetsPage(req, res, next, project, { status: err.status, notice: nativeOutcomeNotice(err) });
+    }
     if (enhanced) {
       return sendEnhancedCategoryManagementResponse(req, res, next, project, {
         status: 500,
@@ -693,12 +787,17 @@ router.post('/:projectId/asset-categories/:categoryId/name', (req, res, next) =>
   }
 });
 
-function handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId }) {
+async function handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId }) {
   try {
-    projectAssetCategoryService.setEnabled(project.id, categoryId, enabled);
+    // Native: an enablement is the worker's physical creation authority
+    // (an existing valid directory accepted, a missing one created); a
+    // disablement is database-only and keeps the directory and its contents.
+    if (nativeCategoryManagement) await nativeCategoryManagement.setEnabled(project.id, categoryId, enabled);
+    else projectAssetCategoryService.setEnabled(project.id, categoryId, enabled);
     const notice = enabled ? 'category_enabled' : 'category_disabled';
     return res.redirect(buildCategoryAssetsRedirect(req, project.id, notice));
   } catch (err) {
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
     if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       return renderCategoryAssetsPage(req, res, next, project, {
@@ -739,11 +838,32 @@ router.post('/:projectId/asset-categories/:categoryId/enabled', (req, res, next)
   return handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId });
 });
 
+// Native: the worker moves the category one place against the order its own
+// transaction reads, so an intervening change is never overwritten by a
+// stale snapshot. An uncertain move is never repeated.
+async function moveNatively(req, res, next, project, categoryId, direction) {
+  try {
+    await nativeCategoryManagement.move(project.id, categoryId, direction);
+    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
+  } catch (err) {
+    if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
+    if (err instanceof ProjectArchivedError) {
+      return renderCategoryAssetsPage(req, res, next, project, {
+        status: 409,
+        notice: resolveProjectAssetCategoryNotice('category_archived'),
+      });
+    }
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
+    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
+  }
+}
+
 function handleMoveCategory(req, res, next, direction) {
   const project = loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
+  if (nativeCategoryManagement) return moveNatively(req, res, next, project, categoryId, direction);
 
   let categories;
   try {

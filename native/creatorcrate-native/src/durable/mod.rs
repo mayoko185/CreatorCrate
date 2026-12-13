@@ -92,9 +92,10 @@ pub mod resumable;
 use std::fmt;
 
 pub use admission::{Conflict, Names};
+pub(crate) use admission::observed_conflict;
 use admission::Mutation;
 
-use crate::filesystem::directory::create_directories;
+use crate::filesystem::directory::{Exclusive, create_directories};
 use crate::filesystem::movement::{self, Capture, Checked, Ending, Hop, OrderedMoves, Retained};
 use crate::filesystem::publish::{self, Publication, Published, Uncopied, Unpublished};
 use crate::filesystem::read::EntryKind;
@@ -2095,6 +2096,32 @@ impl Reserved {
                 });
                 // An absent entry keeps its admitted protection.
                 slot.pending = true;
+            }
+        }
+        self.outcomes
+    }
+
+    /// The recorded outcome of an exclusive directory creation
+    /// (`filesystem::directory::create_exclusive`) in the first reserved
+    /// slot: `applied` only for a directory its own `mkdir` created, which
+    /// stays pending; a collision, refusal or stop before the `mkdir`
+    /// `not_applied`, releasing nothing it never held; an outcome the call
+    /// cannot know `uncertain`, pending.
+    pub(crate) fn directory(mut self, created: &Exclusive) -> Vec<ItemOutcome> {
+        self.outcomes.truncate(1);
+        let Some(slot) = self.outcomes.first_mut() else {
+            return self.outcomes;
+        };
+        match created {
+            Exclusive::Created => Reserved::fill(slot, ItemState::Applied, None, None, |_| {}),
+            Exclusive::Occupied(error) | Exclusive::Refused(error) => {
+                Reserved::fill(slot, ItemState::NotApplied, None, None, |d| d.part(format_args!("{error}")));
+            }
+            Exclusive::Stopped => {
+                Reserved::fill(slot, ItemState::NotApplied, None, None, |d| d.part(format_args!("{NOT_ATTEMPTED}")));
+            }
+            Exclusive::Uncertain(error) => {
+                Reserved::fill(slot, ItemState::Uncertain, None, None, |d| d.part(format_args!("{error}")));
             }
         }
         self.outcomes

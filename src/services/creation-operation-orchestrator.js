@@ -46,6 +46,16 @@
  * `complete` accepts only handles this orchestrator minted, and each
  * execution receives a fresh frozen copy of the snapshot, so no caller or
  * adapter can substitute content after its fingerprint was bound.
+ *
+ * L3-D2: a type whose adapter declares `completion: 'native'` is admitted
+ * and completed by the native worker in its own two transactions, never by
+ * steps A and B here. For it this orchestrator keeps the trust boundary
+ * only: `verifyNativeDelivery` verifies the ticket and captures the
+ * canonical intent and its fingerprint without opening any transaction, and
+ * `completeNatively` hands them to the native delivery and presents the
+ * worker's decision as the usual typed disposition. Issuance, status,
+ * recovery, Close and listing are unchanged for it: each is one transaction
+ * of its own whose guarded transitions the native transactions recheck.
  */
 import {
   CreationOperationIntegrityError,
@@ -357,7 +367,22 @@ export function defineCreationAdapter(adapter) {
       throw new CreationAdapterContractError('Adapter refusal code is invalid or reserved.');
     }
   }
-  for (const name of ['parseScope', 'authorizeScope', 'canonicalize', 'create', 'resolveResult']) requireSync(adapter, name);
+  // `completion: 'native'`: the type's admission and completion belong to
+  // the native worker (L3-D2). Such an adapter has no `create`; this
+  // orchestrator only verifies its deliveries (`verifyNativeDelivery`) and
+  // presents what the worker decided (`completeNatively`), and never admits
+  // or completes one itself.
+  const completion = adapter.completion ?? 'node';
+  if (completion !== 'node' && completion !== 'native') {
+    throw new CreationAdapterContractError('Adapter completion is invalid.');
+  }
+  if (completion === 'native' && (adapter.create !== undefined || execution !== 'database')) {
+    throw new CreationAdapterContractError('A natively completed adapter has no create() and the database execution model.');
+  }
+  const required = completion === 'native'
+    ? ['parseScope', 'authorizeScope', 'canonicalize', 'resolveResult', 'presentNativeResult']
+    : ['parseScope', 'authorizeScope', 'canonicalize', 'create', 'resolveResult'];
+  for (const name of required) requireSync(adapter, name);
   // ID-03 presentation hooks for the native recovery page (all optional):
   // describeScope({ db, scope, context }) → short label of the target, and
   // nativeFormLocation({ scope, operationId }) → a same-origin path of the
@@ -375,7 +400,7 @@ export function defineCreationAdapter(adapter) {
     // accepted operation is safely unexecuted before it can be fenced.
     adapter = { ...adapter, closeEligibility: () => 'recovery-required' };
   }
-  return Object.freeze({ ...adapter, execution, keyEnforcement, issuance, refusalCodes });
+  return Object.freeze({ ...adapter, execution, keyEnforcement, issuance, refusalCodes, completion });
 }
 
 function sanitizeRefusalFields(fields) {
@@ -529,6 +554,8 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
   // Admissions minted by this orchestrator (ID-F1/F3). The handle carries no
   // data; the record is reachable only through this map.
   const admissions = new WeakMap();
+  // Verified native deliveries (L3-D2), likewise opaque.
+  const nativeDeliveries = new WeakMap();
 
   function identityOf(claims) {
     return {
@@ -930,6 +957,9 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
       if (!admittedContext) return { disposition: 'not-found' };
       const adapter = registry.get(operationType);
       if (!adapter) return { disposition: 'unsupported-type' };
+      if (adapter.completion === 'native') {
+        throw new CreationAdapterContractError(`${operationType} is admitted and completed natively.`);
+      }
       const verified = verify(ticket, ownerKey, operationType, scope);
       if (!verified.ok) return verified.disposition;
       const { claims } = verified;
@@ -1034,6 +1064,150 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
       const admitted = orchestrator.admit(request);
       if (admitted.disposition !== 'admitted') return admitted;
       return orchestrator.complete(admitted.admission);
+    },
+
+    /**
+     * L3-D2 — the web layer's part of a keyed delivery whose admission and
+     * completion the native worker owns (an adapter with `completion:
+     * 'native'`). It runs exactly what `admit` runs before its transaction
+     * and nothing after: the request's own authorization context bound to
+     * `ownerKey`, the ticket verified for that owner, type and scope, the
+     * adapter's canonicalization, and from that one result, in the same
+     * synchronous step, a detached frozen intent snapshot and the keyed
+     * fingerprint. No ledger row is read or written here, and no transaction
+     * is opened. Returns `{ disposition: 'verified', delivery }`, an opaque
+     * handle only `completeNatively` of this orchestrator accepts, or a final
+     * disposition (nothing was admitted).
+     */
+    verifyNativeDelivery({ ticket, ownerKey, operationType, scope, input, context = {} }) {
+      const admittedContext = ownedContext(ownerKey, context);
+      if (!admittedContext) return { disposition: 'not-found' };
+      const adapter = registry.get(operationType);
+      if (!adapter) return { disposition: 'unsupported-type' };
+      if (adapter.completion !== 'native') {
+        throw new CreationAdapterContractError(`${operationType} is admitted and completed by this orchestrator.`);
+      }
+      const verified = verify(ticket, ownerKey, operationType, scope);
+      if (!verified.ok) return verified.disposition;
+      const { claims } = verified;
+      let canonical;
+      try {
+        canonical = adapter.canonicalize(input, { scope, context: admittedContext });
+        if (isThenable(canonical)) {
+          observeRefusedThenable(adapter, 'canonicalize', canonical);
+          throw new CreationAdapterContractError('canonicalize() must be synchronous.');
+        }
+      } catch (error) {
+        if (error instanceof CreationInputError) {
+          return base(claims, { disposition: 'input-invalid', message: error.message, fields: sanitizeRefusalFields(error.fields) });
+        }
+        throw error;
+      }
+      if (!canonical || typeof canonical !== 'object') throw new CreationAdapterContractError('canonicalize() must return an object.');
+      const intentSnapshot = detachIntent(canonical.intent, { freeze: true });
+      const fingerprint = service.computeFingerprint(
+        adapter.operationType, Buffer.from(encodeFingerprintFields(canonical.fingerprintFields)),
+      );
+      const delivery = Object.freeze(Object.create(null, {
+        operationId: { value: claims.operationId, enumerable: true },
+        operationType: { value: claims.operationType, enumerable: true },
+        scope: { value: claims.targetScope, enumerable: true },
+      }));
+      nativeDeliveries.set(delivery, Object.freeze({
+        adapter,
+        claims: Object.freeze({ ...claims }),
+        fingerprint: Object.freeze({ version: fingerprint.fingerprintVersion, digest: fingerprint.payloadFingerprint }),
+        intentSnapshot,
+        context: admittedContext,
+      }));
+      return { disposition: 'verified', delivery };
+    },
+
+    /**
+     * Delivers a verified native delivery and presents the worker's
+     * decision as the same typed disposition `deliver` returns. `deliver`
+     * receives `{ claims, fingerprint, intent }` (the verified claims, the
+     * fingerprint and a fresh frozen copy of the intent snapshot) and
+     * resolves with the worker's ledger outcome:
+     * `{ disposition, replayed, state, outcomeCode, fields, result }`, where
+     * `disposition` is a ledger disposition (`committed`, `rejected`,
+     * `closed`, `historical`, `replaced-timeline`, `expired`, `missing`,
+     * `payload-mismatch`, `unverified`, `not-found`), a failure known not to
+     * have committed (`admission-failed`, `execution-failed`, `not-run`), a
+     * job never admitted (`busy`, `unavailable`) or `outcome-unknown`, and
+     * `result` is `{ state, id, record }` as the worker resolved the original
+     * result. Nothing here reads the ledger or infers a commit: a committed
+     * result's presentation is the adapter's `presentNativeResult`, told
+     * whether the worker established the delivered intent's fingerprint
+     * agreement (`exact`: a current-generation delivery it committed or
+     * matched), so only then may the intent supply presentation.
+     */
+    async completeNatively(delivery, deliver) {
+      const record = (delivery !== null && typeof delivery === 'object') ? nativeDeliveries.get(delivery) : undefined;
+      if (!record) throw new CreationAdmissionError();
+      const { adapter, claims, fingerprint, intentSnapshot, context } = record;
+      let outcome;
+      try {
+        outcome = await deliver(Object.freeze({
+          claims, fingerprint, intent: detachIntent(intentSnapshot, { freeze: true }),
+        }));
+      } catch (error) {
+        log('error', 'creation.native.delivery_failed', { operationType: claims.operationType, errorName: error?.name });
+        return base(claims, { disposition: 'outcome-unknown', retryable: true });
+      }
+      const present = (result, exact) => {
+        if (!result) return { state: 'unavailable' };
+        try {
+          const presented = readScoped(`${adapter.operationType} presentNativeResult()`, (scoped) => adapter.presentNativeResult({
+            db: scoped, scope: claims.targetScope, operationId: claims.operationId, result, exact,
+            intent: detachIntent(intentSnapshot, { freeze: true }), context,
+          }));
+          if (presented?.state === 'available') {
+            const location = adapter.resultLocation ? adapter.resultLocation(presented.result) : null;
+            return { state: 'available', result: presented.result ?? null, location: typeof location === 'string' ? location : null };
+          }
+          return presented?.state === 'deleted' ? { state: 'deleted' } : { state: 'unavailable' };
+        } catch (error) {
+          log('warn', 'creation.result.resolve_failed', { operationType: adapter.operationType, errorName: error?.name });
+          return { state: 'unavailable' };
+        }
+      };
+      const described = (code) => {
+        const text = adapter.describeRefusal?.(code)?.message;
+        return typeof text === 'string' ? text.slice(0, MAX_REFUSAL_MESSAGE) : null;
+      };
+      const replayed = outcome?.replayed !== false;
+      switch (outcome?.disposition) {
+        case 'committed':
+          return base(claims, { disposition: 'committed', replayed, result: present(outcome.result, true) });
+        case 'rejected':
+          return base(claims, {
+            disposition: 'rejected', replayed, outcomeCode: outcome.outcomeCode ?? null,
+            message: described(outcome.outcomeCode),
+            // Field-level messages exist only in the first response.
+            fields: replayed ? null : sanitizeRefusalFields(outcome.fields), fieldsRetained: false,
+          });
+        case 'closed': return base(claims, { disposition: 'closed', replayed: true, outcomeCode: outcome.outcomeCode ?? null });
+        case 'historical':
+          return base(claims, {
+            disposition: 'historical', executable: false, state: outcome.state ?? null, outcomeCode: outcome.outcomeCode ?? null,
+            result: outcome.state === 'committed' ? present(outcome.result, false) : null,
+          });
+        case 'replaced-timeline': return base(claims, { disposition: 'replaced-timeline', executable: false, outcomeKnown: false });
+        case 'expired': return base(claims, { disposition: 'expired', executable: false });
+        case 'missing': return base(claims, { disposition: 'missing', executable: false });
+        case 'payload-mismatch': return base(claims, { disposition: 'payload-mismatch' });
+        case 'unverified': return base(claims, { disposition: 'unverified', executable: false, bound: false });
+        case 'not-found': return { disposition: 'not-found' };
+        case 'admission-failed':
+        case 'execution-failed':
+        case 'not-run':
+          // Known not to have committed: an accepted operation stays accepted.
+          return base(claims, { disposition: 'execution-failed', retryable: true, committed: false });
+        case 'busy': return base(claims, { disposition: 'contention', retryable: true, state: null, retryAfterSeconds: 1 });
+        case 'unavailable': return { disposition: 'unavailable' };
+        default: return base(claims, { disposition: 'outcome-unknown', retryable: true });
+      }
     },
 
     /**

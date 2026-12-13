@@ -433,7 +433,7 @@ fn affects(footprint: &ArchiveSpecification, effect: Effect, path: &str, source:
     let names = footprint.composition.names();
     let mutates = |path: &str, vacates: bool| footprint.reads(path, vacates, names);
     match effect {
-        Effect::Publish | Effect::Copy | Effect::Replace => mutates(path, false),
+        Effect::Publish | Effect::Copy | Effect::Replace | Effect::CreateDirectory => mutates(path, false),
         Effect::Capture | Effect::Remove => mutates(path, true),
         Effect::Move => mutates(path, false) || source.is_some_and(|source| mutates(source, true)),
     }

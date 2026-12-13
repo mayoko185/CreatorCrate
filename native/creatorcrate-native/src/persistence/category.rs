@@ -69,6 +69,16 @@
 //! business refusal rolls the rows back and closes the round in the same
 //! transaction (C1B-D1), so no delayed request can commit it; a database
 //! failure is an error, never a refusal (REG-01).
+//!
+//! The database-only management of an existing project's categories and
+//! the keyed creation of a disabled category (L3-D2) are [`management`] and
+//! [`ledger`]; the creation of a category's directory, by an enabled Add or
+//! an enablement (L3-D1), is [`creation`], identified here beside the
+//! deletion so that every guard withholds both from the generic rules.
+
+pub mod creation;
+pub mod ledger;
+pub mod management;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value};
@@ -112,6 +122,10 @@ pub struct Binding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Identified {
     Category(Binding),
+    /// A category directory creation (`creation`, L3-D1): governed by its
+    /// own completion, registration and compensation, never by the generic
+    /// rules or the deletion's.
+    Creation(creation::Creation),
     Generic,
     Malformed(String),
 }
@@ -240,8 +254,19 @@ pub fn identify_parts<'a>(
     let second = members.next();
     let first_context = first.as_ref().map(|member| category_context(member.context));
     let second_names = second.as_ref().is_some_and(|member| names_category(member.context));
-    if label != LABEL {
+    if label == creation::LABEL {
+        // A creation records no deletion context anywhere.
         let named = !matches!(operation, Ok(None))
+            || first_context.as_ref().is_some_and(|context| !matches!(context, Ok(None)))
+            || second_names;
+        if named {
+            return malformed("a category deletion context is recorded on a category creation");
+        }
+        return creation::identify_parts(project_id, phase, context, first.into_iter().chain(second), later);
+    }
+    if label != LABEL {
+        let named = creation::names_creation(context)
+            || !matches!(operation, Ok(None))
             || first_context.as_ref().is_some_and(|context| !matches!(context, Ok(None)))
             || second_names
             || later;
@@ -396,6 +421,10 @@ pub(super) fn withheld(conn: &rusqlite::Connection, id: &OperationId) -> Result<
         Some(Identified::Malformed(why)) => Some(format!("{}: {why}", id.as_str())),
         Some(Identified::Category(_)) => Some(format!(
             "{}: a category deletion's round is issued and registered only by its own settlement",
+            id.as_str()
+        )),
+        Some(Identified::Creation(_)) => Some(format!(
+            "{}: a category creation's round is issued and registered only by its own settlement",
             id.as_str()
         )),
     })

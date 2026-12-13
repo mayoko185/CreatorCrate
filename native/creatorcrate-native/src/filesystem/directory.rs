@@ -11,7 +11,12 @@
 //!
 //! Ordinary empty directories carry no durable effect: one created before a
 //! later step fails, stops or is cancelled stays, as the existing application
-//! leaves it, and restricts nothing. Containment, links and the root itself
+//! leaves it, and restricts nothing. An exclusive direct-child creation
+//! ([`create_exclusive`]) is different: it never accepts an existing entry,
+//! tells a directory it created apart from a collision, a definite refusal
+//! and an outcome it cannot know, and is the physical half of the durable
+//! `create_directory` effect, whose only undo is the empty-only removal of
+//! the directory it created ([`remove_empty_child`]). Containment, links and the root itself
 //! are handled exactly as by the contained reads; a later consequential
 //! operation keeps its own checks, such as the mount comparison before a
 //! replacement's capture.
@@ -102,6 +107,171 @@ pub fn require_empty(root: &ContainedRoot, path: &str, found: &Stat) -> Result<(
             format!("directory {path} is not empty"),
         )),
         Some(Err(error)) => Err(error),
+    }
+}
+
+/// What an exclusive direct-child creation established
+/// ([`create_exclusive`]). Only `Created` says the directory now at the name
+/// is one this call made.
+#[derive(Debug)]
+pub enum Exclusive {
+    /// This call's own `mkdirat` created the directory.
+    Created,
+    /// Another entry already holds the name, or a name the storage may take
+    /// for it: nothing was created (`Occupied`, or `Link`/`WrongType` where
+    /// the colliding entry is one).
+    Occupied(FsError),
+    /// Definitely not created: refused before the `mkdirat`, or by it in a
+    /// way that establishes it did nothing.
+    Refused(FsError),
+    /// `decide` stopped before the `mkdirat`; nothing was attempted.
+    Stopped,
+    /// The `mkdirat` was issued and failed in a way that does not establish
+    /// whether it created the directory.
+    Uncertain(FsError),
+}
+
+/// Exclusively creates the directory `name`, one plain component, directly
+/// beneath `root`, never accepting an existing entry. With `folded`, any
+/// existing entry whose name equals `name` after lowercase mapping collides
+/// first, as the application's category destination preflight compares
+/// names (`preflightCategoryDestination`); the enumeration is incremental
+/// and stops at the first such entry, keeping no listing. `decide` is
+/// consulted once, right before the `mkdirat`.
+///
+/// Nothing is ever removed or replaced, and nothing is followed: an entry at
+/// the name, whatever it is, is reported and left as it is. A failure of the
+/// `mkdirat` itself is definite (`Refused`) only where the system call's own
+/// answer establishes nothing was created: denied, read-only storage, no
+/// space, the parent gone, or the name too long. A failure classified as
+/// unreachable storage or any other error is `Uncertain`, as a network
+/// filesystem may have created the directory before failing to report it.
+pub fn create_exclusive(
+    root: &ContainedRoot,
+    name: &str,
+    folded: bool,
+    decide: impl FnOnce() -> Flow,
+) -> Exclusive {
+    let what = format!("create directory {name}");
+    if let Err(error) = super::workspace::plain_name(name) {
+        return Exclusive::Refused(error);
+    }
+    if folded {
+        let wanted = name.to_lowercase();
+        let entries = match root.entries() {
+            Ok(entries) => entries,
+            Err(error) => return Exclusive::Refused(missing_parent(root, error)),
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry) if entry.name().to_string_lossy().to_lowercase() == wanted => {
+                    return Exclusive::Occupied(FsError::new(
+                        FsErrorKind::Occupied,
+                        format!("{what}: an existing entry {:?} already takes the name", entry.name()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => return Exclusive::Refused(error),
+            }
+        }
+    }
+    if decide() == Flow::Stop {
+        return Exclusive::Stopped;
+    }
+    match rustix::fs::mkdirat(&root.dir, name, Mode::from_raw_mode(DIRECTORY_MODE)) {
+        Ok(()) => Exclusive::Created,
+        Err(Errno::EXIST) => {
+            let kind = match rustix::fs::statat(&root.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Symlink => {
+                    FsErrorKind::Link
+                }
+                Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory => {
+                    FsErrorKind::WrongType
+                }
+                _ => FsErrorKind::Occupied,
+            };
+            Exclusive::Occupied(FsError::new(kind, format!("{what}: an entry already exists there")))
+        }
+        Err(errno @ (Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::NOSPC | Errno::DQUOT | Errno::NAMETOOLONG)) => {
+            Exclusive::Refused(classify(&what, errno.into()))
+        }
+        Err(Errno::NOENT) => Exclusive::Refused(missing_parent(
+            root,
+            FsError::new(FsErrorKind::Missing, format!("{what}: its parent is gone")),
+        )),
+        Err(errno) => {
+            let mut error = classify(&what, errno.into());
+            error.kind = match error.kind {
+                FsErrorKind::Unavailable => FsErrorKind::Unavailable,
+                _ => FsErrorKind::Uncertain,
+            };
+            Exclusive::Uncertain(error)
+        }
+    }
+}
+
+/// What a direct child of `root` is, observed without following it
+/// ([`inspect_child`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Child {
+    /// A directory reached without following a link.
+    Directory,
+    /// Nothing has the name.
+    Absent,
+}
+
+/// Observes the direct child `name` of `root` without following a link:
+/// a directory or nothing; a symbolic link is `Link`, any other entry
+/// `WrongType`, and storage that does not answer an error of its own. It
+/// reads only.
+pub fn inspect_child(root: &ContainedRoot, name: &str) -> Result<Child, FsError> {
+    super::workspace::plain_name(name)?;
+    let what = format!("observe directory {name}");
+    match rustix::fs::statat(&root.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+            rustix::fs::FileType::Directory => Ok(Child::Directory),
+            rustix::fs::FileType::Symlink => {
+                Err(FsError::new(FsErrorKind::Link, format!("{what}: it is a symbolic link")))
+            }
+            _ => Err(FsError::new(FsErrorKind::WrongType, format!("{what}: it is not a directory"))),
+        },
+        Err(Errno::NOENT) => match root.check_present() {
+            Ok(()) => Ok(Child::Absent),
+            Err(error) => Err(error),
+        },
+        Err(errno) => Err(classify(&what, errno.into())),
+    }
+}
+
+/// Removes the directory `name`, a direct child of `root`, only while it is
+/// empty and only as a directory (`unlinkat` with `AT_REMOVEDIR`, which
+/// never follows a link and never removes anything inside): the shared
+/// empty-only compensation of an exclusive creation. `Ok(true)` once it is
+/// removed, `Ok(false)` where nothing has the name; `NotEmpty`, `WrongType`
+/// or `Link` leave it as it is, and a failure that does not establish
+/// whether it was removed is `Uncertain`.
+pub fn remove_empty_child(root: &ContainedRoot, name: &str) -> Result<bool, FsError> {
+    super::workspace::plain_name(name)?;
+    let what = format!("remove empty directory {name}");
+    match inspect_child(root, name)? {
+        Child::Absent => return Ok(false),
+        Child::Directory => {}
+    }
+    match rustix::fs::unlinkat(&root.dir, name, rustix::fs::AtFlags::REMOVEDIR) {
+        Ok(()) => Ok(true),
+        Err(Errno::NOTEMPTY | Errno::EXIST) => {
+            Err(FsError::new(FsErrorKind::NotEmpty, format!("{what}: it is not empty")))
+        }
+        Err(Errno::NOTDIR) => Err(FsError::new(FsErrorKind::WrongType, format!("{what}: it is not a directory"))),
+        Err(Errno::NOENT) => Ok(false),
+        Err(errno @ (Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::BUSY)) => Err(classify(&what, errno.into())),
+        Err(errno) => {
+            let mut error = classify(&what, errno.into());
+            if error.kind != FsErrorKind::Unavailable {
+                error.kind = FsErrorKind::Uncertain;
+            }
+            Err(error)
+        }
     }
 }
 
@@ -210,6 +380,85 @@ mod tests {
         std::fs::create_dir(base.join("empty")).unwrap();
         assert_eq!(require_empty(&root, "empty", &empty).unwrap_err().kind, FsErrorKind::Changed);
         assert!(base.join("full/page.png").exists());
+    }
+
+    #[test]
+    fn exclusive_creation_tells_its_own_directory_from_every_collision() {
+        let scratch = Scratch::new();
+        let root = root(&scratch);
+        let base = scratch.path.join("root");
+        std::fs::create_dir(base.join("kept")).unwrap();
+        std::fs::write(base.join("kept/page.png"), b"x").unwrap();
+        std::fs::write(base.join("file"), "file").unwrap();
+        std::os::unix::fs::symlink(scratch.subdir("outside"), base.join("link")).unwrap();
+        std::fs::create_dir(base.join("Mixed")).unwrap();
+
+        let created = |name: &str, folded: bool| create_exclusive(&root, name, folded, || Flow::Continue);
+        assert!(matches!(created("new", true), Exclusive::Created));
+        assert!(base.join("new").is_dir());
+        // Every existing entry collides and is left exactly as it is.
+        assert!(matches!(created("new", true), Exclusive::Occupied(e) if e.kind == FsErrorKind::Occupied));
+        assert!(matches!(created("kept", false), Exclusive::Occupied(e) if e.kind == FsErrorKind::Occupied));
+        assert!(matches!(created("file", false), Exclusive::Occupied(e) if e.kind == FsErrorKind::WrongType));
+        assert!(matches!(created("link", false), Exclusive::Occupied(e) if e.kind == FsErrorKind::Link));
+        assert_eq!(std::fs::read(base.join("kept/page.png")).unwrap(), b"x");
+        assert_eq!(std::fs::read_to_string(base.join("file")).unwrap(), "file");
+        assert!(std::fs::read_dir(scratch.path.join("outside")).unwrap().next().is_none());
+        // Case-insensitive collision, as the application's preflight compares
+        // names, even on this case-sensitive storage; exact comparison leaves
+        // it to the storage.
+        assert!(matches!(created("mixed", true), Exclusive::Occupied(e) if e.kind == FsErrorKind::Occupied));
+        assert!(!base.join("mixed").exists());
+        assert!(matches!(created("mixed", false), Exclusive::Created));
+        // Only one plain component directly beneath the root.
+        for name in ["", "a/b", "..", "/abs", "a\\b"] {
+            assert!(matches!(created(name, true), Exclusive::Refused(e) if e.kind == FsErrorKind::InvalidPath), "{name:?}");
+        }
+        assert!(!base.join("a").exists());
+        // A stop before the mkdir creates nothing.
+        assert!(matches!(create_exclusive(&root, "stopped", true, || Flow::Stop), Exclusive::Stopped));
+        assert!(!base.join("stopped").exists());
+        // The existing helper still accepts existing directories.
+        create_directories(&root, "kept", || panic!("nothing to create")).unwrap().unwrap();
+    }
+
+    #[test]
+    fn exclusive_creation_beneath_a_removed_root_is_refused() {
+        let scratch = Scratch::new();
+        let gone = scratch.subdir("gone");
+        let root = ContainedRoot::open_ambient(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        for folded in [true, false] {
+            match create_exclusive(&root, "a", folded, || Flow::Continue) {
+                Exclusive::Refused(error) => assert_eq!(error.kind, FsErrorKind::Unavailable, "{error}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn children_are_inspected_and_removed_empty_only_without_following() {
+        let scratch = Scratch::new();
+        let root = root(&scratch);
+        let base = scratch.path.join("root");
+        std::fs::create_dir(base.join("empty")).unwrap();
+        std::fs::create_dir(base.join("full")).unwrap();
+        std::fs::write(base.join("full/page.png"), b"x").unwrap();
+        std::fs::write(base.join("file"), "file").unwrap();
+        std::os::unix::fs::symlink("empty", base.join("link")).unwrap();
+
+        assert_eq!(inspect_child(&root, "empty").unwrap(), Child::Directory);
+        assert_eq!(inspect_child(&root, "missing").unwrap(), Child::Absent);
+        assert_eq!(inspect_child(&root, "file").unwrap_err().kind, FsErrorKind::WrongType);
+        assert_eq!(inspect_child(&root, "link").unwrap_err().kind, FsErrorKind::Link);
+
+        assert_eq!(remove_empty_child(&root, "full").unwrap_err().kind, FsErrorKind::NotEmpty);
+        assert_eq!(remove_empty_child(&root, "link").unwrap_err().kind, FsErrorKind::Link);
+        assert_eq!(remove_empty_child(&root, "file").unwrap_err().kind, FsErrorKind::WrongType);
+        assert!(remove_empty_child(&root, "empty").unwrap());
+        assert!(!remove_empty_child(&root, "empty").unwrap());
+        assert!(base.join("full/page.png").exists());
+        assert_eq!(std::fs::read_to_string(base.join("file")).unwrap(), "file");
     }
 
     #[test]

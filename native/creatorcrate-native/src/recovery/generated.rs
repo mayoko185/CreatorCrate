@@ -551,7 +551,12 @@ impl Checking {
         // (`crate::category::Settling`), which ends in the same shared
         // cleanup and delivers the same result.
         let category = extent.label == crate::category::LABEL;
-        let kind = match kind_of(&extent.label).or(category.then_some(&crate::category::KIND)) {
+        // A category creation likewise (`crate::category::creation::CreationSettling`).
+        let creation = extent.label == crate::category::creation::LABEL;
+        let kind = match kind_of(&extent.label)
+            .or(category.then_some(&crate::category::KIND))
+            .or(creation.then_some(&crate::category::creation::KIND))
+        {
             Some(kind) if extent.native && extent.current_generation && extent.phase != Phase::Settled.as_str() => kind,
             _ => return Tried::Done,
         };
@@ -596,6 +601,16 @@ impl Checking {
                     authority,
                     scope,
                     dispositions,
+                    (request, reservation),
+                    report,
+                ));
+                return settling;
+            }
+            if creation {
+                let settling: Box<dyn Continuation> = Box::new(crate::category::creation::CreationSettling::recovered(
+                    entered_operation,
+                    authority,
+                    scope,
                     (request, reservation),
                     report,
                 ));

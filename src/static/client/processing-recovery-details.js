@@ -981,6 +981,7 @@ function operationConditionText(condition) {
     case 'refused': return 'CreatorCrate could not act on part of this recovery, so nothing there was changed.';
     case 'acceptance_required': return 'Processing stays restricted until the project\'s current files are accepted.';
     case 'archived': return 'The project is archived, so its files were only checked, not changed.';
+    case 'compensation_due': return 'A folder created by a refused change is due to be removed; Check again removes it only while it is empty.';
     default: return null;
   }
 }
@@ -996,6 +997,9 @@ function itemConditionText(condition) {
     case 'kept_stage': return 'Its recovery copy is kept.';
     case 'candidate_due': return 'Its prepared output was not published.';
     case 'unauthorized': return 'CreatorCrate cannot confirm this copy is its own, so it does not act on it.';
+    // A refused category creation's own directory, removed only while
+    // empty; due is not done, whatever the operation's overall standing.
+    case 'compensation_due': return 'Its folder was created by a change that was refused; Check again removes it only if it is still empty.';
     default: return null;
   }
 }

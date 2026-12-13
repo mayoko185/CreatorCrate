@@ -729,6 +729,23 @@ pub trait Continuation: Send + 'static {
     fn records_outcome(&self) -> bool {
         false
     }
+
+    /// Whether the write it waits for may be attempted again after an
+    /// attempt whose commit may have taken effect. By default it may: the
+    /// write recognizes its own committed effect from the authoritative
+    /// records (see [`Continuation::write`]), so the next attempt reconciles
+    /// it. A write with no authoritative record of its own effect, whose
+    /// repetition could apply it twice or overwrite a later change, answers
+    /// `false`: the write owner then delivers it at once, uncertain
+    /// (`writer::Disposition::Uncertain`), and never attempts it again,
+    /// while every other request goes on. Asked of the request's current
+    /// write, so one continuation may answer differently for each. A write
+    /// that records a known physical outcome ([`Continuation::records_outcome`])
+    /// keeps the default.
+    #[cfg(target_os = "linux")]
+    fn retries_uncertain(&self) -> bool {
+        true
+    }
 }
 
 /// What a continuation step established.
@@ -767,7 +784,10 @@ pub enum Wait {
     /// authority; with another footprint while it holds one, or one of
     /// another project, it ends at once with [`Completion::Unauthorized`].
     /// A job that is not phased holds its project's grant, which covers
-    /// every claim, so for it this is an ordinary [`Wait::Reserve`].
+    /// every claim, so for it this is an ordinary [`Wait::Reserve`], unless
+    /// the footprint names no project: a grant narrower than its project's
+    /// (a category's own) covers nothing physical, so such a footprint's
+    /// claims are granted, waited for and held exactly as a phased job's.
     Authorize {
         needs: Vec<(Resource, Need)>,
         footprint: Arc<dyn Footprint>,
@@ -3814,9 +3834,16 @@ impl Shared {
         let mut unheld: Option<Arc<dyn Footprint>> = None;
         // What a wait for authority is for this job (`Wait::Authorize`): a
         // capacity wait under the grant or the footprint it already holds,
-        // a request it can never be granted, or a wait for the claims.
+        // a request it can never be granted, or a wait for the claims. A
+        // granted job asking for a footprint that names no project (a
+        // binding-scoped read beside a grant narrower than its project's, as
+        // a category enablement's observation of its directory) is not
+        // covered by that grant, which excludes no writer of the binding, so
+        // its claims are decided as a phased job's are (`try_claim` decides a
+        // binding-scoped write claim the same way).
+        let binding_scoped = matches!(&wait, Wait::Authorize { footprint, .. } if footprint.binding().project.is_empty());
         let wait = match wait {
-            Wait::Authorize { needs, footprint } if !job.phased => {
+            Wait::Authorize { needs, footprint } if !job.phased && !binding_scoped => {
                 unheld = Some(footprint);
                 Wait::Reserve {
                     class: Class::Ordinary,
@@ -3838,7 +3865,9 @@ impl Shared {
         };
         let unauthorized = matches!(
             &wait,
-            Wait::Authorize { footprint, .. } if job.footprint.is_some() || footprint.binding().project != job.project
+            Wait::Authorize { footprint, .. }
+                if job.footprint.is_some()
+                    || (footprint.binding().project != job.project && (job.phased || !binding_scoped))
         );
         // A body handing its job over to a continuation gives up its project
         // grant: the continuation acts only under the operations it owns,
@@ -5358,6 +5387,10 @@ pub enum CleanupAction {
     /// only where empty or bound to the operation by its marker
     /// (`durable::clear_preparation`).
     ClearPreparation,
+    /// The empty-only removal of the directory an exclusive creation made,
+    /// after its registration round was definitively refused and closed
+    /// (L3-D1).
+    Compensate,
 }
 
 /// The authorization of one physical call of one running job

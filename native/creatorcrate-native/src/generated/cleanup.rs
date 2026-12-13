@@ -41,7 +41,10 @@
 //! publish or whose removal round was closed; the removal of candidate stages
 //! they make unneeded; the disposals the composition's business dispositions
 //! authorize ([`Disposals`]) for originals whose round committed; the
-//! empty-only removal of withdrawn slots; then protection reconciliation
+//! empty-only removal of withdrawn slots; the empty-only compensation of a
+//! directory an exclusive creation made whose round was closed (L3-D1),
+//! claimed as a restoration is and released only by its recorded result;
+//! then protection reconciliation
 //! (`recovery::protection`), the empty-only removal of the operation
 //! directory and the settlement. Each action is planned on the records read
 //! again after the previous one was recorded, from a cursor that never
@@ -77,7 +80,12 @@
 //! out; a recording it hands back without a commit ends the job with the
 //! action's actual outcome typed beside the recording's settlement (SET-01,
 //! [`End::Unrecorded`]): the records keep the action admitted and protected,
-//! and the job's ownership and reservations are released.
+//! and the job's ownership and reservations are released. A compensation's
+//! own result, and whether it was recorded, are reported apart from how the
+//! cleanup ended ([`Cleaned::compensation`]), as is the phase the last
+//! committed write left ([`Cleaned::phase`]): a permit is authority to
+//! attempt an action, not evidence of what it did, and a later step's
+//! failure changes neither what the action did nor what was committed.
 //!
 //! **Lost planning confirmation.** The write owner attempts a planning write
 //! again when its commit's confirmation was lost, and the records then show
@@ -316,6 +324,14 @@ pub struct Cleaned {
     /// The registration rounds the job's registrations attempted, and how
     /// many of them committed, across every round it registered.
     pub rounds: Rounds,
+    /// What the job's empty-only compensation of a created directory
+    /// established, apart from `end`.
+    pub compensation: Compensation,
+    /// The operation's phase as the last write of this job that committed
+    /// and read or moved it left it (a planning write, the settlement);
+    /// `None` where none did. A later write handed back unrecorded (`end`)
+    /// may have moved it where its commit is uncertain.
+    pub phase: Option<Phase>,
     /// The execution structure (`Resource::Structures`) of a live
     /// execution's `outputs` and of the result's conditions, moved from the
     /// execution through every successor (`super::resumable::needs`), or a
@@ -326,6 +342,30 @@ pub struct Cleaned {
     /// owned result keeps only its surviving part (`super::result::report`).
     #[cfg_attr(not(test), expect(dead_code, reason = "read by the live composition's result, which is not activated"))]
     pub structure: Option<Reservation>,
+}
+
+/// What a job's empty-only compensation of the directory an exclusive
+/// creation made (L3-D1) established, from the removal's own result and the
+/// recording of it, never inferred from its permit, the absence of a
+/// condition or what a later step did. A category creation has one such
+/// directory; for an operation with more, the last one acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compensation {
+    /// The job issued none.
+    NotIssued,
+    /// Issued and definitively not applied: the entry was not an empty
+    /// directory, or its removal was refused, so it is kept exactly as it
+    /// is, its item unchanged and still protected.
+    NotApplied,
+    /// Issued, and storage did not answer: nothing is established of it; its
+    /// item is unchanged and still protected.
+    Unanswered,
+    /// The directory was removed, or nothing was left at its path;
+    /// `recorded` once that compensated, released transition committed.
+    Removed { recorded: bool },
+    /// The removal's outcome is not known; `recorded` once that uncertain,
+    /// still protected transition committed.
+    Uncertain { recorded: bool },
 }
 
 /// Registration rounds attempted by a job's registrations, and committed.
@@ -547,6 +587,16 @@ struct Plan {
     more: usize,
     /// Whether a residue condition was met, kept or not.
     residue: bool,
+    /// The operation's phase as this planning transaction read or left it,
+    /// where it read the operation as one this cleanup acts on.
+    phase: Option<Phase>,
+}
+
+impl Plan {
+    fn at(mut self, phase: Phase) -> Plan {
+        self.phase = Some(phase);
+        self
+    }
 }
 
 impl From<Planned> for Plan {
@@ -556,6 +606,7 @@ impl From<Planned> for Plan {
             conditions: Vec::new(),
             more: 0,
             residue: false,
+            phase: None,
         }
     }
 }
@@ -634,6 +685,9 @@ pub struct Cleanup {
     issued: usize,
     replayed: usize,
     rounds: Rounds,
+    compensation: Compensation,
+    /// The phase the last committed planning write or settlement left.
+    phase: Option<Phase>,
     conditions: Vec<Condition>,
     more: usize,
     /// Whether the live execution staged nothing (`Physical::Unbegun`): its
@@ -731,6 +785,8 @@ struct Carried {
     recovered: bool,
     issued: usize,
     replayed: usize,
+    compensation: Compensation,
+    phase: Option<Phase>,
     observed: bool,
     dir_absent: bool,
     residue: bool,
@@ -784,6 +840,8 @@ impl Further {
             recovered: was_recovered,
             issued,
             replayed,
+            compensation,
+            phase,
             observed,
             dir_absent,
             residue,
@@ -796,6 +854,7 @@ impl Further {
         cleanup.dir = dir;
         cleanup.unit = unit;
         cleanup.recovered = was_recovered;
+        (cleanup.compensation, cleanup.phase) = (compensation, phase);
         (cleanup.issued, cleanup.replayed, cleanup.observed) = (issued, replayed, observed);
         (cleanup.dir_absent, cleanup.residue, cleanup.more) = (dir_absent, residue, more);
         cleanup
@@ -1129,6 +1188,8 @@ impl Cleanup {
             issued: 0,
             replayed: 0,
             rounds,
+            compensation: Compensation::NotIssued,
+            phase: None,
             conditions,
             more: 0,
             unbegun: false,
@@ -1296,7 +1357,7 @@ impl Cleanup {
         }
         match record.phase {
             Phase::Settled => {
-                return Ok(conditions.plan(Planned::Settled(record.outcome.clone())));
+                return Ok(conditions.plan(Planned::Settled(record.outcome.clone())).at(Phase::Settled));
             }
             // A live execution that staged nothing (`Physical::Unbegun`) is
             // over while still `preparing`; any other live operation in
@@ -1318,7 +1379,7 @@ impl Cleanup {
                     conditions.push(Condition::Refused(
                         "a preparing operation records items, so its directory is left as it is".to_owned(),
                     ));
-                    return Ok(conditions.plan(Planned::Unresolved));
+                    return Ok(conditions.plan(Planned::Unresolved).at(Phase::Preparing));
                 }
                 let planned = if self.acting() {
                     Planned::Preparation(Box::new(record))
@@ -1327,11 +1388,11 @@ impl Cleanup {
                 } else {
                     Planned::Stopped
                 };
-                return Ok(conditions.plan(planned));
+                return Ok(conditions.plan(planned).at(Phase::Preparing));
             }
             Phase::Executing if self.target.is_none() => {
                 if recovery::classify_interrupted(w, id)? {
-                    return Ok(conditions.plan(Planned::Register));
+                    return Ok(conditions.plan(Planned::Register).at(Phase::Registering));
                 }
                 // One operation record is held at a time.
                 drop(record);
@@ -1373,22 +1434,24 @@ impl Cleanup {
             && (round == 0 || standings.committed(round))
             && w.issue_registration(id)?.is_some()
         {
-            return Ok(conditions.plan(Planned::Register));
+            return Ok(conditions.plan(Planned::Register).at(Phase::Registering));
         }
         let closed = record.registration_closed();
         let reversed = closed.then_some(round);
         if round > 0 && !closed && record.phase == Phase::Attention && !standings.committed(round) {
             conditions.push(Condition::RegistrationRefused { round });
         }
+        let read = record.phase;
         if let Some((item, attempted)) = self.resumable(w, &standings)? {
-            return Ok(conditions.plan(Planned::Act(Box::new(Admitted {
+            let planned = Planned::Act(Box::new(Admitted {
                 action: attempted.action,
                 item: Some(item),
                 before: Some(attempted.before),
                 mode: attempted.mode,
                 record,
                 cursor: attempted.cursor,
-            }))));
+            }));
+            return Ok(conditions.plan(planned).at(read));
         }
         self.remember(None);
         let committed = |round: u32| standings.committed(round);
@@ -1408,7 +1471,7 @@ impl Cleanup {
         } else if self.acting() {
             let (first, from) = self.cursor;
             let mut admitted = None;
-            for step in first..4 {
+            for step in first..ACTION_STEPS {
                 let from = if step == first { from } else { 0 };
                 walk(w, id, from, &mut |window, index| {
                     let Some(mode) = due(step, &record, window, index, reversed, &committed, &self.dispositions) else {
@@ -1437,14 +1500,15 @@ impl Cleanup {
                     mode,
                     cursor,
                 }));
-                return Ok(conditions.plan(Planned::Act(Box::new(Admitted {
+                let planned = Planned::Act(Box::new(Admitted {
                     action,
                     item: Some(item),
                     before: Some(before),
                     mode,
                     record,
                     cursor,
-                }))));
+                }));
+                return Ok(conditions.plan(planned).at(read));
             }
         }
         // Protection changes only the item's own `pending`, which no
@@ -1465,15 +1529,19 @@ impl Cleanup {
         })?;
         let phase = record.phase;
         if unresolved || phase == Phase::Registering {
-            if phase == Phase::Cleanup {
+            let left = if phase == Phase::Cleanup {
                 w.advance(id, Phase::Cleanup, Phase::Attention)?;
-            }
-            return Ok(conditions.plan(Planned::Unresolved));
+                Phase::Attention
+            } else {
+                phase
+            };
+            return Ok(conditions.plan(Planned::Unresolved).at(left));
         }
         if phase == Phase::Attention {
             w.advance(id, Phase::Attention, Phase::Cleanup)?;
             record.phase = Phase::Cleanup;
         }
+        let left = record.phase;
         let planned = if self.unavailable.is_some() {
             Planned::Unavailable
         } else if self.stopped {
@@ -1481,7 +1549,7 @@ impl Cleanup {
         } else {
             Planned::Directory(Box::new(record))
         };
-        Ok(conditions.plan(planned))
+        Ok(conditions.plan(planned).at(left))
     }
 
     /// The planning write of a targeted disposal (see "Targeted disposal"):
@@ -1559,13 +1627,18 @@ impl Cleanup {
     }
 
     fn planned(mut self: Box<Self>, execution: &Execution<'_>, plan: Plan) -> Next {
+        if plan.phase.is_some() {
+            self.phase = plan.phase;
+        }
         for condition in plan.conditions {
             self.condition(condition);
         }
         self.more += plan.more;
         self.residue |= plan.residue;
         match plan.planned {
-            Planned::Act(admitted) if admitted.action == CleanupAction::Restore && admitted.item.is_some() => {
+            Planned::Act(admitted)
+                if matches!(admitted.action, CleanupAction::Restore | CleanupAction::Compensate) && admitted.item.is_some() =>
+            {
                 self.claim_restoration(admitted)
             }
             Planned::Act(admitted) => self.act(execution, *admitted),
@@ -1620,10 +1693,14 @@ impl Cleanup {
     /// project directory has no binding to claim in: the restoration is then
     /// not issued.
     fn claim_restoration(mut self: Box<Self>, admitted: Box<Admitted>) -> Next {
+        // A compensation removes the created directory from its path, so it
+        // is claimed exactly as a restoration that recreates an entry is.
         let path = admitted
             .item
             .as_ref()
-            .filter(|item| item.effect == Effect::Capture && item.source_path.is_none())
+            .filter(|item| {
+                (item.effect == Effect::Capture && item.source_path.is_none()) || item.effect == Effect::CreateDirectory
+            })
             .map(|item| item.path.clone());
         let (Some(path), Some(_)) = (path, self.scope.directory()) else {
             let Admitted { action, item, before, cursor, .. } = *admitted;
@@ -1730,6 +1807,7 @@ impl Cleanup {
                 None => Acted::revert(),
             },
             CleanupAction::RemoveSlot => self.remove_slot(execution, &dir, &item, &before, &mut storage),
+            CleanupAction::Compensate => self.compensate(execution, &item, &before, &mut storage),
             CleanupAction::RemoveDirectory | CleanupAction::ClearPreparation => Acted::revert(),
         };
         // The call returned: its pending item protects the path until its
@@ -1779,6 +1857,7 @@ impl Cleanup {
             }
             CleanupAction::Restore
             | CleanupAction::RemoveSlot
+            | CleanupAction::Compensate
             | CleanupAction::RemoveDirectory
             | CleanupAction::ClearPreparation => None,
         };
@@ -2135,6 +2214,67 @@ impl Cleanup {
         }
     }
 
+    /// The empty-only compensation of the directory an exclusive creation
+    /// made, once its round was closed (L3-D1, `recovery::compensable`):
+    /// removed only as an empty directory, never recursively and never
+    /// following a link. Removed, or found absent, it is recorded
+    /// compensated and its protection released; a directory that is no
+    /// longer empty, or any entry that is not one, is kept exactly as it is
+    /// and stays protected for an explicit decision; an outcome the removal
+    /// cannot know is recorded uncertain and stays protected.
+    fn compensate(&mut self, execution: &Execution<'_>, item: &ItemRecord, before: &ItemOutcome, storage: &mut Storage) -> Acted {
+        let scope = self.scope_of(CleanupAction::Compensate, Some(item.ordinal), &item.path, format!("created directory {}", item.path));
+        let issue = match self.permit(execution, &scope) {
+            Ok(issue) => issue,
+            Err(refused) => return Acted::Refused(refused),
+        };
+        #[cfg(test)]
+        let injected = inject::compensation(&item.path);
+        #[cfg(not(test))]
+        let injected: Option<FsError> = None;
+        let removed = match injected {
+            Some(error) => Err(error),
+            None => crate::filesystem::directory::remove_empty_child(self.scope.root(), &item.path),
+        };
+        drop(issue);
+        // What the removal itself returned, never what a later step does.
+        self.compensation = match &removed {
+            Ok(_) => Compensation::Removed { recorded: false },
+            Err(error) if error.kind == FsErrorKind::Unavailable => Compensation::Unanswered,
+            Err(error) if error.kind == FsErrorKind::Uncertain => Compensation::Uncertain { recorded: false },
+            Err(_) => Compensation::NotApplied,
+        };
+        match removed {
+            Ok(true) => Acted::Issued(storage.made(
+                Facts::of(before),
+                Some(format_args!("compensated: the directory this operation created was removed after its registration was refused")),
+                |outcome| outcome.pending = false,
+            )),
+            Ok(false) => Acted::Issued(storage.made(
+                Facts::of(before),
+                Some(format_args!("compensated: nothing was left at its path after its registration was refused")),
+                |outcome| outcome.pending = false,
+            )),
+            Err(error) if error.kind == FsErrorKind::Unavailable => {
+                self.not_answering(&error, storage);
+                Acted::Revert
+            }
+            Err(error) if error.kind == FsErrorKind::Uncertain => Acted::Issued(storage.made(
+                Facts::of(before),
+                Some(format_args!("compensation uncertain: {error}")),
+                |outcome| {
+                    outcome.state = ItemState::Uncertain;
+                    outcome.pending = true;
+                },
+            )),
+            Err(error) => {
+                let refused = storage.text(format_args!("compensation of {} withheld: {error}", item.path));
+                self.condition(Condition::Refused(refused));
+                Acted::Revert
+            }
+        }
+    }
+
     /// The job's permit for exactly `scope`, verified to authorize it; a
     /// refusal ends the actions, nothing of it issued.
     fn permit<'e>(&mut self, execution: &'e Execution<'_>, scope: &IssueScope) -> Result<jobs::Issue<'e>, IssueRefused> {
@@ -2325,6 +2465,8 @@ impl Cleanup {
             recovered: self.recovered,
             issued: self.issued,
             replayed: self.replayed,
+            compensation: self.compensation,
+            phase: self.phase,
             observed: self.observed,
             dir_absent: self.dir_absent,
             residue: self.residue,
@@ -2433,6 +2575,13 @@ impl Cleanup {
                 if transition == Some(Transition::Replayed) {
                     self.replayed += 1;
                 }
+                if matches!(pending.action, CleanupAction::Compensate) && pending.issued.is_none() {
+                    self.compensation = match self.compensation {
+                        Compensation::Removed { .. } => Compensation::Removed { recorded: true },
+                        Compensation::Uncertain { .. } => Compensation::Uncertain { recorded: true },
+                        other => other,
+                    };
+                }
                 self.cursor = pending.cursor;
                 match pending.issued {
                     Some(refused) => self.end(End::NotIssued {
@@ -2449,6 +2598,7 @@ impl Cleanup {
                 if replayed {
                     self.replayed += 1;
                 }
+                self.phase = Some(Phase::Settled);
                 self.end(End::Settled { outcome, replayed })
             }
         }
@@ -2472,6 +2622,8 @@ impl Cleanup {
             observed,
             submitted,
             rounds,
+            compensation,
+            phase,
             dir,
             authority,
             request,
@@ -2502,6 +2654,8 @@ impl Cleanup {
             observed,
             submitted,
             rounds,
+            compensation,
+            phase,
             structure,
         };
         let Some(mut ending) = ending else {
@@ -2613,9 +2767,13 @@ fn with_facts(item: &mut ItemRecord, facts: &ItemOutcome) {
     item.detail.clone_from(&facts.detail);
 }
 
+/// The number of action steps [`due`] distinguishes.
+const ACTION_STEPS: u8 = 5;
+
 /// Whether the item at `index` of `items` has the action of `step` due, in
 /// dependency order (restorations, candidate removals, disposals, slot
-/// removals), and its disposal mode: `None` where it has none.
+/// removals, then the empty-only compensation of a created directory whose
+/// round was closed), and its disposal mode: `None` where it has none.
 fn due(
     step: u8,
     record: &OperationRecord,
@@ -2631,6 +2789,7 @@ fn due(
         1 if recovery::unneeded_candidate(items, index) => Some(None),
         2 if recovery::disposable_under(item, committed) => dispositions(record, item).map(Some),
         3 if recovery::withdrawn(item) => Some(None),
+        4 if recovery::compensable(item, reversed) => Some(None),
         _ => None,
     }
 }
@@ -2743,6 +2902,7 @@ impl<'c> Collected<'c> {
             conditions: self.kept,
             more: self.more,
             residue: self.residue,
+            phase: None,
         }
     }
 }
@@ -2793,6 +2953,10 @@ fn admit(
             withdrawn.detail = Some("disposal issued".to_owned());
             (CleanupAction::Dispose, withdrawn)
         }
+        // No pre-issue transition: the empty-only removal of the protected
+        // path is repeatable (`recovery::compensable`), and its protection
+        // is released only by the recorded result.
+        4 => (CleanupAction::Compensate, prior.clone()),
         _ => (CleanupAction::RemoveSlot, prior.clone()),
     };
     if before != prior {
@@ -2873,6 +3037,29 @@ impl Continuation for Cleanup {
             }
             None => Err(PersistenceError::Conflict("the cleanup has no pending write".to_owned())),
         }
+    }
+}
+
+/// A test's way to have the empty-only compensation of a path end with an
+/// error the storage it runs on cannot be made to return (an uncertain
+/// outcome): the removal is then not called, and the entry stays as it is.
+#[cfg(test)]
+pub(crate) mod inject {
+    use super::{FsError, FsErrorKind};
+    use std::sync::Mutex;
+
+    static COMPENSATIONS: Mutex<Vec<(String, FsErrorKind)>> = Mutex::new(Vec::new());
+
+    /// The next compensation of `path` ends with an error of `kind`.
+    pub(crate) fn compensation_fails(path: &str, kind: FsErrorKind) {
+        COMPENSATIONS.lock().unwrap().push((path.to_owned(), kind));
+    }
+
+    pub(super) fn compensation(path: &str) -> Option<FsError> {
+        let mut injected = COMPENSATIONS.lock().unwrap();
+        let index = injected.iter().position(|(p, _)| p == path)?;
+        let (_, kind) = injected.remove(index);
+        Some(FsError::new(kind, format!("injected for {path}")))
     }
 }
 

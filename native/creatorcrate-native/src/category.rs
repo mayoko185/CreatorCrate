@@ -88,7 +88,14 @@
 //! the directory's contained marker. A historical deletion recorded neither,
 //! so nothing of it is registered or restored; what a committed receipt of
 //! it authorizes is still carried out.
+//!
+//! The database-only management of an existing project's categories and
+//! the keyed creation of a disabled category (L3-D2) are [`management`]'s;
+//! the physical creation of a category's directory by an enabled Add or an
+//! enablement (L3-D1) is [`creation`]'s.
 
+pub mod creation;
+pub mod management;
 mod settlement;
 
 use std::fmt;
@@ -497,7 +504,9 @@ pub(crate) fn recovered_authority(
     let binding = match store.identified(id)? {
         Some(Identified::Category(binding)) => binding,
         Some(Identified::Malformed(why)) => return Ok(Err(why)),
-        Some(Identified::Generic) => return Ok(Err(format!("{} is not a category deletion", id.as_str()))),
+        Some(Identified::Generic | Identified::Creation(_)) => {
+            return Ok(Err(format!("{} is not a category deletion", id.as_str())));
+        }
         None => return Ok(Err(format!("{} does not exist", id.as_str()))),
     };
     if let Err(why) = bound_scope(scope, &binding) {

@@ -440,6 +440,36 @@ fn report_page_frame(
     encode::close(backing)
 }
 
+/// The complete job reply frame of `job`, header included, encoded exactly
+/// as a session encodes it, with the largest delivery ownership token: for
+/// the tests of the domains whose retained results it summarizes.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn job_reply_frame(id: u64, job: Snapshot) -> Vec<u8> {
+    const IDENTITY: Identity = Identity {
+        name: "creatorcrate-native-worker",
+        version: "0.1.0",
+        target: "test-target",
+        profile: "debug",
+    };
+    let session = Session {
+        jobs: None,
+        identity: &IDENTITY,
+        owners: None,
+        granted: Granted::default(),
+    };
+    let mut backing = Backing::default();
+    encode_reply(
+        Reply::Job {
+            id,
+            job,
+            owner: Some(u64::MAX),
+        },
+        &session,
+        &mut backing,
+    );
+    backing.bytes().to_vec()
+}
+
 /// Encodes `reply` as one complete frame.
 fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
     match reply {
@@ -454,7 +484,11 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
             }
             #[cfg(target_os = "linux")]
             if let Some(result) = &job.result {
-                if let Some(summary) = recovery::summary(result).or_else(|| crate::category::summary(result)) {
+                if let Some(summary) = recovery::summary(result)
+                    .or_else(|| crate::category::summary(result))
+                    .or_else(|| crate::category::management::summary(result))
+                    .or_else(|| crate::category::creation::summary(result))
+                {
                     envelope["result"] = summary;
                 } else if let Some(summary) = crate::generated::summary_view(result)
                     && let Value::Object(members) = &envelope
@@ -828,6 +862,15 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///   `crate::archive::CreateRequest`.
 /// - `watermark_create`: likewise; its specification is a
 ///   `crate::watermark::production::WatermarkRequest`.
+/// - `category_delete`: likewise; its specification is a
+///   `crate::category::Deletion`.
+/// - `category_catalogue`: likewise, under the grant
+///   `category-catalogue:<project>`; its specification is a
+///   `crate::category::management::Specified`.
+/// - `category_create`: likewise, under the grant
+///   `crate::category::creation::grant` of its target; its specification is
+///   a `crate::category::creation::Request` (an enabled Add, or an
+///   enablement whose directory exists or is created).
 ///
 /// Every `input` is a relative path beneath the composition's input root.
 /// Only syntax is checked here; inputs are opened in the execution lane.
@@ -930,6 +973,42 @@ fn submitted_work(
             .and_then(Value::as_str)
             .ok_or_else(|| malformed("a job requires a string \"project\""))?;
         let work = Work::Continuation(Box::new(crate::category::Deleting::new(
+            Arc::clone(recovery.composition),
+            grant.to_owned(),
+        )));
+        return Ok((grant.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::category::management::KIND {
+        // Its operation arrives at the gate, so only the production
+        // composition has it. Database-only and phased: it takes no project
+        // grant and no physical authority (L3-D2).
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        let grant = job
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+        let work = Work::Continuation(Box::new(crate::category::management::Managing::new(
+            Arc::clone(recovery.composition),
+            grant.to_owned(),
+        )));
+        return Ok((grant.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::category::creation::KIND.operation {
+        // Its target arrives at the gate, so only the production composition
+        // has it. It runs under its target's own grant and registers
+        // natively (L3-D1).
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        let grant = job
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+        let work = Work::Continuation(Box::new(crate::category::creation::Creating::new(
             Arc::clone(recovery.composition),
             grant.to_owned(),
         )));

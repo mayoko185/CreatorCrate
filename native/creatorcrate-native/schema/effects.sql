@@ -23,6 +23,14 @@
 -- Timestamps are UTC epoch milliseconds. operation_id, generation and
 -- permit_token are lowercase hex 128-bit values. Paths are relative to the
 -- operation's root.
+--
+-- The 'create_directory' effect (L3-D1) is the only value its item CHECK
+-- admits beyond the earlier schema's. A database holding that earlier list,
+-- with or without the registration identities below, is upgraded by the
+-- native writer, in the same immediate transaction as any REG-05 upgrade, by
+-- widening that one CHECK in place (persistence::schema): the stored rows,
+-- indexes and foreign keys are kept, and every value the earlier list admits
+-- keeps its meaning.
 
 CREATE TABLE native_operations (
     operation_id TEXT NOT NULL PRIMARY KEY
@@ -87,7 +95,7 @@ CREATE TABLE native_operation_items (
     operation_id TEXT NOT NULL REFERENCES native_operations (operation_id),
     ordinal INTEGER NOT NULL CHECK (typeof(ordinal) = 'integer' AND ordinal >= 0),
     effect TEXT NOT NULL
-        CHECK (effect IN ('publish', 'copy', 'move', 'replace', 'capture', 'remove')),
+        CHECK (effect IN ('publish', 'copy', 'move', 'replace', 'capture', 'remove', 'create_directory')),
     path TEXT NOT NULL CHECK (typeof(path) = 'text' AND length(path) BETWEEN 1 AND 4096),
     source_path TEXT
         CHECK (source_path IS NULL OR (typeof(source_path) = 'text' AND length(source_path) BETWEEN 1 AND 4096)),

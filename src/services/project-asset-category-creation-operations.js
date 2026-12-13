@@ -42,6 +42,15 @@
  * activity is recorded at the route's delivery boundary (first confirmed
  * commit only).
  *
+ * Native composition (L3-D2): the native worker owns the type's admission
+ * and completion (`category_catalogue`, `create_disabled`): its two ledger
+ * transactions, the category business rules, the append, the result
+ * identity and the receipt. The adapter is then registered with
+ * `completion: 'native'` and no `create`; the canonicalization, scope
+ * authorization, result resolution and refusal texts above stay the web
+ * layer's, and `presentNativeDisabledCategoryResult` presents what the
+ * worker resolved.
+ *
  * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
  * hook in this module captures or reaches an unrestricted connection,
  * repository or service.
@@ -241,15 +250,60 @@ function resolveDisabledCategoryResult({ db, scope, resultRefs }) {
   };
 }
 
+// A committed result as the native worker resolved it (L3-D2). The
+// delivered intent's slug presents a category only where the worker
+// established that intent's fingerprint agreement (`exact`), as the native
+// result reports no slug; otherwise, and for anything more, the
+// identity-paired reader is asked, which never substitutes another category.
+// Neither is evidence of the commit, which the worker alone reported.
+function presentNativeDisabledCategoryResult({ db, scope, operationId, result, intent, exact }) {
+  if (result?.state === 'deleted') return { state: 'deleted' };
+  const projectId = parseScope(scope);
+  if (result?.state !== 'available' || projectId === null || !Number.isSafeInteger(result.id)) {
+    return { state: 'unavailable' };
+  }
+  const record = result.record;
+  if (exact && record && record.id === result.id && record.project_id === projectId) {
+    return {
+      state: 'available',
+      result: {
+        id: record.id,
+        projectId: record.project_id,
+        displayName: record.display_name,
+        directorySlug: intent.directorySlug,
+        enabled: record.enabled === true,
+      },
+    };
+  }
+  const category = createProjectAssetCategoryCreationResultReader(db).findCreatedCategory(result.id, projectId, operationId);
+  if (!category) return { state: 'deleted' };
+  return {
+    state: 'available',
+    result: {
+      id: category.id,
+      projectId: category.project_id,
+      displayName: category.display_name,
+      directorySlug: category.directory_slug,
+      enabled: category.enabled === 1,
+    },
+  };
+}
+
 /**
  * The production disabled Project category creation adapter.
- * @param {{ projectsRoot: string }} deps - the configured Projects root, for
- *   the existing service's constructor only (never accessed).
+ * @param {{ projectsRoot: string, completion?: 'node'|'native' }} deps - the
+ *   configured Projects root, for the existing service's constructor only
+ *   (never accessed); `completion: 'native'` in the native composition,
+ *   whose worker admits and completes the type (L3-D2): the adapter then has
+ *   no `create`, so the outgoing completion below is unreachable there.
  */
-export function createProjectAssetCategoryCreationAdapters({ projectsRoot } = {}) {
+export function createProjectAssetCategoryCreationAdapters({ projectsRoot, completion = 'node' } = {}) {
   if (typeof projectsRoot !== 'string' || projectsRoot.length === 0) {
     throw new Error('createProjectAssetCategoryCreationAdapters requires a projectsRoot.');
   }
+  const execution = completion === 'native'
+    ? { completion: 'native', presentNativeResult: presentNativeDisabledCategoryResult }
+    : { create: createDisabledCategory(projectsRoot) };
   return [defineCreationAdapter({
     operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
     label: 'Add disabled category',
@@ -258,6 +312,7 @@ export function createProjectAssetCategoryCreationAdapters({ projectsRoot } = {}
     // Add, which the route keeps apart from this type.
     keyEnforcement: 'required',
     refusalCodes: Object.keys(PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS),
+    ...execution,
     parseScope(raw) {
       const projectId = parseScope(raw);
       return projectId === null ? null : projectDisabledCategoryCreationScope(projectId);
@@ -272,7 +327,6 @@ export function createProjectAssetCategoryCreationAdapters({ projectsRoot } = {}
       return Boolean(db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
     },
     canonicalize: canonicalizeDisabledCategory,
-    create: createDisabledCategory(projectsRoot),
     resolveResult: resolveDisabledCategoryResult,
     describeRefusal(code) {
       return PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS[code]

@@ -1477,6 +1477,14 @@ fn handover<'e>(
     {
         return Ok(Ok(Box::new(Refusing::new(format!("{}: {why}", id.as_str())))));
     }
+    // A category creation of this generation retains nothing and its round
+    // is registered or compensated only by its own settlement.
+    if record.label == crate::category::creation::LABEL && super::recovered_by_continuation(&record, store.generation()) {
+        return Ok(Ok(Box::new(Refusing::new(format!(
+            "{}: a category creation is never retried or disposed of; Check again registers or compensates it",
+            id.as_str()
+        )))));
+    }
     // A category deletion of this generation (any operation labelled one) is
     // never retried or disposed of through the synchronous path: its round
     // is never requested again, and its disposal is the shared targeted
@@ -2118,6 +2126,12 @@ fn attempt_registration(
             request.operation_id.as_str()
         ))));
     }
+    if label.as_deref() == Some(crate::category::creation::LABEL) {
+        return Err(unattempted(PersistenceError::Conflict(format!(
+            "{}: a category creation's round is registered only by its own settlement",
+            request.operation_id.as_str()
+        ))));
+    }
     if label.as_deref().is_some_and(registers_natively) {
         return Ok(match store.attempt_generated(request, next)? {
             Registered::Committed { reply, .. } => Settled {
@@ -2294,6 +2308,7 @@ fn condition_json(condition: &Condition) -> Value {
             json!(["restoration_refused", ordinal, bounded(error)])
         }
         Condition::KeptStage { ordinal, .. } => json!(["kept_stage", ordinal]),
+        Condition::CompensationDue { ordinal, .. } => json!(["compensation_due", ordinal]),
         Condition::CandidateDue { ordinal, .. } => json!(["candidate_due", ordinal]),
         Condition::PrivateDataMissing => json!("private_data_missing"),
         Condition::OtherGeneration(presence) => json!([

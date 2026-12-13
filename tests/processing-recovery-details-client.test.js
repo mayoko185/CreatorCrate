@@ -1637,4 +1637,26 @@ describe('native Recovery Details', () => {
       { label: 'Item 0', value: 'restoration_refused: move file x: File exists (os error 17)' },
     ]));
   });
+
+  it('words a refused category creation\'s due compensation and offers only what the worker lists', () => {
+    const due = (actions) => presentNativeRecoveryEntry(nativeEntry(OP_NATIVE, {
+      origin: 'native', label: 'category_create', phase: 'cleanup', actions,
+      conditions: [['compensation_due', 'directory wm-new: refused registration']],
+      items: [nativeItem(0, 'wm-new', { effect: 'create_directory', state: 'applied', conditions: [['compensation_due', 'not yet removed']] })],
+    }));
+    const offered = due(['check_again', 'keep']);
+    expect(offered.conditions).toContain(
+      'A folder created by a refused change is due to be removed; Check again removes it only while it is empty.',
+    );
+    expect(offered.items[0].notes).toContain(
+      'Its folder was created by a change that was refused; Check again removes it only if it is still empty.',
+    );
+    expect(offered.actions.map((action) => action.name)).toEqual(['keep']);
+    expect(offered.items[0].disposable).toBe(false);
+    // A diagnostic never grants an action the worker did not list.
+    expect(due([]).actions).toEqual([]);
+    expect(offered.technical).toEqual(expect.arrayContaining([
+      { label: 'Condition', value: 'compensation_due: directory wm-new: refused registration' },
+    ]));
+  });
 });

@@ -30,9 +30,26 @@
 //!   second, as a definite `Occupied` where the storage shows another entry
 //!   took the name (`publish`), so no reservation decides which ordinary
 //!   creation wins and the loser keeps no protection.
+//! - An exclusive directory creation (`create_directory`, L3-D1) is
+//!   incompatible with every other pending effect on its own entry or
+//!   beneath it, in any state, in either admission order: what registers or
+//!   compensates it is the empty directory it created, so nothing else may
+//!   create, replace or remove that entry, nor create or remove anything in
+//!   it (a publication would also create the missing directory itself),
+//!   until its registration or compensation releases it. Toward its
+//!   ancestors it is an ordinary creation.
 //! - Effects on siblings, on a shared parent directory, or on the parent of
 //!   another's creation are compatible. A copy's source is only read and
 //!   takes part in no comparison.
+//!
+//! **Observation.** A decision that keeps an existing entry as it was
+//! observed, without changing it (the enablement of a category whose
+//! directory exists, `crate::category::creation`), records no effect of its
+//! own; it is checked against the pending effects in its own transaction
+//! ([`observed_conflict`]) as [`Mutation::Observe`]: incompatible with
+//! another operation's pending removal of that entry or of an ancestor, and
+//! with its pending exclusive creation of that entry, either of which can
+//! take the observed entry away.
 //!
 //! **Directories.** A publication's missing directories are no item of
 //! their own: they are created inside the publication's admitted call
@@ -48,7 +65,7 @@ use std::fmt;
 
 use super::Scope;
 use crate::persistence::PersistenceError;
-use crate::persistence::records::{Effect, ItemState, OperationId, PendingEffect, Write};
+use crate::persistence::records::{Effect, ItemState, OperationId, PendingEffect, PendingObligation, Write};
 
 /// How the storage of a scope's binding compares names (RC02-D4a). No
 /// existing binding records it, and storage can differ by share and even by
@@ -82,8 +99,21 @@ pub(crate) enum Mutation {
     /// Creates the entry at the path: publication, copy, replacement,
     /// movement destination, restoration.
     Create,
+    /// Creates the directory at the path exclusively (L3-D1): a creation
+    /// whose registration, or refusal, depends on the directory at that
+    /// path being the empty one it created. Toward ancestors it is a
+    /// creation; on the same entry and beneath it it is incompatible with
+    /// every other pending effect, whatever that effect's state, so while it
+    /// is pending no other operation creates, replaces, removes or fills
+    /// that entry and its empty-only compensation can only find its own
+    /// directory there.
+    CreateDirectory,
     /// Removes the entry from the path: capture, movement source, removal.
     Vacate,
+    /// Keeps the existing entry at the path as it was observed, changing
+    /// nothing: never a recorded effect, only the footprint of a decision
+    /// checked by [`observed_conflict`].
+    Observe,
 }
 
 /// The entries an item's effect mutates.
@@ -94,6 +124,7 @@ pub(crate) fn footprint<'p>(
 ) -> Vec<(Mutation, &'p str)> {
     match effect {
         Effect::Publish | Effect::Copy | Effect::Replace => vec![(Mutation::Create, path)],
+        Effect::CreateDirectory => vec![(Mutation::CreateDirectory, path)],
         Effect::Capture | Effect::Remove => vec![(Mutation::Vacate, path)],
         Effect::Move => std::iter::once((Mutation::Create, path))
             .chain(source_path.map(|source| (Mutation::Vacate, source)))
@@ -126,11 +157,19 @@ pub(crate) fn relation(a: &str, b: &str, names: Names) -> Relation {
     }
 }
 
+/// Whether a mutation excludes every effect beneath its entry: a removal
+/// would carry it away, and an exclusive directory creation needs its
+/// directory empty until it is registered or compensated.
+fn excludes_beneath(mutation: Mutation) -> bool {
+    matches!(mutation, Mutation::Vacate | Mutation::CreateDirectory)
+}
+
 fn incompatible(own: Mutation, relation: Relation, other: Mutation, state: ItemState) -> bool {
     match relation {
         Relation::Unrelated => false,
-        Relation::Ancestor => own == Mutation::Vacate,
-        Relation::Descendant => other == Mutation::Vacate,
+        Relation::Ancestor => excludes_beneath(own),
+        Relation::Descendant => excludes_beneath(other),
+        Relation::Same if own == Mutation::Observe => excludes_beneath(other),
         Relation::Same => !(own == Mutation::Create
             && other == Mutation::Create
             && matches!(state, ItemState::Planned | ItemState::Applied)),
@@ -173,6 +212,21 @@ pub(crate) fn conflict(
 ) -> Result<Option<Conflict>, PersistenceError> {
     let others = w.pending_effects(scope.project_id, &scope.root_label, own)?;
     Ok(first_conflict(footprint, &others, scope.names))
+}
+
+/// The first pending effect, of any unsettled operation under `scope`, that
+/// is incompatible with keeping the existing entry at `path` as it was
+/// observed ([`Mutation::Observe`]), read in the caller's transaction so that
+/// the decision that relies on the observation commits only where no such
+/// effect is pending. Rows are read one at a time and the reading stops at
+/// the first such effect, holding nothing per row.
+pub(crate) fn observed_conflict(w: &Write<'_>, scope: &Scope, path: &str) -> Result<Option<PendingObligation>, PersistenceError> {
+    let names = scope.names;
+    w.first_pending_effect(scope.project_id, &scope.root_label, &mut |effect, held_path, source| {
+        footprint(effect, held_path, source).into_iter().any(|(theirs, held)| {
+            incompatible(Mutation::Observe, relation(path, held, names), theirs, ItemState::Planned)
+        })
+    })
 }
 
 pub(crate) fn first_conflict(
@@ -267,5 +321,83 @@ mod tests {
         assert!(first_conflict(&create, &[alias], Names::Folded).is_some());
         let alias = other(Effect::Capture, "Out/A.png", None, Applied);
         assert!(first_conflict(&create, &[alias], Names::Exact).is_none());
+    }
+
+    #[test]
+    fn an_exclusive_directory_creation_holds_its_entry_alone() {
+        use ItemState::{Applied, NotApplied, Planned, Uncertain};
+        let directory = [(Mutation::CreateDirectory, "wm")];
+        for state in [Planned, Applied, Uncertain, NotApplied] {
+            for effect in [Effect::Publish, Effect::CreateDirectory, Effect::Capture, Effect::Replace] {
+                let held = other(effect, "wm", None, state);
+                assert!(first_conflict(&directory, &[held], Names::Exact).is_some(), "{effect:?} {state:?}");
+            }
+            // Every other creation of the entry is refused while it is pending.
+            let pending = other(Effect::CreateDirectory, "wm", None, state);
+            assert!(first_conflict(&[(Mutation::Create, "wm")], &[pending], Names::Exact).is_some());
+        }
+        // Folded names compare as one entry; exact ones as the binding says.
+        assert!(first_conflict(&directory, &[other(Effect::CreateDirectory, "WM", None, Planned)], Names::Folded).is_some());
+        assert!(first_conflict(&directory, &[other(Effect::CreateDirectory, "WM", None, Planned)], Names::Exact).is_none());
+        // Nothing may be created, replaced, moved in or out, or captured
+        // beneath it while it is pending, whichever was admitted first: the
+        // descendant refused while the directory creation is pending, and the
+        // directory creation refused while the descendant effect is.
+        let beneath = [
+            (Effect::Publish, "wm/a.png", None),
+            (Effect::Copy, "wm/a.png", Some("art/a.png")),
+            (Effect::Replace, "wm/a.png", None),
+            (Effect::Move, "wm/a.png", Some("art/a.png")),
+            (Effect::Move, "art/a.png", Some("wm/a.png")),
+            (Effect::Capture, "wm/a", None),
+            (Effect::Remove, "wm/a/b.png", None),
+            (Effect::CreateDirectory, "WM/x", None),
+        ];
+        for state in [Planned, Applied, Uncertain, NotApplied] {
+            for (effect, path, source) in beneath {
+                let held = other(effect, path, source, state);
+                assert!(first_conflict(&directory, &[held], Names::Folded).is_some(), "{effect:?} {path} {state:?}");
+                let own = footprint(effect, path, source);
+                let pending = other(Effect::CreateDirectory, "wm", None, state);
+                assert!(first_conflict(&own, &[pending], Names::Folded).is_some(), "{effect:?} {path} {state:?}");
+            }
+        }
+        // Vacating it or its ancestor is incompatible, as is creating it
+        // while an ancestor is vacated; creating its ancestor is not.
+        assert!(first_conflict(&[(Mutation::Vacate, "wm")], &[other(Effect::CreateDirectory, "wm", None, Applied)], Names::Exact).is_some());
+        assert!(first_conflict(&[(Mutation::CreateDirectory, "a/wm")], &[other(Effect::Capture, "a", None, Applied)], Names::Exact).is_some());
+        assert!(first_conflict(&[(Mutation::CreateDirectory, "a/wm")], &[other(Effect::Publish, "a", None, Applied)], Names::Exact).is_none());
+        assert!(first_conflict(&[(Mutation::Create, "a")], &[other(Effect::CreateDirectory, "a/wm", None, Applied)], Names::Exact).is_none());
+        // Siblings and names that only share a prefix are independent, and
+        // exact names compare as the binding says.
+        assert!(first_conflict(&directory, &[other(Effect::CreateDirectory, "art", None, Applied)], Names::Exact).is_none());
+        assert!(first_conflict(&directory, &[other(Effect::Publish, "wm2/a.png", None, Applied)], Names::Folded).is_none());
+        assert!(first_conflict(&[(Mutation::Create, "art/a.png")], &[other(Effect::CreateDirectory, "wm", None, Applied)], Names::Folded).is_none());
+        assert!(first_conflict(&directory, &[other(Effect::Publish, "WM/a.png", None, Applied)], Names::Exact).is_none());
+    }
+
+    #[test]
+    fn an_observed_entry_conflicts_only_with_what_can_take_it_away() {
+        use ItemState::{Applied, Planned};
+        let observed = |held: PendingEffect, names| {
+            let footprint = footprint(held.effect, &held.path, held.source_path.as_deref());
+            footprint.into_iter().any(|(theirs, path)| {
+                incompatible(Mutation::Observe, relation("wm", path, names), theirs, held.state)
+            })
+        };
+        // Its removal, its ancestor's removal, a movement away and another's
+        // exclusive creation of the entry take the observed entry away.
+        assert!(observed(other(Effect::Capture, "wm", None, Applied), Names::Exact));
+        assert!(observed(other(Effect::Remove, "", None, Planned), Names::Exact));
+        assert!(observed(other(Effect::Move, "art", Some("wm"), Planned), Names::Exact));
+        assert!(observed(other(Effect::CreateDirectory, "WM", None, Planned), Names::Folded));
+        // Ordinary creations of the entry, effects beneath it, siblings and
+        // a copy's source leave it in place.
+        assert!(!observed(other(Effect::Publish, "wm", None, Planned), Names::Exact));
+        assert!(!observed(other(Effect::Publish, "wm/a.png", None, Applied), Names::Exact));
+        assert!(!observed(other(Effect::Capture, "wm/a.png", None, Applied), Names::Exact));
+        assert!(!observed(other(Effect::CreateDirectory, "art", None, Applied), Names::Exact));
+        assert!(!observed(other(Effect::Copy, "art/a", Some("wm"), Planned), Names::Exact));
+        assert!(!observed(other(Effect::CreateDirectory, "WM", None, Planned), Names::Exact));
     }
 }
