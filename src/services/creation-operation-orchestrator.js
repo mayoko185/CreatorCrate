@@ -100,7 +100,14 @@ const OUTCOME_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_.[\]-]{0,63}$/;
 const MAX_REFUSAL_FIELDS = 32;
 const MAX_REFUSAL_MESSAGE = 300;
-const RESERVED_OUTCOME_CODES = new Set([CLOSED_BY_OWNER]);
+/**
+ * Outcome code of the operator's separately confirmed no-effect closure after
+ * a declared irrecoverable pepper loss (NAA-WP7-C-D08), written only by the
+ * native offline replacement before replacement authority is operational.
+ * Reserved so no adapter can produce it.
+ */
+export const CLOSED_AFTER_PEPPER_LOSS = 'CLOSED_AFTER_PEPPER_LOSS';
+const RESERVED_OUTCOME_CODES = new Set([CLOSED_BY_OWNER, CLOSED_AFTER_PEPPER_LOSS]);
 
 /**
  * A controlled, definitive domain refusal thrown by an adapter's `create`.
@@ -422,7 +429,7 @@ function sanitizeRefusalFields(fields) {
  * those values with verifyTicket (MAC, installation, owner). Returns null for
  * anything that is not shaped like a ticket.
  */
-function peekTicketTarget(ticket) {
+export function peekTicketTarget(ticket) {
   if (typeof ticket !== 'string' || ticket.length === 0 || ticket.length > MAX_CREATION_TICKET_LENGTH) return null;
   const parts = ticket.split('.');
   if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[1])) return null;
@@ -501,7 +508,14 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
     if (registry.has(adapter.operationType)) throw new CreationAdapterContractError('Duplicate adapter operationType.');
     registry.set(adapter.operationType, adapter);
   }
+  return buildOrchestrator({ db, repository, service, registry, applicationLogger });
+}
 
+// One orchestrator over `service`. `forRequest` binds the same
+// adapters, database and ledger to the service of one web request in the
+// connected composition (createNativeRequestCreationService), whose owner,
+// ticket verifications and fingerprints the native owner established first.
+function buildOrchestrator({ db, repository, service, registry, applicationLogger }) {
   function log(level, event, context) {
     try {
       applicationLogger?.[level]?.({
@@ -814,8 +828,111 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
     }
   }
 
+  // The claims a verification-only recovery ticket of `row` carries: what
+  // verifying such a ticket for its own owner always yields.
+  function rowClaims(row) {
+    return Object.freeze({
+      version: 1, installationId: null, generation: row.generation, operationId: row.operationId,
+      operationType: row.operationType, targetScope: row.targetScope, admissionDeadline: row.admissionDeadline,
+      ownerKey: row.ownerKey, capability: 'verify',
+    });
+  }
+
+  // The owned row `operationId` names for a recovery read or Close, after
+  // the scope's authorization; or a final disposition.
+  function ownedRow({ ownerKey, operationType, scope: rawScope, operationId, context: rawContext }) {
+    const context = ownedContext(ownerKey, rawContext);
+    if (!context) return { disposition: 'not-found' };
+    const adapter = registry.get(operationType);
+    if (!adapter) return { disposition: 'unsupported-type' };
+    const scope = adapter.parseScope(rawScope);
+    if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
+    if (typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)) return { disposition: 'input-invalid' };
+    if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
+    const row = db.transaction(() => repository.findOwnedOperationById({ operationId, ownerKey }))();
+    if (!row || row.operationType !== operationType || row.targetScope !== scope) return { disposition: 'not-found' };
+    return { adapter, scope, row, context };
+  }
+
   const orchestrator = {
     isAvailable: available,
+
+    /** This orchestrator over another request's service. */
+    forRequest(requestService) {
+      return buildOrchestrator({ db, repository, service: requestService, registry, applicationLogger });
+    },
+
+    /**
+     * The checks an original issuance makes before anything is
+     * issued (the caller's owner, the registered type, its canonical scope
+     * and the scope's authorization), with the issuance policy it needs:
+     * `{ ok: true, adapter, scope, exclusive }` or a final disposition. The
+     * native issuance then decides eligibility and writes the row.
+     */
+    issuancePreflight({ ownerKey, operationType, scope: rawScope, context: rawContext = {}, exclusive = false }) {
+      const context = ownedContext(ownerKey, rawContext);
+      if (!context) return { disposition: 'not-found' };
+      const adapter = registry.get(operationType);
+      if (!adapter) return { disposition: 'unsupported-type' };
+      const scope = adapter.parseScope(rawScope);
+      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
+      if (authorize(adapter, scope, context, 'issue') !== true) return { disposition: 'scope-not-found' };
+      return { ok: true, adapter, scope, exclusive: exclusive || adapter.issuance === 'exclusive' };
+    },
+
+    /**
+     * The issued disposition of a native original issuance outcome,
+     * after the expired-ticket cleanup `issue` performs.
+     */
+    issuedDisposition({ adapter, operationType, scope, issued }) {
+      try {
+        repository.deleteExpiredUnadmitted({ now: service.now(), limit: ISSUE_CLEANUP_BATCH });
+      } catch (error) {
+        log('warn', 'creation.cleanup.failed', { errorName: error?.name });
+      }
+      return {
+        disposition: 'issued', operationId: issued.operationId, operationType, scope,
+        ticket: issued.ticket, issuedAt: issued.issuedAt, admissionDeadline: issued.admissionDeadline,
+        keyEnforcement: adapter.keyEnforcement,
+      };
+    },
+
+    /**
+     * The canonical fingerprint bytes `admit` (or
+     * `verifyNativeDelivery`) will compute for this delivery, or null when
+     * its canonicalization fails (the delivery then reports that itself).
+     * Read-only; the caller has them fingerprinted natively first.
+     */
+    canonicalPayloadBytes({ ownerKey, operationType, scope, input, context = {} }) {
+      const admittedContext = ownedContext(ownerKey, context);
+      const adapter = registry.get(operationType);
+      if (!admittedContext || !adapter) return null;
+      try {
+        const canonical = adapter.canonicalize(input, { scope, context: admittedContext });
+        if (isThenable(canonical)) {
+          observeRefusedThenable(adapter, 'canonicalize', canonical);
+          return null;
+        }
+        if (!canonical || typeof canonical !== 'object') return null;
+        return Buffer.from(encodeFingerprintFields(canonical.fingerprintFields));
+      } catch {
+        return null;
+      }
+    },
+
+    /**
+     * `recover`'s read without a reconstructed ticket: the owned
+     * row's authoritative status, and whether it is deliverable. The
+     * verification-only ticket comes from a native `creation_recover` (or
+     * `creation_resume`) issuance.
+     */
+    recoveryStatus(request) {
+      const found = ownedRow(request);
+      if (!found.row) return found;
+      const disposition = statusOfClaims(found.adapter, rowClaims(found.row), found.context);
+      const deliverable = disposition.disposition === 'issued' || disposition.disposition === 'accepted';
+      return { disposition, deliverable, scope: found.scope };
+    },
 
     getAdapter(operationType) {
       return registry.get(operationType) ?? null;
@@ -1283,18 +1400,11 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
      * execution models need recovery) applies unchanged.
      */
     closeById({ ownerKey, operationType, scope: rawScope, operationId, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const adapter = registry.get(operationType);
-      if (!adapter) return { disposition: 'unsupported-type' };
-      const scope = adapter.parseScope(rawScope);
-      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-      if (typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)) return { disposition: 'input-invalid' };
-      if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
-      const row = db.transaction(() => repository.findOwnedOperationById({ operationId, ownerKey }))();
-      if (!row || row.operationType !== operationType || row.targetScope !== scope) return { disposition: 'not-found' };
-      // Close needs no payload: the verification-only ticket suffices.
-      return orchestrator.close({ ticket: service.recoveryTicket(row), ownerKey, context });
+      const found = ownedRow({ ownerKey, operationType, scope: rawScope, operationId, context: rawContext });
+      if (!found.row) return found;
+      // Close needs no payload: the owned row's own claims, which its
+      // verification-only ticket would carry, suffice (no ticket is made).
+      return closeClaims(found.adapter, rowClaims(found.row), found.context);
     },
 
     /** Presentation helpers of a registered adapter (native recovery page). */
@@ -1340,112 +1450,124 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
       if (!adapter) return { disposition: 'not-found' };
       const verified = verify(ticket, ownerKey, target.operationType, target.targetScope);
       if (!verified.ok) return verified.disposition;
-      const { claims } = verified;
-      let step;
-      try {
-        step = db.transaction(() => {
-          const at = service.now();
-          const currentGeneration = repository.getCurrentGeneration();
-          const operation = repository.findOwnedOperation(identityOf(claims));
-          if (operation && (operation.operationType !== claims.operationType || operation.targetScope !== claims.targetScope)) {
-            return { kind: 'not-found' };
-          }
-          if (claims.generation !== currentGeneration) return { kind: 'timeline', operation };
-          if (!operation) return { kind: at >= claims.admissionDeadline ? 'expired' : 'missing' };
-          if (operation.state === 'committed' || operation.state === 'rejected' || operation.state === 'closed') {
-            return { kind: 'terminal', operation };
-          }
-          if (operation.state === 'issued' && at >= operation.admissionDeadline) return { kind: 'expired' };
-          if (operation.state === 'accepted' && adapter.execution !== 'database') {
-            const eligibility = readScoped(`${adapter.operationType} closeEligibility()`,
-              (scoped) => adapter.closeEligibility({ db: scoped, operation: describeOperation(operation, currentGeneration) }));
-            if (eligibility !== 'closable') {
-              return { kind: eligibility === 'processing' ? 'processing' : 'recovery-required' };
-            }
-          }
-          const closed = repository.close({
-            ...identityOf(claims), expectedState: operation.state, outcomeCode: CLOSED_BY_OWNER, now: at,
-          });
-          if (!closed.transitioned) throw new CreationOperationIntegrityError('Close could not fence an eligible operation.');
-          return { kind: 'closed-new', operation: closed.operation };
-        }).immediate();
-      } catch (error) {
-        if (isBusyError(error)) return base(claims, { disposition: 'contention', retryable: true, retryAfterSeconds: 1 });
-        log('error', 'creation.close.failed', { operationType: claims.operationType, errorName: error?.name });
-        return base(claims, { disposition: 'outcome-unknown', retryable: true });
-      }
-      if (step.kind === 'closed-new') return base(claims, { disposition: 'closed', replayed: false, outcomeCode: CLOSED_BY_OWNER });
-      if (step.kind === 'processing' || step.kind === 'recovery-required') {
-        return base(claims, { disposition: step.kind, retryable: step.kind === 'processing', retryAfterSeconds: 2 });
-      }
-      return mapStep(adapter, claims, step, context);
+      return closeClaims(adapter, verified.claims, context);
     },
 
     /**
      * Owner-scoped recovery listing for one registered type and authorized
-     * scope: one bounded page, no tickets, fingerprints or payloads. Unused
-     * tickets ('issued'/'expired') are distinguished from admitted
-     * submissions ('accepted') and terminal receipts.
-     *
-     * ID-F2 — bounded traversal. Pages follow RECOVERY_RANKS order (admitted
-     * unresolved, then unused deliverable, then history), newest first within
-     * a rank, operation id as the unique tie-breaker; `nextCursor` (null on
-     * the last page) continues after the last row returned. Each page is one
-     * read snapshot. Across pages: with no changes every row is returned
-     * exactly once; a row whose rank changes between reads (resolved, expired)
-     * may be seen again in its new rank or, if it moved to a rank already
-     * passed, not again; an operation issued after the traversal began sorts
-     * before the cursor and appears on the next first page. `counts` are the
-     * scope's current totals of admitted unresolved and unused deliverable
-     * operations, so a client can say how many need attention without reading
-     * every page.
+     * scope; see `listOperations` below.
      */
-    list({ ownerKey, operationType, scope: rawScope, limit = DEFAULT_RECOVERY_LIMIT, cursor = null, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const adapter = registry.get(operationType);
-      if (!adapter) return { disposition: 'unsupported-type' };
-      const scope = adapter.parseScope(rawScope);
-      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECOVERY_LIMIT) return { disposition: 'invalid-limit' };
-      let after = null;
-      if (cursor !== null && cursor !== undefined) {
-        after = decodeRecoveryCursor(cursor);
-        if (!after) return { disposition: 'invalid-cursor' };
-      }
-      if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
-      const { at, currentGeneration, page, counts } = db.transaction(() => {
-        const now = service.now();
-        return {
-          at: now,
-          currentGeneration: repository.getCurrentGeneration(),
-          page: repository.pageOwnerScopeOperations({ ownerKey, operationType, targetScope: scope, now, limit, after }),
-          counts: repository.countOwnerScopeAttention({ ownerKey, operationType, targetScope: scope, now }),
-        };
-      })();
-      const operations = page.rows.map(({ rank, operation: row }) => {
-        const summary = describeOperation(row, currentGeneration);
-        let category;
-        if (!summary.currentTimeline) category = 'historical';
-        else if (row.state === 'issued') category = at >= row.admissionDeadline ? 'expired-unused' : 'unused';
-        else if (row.state === 'accepted') category = 'submitted-unresolved';
-        else category = row.state;
-        // Whether the generic atomic Close can fence it (ID-03 native view).
-        const closable = summary.currentTimeline
-          && (category === 'unused' || (category === 'submitted-unresolved' && adapter.execution === 'database'));
-        return { ...summary, category, rank, closable, result: resolveResult(adapter, row, context) };
-      });
-      const last = page.rows.at(-1);
-      return {
-        disposition: 'listed', operationType, scope, operations,
-        nextCursor: page.more && last
-          ? encodeRecoveryCursor({ rank: last.rank, issuedAt: last.operation.issuedAt, operationId: last.operation.operationId })
-          : null,
-        counts,
-        // ID-03 field, now the scope total (not only this page).
-        unresolvedCount: counts.accepted,
-      };
+    list(request) {
+      return listOperations(request);
     },
   };
+
+  // The atomic Close of verified `claims`.
+  function closeClaims(adapter, claims, context) {
+    let step;
+    try {
+      step = db.transaction(() => {
+        const at = service.now();
+        const currentGeneration = repository.getCurrentGeneration();
+        const operation = repository.findOwnedOperation(identityOf(claims));
+        if (operation && (operation.operationType !== claims.operationType || operation.targetScope !== claims.targetScope)) {
+          return { kind: 'not-found' };
+        }
+        if (claims.generation !== currentGeneration) return { kind: 'timeline', operation };
+        if (!operation) return { kind: at >= claims.admissionDeadline ? 'expired' : 'missing' };
+        if (operation.state === 'committed' || operation.state === 'rejected' || operation.state === 'closed') {
+          return { kind: 'terminal', operation };
+        }
+        if (operation.state === 'issued' && at >= operation.admissionDeadline) return { kind: 'expired' };
+        if (operation.state === 'accepted' && adapter.execution !== 'database') {
+          const eligibility = readScoped(`${adapter.operationType} closeEligibility()`,
+            (scoped) => adapter.closeEligibility({ db: scoped, operation: describeOperation(operation, currentGeneration) }));
+          if (eligibility !== 'closable') {
+            return { kind: eligibility === 'processing' ? 'processing' : 'recovery-required' };
+          }
+        }
+        const closed = repository.close({
+          ...identityOf(claims), expectedState: operation.state, outcomeCode: CLOSED_BY_OWNER, now: at,
+        });
+        if (!closed.transitioned) throw new CreationOperationIntegrityError('Close could not fence an eligible operation.');
+        return { kind: 'closed-new', operation: closed.operation };
+      }).immediate();
+    } catch (error) {
+      if (isBusyError(error)) return base(claims, { disposition: 'contention', retryable: true, retryAfterSeconds: 1 });
+      log('error', 'creation.close.failed', { operationType: claims.operationType, errorName: error?.name });
+      return base(claims, { disposition: 'outcome-unknown', retryable: true });
+    }
+    if (step.kind === 'closed-new') return base(claims, { disposition: 'closed', replayed: false, outcomeCode: CLOSED_BY_OWNER });
+    if (step.kind === 'processing' || step.kind === 'recovery-required') {
+      return base(claims, { disposition: step.kind, retryable: step.kind === 'processing', retryAfterSeconds: 2 });
+    }
+    return mapStep(adapter, claims, step, context);
+  }
+
+  /**
+   * Owner-scoped recovery listing for one registered type and authorized
+   * scope: one bounded page, no tickets, fingerprints or payloads. Unused
+   * tickets ('issued'/'expired') are distinguished from admitted
+   * submissions ('accepted') and terminal receipts.
+   *
+   * ID-F2 — bounded traversal. Pages follow RECOVERY_RANKS order (admitted
+   * unresolved, then unused deliverable, then history), newest first within
+   * a rank, operation id as the unique tie-breaker; `nextCursor` (null on
+   * the last page) continues after the last row returned. Each page is one
+   * read snapshot. Across pages: with no changes every row is returned
+   * exactly once; a row whose rank changes between reads (resolved, expired)
+   * may be seen again in its new rank or, if it moved to a rank already
+   * passed, not again; an operation issued after the traversal began sorts
+   * before the cursor and appears on the next first page. `counts` are the
+   * scope's current totals of admitted unresolved and unused deliverable
+   * operations, so a client can say how many need attention without reading
+   * every page.
+   */
+  function listOperations({ ownerKey, operationType, scope: rawScope, limit = DEFAULT_RECOVERY_LIMIT, cursor = null, context: rawContext = {} }) {
+    const context = ownedContext(ownerKey, rawContext);
+    if (!context) return { disposition: 'not-found' };
+    const adapter = registry.get(operationType);
+    if (!adapter) return { disposition: 'unsupported-type' };
+    const scope = adapter.parseScope(rawScope);
+    if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECOVERY_LIMIT) return { disposition: 'invalid-limit' };
+    let after = null;
+    if (cursor !== null && cursor !== undefined) {
+      after = decodeRecoveryCursor(cursor);
+      if (!after) return { disposition: 'invalid-cursor' };
+    }
+    if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
+    const { at, currentGeneration, page, counts } = db.transaction(() => {
+      const now = service.now();
+      return {
+        at: now,
+        currentGeneration: repository.getCurrentGeneration(),
+        page: repository.pageOwnerScopeOperations({ ownerKey, operationType, targetScope: scope, now, limit, after }),
+        counts: repository.countOwnerScopeAttention({ ownerKey, operationType, targetScope: scope, now }),
+      };
+    })();
+    const operations = page.rows.map(({ rank, operation: row }) => {
+      const summary = describeOperation(row, currentGeneration);
+      let category;
+      if (!summary.currentTimeline) category = 'historical';
+      else if (row.state === 'issued') category = at >= row.admissionDeadline ? 'expired-unused' : 'unused';
+      else if (row.state === 'accepted') category = 'submitted-unresolved';
+      else category = row.state;
+      // Whether the generic atomic Close can fence it (ID-03 native view).
+      const closable = summary.currentTimeline
+        && (category === 'unused' || (category === 'submitted-unresolved' && adapter.execution === 'database'));
+      return { ...summary, category, rank, closable, result: resolveResult(adapter, row, context) };
+    });
+    const last = page.rows.at(-1);
+    return {
+      disposition: 'listed', operationType, scope, operations,
+      nextCursor: page.more && last
+        ? encodeRecoveryCursor({ rank: last.rank, issuedAt: last.operation.issuedAt, operationId: last.operation.operationId })
+        : null,
+      counts,
+      // ID-03 field, now the scope total (not only this page).
+      unresolvedCount: counts.accepted,
+    };
+  }
   return Object.freeze(orchestrator);
 }

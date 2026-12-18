@@ -1539,7 +1539,7 @@ impl Continuation for Creating {
             Completion::Stopped | Completion::Unauthorized if self.claiming => {
                 self.create(execution, Err(IssueRefused::NotOwned))
             }
-            Completion::Unauthorized | Completion::Claimed | Completion::Settled | Completion::Unowned => {
+            Completion::Unauthorized | Completion::Claimed | Completion::Settled | Completion::Unowned | Completion::Authenticated(_) => {
                 Next::Done(Err("a category creation waits for no other claim or settlement".to_owned()))
             }
             Completion::Stopped | Completion::Retired => {

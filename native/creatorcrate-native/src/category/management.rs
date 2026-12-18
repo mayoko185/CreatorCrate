@@ -57,7 +57,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::jobs::{
-    Class, Completion, Continuation, Decision, Declared, Disposition, Execution, Identity, Need, Next, Reservation,
+    Class, SpecificationAuthority, Completion, Continuation, Decision, Declared, Disposition, Execution, Identity, Need, Next, Reservation,
     Resource, Retained, Wait, WriteClass, WriteOutcome, Written,
 };
 use crate::persistence::PersistenceError;
@@ -269,7 +269,20 @@ impl Specified {
     ///   `capability`: `deliver` or `verify`), `"fingerprint"` (`version`,
     ///   `digest`) and `"intent"` (`display_name`, `directory_slug`, exactly
     ///   as submitted); the scope must be the project's.
+    #[cfg(test)]
     pub fn parse(bytes: &[u8], grant: &str) -> Result<Specified, String> {
+        Specified::parse_admitted(bytes, grant, SpecificationAuthority::Unbound)
+    }
+
+    /// [`Specified::parse`] for a specification accepted as `admission`
+    /// says (NAA-WP5-C). Under request-bound authority a keyed creation is
+    /// accepted only if its claims, owner key, fingerprint and intent are
+    /// exactly what the authority bound from the request's own evidence
+    /// (the ticket it verified for the owner it derived, and the fingerprint
+    /// it derived from the intent); its client's values are never taken on
+    /// their form alone. Without an authentication owner (`Unbound`, the
+    /// dormant compositions) nothing is bound.
+    pub fn parse_admitted(bytes: &[u8], grant: &str, admission: SpecificationAuthority) -> Result<Specified, String> {
         match json::validate(bytes, &|| false) {
             Ok(()) => {}
             Err(json::Invalid::Syntax(e)) => return Err(format!("the specification is not JSON: {e}")),
@@ -357,14 +370,34 @@ impl Specified {
                 )?;
                 let intent = intent.filter(Node::is_object).ok_or("\"intent\" must be an object")?;
                 let [display_name, directory_slug] = intent.fields(["display_name", "directory_slug"]);
-                Request::CreateDisabled {
-                    claims,
-                    fingerprint,
-                    intent: Intent {
-                        display_name: text(display_name, "intent.display_name")?,
-                        directory_slug: text(directory_slug, "intent.directory_slug")?,
-                    },
+                let intent = Intent {
+                    display_name: text(display_name, "intent.display_name")?,
+                    directory_slug: text(directory_slug, "intent.directory_slug")?,
+                };
+                #[cfg(target_os = "linux")]
+                if let SpecificationAuthority::Authorized { creation } = admission {
+                    let creation = creation.ok_or("a keyed creation is accepted only under its request's own creation authority")?;
+                    let parts = crate::authentication::admission::CreationParts {
+                        owner_key: &text(owner_key, "claims.owner_key")?,
+                        operation_id: claims.operation_id(),
+                        generation: &text(generation, "claims.generation")?,
+                        operation_type: &text(operation_type, "claims.operation_type")?,
+                        target_scope: &text(target_scope, "claims.target_scope")?,
+                        admission_deadline: positive_id(deadline, "claims.admission_deadline")?,
+                        capability: match capability {
+                            Capability::Deliver => "deliver",
+                            Capability::Verify => "verify",
+                        },
+                        fingerprint_version: positive_id(version, "fingerprint.version")?,
+                        fingerprint: &text(digest, "fingerprint.digest")?,
+                        display_name: &intent.display_name,
+                        directory_slug: &intent.directory_slug,
+                    };
+                    if !creation.binds(&parts) {
+                        return Err("the keyed creation is not the one its request's authority verified".to_owned());
+                    }
                 }
+                Request::CreateDisabled { claims, fingerprint, intent }
             }
             _ => {
                 return Err(format!(
@@ -373,6 +406,9 @@ impl Specified {
                 ));
             }
         };
+        if matches!(admission, SpecificationAuthority::Authorized { creation: Some(_) }) && !matches!(request, Request::CreateDisabled { .. }) {
+            return Err("a creation authority binds only a keyed creation".to_owned());
+        }
         Ok(Specified { project, request })
     }
 }
@@ -609,7 +645,7 @@ impl Managing {
     }
 
     fn start(mut self: Box<Self>, specification: crate::jobs::Specification) -> Next {
-        let specified = match Specified::parse(&specification.bytes, &self.grant) {
+        let specified = match Specified::parse_admitted(&specification.bytes, &self.grant, specification.admission) {
             Ok(specified) => specified,
             Err(error) => return Next::Done(Err(bounded(format_args!("{error}")))),
         };
@@ -947,7 +983,7 @@ impl Continuation for Managing {
                 self.end(execution)
             }
             Completion::Written(written) => self.written(execution, written),
-            Completion::Claimed | Completion::Settled | Completion::Unowned | Completion::Unauthorized => {
+            Completion::Claimed | Completion::Settled | Completion::Unowned | Completion::Unauthorized | Completion::Authenticated(_) => {
                 Next::Done(Err("a category catalogue job waits for no claim or settlement".to_owned()))
             }
         }

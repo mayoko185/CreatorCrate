@@ -16,6 +16,9 @@ import { createComicRuntime, reportComicRuntimeClose, reportComicRuntimeStart } 
 import { ASSET_MODES, resolveAssetMode } from './app.js';
 import { createManagedCredentialProvider, CredentialError } from './auth/credential-provider.js';
 import { ensureAuthEnablement, AuthStateError } from './auth/auth-state.js';
+import { createNativeAuthority } from './auth/native-authority.js';
+import { assertNoNativeAuthority, NativeInstallationError } from './auth/native-installation-guard.js';
+import { NATIVE_CHANNEL_VARIABLE, connectNativeHost } from './native/worker-supervisor.js';
 import {
   AssetManifestError,
   createAssetManifest,
@@ -204,7 +207,76 @@ async function finishComicClose(comicClosing, applicationLogger) {
   }
 }
 
-async function main() {
+// How long a frontend launched by the native host waits for the host's
+// authentication owner to become ready (the host launches it before its
+// owner's opening completes; RET-01 governs the host, not this wait).
+const HOST_AUTHENTICATION_READY_MS = 60_000;
+
+/**
+ * Connects this frontend to its native host and reads the native
+ * authentication owner's standing once it is ready. It runs before the
+ * application database is opened or migrated, so nothing of the installation
+ * is touched until the channel, its handshake, its capabilities and the
+ * owner's readiness are established. Any failure stops startup (status 1,
+ * which the host treats as its frontend's failure); no other authority is
+ * ever composed.
+ */
+async function connectHostAuthority(channelValue) {
+  const fail = async (message, connection = null) => {
+    console.error(`Native host error: ${message}`);
+    await connection?.close().catch(() => {});
+    process.exit(1);
+  };
+  // Only a plain descriptor number names the channel; anything else present
+  // in the variable is an unusable channel, never a reason to start without
+  // the host.
+  if (!/^[0-9]+$/.test(channelValue)) {
+    return fail(`${NATIVE_CHANNEL_VARIABLE} does not name a channel descriptor`);
+  }
+  let connection;
+  try {
+    connection = await connectNativeHost();
+  } catch (err) {
+    return fail(err.message);
+  }
+  const authority = createNativeAuthority({
+    connection,
+    onSessionUnusable: (reason) => {
+      // Ending the session begins the host's governed retirement.
+      console.error(`Native authentication session unusable (${reason}); ending the native session.`);
+      connection.close().catch(() => {});
+    },
+  });
+  const deadline = Date.now() + HOST_AUTHENTICATION_READY_MS;
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const standing = await authority.standing();
+      return { connection, authority, standing };
+    } catch (err) {
+      if (err?.code !== 'authentication_unavailable' || Date.now() >= deadline) {
+        return fail(`native authentication is not available: ${err.message}`, connection);
+      }
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
+  }
+}
+
+/**
+ * Starts the application. Ordinary startup (`node src/server.js`) passes no
+ * options. `createNativeComposition({ db, connection })`, accepted only for a
+ * start launched by the native host, supplies the isolated native processing
+ * and recovery composition (`createApp`'s `nativeRecoveryComposition`) over
+ * the host's own session; only qualification frontends pass it, and nothing
+ * activates it in production.
+ */
+export async function main({ createNativeComposition = null } = {}) {
+  // The variable's presence alone selects the hosted composition: an empty,
+  // malformed or unusable value fails closed and never selects the outgoing
+  // one.
+  const channelValue = process.env[NATIVE_CHANNEL_VARIABLE];
+  const connectedComposition = channelValue !== undefined;
   let config;
   try {
     config = createConfig();
@@ -226,14 +298,50 @@ async function main() {
     throw err;
   }
 
+  // Launched by the native host (the Rust-led deployment), the native
+  // authentication owner is the only authority. No outgoing authentication
+  // state, credential, pepper or session secret is read or written, and a
+  // host that cannot serve authentication stops startup: there is no
+  // fallback authority.
+  //
+  // Started directly, an installation the native owner has initialized or
+  // converted is refused before the application database is opened or any
+  // outgoing authentication is established: the outgoing composition would
+  // otherwise create a competing (disabled) authority beside it.
+  let hosted = null;
+  if (connectedComposition) {
+    hosted = await connectHostAuthority(channelValue);
+  } else {
+    if (createNativeComposition) {
+      console.error('Configuration error: a native composition is supplied only under the native host.');
+      process.exit(1);
+    }
+    try {
+      assertNoNativeAuthority(config.appDataRoot);
+    } catch (err) {
+      if (err instanceof NativeInstallationError) {
+        console.error(`Installation error: ${err.message}`);
+        process.exit(1);
+      }
+      throw err;
+    }
+  }
+  // Startup failures after the host connection end its session explicitly
+  // (the host treats the frontend's exit as its failure either way).
+  const endHostSession = async () => {
+    await hosted?.connection.close().catch(() => {});
+  };
+
   // Phase 10.1A: ensure the derived preview root exists before serving.
   try {
     ensurePreviewRoot(config.previewRoot);
   } catch (err) {
     if (err instanceof StorageError) {
       console.error(`Storage error: ${err.message}`);
+      await endHostSession();
       process.exit(1);
     }
+    await endHostSession();
     throw err;
   }
 
@@ -244,23 +352,44 @@ async function main() {
     } catch (err) {
       if (err instanceof AssetManifestError) {
         console.error(`Asset manifest error: ${err.message}`);
+        await endHostSession();
         process.exit(1);
       }
+      await endHostSession();
       throw err;
     }
   }
 
-  const db = openDatabase(config.databasePath);
+  let db;
+  try {
+    db = openDatabase(config.databasePath);
+  } catch (err) {
+    await endHostSession();
+    throw err;
+  }
 
   try {
     runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
   } catch (err) {
     closeDatabase(db);
+    await endHostSession();
     if (err instanceof DatabaseError) {
       console.error(`Database error: ${err.message}`);
       process.exit(1);
     }
     throw err;
+  }
+
+  let nativeComposition = null;
+  if (hosted && createNativeComposition) {
+    try {
+      nativeComposition = await createNativeComposition({ db, connection: hosted.connection });
+    } catch (err) {
+      closeDatabase(db);
+      console.error(`Native composition error: ${err instanceof Error ? err.message : String(err)}`);
+      await endHostSession();
+      process.exit(1);
+    }
   }
 
   // Phase 11.2: shared maintenance boundary so the 503 middleware, health
@@ -279,25 +408,28 @@ async function main() {
     retentionCount: config.backupRetentionCount,
   });
 
-  // Phase 13: authentication is optional and browser-managed. The managed
-  // auth-enablement file is the sole authority for whether login is
-  // required; an absent file means "never enabled yet" and is lazily
-  // created as an explicit disabled state (with a fresh CSRF pepper) rather
-  // than silently defaulting anything auth-identity-related.
-  let authState;
-  try {
-    authState = ensureAuthEnablement(config.appDataRoot);
-  } catch (err) {
-    if (err instanceof AuthStateError) {
-      closeDatabase(db);
-      console.error(`Auth-state error: ${err.message}`);
-      process.exit(1);
+  // Started directly (the outgoing deployment), authentication is optional
+  // and browser-managed. The managed auth-enablement file is the sole
+  // authority for whether login is required; an absent file means "never
+  // enabled yet" and is lazily created as an explicit disabled state (with a
+  // fresh CSRF pepper) rather than silently defaulting anything
+  // auth-identity-related.
+  let authState = null;
+  if (!hosted) {
+    try {
+      authState = ensureAuthEnablement(config.appDataRoot);
+    } catch (err) {
+      if (err instanceof AuthStateError) {
+        closeDatabase(db);
+        console.error(`Auth-state error: ${err.message}`);
+        process.exit(1);
+      }
+      throw err;
     }
-    throw err;
   }
 
-  let authConfig = null;
-  if (authState.enabled) {
+  let authConfig = hosted?.standing.enabled ? { ...config.auth } : null;
+  if (authState?.enabled) {
     let credentialProvider;
     try {
       // No bootstrap: an enabled managed state without a credential file is
@@ -330,6 +462,7 @@ async function main() {
   } catch (err) {
     closeDatabase(db);
     console.error(`Comic preparation cache error: ${err instanceof Error ? err.message : String(err)}`);
+    await endHostSession();
     throw err;
   }
 
@@ -355,7 +488,14 @@ async function main() {
       maintenanceState,
       authConfig,
       authSettings: config.auth,
-      authState: { csrfPepper: authState.csrfPepper },
+      ...(hosted
+        ? {
+          nativeAuthority: hosted.authority,
+          nativeConnection: hosted.connection,
+          nativeAuthEnabled: hosted.standing.enabled,
+          ...(nativeComposition ? { nativeRecoveryComposition: nativeComposition } : {}),
+        }
+        : { authState: { csrfPepper: authState.csrfPepper } }),
       assetManifest,
       assetMode: resolveAssetMode(config.nodeEnv),
       comicRuntime,
@@ -391,6 +531,7 @@ async function main() {
     });
   } catch (err) {
     closeDatabase(appContext.db);
+    await endHostSession();
     throw err;
   }
 
@@ -433,6 +574,8 @@ async function main() {
 
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
+  // The host ended the session: nothing here can be served without it.
+  hosted?.connection.exited.then(() => shutdown());
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

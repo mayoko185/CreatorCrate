@@ -48,6 +48,16 @@
 // decimal strings and stay strings here. A frame is routed by its envelope
 // (`scanEnvelope`) before it is decoded, so a result page is never parsed
 // whole (src/native/result-consumer.js).
+//
+// Authentication. A correlated job session that also asks for the
+// `authentication` capability carries typed requests to the worker's
+// authentication owner (src/native/authentication-client.js): `auth_begin`
+// declares a request and the exact form of its inputs, `auth_input` carries
+// the next page of one input as the Base64 of its UTF-16LE code units, and
+// `auth_query`, `auth_release` and `auth_resolve` report, end and settle it.
+// Each is answered `auth` with its `auth_id` and `state`; presenting the
+// owner token the acceptance named makes query, release and resolution
+// protected control.
 
 export const WORKER_PROTOCOL = Object.freeze({
   // Must equal PROTOCOL_VERSION in protocol.rs; only the exact version is spoken.
@@ -61,24 +71,41 @@ export const WORKER_PROTOCOL = Object.freeze({
 export const JOB_CAPABILITY = 'jobs';
 export const RECOVERY_CAPABILITY = 'recovery';
 export const CORRELATED_CAPABILITY = 'correlated';
+// Must equal AUTHENTICATION_CAPABILITY in protocol.rs.
+export const AUTHENTICATION_CAPABILITY = 'authentication';
+// protocol/authentication.rs REQUESTS, and the requests of them that are
+// protected control for the owner of the request they name (CONTROL).
+export const AUTHENTICATION_REQUESTS = Object.freeze(['auth_begin', 'auth_input', 'auth_query', 'auth_release', 'auth_resolve']);
+export const AUTHENTICATION_CONTROL = Object.freeze(new Set(['auth_query', 'auth_release', 'auth_resolve']));
 // Must equal transport::{ORDINARY, BULK, CONTROL, RETIREMENT} in the worker,
 // which names them in a correlated `hello` reply.
 export const EXCHANGES = Object.freeze({ ordinary: 8, bulk: 8, control: 8, retirement: 1 });
 // Protected classes of a request presenting the owner of what it names
 // (protocol.rs CONTROL_REQUESTS and BULK_REQUESTS).
 export const CONTROL_REQUESTS = Object.freeze(new Set([
-  'job_proceed', 'job_cancel', 'job_registration', 'job_report', 'result_release', 'result_publish_report',
+  'job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'result_release',
+  'result_publish_report',
 ]));
 export const BULK_REQUESTS = Object.freeze(new Set([
   'job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_release',
 ]));
 // The largest canonical decimal identity (u64::MAX).
 export const MAX_DECIMAL = '18446744073709551615';
+// Creation-ticket issuance (protocol.rs, crate::issuance::REQUESTS): each
+// admits one `creation_ticket` job under the request's own authority, from
+// the same submission sequence as `job_submit`, and issues its delivery owner.
+export const ISSUANCE_REQUESTS = Object.freeze(new Set([
+  'creation_issue', 'creation_prepare', 'creation_recover', 'creation_resume',
+]));
+// The requests whose acceptance admits a job and issues its delivery owner.
+const ADMISSIONS = new Set(['job_submit', ...ISSUANCE_REQUESTS]);
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
   ['job_submit', 'job'],
+  ...[...ISSUANCE_REQUESTS].map((type) => [type, 'job']),
   ['job_query', 'job'],
   ['job_cancel', 'job'],
+  ['job_abandon', 'job'],
   ['job_release', 'job'],
   ['job_proceed', 'job'],
   ['job_registration', 'job'],
@@ -97,6 +124,7 @@ const JOB_REQUESTS = new Map([
   ['result_publish_report', 'report_published'],
   ['report_read', 'report_page'],
   ['report_release', 'report_released'],
+  ...AUTHENTICATION_REQUESTS.map((type) => [type, 'auth']),
 ]);
 // The requests that need the recovery capability.
 export const RECOVERY_REQUESTS = Object.freeze([
@@ -123,12 +151,13 @@ const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
 const IDENTIFIER_FIELDS = new Map([
   ['id', new Set([
     'ping', 'pong', 'error', 'job', 'engine', 'read', 'recovery_result', 'job_status', 'result_released',
-    'report_published', 'report_page', 'report_released',
+    'report_published', 'report_page', 'report_released', 'auth',
   ])],
   ['job_id', new Set([
     'job', 'recovery_result', 'job_status', 'result_released', 'report_published', 'report_page', 'report_released',
   ])],
   ['read_id', new Set(['read'])],
+  ['auth_id', new Set(['auth'])],
 ]);
 const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]{0,19})$/;
 const DIGEST = /^[0-9a-f]{32}$/;
@@ -249,7 +278,8 @@ export function requestFrame(body, id) {
  * after the request was encoded and written.
  */
 export function requestExpectation(type, id, fields = {}) {
-  const { data, job, ...rest } = fields;
+  // An authentication request's inputs and pages are never kept.
+  const { data, job, inputs, ...rest } = fields;
   const expectation = { ...rest, type, id };
   if (type === 'job_proceed') expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
   return expectation;
@@ -743,13 +773,13 @@ function jobReplyProblem(message, request) {
   // The delivery owner an admission issues, or a release passes on to the
   // result it bears, in a correlated session; nothing else carries one.
   if (message.owner !== undefined
-    && (!isCanonicalDecimal(message.owner) || !['job_submit', 'job_release'].includes(request.type))) {
+    && (!isCanonicalDecimal(message.owner) || !(ADMISSIONS.has(request.type) || request.type === 'job_release'))) {
     return ['malformed_message', 'owner is not a canonical owner token of an admission or a release'];
   }
-  if (request.type === 'job_submit' && state !== 'queued') {
+  if (ADMISSIONS.has(request.type) && state !== 'queued') {
     return ['malformed_message', `a newly admitted job is reported as ${state}`];
   }
-  if (request.type !== 'job_submit' && jobId !== request.job_id) {
+  if (!ADMISSIONS.has(request.type) && jobId !== request.job_id) {
     return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
   }
   if (request.type === 'job_proceed') {
@@ -1086,6 +1116,39 @@ export function readReadResult(result, request) {
 // frame is a correlation failure, never a rejection of this request. These
 // checks only refuse replies outside the worker's reply contract: the worker
 // alone decides job state.
+// The states each authentication request may report, and the release ends.
+const AUTH_STATES = new Map([
+  ['auth_begin', new Set(['assembling', 'pending'])],
+  ['auth_input', new Set(['assembling', 'pending'])],
+  ['auth_query', new Set(['assembling', 'pending', 'completed'])],
+  ['auth_release', new Set(['released'])],
+  ['auth_resolve', new Set(['pending'])],
+]);
+const AUTH_RELEASES = new Set(['consumed', 'surrendered', 'cancelled']);
+
+// Returns why an `auth` reply does not match the worker's reply contract for
+// `request`, as [code, reason], or null. A completed result is checked only
+// for its typed outcome: its members are the caller's to read.
+function authReplyProblem(message, request) {
+  const { auth_id: authId, state, owner, result, how } = message;
+  if (!isRequestId(authId)) return ['malformed_message', 'auth_id is not an integer from 0 to 2^53-1'];
+  if (request.type !== 'auth_begin' && authId !== request.auth_id) {
+    return ['correlation_mismatch', `auth_id ${authId} does not match ${request.auth_id}`];
+  }
+  if (!AUTH_STATES.get(request.type).has(state)) return ['malformed_message', `state ${JSON.stringify(state)} does not answer "${request.type}"`];
+  if ((request.type === 'auth_begin') !== isCanonicalDecimal(owner)) {
+    return ['malformed_message', 'only an acceptance names its request\'s canonical owner token'];
+  }
+  if ((state === 'completed') !== (isPlainObject(result) && typeof result.outcome === 'string')) {
+    return ['malformed_message', 'only a completed request carries a result with a typed outcome'];
+  }
+  if ((state === 'released') !== AUTH_RELEASES.has(how)) return ['malformed_message', 'only a release reports how it ended'];
+  if (request.type === 'auth_release' && how === 'consumed' && request.how !== 'consumed') {
+    return ['malformed_message', 'a release reported consumption it was not asked for'];
+  }
+  return null;
+}
+
 export function readJobReply(message, request) {
   if (!isPlainObject(request)) {
     throw new WorkerProtocolError('malformed_message', 'the job request must be an object');
@@ -1115,6 +1178,7 @@ export function readJobReply(message, request) {
   else if (replyType === 'report_published') problem = publishedReplyProblem(message, request);
   else if (replyType === 'report_page') problem = reportPageReplyProblem(message, request);
   else if (replyType === 'report_released') problem = reportIdentityProblem(message, request);
+  else if (replyType === 'auth') problem = authReplyProblem(message, request);
   // A result page is validated incrementally where it is consumed, never decoded whole.
   else if (replyType === 'result_page') problem = ['unsupported_message', 'a result page is consumed incrementally'];
   else problem = recoveryReplyProblem(message, request);

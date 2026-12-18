@@ -477,29 +477,7 @@ export function createCreationOperationService({
      *                           an anomaly; refuse, never treat as fresh
      */
     assess(claims) {
-      const ledger = requireRepository();
-      const at = currentTime();
-      const currentGeneration = ledger.getCurrentGeneration();
-      const operation = ledger.findOwnedOperation({
-        operationId: claims.operationId, generation: claims.generation, ownerKey: claims.ownerKey,
-      });
-      if (operation && (operation.operationType !== claims.operationType || operation.targetScope !== claims.targetScope)) {
-        return { status: 'missing', executable: false, operation: null };
-      }
-      if (claims.generation !== currentGeneration) {
-        return operation
-          ? { status: 'historical', executable: false, operation }
-          : { status: 'replaced-timeline', executable: false, operation: null };
-      }
-      if (!operation) {
-        return { status: at >= claims.admissionDeadline ? 'expired' : 'missing', executable: false, operation: null };
-      }
-      if (operation.state === 'issued') {
-        return at >= operation.admissionDeadline
-          ? { status: 'expired', executable: false, operation }
-          : { status: 'issued', executable: true, operation };
-      }
-      return { status: operation.state, executable: operation.state === 'accepted', operation };
+      return assessClaims(requireRepository(), currentTime(), claims);
     },
 
     /**
@@ -523,6 +501,146 @@ export function createCreationOperationService({
       if (typeof payloadFingerprint !== 'string' || !HEX_64.test(payloadFingerprint)) return false;
       const candidate = fingerprintWithVersion(fingerprintVersion, operationType, canonicalBytes);
       return equalBytes(Buffer.from(candidate, 'hex'), Buffer.from(payloadFingerprint, 'hex'));
+    },
+  };
+  return Object.freeze(service);
+}
+
+/**
+ * Classify what the ledger can prove about verified `claims` at `at`
+ * (read-only); see the service's `assess`.
+ */
+function assessClaims(ledger, at, claims) {
+  const currentGeneration = ledger.getCurrentGeneration();
+  const operation = ledger.findOwnedOperation({
+    operationId: claims.operationId, generation: claims.generation, ownerKey: claims.ownerKey,
+  });
+  if (operation && (operation.operationType !== claims.operationType || operation.targetScope !== claims.targetScope)) {
+    return { status: 'missing', executable: false, operation: null };
+  }
+  if (claims.generation !== currentGeneration) {
+    return operation
+      ? { status: 'historical', executable: false, operation }
+      : { status: 'replaced-timeline', executable: false, operation: null };
+  }
+  if (!operation) {
+    return { status: at >= claims.admissionDeadline ? 'expired' : 'missing', executable: false, operation: null };
+  }
+  if (operation.state === 'issued') {
+    return at >= operation.admissionDeadline
+      ? { status: 'expired', executable: false, operation }
+      : { status: 'issued', executable: true, operation };
+  }
+  return { status: operation.state, executable: operation.state === 'accepted', operation };
+}
+
+/**
+ * The key a native request service files a fingerprint under: the operation
+ * type and the exact canonical bytes.
+ */
+export function nativeFingerprintKey(operationType, canonicalBytes) {
+  return `${operationType}\n${canonicalBytes.toString('base64')}`;
+}
+
+/**
+ * The creation-operation service of one web request in the Rust-led
+ * connected composition. It holds no key and derives nothing: the request's
+ * owner key, the verification of each ticket it carries and the keyed
+ * fingerprint of each canonical payload it delivers were established by the
+ * native authentication owner from the request's own evidence before the
+ * orchestrator runs (services/native-creation-operations.js), and are given
+ * here. Its synchronous surface is the orchestrator's (`deriveOwnerKey`,
+ * `verifyTicket`, `assess`, `computeFingerprint`, `fingerprintMatches`, `now`),
+ * so the orchestrator's transactions stay synchronous and no native request
+ * runs inside one. Tickets are never signed here: issuance and recovery
+ * tickets come only from native `creation_ticket` jobs.
+ *
+ * `verifications` maps a ticket to the native owner's `recover`-purpose
+ * verification of it against its own named type and scope (`{ ok, claims }`
+ * or `{ ok: false, code }`); the type, scope and admission rules the
+ * orchestrator asks for are applied here to those claims, in the outgoing
+ * order. `fingerprints` maps `nativeFingerprintKey` to `{ fingerprintVersion,
+ * payloadFingerprint }`.
+ */
+export function createNativeRequestCreationService({
+  repository, ownerKey = null, verifications = new Map(), fingerprints = new Map(), now = () => Date.now(),
+}) {
+  function currentTime() {
+    const value = now();
+    if (!Number.isSafeInteger(value) || value < 0) throw new CreationOperationInputError('Clock returned an invalid time.');
+    return value;
+  }
+  function natively() {
+    return new CreationOperationConfigurationError('Creation tickets are issued only by the native authority.');
+  }
+  const service = {
+    isConfigured() {
+      return true;
+    },
+    now() {
+      return currentTime();
+    },
+    get installationId() {
+      throw natively();
+    },
+    deriveOwnerKey({ kind, identity } = {}) {
+      if (!CREATION_OWNER_KINDS.includes(kind) || typeof identity !== 'string' || identity.length === 0
+        || !isCreationOwnerKey(ownerKey)) {
+        throw new CreationOperationInputError('Creation owner is invalid.');
+      }
+      return ownerKey;
+    },
+    issue() {
+      throw natively();
+    },
+    reconstructTicket() {
+      throw natively();
+    },
+    recoveryTicket() {
+      throw natively();
+    },
+    verifyTicket(ticket, { ownerKey: candidate, operationType, targetScope, purpose } = {}) {
+      if (purpose !== 'admit' && purpose !== 'recover') throw new CreationOperationInputError('purpose is invalid.');
+      if (!isCreationOwnerKey(candidate)) throw new CreationOperationInputError('ownerKey is invalid.');
+      if (typeof ticket !== 'string' || ticket.length === 0 || ticket.length > MAX_CREATION_TICKET_LENGTH) {
+        return { ok: false, code: 'TICKET_MALFORMED' };
+      }
+      const verified = verifications.get(ticket);
+      if (verified === undefined) {
+        throw new CreationOperationConfigurationError('The ticket was not verified natively for this request.');
+      }
+      // The native verification bound the ticket to this request's own owner;
+      // any other owner's is indistinguishable from a forgery.
+      if (!verified.ok) return { ok: false, code: verified.code };
+      if (candidate !== ownerKey) return { ok: false, code: 'TICKET_INVALID' };
+      const { claims } = verified;
+      if (claims.operationType !== operationType) return { ok: false, code: 'TICKET_TYPE_MISMATCH' };
+      if (claims.targetScope !== targetScope) return { ok: false, code: 'TICKET_SCOPE_MISMATCH' };
+      const result = Object.freeze({ ...claims, ownerKey: candidate });
+      if (purpose === 'admit') {
+        if (result.capability !== 'deliver') return { ok: false, code: 'TICKET_VERIFY_ONLY' };
+        if (result.generation !== repository.getCurrentGeneration()) return { ok: false, code: 'TICKET_GENERATION_FENCED' };
+        if (currentTime() >= result.admissionDeadline) return { ok: false, code: 'TICKET_ADMISSION_EXPIRED' };
+      }
+      return { ok: true, claims: result };
+    },
+    assess(claims) {
+      return assessClaims(repository, currentTime(), claims);
+    },
+    computeFingerprint(operationType, canonicalBytes) {
+      if (!isCreationOperationType(operationType)) throw new CreationOperationInputError('operationType is invalid.');
+      if (!Buffer.isBuffer(canonicalBytes)) {
+        throw new CreationOperationInputError('Fingerprint input must be canonical bytes (see encodeFingerprintFields).');
+      }
+      const fingerprint = fingerprints.get(nativeFingerprintKey(operationType, canonicalBytes));
+      if (!fingerprint) throw new CreationOperationConfigurationError('The payload was not fingerprinted natively for this request.');
+      return fingerprint;
+    },
+    fingerprintMatches({ fingerprintVersion, payloadFingerprint }, operationType, canonicalBytes) {
+      if (fingerprintVersion !== CURRENT_FINGERPRINT_VERSION) throw new CreationOperationInputError('Fingerprint version is not supported.');
+      if (typeof payloadFingerprint !== 'string' || !HEX_64.test(payloadFingerprint)) return false;
+      const candidate = service.computeFingerprint(operationType, canonicalBytes);
+      return equalBytes(Buffer.from(candidate.payloadFingerprint, 'hex'), Buffer.from(payloadFingerprint, 'hex'));
     },
   };
   return Object.freeze(service);

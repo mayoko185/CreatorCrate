@@ -75,7 +75,9 @@
  * asking for the same job while it waits to be written, up to 64 callers; at
  * most 64 such queries exist at once, each from its creation until every one
  * of its callers has finished consuming its answer (4 096 callers in all), so
- * successive waves of callers never accumulate answers beyond that. New work
+ * successive waves of callers never accumulate answers beyond that. A query
+ * a web request causes is authorized from that request's own evidence and is
+ * never shared: it takes one of the 64 queries by itself. New work
  * waits in the connection's bounded queue, and a submission or read the
  * worker refuses for capacity is asked again, briefly, within a bounded
  * admission wait. Only unaccepted work and independent status are ever
@@ -129,11 +131,14 @@
  * delivery.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { READ_REQUESTS, WorkerErrorResponse, readReadResult } from './worker-protocol.js';
+import { ISSUANCE_REQUESTS, READ_REQUESTS, WorkerErrorResponse, readReadResult } from './worker-protocol.js';
+import { authorityAction, authorityTarget, currentRequestAuthority } from './request-authority.js';
 import { NODE_COMMUNICATION, NativeWorkerError } from './worker-supervisor.js';
 import { ResultConsumption, ResultConsumptionError } from './result-consumer.js';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
+// Status query intervals while an issuance job runs, in milliseconds.
+const ISSUANCE_POLL_MS = [0, 1, 2, 5, 10, 20, 50];
 // The most results the worker retains at once (jobs::PRODUCTION_RESULT_SLOTS),
 // and so the most published reports worth remembering here.
 const REPORT_INDEX = 256;
@@ -248,8 +253,8 @@ const PAGE_REFUSALS = new Set([
 ]);
 // Requests about one job that its delivery owner presents its token with.
 const OWNED_JOB_REQUESTS = new Set([
-  'job_query', 'job_status', 'job_proceed', 'job_cancel', 'job_registration', 'job_report', 'job_release',
-  'recovery_result',
+  'job_query', 'job_status', 'job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'job_release', 'recovery_result',
 ]);
 const OWNED_READ_REQUESTS = new Set(['read_query', 'read_release']);
 
@@ -403,6 +408,28 @@ function createChannel(worker) {
     return new NativeJobError('native_unavailable', 'Native processing is unavailable; restart the server to use it again.');
   }
 
+  // A request whose authorization could not be established, so nothing was
+  // sent: a busy authority is temporary overload like any other; anything
+  // else keeps its own error, marked unsent.
+  function unauthorized(err) {
+    if (err instanceof WorkerErrorResponse) {
+      err.sent = false;
+      return err;
+    }
+    if (err?.code === 'busy') {
+      const refusal = busy(err);
+      refusal.sent = false;
+      return refusal;
+    }
+    if (err !== null && typeof err === 'object') {
+      err.sent = false;
+      return err;
+    }
+    const refusal = unavailable();
+    refusal.sent = false;
+    return refusal;
+  }
+
   // A transport refusal of unsent work in this channel's terms.
   function translated(err) {
     if (err instanceof NativeWorkerError && err.sent === false) {
@@ -458,7 +485,7 @@ function createChannel(worker) {
 
   // Keeps the owner tokens a reply issues, passes on or ends.
   function observe(type, fields, reply, slot) {
-    if (type === 'job_submit' && reply.owner !== undefined) {
+    if ((type === 'job_submit' || ISSUANCE_REQUESTS.has(type)) && reply.owner !== undefined) {
       if (slot !== null) {
         slot.bind(reply.job_id, reply.owner);
       } else {
@@ -502,8 +529,8 @@ function createChannel(worker) {
    * reply, the reply charged until `consume` has finished. The owner token
    * this channel holds for the job or read it names is presented with it.
    */
-  function request(type, fields = {}, consume = identity) {
-    return send(type, fields, { owner: ownerOf(type, fields), consume });
+  function request(type, fields = {}, consume = identity, { creation } = {}) {
+    return send(type, fields, { owner: ownerOf(type, fields), consume, creation });
   }
 
   // A submission reserves its owner as its frame is about to be written, so
@@ -511,9 +538,62 @@ function createChannel(worker) {
   // every owner is held. A refusal by the worker admitted nothing and ends
   // the reservation; any other failure once written may follow an
   // acceptance, so the reservation stays.
-  function send(type, fields, { owner, consume = identity, raw = false, onWrite } = {}) {
+  function send(type, fields, {
+    owner, consume = identity, raw = false, onWrite, creation,
+  } = {}) {
+    // A protected request a web request caused is sent under its own
+    // authorization (src/native/request-authority.js). Submissions are
+    // authorized one after another in their sequence order, so the
+    // authorization round trip never lets a later submission overtake an
+    // earlier one; nothing else waits for anything. A keyed creation's
+    // authority is resolved only for the authorizing `job_proceed` page.
+    const action = authorityAction(type, fields, owner);
+    if (creation !== undefined && action !== 'job_proceed') {
+      return Promise.reject(new TypeError('Only an authorizing job_proceed page carries a keyed creation.'));
+    }
+    const authorize = action === null ? null : currentRequestAuthority();
+    if (authorize !== null) {
+      const target = authorityTarget(action, fields);
+      const authorized = (queued) => {
+        let reached = false;
+        return authorize(action, target, (held) => {
+          reached = true;
+          return writeRequest(type, {
+            ...fields, authority: held.authority, authority_owner: held.authority_owner,
+          }, { owner, consume, raw, onWrite, queued });
+        }, creation).catch((err) => {
+          // Authorization that failed or was denied before the request was
+          // handed over sent nothing, so it can never be taken for a lost
+          // acceptance.
+          if (reached) throw err;
+          throw unauthorized(err);
+        });
+      };
+      if (type !== 'job_submit' && !ISSUANCE_REQUESTS.has(type)) return authorized(undefined);
+      return submitInOrder(authorized);
+    }
+    return writeRequest(type, fields, { owner, consume, raw, onWrite });
+  }
+
+  // Submissions under authority: each begins its authorization only once the
+  // previous one's frame is queued for writing (or it ended without one), so
+  // they reach the worker in sequence order.
+  let submissionTurn = Promise.resolve();
+  function submitInOrder(start) {
+    let release;
+    const turn = new Promise((resolve) => { release = resolve; });
+    const previous = submissionTurn;
+    submissionTurn = turn;
+    const run = previous.then(() => start(release));
+    run.then(() => release(), () => release());
+    return run;
+  }
+
+  function writeRequest(type, fields, {
+    owner, consume = identity, raw = false, onWrite, queued,
+  } = {}) {
     let slot = null;
-    const beforeWrite = type === 'job_submit'
+    const beforeWrite = (type === 'job_submit' || ISSUANCE_REQUESTS.has(type))
       ? () => {
         slot = reserveOwner();
         return slot === null ? ownersHeld() : null;
@@ -531,6 +611,8 @@ function createChannel(worker) {
           return consume(reply, ...rest);
         },
       });
+      // Queued in sequence order: the next submission may be authorized.
+      queued?.();
     } catch (err) {
       sent = Promise.reject(err);
     }
@@ -546,9 +628,9 @@ function createChannel(worker) {
   }
 
   // A reply kept, charged to its decoding allowance, until `release()`.
-  function hold(type, fields) {
+  function hold(type, fields, options) {
     return new Promise((resolve, reject) => {
-      request(type, fields, (reply) => new Promise((release) => { resolve({ reply, release }); })).catch(reject);
+      request(type, fields, (reply) => new Promise((release) => { resolve({ reply, release }); }), options).catch(reject);
     });
   }
 
@@ -560,9 +642,15 @@ function createChannel(worker) {
    * charged until every caller sharing it has consumed it. Beyond its
    * callers' bound, the queries' bound or every caller's bound the query is
    * answered as busy before anything is sent.
+   *
+   * A query caused by a web request is sent under that request's own
+   * authorization, so its answer, or its denial, belongs to that request
+   * alone: it is never shared, in either direction, and takes an
+   * independent query of its own within the same bounds.
    */
   function query(jobId, consume = identity) {
-    let descriptor = joinable.get(jobId);
+    const requestBound = currentRequestAuthority() !== null;
+    let descriptor = requestBound ? undefined : joinable.get(jobId);
     if (subscribers >= MAX_SUBSCRIBERS) return Promise.reject(busy());
     if (descriptor && descriptor.waiters.length >= MAX_QUERY_SHARERS) return Promise.reject(busy());
     if (!descriptor) {
@@ -570,7 +658,7 @@ function createChannel(worker) {
       descriptor = { jobId, waiters: [] };
       liveQueries.add(descriptor);
       peak('queries', liveQueries.size);
-      joinable.set(jobId, descriptor);
+      if (!requestBound) joinable.set(jobId, descriptor);
       const leave = () => { if (joinable.get(jobId) === descriptor) joinable.delete(jobId); };
       send('job_query', { job_id: jobId }, {
         onWrite: leave,
@@ -790,6 +878,102 @@ function createChannel(worker) {
     }
   }
 
+  /**
+   * Accepts one creation-ticket issuance (`creation_issue`,
+   * `creation_prepare`, `creation_recover` or `creation_resume`; NAA-TKT-D01
+   * to D06) under the calling web request's own authority, from this
+   * session's submission sequence, then follows its job as its delivery owner
+   * and resolves with its retained `creation_ticket` outcome once terminal.
+   * Only the delivery owner reads it (an owner-presented `job_query`), and the
+   * owner releases it once read (`job_release`); a release that fails leaves
+   * the owner held here, accounted until the session ends, and is never sent
+   * again. A refusal before acceptance rejects with the worker's refusal
+   * (nothing was issued); a lost acceptance rejects as `interrupted` (what
+   * was issued is unknown, and is never issued again here).
+   *
+   * An issuance is one delivery: it holds a delivery reservation from before
+   * it enters the submission order until it has finished, so issuers beyond
+   * the channel's delivery bound are answered busy at once, before anything
+   * is queued or sent, and never accumulate ahead of the submission order.
+   *
+   * Once accepted, a failure to retrieve the issuance's outcome (a lost
+   * answer, a closed channel, a record no longer kept) never shows that
+   * nothing was issued: the row may already be committed. It rejects as
+   * `interrupted`, retiring the session unless the worker answered that it
+   * no longer keeps the record.
+   */
+  async function issue(type, fields) {
+    if (!ISSUANCE_REQUESTS.has(type)) throw new TypeError(`${type} is not an issuance request`);
+    const reservation = reserve(null);
+    try {
+      return await issueReserved(type, fields);
+    } finally {
+      reservation.release();
+    }
+  }
+
+  async function issueReserved(type, { operationType, scope, issuance, operationId }) {
+    let number;
+    let jobId;
+    try {
+      jobId = await accepted(() => {
+        if (!available()) throw unavailable();
+        submission += 1;
+        number = submission;
+        return request(type, {
+          submission: number,
+          operation_type: operationType,
+          scope,
+          ...(issuance === undefined ? {} : { issuance }),
+          ...(operationId === undefined ? {} : { operation_id: operationId }),
+        }, (reply) => reply.job_id);
+      });
+    } catch (err) {
+      if (overloaded(err) || (err instanceof NativeJobError && err.code === 'native_unavailable')) throw err;
+      if (err instanceof WorkerErrorResponse) throw err;
+      if (unsent(err)) throw unavailable();
+      await retire();
+      throw new NativeJobError(
+        'interrupted',
+        `Issuance submitted as ${number}, whose acceptance is unknown, did not report before the worker exited.`,
+        { cause: err },
+      );
+    }
+    let outcome = null;
+    try {
+      for (let attempt = 0; outcome === null; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const { reply, release } = await hold('job_query', { job_id: jobId });
+        try {
+          if (TERMINAL.has(reply.state)) {
+            const summary = reply.result?.creation_ticket;
+            outcome = summary && typeof summary === 'object'
+              ? { ...summary, standing: summary.standing ? { ...summary.standing } : null, counts: summary.counts ? { ...summary.counts } : null }
+              : { disposition: reply.state === 'failed' ? 'failed' : 'outcome-unknown', failure: reply.failure ?? null };
+          }
+        } finally {
+          release();
+        }
+        // eslint-disable-next-line no-await-in-loop
+        if (outcome === null) await new Promise((resolve) => { setTimeout(resolve, ISSUANCE_POLL_MS[Math.min(attempt, ISSUANCE_POLL_MS.length - 1)]); });
+      }
+    } catch (err) {
+      const recordGone = err instanceof WorkerErrorResponse && (err.code === 'job_expired' || err.code === 'unknown_job');
+      if (!recordGone && !unsent(err)) await retire();
+      throw new NativeJobError(
+        'interrupted',
+        `Issuance ${number} was accepted as job ${jobId}, but its outcome could not be retrieved; what it issued is unknown.`,
+        { cause: err },
+      );
+    }
+    try {
+      await request('job_release', { job_id: jobId });
+    } catch {
+      // The owner stays held here until the session ends; never sent again.
+    }
+    return outcome;
+  }
+
   // Answers the job's registration wait with how the attempt ended. A stop
   // does not end the wait; only the end of the session does. A report the
   // worker no longer awaits is refused as `gate_unavailable`, and the round
@@ -841,7 +1025,7 @@ function createChannel(worker) {
   // declares itself. A stop observed before a page withholds it; the worker
   // refuses a page once a stop was accepted. Returns the last reply held, or
   // the worker's refusal of a page or of the declaration.
-  async function deliver(delivery, jobId, token, { text, paths }) {
+  async function deliver(delivery, jobId, token, { text, paths, creation }) {
     const bytes = Buffer.byteLength(text, 'utf8');
     let index = 0;
     let offset = 0;
@@ -854,7 +1038,10 @@ function createChannel(worker) {
       if (index === 0 && (bytes > 0 || paths > 0)) fields.specification = { bytes, paths };
       if (data !== '') fields.data = data;
       if (last) fields.proceed = true;
-      const sent = last ? hold('job_proceed', fields) : request('job_proceed', fields, () => undefined);
+      // A keyed creation's authority goes with the authorizing page alone.
+      const sent = last
+        ? hold('job_proceed', fields, creation === undefined ? undefined : { creation })
+        : request('job_proceed', fields, () => undefined);
       // Set with the request enqueued: a cancellation decided while it is in
       // flight follows the worker's answer, as the worker may still refuse it.
       if (last) delivery.authorizing = sent.then(() => true, () => false);
@@ -864,6 +1051,16 @@ function createChannel(worker) {
       } catch (err) {
         if (err instanceof WorkerErrorResponse && err.code === 'gate_unavailable') return { withheld: true };
         if (err instanceof WorkerErrorResponse && PAGE_REFUSALS.has(err.code)) return { refused: err };
+        // The authorizing page's own authority was denied or could not be
+        // established: nothing was sent, so the job was not authorized.
+        if (last && unsent(err)) return { refused: err };
+        // The worker refused the authorizing page itself (its authority
+        // revoked before acceptance, for one): a refused page changes
+        // nothing, so the job was not authorized. A record no longer
+        // retained, or denied, keeps its own handling.
+        if (last && err instanceof WorkerErrorResponse && !absent(err) && !contradicted(err)) {
+          return { refused: err };
+        }
         throw err;
       }
       if (last) return { held: reply };
@@ -959,9 +1156,36 @@ function createChannel(worker) {
     }
   }
 
-  // Inside the project's coordination: validates and delivers, or stops the
-  // job, runs its legacy body if it has one, then follows it to its terminal
-  // state. Returns the terminal reply held.
+  // Ends job `jobId`, which this delivery never authorized: `{ held }`, the
+  // worker's reply held, or `{ accepted: true }` when the worker had accepted
+  // its execution, which is then never stopped here. Its delivery owner
+  // abandons it (`job_abandon`): settlement of its own unaccepted work,
+  // needing no request authority, so revoked authority cannot leave it
+  // holding its gate, grant and slot. Only a session without delivery
+  // ownership stops it by `job_cancel`, under the request's own authority;
+  // refused that, nothing else can end it, and only the session's governed
+  // retirement does.
+  async function endUnauthorized(jobId) {
+    if (!owned.has(jobId)) {
+      try {
+        return { held: await hold('job_cancel', { job_id: jobId }) };
+      } catch (err) {
+        if (!unsent(err)) throw err;
+        await retire();
+        throw notExecuted(jobId, err);
+      }
+    }
+    try {
+      return { held: await hold('job_abandon', { job_id: jobId }) };
+    } catch (err) {
+      if (err instanceof WorkerErrorResponse && err.code === 'execution_accepted') return { accepted: true };
+      throw err;
+    }
+  }
+
+  // Inside the project's coordination: validates and delivers, or abandons
+  // the job, runs its legacy body if it has one, then follows it to its
+  // terminal state. Returns the terminal reply held.
   async function serveJob(delivery, jobId, { prepare, execute, registration, pollMs }) {
     let current = await hold('job_query', { job_id: jobId });
     try {
@@ -996,10 +1220,26 @@ function createChannel(worker) {
         if (refusal !== undefined && !delivery.cancelRequested) delivery.refusal = refusal;
       }
       if (!delivery.authorized && !TERMINAL.has(current.reply.state)) {
-        // Never authorized: the stop closes the gate and releases its grants.
-        const cancelled = await hold('job_cancel', { job_id: jobId });
-        current.release();
-        current = cancelled;
+        // Never authorized by this delivery: its owner abandons it, which
+        // closes the gate and returns its grants without request authority,
+        // so a revoked session cannot leave it holding them. The worker
+        // decides under the lock that accepts the authorizing page: an
+        // execution it accepted after all is refused abandonment and is
+        // followed to its settlement as authorized work.
+        const ending = await endUnauthorized(jobId);
+        if (ending.accepted) {
+          delivery.authorized = true;
+          delivery.refusal = undefined;
+          delivery.onAuthorized?.();
+          if (execute) {
+            current.release();
+            current = null;
+            current = await runLegacyBody(delivery, jobId, execute, pollMs);
+          }
+        } else {
+          current.release();
+          current = ending.held;
+        }
       }
       const terminal = await settle(jobId, current, { registration, pollMs });
       current = terminal;
@@ -1492,6 +1732,7 @@ function createChannel(worker) {
     read,
     reserve,
     admit,
+    issue,
     follow,
     followUngated,
     followResult,

@@ -134,9 +134,11 @@ pub const ORDINARY_OTHER: u64 = 5_014_528;
 /// The approved provisional native communication allowance of one
 /// connected session (D3-2-ALLOW as revised by D3-DEC20; RS-01 qualifies
 /// it): additional ordinary, protected and shared memory, the
-/// communication threads' stacks and the explicit frame backing.
+/// communication threads' stacks and the explicit frame backing. The
+/// protected memory includes the authentication communication allowance
+/// (NAA-WP5-B-ALLOC-01, 15,392 bytes: `super::authentication::ALLOWANCE`).
 pub const ORDINARY_MEMORY: u64 = ORDINARY_DECODING + ORDINARY_OTHER;
-pub const PROTECTED_MEMORY: u64 = 3_068_288;
+pub const PROTECTED_MEMORY: u64 = 3_083_680;
 pub const SHARED_MEMORY: u64 = 409_600;
 pub const COMMUNICATION_BYTES: u64 = ORDINARY_MEMORY
     + PROTECTED_MEMORY
@@ -146,7 +148,7 @@ pub const COMMUNICATION_BYTES: u64 = ORDINARY_MEMORY
 const _: () = assert!(ORDINARY_MEMORY == 25_986_048);
 const _: () = assert!((THREADS * STACK_BYTES) as u64 == 5_242_880);
 const _: () = assert!((ORDINARY_BACKING + PROTECTED_BACKING + SHARED_BACKING) as u64 == 3_408_080);
-const _: () = assert!(COMMUNICATION_BYTES == 38_114_896);
+const _: () = assert!(COMMUNICATION_BYTES == 38_130_288);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -178,6 +180,8 @@ pub enum Key {
     Submission,
     Job(u64),
     Read(u64),
+    /// The pages, query, resolution and release of one authentication request.
+    Authentication(u64),
     /// Every request of a compatibility session.
     Sequential,
 }
@@ -210,6 +214,25 @@ struct Exchange {
 
 // An exchange record's provisional allowance (D3-2 K1): 128 bytes.
 const _: () = assert!(size_of::<Exchange>() <= 128);
+
+/// Releases a request frame's storage cleared: a frame may carry sensitive
+/// authentication input (ALLOC-R3), which exists only on Linux.
+#[cfg(target_os = "linux")]
+fn discard(mut request: Vec<u8>) {
+    zeroize::Zeroize::zeroize(&mut request);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discard(request: Vec<u8>) {
+    drop(request);
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.request);
+    }
+}
 
 /// What the session's observers may verify about its frame storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,7 +347,7 @@ impl State {
                 exchange.stage = Stage::Free;
                 exchange.key = Key::None;
                 exchange.id = None;
-                exchange.request = Vec::new();
+                discard(std::mem::take(&mut exchange.request));
                 self.held[class.index()] -= 1;
                 // Its reply was counted as a frame to come.
                 self.queued -= 1;
@@ -384,8 +407,17 @@ pub struct Session<'s, 'j> {
     pub identity: &'s Identity,
     /// Present in a correlated session with a job engine.
     pub owners: Option<&'s Owners>,
+    /// The session's authentication communication: present with `owners`.
+    #[cfg(target_os = "linux")]
+    pub authentication: Option<&'s Channel>,
     pub granted: Granted,
 }
+
+#[cfg(target_os = "linux")]
+pub type Channel = super::authentication::Channel;
+/// Off Linux there is no authentication communication.
+#[cfg(not(target_os = "linux"))]
+pub type Channel = ();
 
 impl Session<'_, '_> {
     /// The job side, when the session was granted it.
@@ -447,6 +479,8 @@ pub fn run<D: Write + Send>(
         diagnostics: Mutex::new(diagnostics),
     };
     let owners = jobs.map(|jobs| Owners::new(jobs.engine.session()));
+    // Allocates nothing until its first request (`authentication::Channel`).
+    let channel: Option<Channel> = jobs.and(Some(Channel::default()));
     let code = thread::scope(|scope| {
         let shared = &shared;
         let writing = thread::Builder::new()
@@ -467,11 +501,12 @@ pub fn run<D: Write + Send>(
         const _: () = assert!(1 + 4 == THREADS);
         for (name, class) in roles {
             let owners = owners.as_ref();
+            let channel = channel.as_ref();
             shared.lock().builders += 1;
             let spawned = thread::Builder::new()
                 .name(name.into())
                 .stack_size(STACK_BYTES)
-                .spawn_scoped(scope, move || builder(shared, class, identity, jobs, owners));
+                .spawn_scoped(scope, move || builder(shared, class, identity, jobs, owners, channel));
             if let Err(e) = spawned {
                 shared.lock().builders -= 1;
                 let report = end(shared, jobs, false);
@@ -480,7 +515,7 @@ pub fn run<D: Write + Send>(
                 return 1;
             }
         }
-        let ended = reader(&shared, input, identity, jobs, owners.as_ref());
+        let ended = reader(&shared, input, identity, jobs, owners.as_ref(), channel.as_ref());
         // Before anything else, even a diagnostic: retirement never depends
         // on one being written.
         fence(&shared, jobs);
@@ -504,6 +539,12 @@ pub fn run<D: Write + Send>(
         report.note(&shared, identity);
         if report.written() { code } else { code.max(1) }
     });
+    // Every communication thread has ended: what the session's
+    // authentication requests still hold is released or surrendered.
+    #[cfg(target_os = "linux")]
+    if let Some(channel) = &channel {
+        channel.close(jobs.and_then(|jobs| jobs.engine.authentication()).as_ref());
+    }
     if let Some(observe) = observe {
         *observe = shared.lock().occupancy;
     }
@@ -726,7 +767,10 @@ fn reader<D: Write + Send>(
     identity: &Identity,
     jobs: Option<&Jobs>,
     owners: Option<&Owners>,
+    channel: Option<&Channel>,
 ) -> Ended {
+    #[cfg(not(target_os = "linux"))]
+    let _ = channel;
     let available = jobs.map(Jobs::offers).unwrap_or_default();
     let mut session: Option<Granted> = None;
     let mut handshake_unwritten = false;
@@ -773,6 +817,8 @@ fn reader<D: Write + Send>(
             jobs,
             identity,
             owners: owners.filter(|_| granted.correlated),
+            #[cfg(target_os = "linux")]
+            authentication: channel.filter(|_| granted.correlated),
             granted,
         };
         let head = if granted.correlated {
@@ -914,7 +960,7 @@ fn retire<D: Write + Send>(shared: &Shared<'_, D>, index: usize, context: &Sessi
             format_args!("rejected message: {}: {}", failure.code, failure.message),
         );
     });
-    drop(request);
+    discard(request);
     let deadline = context.jobs.and_then(|jobs| jobs.engine.retirement_deadline());
     let mut state = shared.lock();
     if let Some(deadline) = deadline {
@@ -960,7 +1006,10 @@ fn builder<D: Write + Send>(
     identity: &Identity,
     jobs: Option<&Jobs>,
     owners: Option<&Owners>,
+    channel: Option<&Channel>,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = channel;
     loop {
         let mut state = shared.lock();
         let index = loop {
@@ -992,14 +1041,17 @@ fn builder<D: Write + Send>(
             jobs,
             identity,
             owners: owners.filter(|_| granted.correlated),
+            #[cfg(target_os = "linux")]
+            authentication: channel.filter(|_| granted.correlated),
             granted,
         };
         let mut backing = Backing::default();
         super::build(&request, &context, &mut backing, class != Class::Ordinary, |failure| {
             shared.note_unless_halted(identity, format_args!("rejected message: {}: {}", failure.code, failure.message));
         });
-        // The request's storage is released before its reply is handed on.
-        drop(request);
+        // The request's storage is released, cleared, before its reply is
+        // handed on.
+        discard(request);
         let deadline = jobs.and_then(|jobs| jobs.engine.retirement_deadline());
         let mut state = shared.lock();
         if let Some(deadline) = deadline

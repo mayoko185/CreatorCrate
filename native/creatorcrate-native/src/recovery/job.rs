@@ -1210,7 +1210,8 @@ impl Continuation for Acknowledgement {
             | Completion::Unauthorized
             | Completion::Claimed
             | Completion::Settled
-            | Completion::Unowned => Acknowledgement::end(
+            | Completion::Unowned
+            | Completion::Authenticated(_) => Acknowledgement::end(
                 execution,
                 Acknowledgement::unsettled(Disposition::NotApplied(None)),
             ),

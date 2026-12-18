@@ -166,7 +166,7 @@ export function deriveDisabledModeCsrfToken(csrfPepper, visitorSecret) {
  * that case without weakening the check — it still has to match the
  * session-bound token.
  */
-function extractSubmittedCsrfToken(req) {
+export function extractSubmittedCsrfToken(req) {
   const fromBody = typeof req.body === 'object' && req.body !== null ? req.body._csrf : undefined;
   if (typeof fromBody === 'string') return fromBody;
   const header = req.headers['x-csrf-token'];
@@ -203,6 +203,11 @@ const mintedVisitorSecrets = new WeakMap();
 
 export function readDisabledModeVisitorSecret(req) {
   return getCookie(req, DISABLED_CSRF_COOKIE) ?? mintedVisitorSecrets.get(req) ?? null;
+}
+
+/** Records a visitor secret the native owner minted for this response (WP04A-4 above). */
+export function rememberMintedVisitorSecret(req, secret) {
+  mintedVisitorSecrets.set(req, secret);
 }
 
 /**

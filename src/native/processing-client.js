@@ -586,16 +586,24 @@ export function createNativeProcessingClient({
      * result), or null if the job ended without one. The job is phased and
      * takes no project grant or coordination, so it neither waits for nor
      * holds up any other work. See `deliverCategoryJob` for failures.
+     *
+     * A keyed disabled creation names its `creation` (`{ ticket,
+     * operationType, targetScope, displayName, directorySlug }`): the
+     * request's own native authority for the specification's authorizing
+     * page is resolved for exactly that creation, and for nothing else.
      */
-    async manageCategoryCatalogue({ projectId, specification }) {
+    async manageCategoryCatalogue({ projectId, specification, creation }) {
       assertProjectId(projectId);
       if (specification === null || typeof specification !== 'object' || specification.project !== projectId) {
         throw new TypeError('A category catalogue specification names its own project.');
       }
+      if ((creation !== undefined) !== (specification.operation === 'create_disabled')) {
+        throw new TypeError('A keyed disabled creation, and only it, names its creation authority.');
+      }
       const text = JSON.stringify(specification);
       return deliverCategoryJob({
         projectId, kind: 'category_catalogue', grant: `category-catalogue:${projectId}`, key: 'category_catalogue',
-        plan: () => ({ text, paths: 0 }),
+        plan: () => (creation === undefined ? { text, paths: 0 } : { text, paths: 0, creation }),
       });
     },
 

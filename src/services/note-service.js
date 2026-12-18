@@ -276,6 +276,11 @@ function normalizeRelatedOrderSubmission(submission) {
  * @param {object} [deps.bookPagePreviewSettingsRepository]
  * @param {object} [deps.noteDeletionSnapshotRepository]
  * @param {string} [deps.noteDeletionUndoSecret] - persistent server-only key
+ * @param {boolean} [deps.noteDeletionUndoNative] - Undo owner keys and tokens
+ *   are derived and verified by the native authentication owner:
+ *   no key exists here, owner keys come from the caller, issued actions carry
+ *   no token (the caller adds the native one) and a restore needs the
+ *   receipt identity the native owner verified its token against
  * @param {() => number} [deps.now] - epoch milliseconds
  */
 export function createNoteService({
@@ -291,6 +296,7 @@ export function createNoteService({
   bookPagePreviewSettingsRepository = null,
   noteDeletionSnapshotRepository = null,
   noteDeletionUndoSecret = null,
+  noteDeletionUndoNative = false,
   now = () => Date.now(),
 } = {}) {
   if (!noteRepository) {
@@ -745,9 +751,10 @@ export function createNoteService({
     && bookContentRepository
     && bookPagePreviewSettingsRepository
     && noteDeletionSnapshotRepository
-    && typeof noteDeletionUndoSecret === 'string'
-    && noteDeletionUndoSecret.length > 0
+    && (noteDeletionUndoNative === true
+      || (typeof noteDeletionUndoSecret === 'string' && noteDeletionUndoSecret.length > 0))
   );
+  const nativeUndo = noteDeletionUndoNative === true;
 
   function requireNoteDeletionUndo() {
     if (!noteDeletionUndoConfigured) {
@@ -764,6 +771,7 @@ export function createNoteService({
   }
 
   function undoTokenFor({ id, owner_key: ownerKey, note_id: noteId, expires_at: expiresAt }) {
+    if (nativeUndo) return null;
     return noteDeletionHmac(noteDeletionUndoSecret, [
       'note-deletion-undo-token', 1, id, ownerKey, noteId, expiresAt,
     ]);
@@ -965,9 +973,15 @@ export function createNoteService({
 
   // Any throw rolls back every write here, including the consumption marker.
   const restoreDeletedNoteTx = noteDeletionUndoConfigured
-    ? db.transaction((deletionId, ownerKey, undoToken) => {
+    ? db.transaction((deletionId, ownerKey, undoToken, verifiedReceipt) => {
       const receipt = loadOwnedReceipt(deletionId, ownerKey);
-      if (!hexValuesMatch(undoTokenFor(receipt), undoToken)) {
+      // Natively, the token was verified against this receipt's immutable
+      // identity before the transaction; the row read under the write lock
+      // must still be that receipt.
+      const accepted = nativeUndo
+        ? verifiedReceipt?.noteId === receipt.note_id && verifiedReceipt?.expiresAt === receipt.expires_at
+        : hexValuesMatch(undoTokenFor(receipt), undoToken);
+      if (!accepted) {
         throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
       }
 
@@ -1404,6 +1418,9 @@ export function createNoteService({
      */
     deriveNoteDeletionOwnerKey({ kind, identity } = {}) {
       requireNoteDeletionUndo();
+      if (nativeUndo) {
+        throw new NoteOperationError('Page deletion Undo owners are derived natively.', { code: 'UNDO_NOT_CONFIGURED' });
+      }
       if (!NOTE_DELETION_OWNER_KINDS.has(kind) || typeof identity !== 'string' || identity.length === 0) {
         throw new NoteValidationError({ owner: 'owner is invalid.' });
       }
@@ -1547,13 +1564,13 @@ export function createNoteService({
      * @param {{ ownerKey: string, undoToken: string }} context
      * @returns {{ deletionId: string, noteId: number, bookId: number, chapterId: number|null, status: 'restored', restoredAt: number }}
      */
-    restoreDeletedNote(deletionId, { ownerKey, undoToken } = {}) {
+    restoreDeletedNote(deletionId, { ownerKey, undoToken, verifiedReceipt = null } = {}) {
       requireNoteDeletionUndo();
       cleanupNoteDeletionSnapshots();
 
       let outcome;
       try {
-        outcome = restoreDeletedNoteTx.immediate(deletionId, ownerKey, undoToken);
+        outcome = restoreDeletedNoteTx.immediate(deletionId, ownerKey, undoToken, verifiedReceipt);
       } catch (error) {
         rethrowUndoFailure(error, 'The Page could not be restored.');
       }

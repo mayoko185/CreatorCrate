@@ -182,16 +182,28 @@ mod stdio {
     /// Waits until `fd` is ready for `events`, `until` passes or `wake` is
     /// signalled.
     fn ready(fd: BorrowedFd<'_>, events: PollFlags, until: Option<Instant>, wake: &Wake) -> io::Result<Step> {
+        ready_or_watched(fd, None, events, until, wake).map(|(step, _)| step)
+    }
+
+    /// [`ready`], also ending once `watched` is readable; reports whether it
+    /// was.
+    fn ready_or_watched(
+        fd: BorrowedFd<'_>,
+        watched: Option<BorrowedFd<'_>>,
+        events: PollFlags,
+        until: Option<Instant>,
+        wake: &Wake,
+    ) -> io::Result<(Step, bool)> {
         loop {
             if wake.stopped() {
-                return Ok(Step::Woken);
+                return Ok((Step::Woken, false));
             }
             let timeout = match until {
                 None => None,
                 Some(until) => {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Ok(Step::TimedOut);
+                        return Ok((Step::TimedOut, false));
                     }
                     Some(Timespec {
                         tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
@@ -199,28 +211,74 @@ mod stdio {
                     })
                 }
             };
-            let mut fds = [PollFd::from_borrowed_fd(fd, events), PollFd::from_borrowed_fd(fd, PollFlags::empty())];
-            let count = match &wake.event {
-                Some(event) => {
-                    fds[1] = PollFd::new(event, PollFlags::IN);
-                    2
-                }
-                None => 1,
-            };
+            let mut fds = [
+                PollFd::from_borrowed_fd(fd, events),
+                PollFd::from_borrowed_fd(fd, PollFlags::empty()),
+                PollFd::from_borrowed_fd(fd, PollFlags::empty()),
+            ];
+            let mut count = 1;
+            let event = wake.event.as_ref().map(|event| {
+                fds[count] = PollFd::new(event, PollFlags::IN);
+                count += 1;
+                count - 1
+            });
+            let watching = watched.map(|watched| {
+                fds[count] = PollFd::from_borrowed_fd(watched, PollFlags::IN);
+                count += 1;
+                count - 1
+            });
             match poll(&mut fds[..count], timeout.as_ref()) {
                 Ok(_) => {}
                 Err(Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
             }
-            if count == 2 && !fds[1].revents().is_empty() {
+            if let Some(at) = event
+                && !fds[at].revents().is_empty()
+            {
                 wake.drain();
-                return Ok(Step::Woken);
+                return Ok((Step::Woken, false));
             }
+            let fired = watching.is_some_and(|at| !fds[at].revents().is_empty());
             // Readiness, hang-up and errors all end the wait: the call that
             // follows reports which.
-            if !fds[0].revents().is_empty() {
-                return Ok(Step::Done(0));
+            if fired || !fds[0].revents().is_empty() {
+                return Ok((Step::Done(0), fired));
             }
+        }
+    }
+
+    /// The input end of the launched frontend's channel
+    /// (`installation_ownership::frontend`), which also ends once the
+    /// frontend process has exited (`watched`, its pidfd, is readable) even
+    /// while a descendant still holds the frontend's end of the channel.
+    /// What the channel already holds is still read first, so the input must
+    /// be non-blocking (its output end, [`FdOutput`], makes the shared
+    /// description so).
+    pub struct WatchedInput<F: AsFd, G: AsFd> {
+        pub input: F,
+        pub watched: G,
+    }
+
+    impl<F: AsFd, G: AsFd> Input for WatchedInput<F, G> {
+        fn read_some(&mut self, buf: &mut [u8], until: Option<Instant>, wake: &Wake) -> io::Result<Step> {
+            loop {
+                let exited = match ready_or_watched(self.input.as_fd(), Some(self.watched.as_fd()), PollFlags::IN, until, wake)? {
+                    (Step::Done(_), exited) => exited,
+                    (other, _) => return Ok(other),
+                };
+                match rustix::io::read(self.input.as_fd(), &mut *buf) {
+                    Ok(n) => return Ok(Step::Done(n)),
+                    Err(Errno::INTR) => {}
+                    // Nothing left of what the exited frontend sent: its end.
+                    Err(Errno::AGAIN) if exited => return Ok(Step::Done(0)),
+                    Err(Errno::AGAIN) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
+        fn waits(&self) -> bool {
+            true
         }
     }
 
@@ -501,6 +559,6 @@ mod stdio {
 }
 
 #[cfg(target_os = "linux")]
-pub use stdio::{Diagnostics, Stdin, Stdout};
+pub use stdio::{Diagnostics, FdOutput, Stdin, Stdout, WatchedInput};
 #[cfg(all(test, target_os = "linux"))]
-pub use stdio::{FdInput, FdOutput};
+pub use stdio::FdInput;

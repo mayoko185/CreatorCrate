@@ -360,6 +360,1068 @@ repaired or modernized: its remaining core responsibilities are replaced by
 the Rust core milestone by milestone. Each temporary legacy limitation is
 disclosed with its native retirement milestone.
 
+**Approved permanent server direction (L4-SEQ-D04; not implemented).** The
+permanent target supersedes in part the boundary above: CreatorCrate becomes
+a standalone Rust application server supporting replaceable frontend
+clients, with Rust as the permanent authority for authentication and
+authorization as well as the application core and database lifecycle. The
+Node.js web frontend keeps login presentation, secure credential delivery,
+session presentation, authorized request submission and browser security
+integration, and its "authentication and authorization integration" below is
+web integration with that authority. Authentication storage stays independent
+of the application database, its Backup and its Restore. The approved NAA
+architecture (recorded by NAA-AUTH-01, accepted; its storage foundation is
+implemented dormant by NAA-WP2, nothing activated) supersedes the earlier
+undecided session storage and the permanent role of `auth-enablement.json` and
+`operator-credential.json`: the permanent authority is one consolidated,
+independent, Rust-owned SQLite authentication database, and those files and
+the application `sessions` table become existing-install compatibility import
+sources ([NAA](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa)).
+Current behavior is unchanged: Node.js owns
+authentication, sessions, CSRF and access authorization as described in this
+document until the separately approved NAA milestone replaces them
+([NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#permanent-standalone-rust-server-l4-seq-d04)).
+
+**Approved installation ownership (NAA-WP1-D01 to NAA-WP1-D07; primitive
+implemented dormant).** Installation ownership is an exclusive nonblocking Linux
+kernel `flock` on an open read-only directory descriptor referring to
+`APP_DATA_ROOT` (M1), independent of both SQLite databases and without a
+persistent lock file. Startup, authority migration and offline recovery use
+the same qualified Linux-kernel environment. Ownership is acquired before
+relevant installation-state mutations, stays continuous through startup,
+operation, migration, offline recovery and retirement for every relevant
+surviving authority holder, and is released only by controlled closure of
+the final ownership reference after storage closure and applicable
+settlement: there is no ordinary explicit unlock, no stale-lock takeover,
+no default descriptor inheritance and no per-request or per-job locking.
+`APP_DATA_ROOT` and its containing path must not be externally renamed,
+moved, replaced or deleted while ownership may remain active. The permanent
+primitive, `InstallationOwnership` in
+`native/creatorcrate-native/src/installation_ownership.rs` (NAA-OWN-01;
+accepted within the bounded NAA-OWN-01-AUTH-02 scope; its Linux musl
+qualification Q15, executed by NAA-QUAL-01-RESUME-01, is formally accepted
+by NAA-QUAL-CLOSEOUT-01, completing the deferred installation ownership
+qualification), offers acquisition with no unlock,
+descriptor access, duplication, adoption or transfer, and one approved
+custody extension (MS-R11-02-R2): launching the Rust-led deployment's
+frontend with the locked description installed at its creation. Only the
+Rust-led entrypoint (NAA-R11-02, Option T2) acquires ownership, in isolated
+qualification; the ordinary activation does not. Complete connected
+lifecycle ownership beyond the bounded R11-02 prerequisite stays with
+DBF-L4-WP2B; deployment environments beyond the formally accepted bounded
+NAA qualification remain unqualified, and the default production startup
+path stays with DBF-L4-WP2B
+([NAA](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa)).
+
+**Independent authentication storage (NAA-WP2-D01 to NAA-WP2-D05;
+implemented dormant; NAA-WP2-R1 and NAA-WP2-R2 REVISE, corrected by NAA-WP2-C1 and NAA-WP2-C2; accepted through NAA-WP2-C2 by NAA-WP2-R3: PASS WITH ASSIGNED RECEIVERS).**
+`native/creatorcrate-native/src/authentication/` keeps the authentication
+authority in its own SQLite database,
+`APP_DATA_ROOT/authentication/authority.sqlite3` (schema version 1 with its
+own `application_id` and `user_version`, rollback journaling, `synchronous =
+EXTRA`, one private connection), and non-secret lifecycle evidence naming
+the installation and its eligible store in
+`APP_DATA_ROOT/authentication-lifecycle.json`, outside the replaceable store.
+A private owner binds installation ownership to the validated location; every
+examination, opening, journal recovery, provisioning and evidence publication
+borrows it. Ordinary opening admits only an established installation whose
+store matches its active evidence; initialization requires an affirmative
+provisioning authority that no production code constructs, and missing files
+never authorize it; only positively verified legacy files establish an
+unconverted installation. Questionable storage is refused, never repaired.
+Uncertain outcomes (publication, transaction, closure) fence the owner until
+they are settled: durability confirmed, the unclosed connection closed (it
+stays in the owner's custody, with ownership, until then). Every examination
+first makes the visible evidence durable, so no owner, including one that
+replaced another or follows a restart, admits evidence whose publication was
+never confirmed. Mounted aliases of the reserved storage are refused as
+managed locations, including the storage of a separately mounted
+authentication directory or evidence file. It
+shares nothing with the application database and is not yet used by any
+entry point; credentials and sessions belong to the authentication service
+below, legacy conversion, reconstruction and activation to later NAA packages
+([NAA](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa)).
+
+**Authentication service (NAA-WP3-D01 to NAA-WP3-D05; implemented dormant,
+uncommitted; independent review NAA-WP3-R1: REVISE).** `AuthenticationService` borrows
+the enclosing `Installation` owner and owns its one authentication store, so
+ownership outlives the service, its failures, uncertain outcomes and
+settlement. Password verification and derivation (pure-Rust scrypt with
+Node's encoded form, parameter limits and input semantics) run as owned
+computations outside any transaction and outside the store, bound to the
+owner's lifetime and admitted by a resource admission that production code
+cannot yet construct; each result commits in one short `BEGIN IMMEDIATE`
+transaction only against the authority snapshot it verified. Persistent
+sessions keep the existing token, identifier and expiry representations;
+login, logout, global invalidation, password change, enablement and
+disablement are atomic, with checked generation advancement; uncertain
+mutations release nothing until reconciled from their own postconditions.
+Login throttling reproduces the outgoing throttle with per-key ordering. No
+entry point, transport or request authorization uses it yet
+([NAA](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa)).
+
+Independent review NAA-WP3-R1 returned REVISE: outstanding obligations,
+uncertain-mutation custody and accepted computations live in the service and
+do not survive its failure or destruction; reconciliation correlates
+mutations numerically; credential parsing and authority loading allocate
+before admission, and the admission is test-only. The approved correction
+NAA-WP3-C1 (C1-D01 to C1-D05) moves those obligations into a holder owned by
+the native execution session, which retains the `Installation` authority
+until positive release eligibility; runs credential computation in one-shot
+child processes of the native executable under bounded process custody
+within RET-01; services authentication transactions on the one private
+connection through owned typed commands; and accounts the whole operation
+lifetime in new ledger dimensions. The first C1 assignment restored the
+original workspace profiles and stopped at the launch mechanism (decision
+NAA-WP3-C1-G3). With C1-G3-D01 and C1-G3-R01 approved (the already-locked
+`libc` as a direct dependency; a fork-based launch under ordinary
+unprivileged Docker), NAA-WP3-C1-RESUME-01 implemented the correction
+dormant (uncommitted, review pending): `AuthenticationAuthority` owns the
+`Installation` and every obligation, its `AuthenticationService` borrows it;
+accepted operations are owned records driven without blocking; credential
+work runs in `--credential-computation` children of the native executable,
+created by `authentication::launch` (all signals blocked around `fork`, only
+async-signal-safe calls before `execve`, an explicit descriptor allowlist,
+`SIGKILL` on the launching thread's death, a parent-identity check, custody
+from `fork`'s return to `wait4` reaping); the ledger's Authentication,
+CredentialComputations and AuthenticationSettlement dimensions have no
+production capacity, so credential computation stays dormant until the
+returned numerical decisions are made. G1 and G2 are not complete.
+NAA-WP3-C1-RESUME-02 completed C1-D04 dormant (uncommitted, review pending):
+the session's authentication owner (`authentication::owner`, one thread per
+execution session, on the write owner's pattern) establishes and holds the
+authority, serves bounded typed commands under submitter reservations made
+before the inputs are materialized, drives accepted operations itself and
+answers through `Send + 'static` recipients (independent review NAA-WP3-R2
+found these reservations taken after the inputs were built; NAA-WP3-C2
+corrects it); a job continuation waits for it
+holding no worker (`Wait::Authenticate`, `Completion::Authenticated`). The
+engine installs the owner over its own ledger
+(`Engine::install_authentication`) and retires it with the session under the
+same RET-01 deadline: accepted operations are interrupted at once, the
+authority settles by the deadline, and an authority whose settlement did not
+complete is retained on the owner's thread, still owning the installation
+exclusion and every outstanding obligation, never dropped; the session's
+retirement reports it unjoined. Nothing composes the owner in production.
+
+Independent review NAA-WP3-R2 returned REVISE (R2-F01 to R2-F07). It closed the
+original findings F01, F06, F07, F08 and F09; F02, F03, F04/G1 and F05/G2 stay
+incomplete. The RESUME-02 owner's custody rested on its own strong reference,
+so it could outlive every caller able to settle it. Consequential answers
+released their reservations before delivery. Production kept an unbounded
+history of observations. Inputs, the opened authority and child buffers were
+allocated before or beyond their reservations. Short operations had no
+protected headroom at the reservation boundary. Opening and standing used the
+historical five-second busy timeout after the drain. The descriptor fallback
+stopped at the current soft limit. NAA-WP3-C2 (C2-D01 to C2-D05 approved)
+was reviewed by NAA-WP3-R3 (REVISE). The dormant NAA-R11-01-WP1
+candidate advances the authentication lifecycle portion of DBF-L4-WP2B.
+NAA-R11-01-R1 returned REVISE, and NAA-R11-01-C1 corrected retirement
+boundary preservation. The user formally accepted NAA-R11-01 through C1
+(NAA-R11-01-R2: PASS WITH ASSIGNED RECEIVERS; MS-R11-R1 to R4 satisfied,
+R3-F01 and R3-F02 closed). WP3 keeps R3-F03, R3-F04, structural resource
+accounting, numerical allocations and bounded G1/G2; DBF-L4-WP2B keeps
+connected supervision, governed termination, confirmed exit and final
+exclusion release.
+
+- **Custody and startup.** C2 demonstrated a test caller holding the unique
+  handle. R3 rejected the last-handle abort. The process root in
+  [lifecycle.rs](native/creatorcrate-native/src/lifecycle.rs) keeps the
+  installation through construction, enables opening after storing custody
+  and lends the engine a `Submitter`. RET-01 reaches a blocked opening and
+  remains in force after engine destruction. The root and engine each keep
+  the earliest drain and deadline either has received. A later request or
+  poll never recomputes or extends them. An engine that is already retiring
+  when handed over passes its boundaries to the root, and authentication is
+  not opened. Only verified settlement and
+  closure return the still-locked installation. Connected process coverage
+  and confirmed termination remain with WP2B. See the [focused evidence](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-r11-01-wp1--enclosing-execution-and-authentication).
+- **Commands.** Commands are reserved from a checked `Sizing` before their
+  inputs exist (`Admitted`).
+- **Delivery.** Answers carry their reservations and results until a
+  recipient accepts them. A recipient that is gone hands them back, and the
+  answer gets an explicit counted terminal disposition (`unreceived`). Held
+  settlement and session output stay owned until then.
+- **Reservations.** Credential work leaves a configured short-operation
+  headroom of count and bytes free in the Authentication and
+  AuthenticationSettlement dimensions. Every refusal is classified with
+  `Ledger::reserve_beside` (NAA-WP3-C3, R3-F03) against complete simultaneous
+  demand: the standing and the operation's own reservations beside the
+  request and the headroom. Demand that can never fit is a resource limit;
+  only releasable occupancy is reported as in use, for new work only.
+- **Authority sizing.** The authority keeps a standing reservation for its
+  fixed tables, connection allowance (page cache and fixed working state) and
+  five copies of the materialized authority text (one Rust copy and four for
+  SQLite's own copies while a statement reads or writes it). Sizes are read
+  with SQLite `octet_length` (no value load in the bundled 3.54.1) before any
+  read. A larger authority grows the standing reservation without waiting.
+  An installation that cannot operate normally within the configured
+  envelope (its standing, a short operation, settlement, its smallest
+  required credential operation or that operation's computation) is refused
+  normal establishment as `Unsupported` (NAA-WP3-C4-D03), the installation
+  returned with its credentials, sessions and configuration unchanged and
+  nothing disabled. A reopened authority that can be held but cannot operate
+  serves recovery, maintenance, logout and invalidation only. Neither is
+  corruption or an invalid credential.
+- **Completion ownership (NAA-WP3-C4-D01, C4-D02).** Each accepted
+  operation reserves before acceptance room for the largest authority and
+  session row that can exist while it is outstanding. A password change or
+  enablement reserves the growth of outstanding unread operations and its
+  own standing entitlement before it is accepted. It commits only an
+  authority that can operate, and the standing keeps only what the actual
+  result needs. Accepted work never needs fresh admission.
+- **Maintenance (R3-F04).** The authority holds a standing maintenance
+  reservation (one unit in each dimension) from establishment to release. The
+  expired-session sweep uses only it, runs on the owner's existing driving
+  loop and from lookups, never needs fresh admission and advances its
+  schedule only once its removal is established.
+- **Retirement.** Every connection is interruption-bound from its first
+  connection attempt, and running children are killed before a batch that may
+  wait.
+- **Child process.** The child reads an announced request length exactly.
+  Historical Base64 decoding allocates exactly the emitted bytes.
+- **Descriptors.** The close fallback enumerates `/proc/self/fd` until a
+  confirming pass and exits before computation otherwise.
+
+- **Allocation (NAA-WP3-F1).** `authentication::allocation` calculates the
+  three dimensions' capacities, the short-operation headroom and the
+  connection and per-child allowances from one installation's examined facts,
+  with checked arithmetic: the materialized authority and session
+  representation in the database's encoding (UTF-16 half as large again,
+  growth three bytes a character), the transitions' growth entitlements and
+  the installed credential's computation at the body maximum. Counts are
+  fixed (Authentication 17: 10 credential, 4 short, 2 protected, 1
+  maintenance; settlement 17, 4 kept); bytes follow the installation. One
+  computation, or two only where the effective processors and memory support
+  them beside the deployment's aggregate; one whenever that cannot be
+  established. An uncountable allocation is the installation's
+  incompatibility (`Unsupported`). The authority records the facts its own
+  accounted examination established. Supplying them and the aggregate before
+  the ledger is constructed is the connected composition's (DBF-L4-WP2B).
+
+C3 returned installation-specific sizing formulas
+([progress record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp3-c3--authentication-completion-and-installation-specific-resource-accounting)).
+NAA-WP3-R4 returned REVISE: accepted work could need fresh ordinary
+reservation when the authority grew (R4-F01), a replacement could commit an
+authority the envelope cannot serve (R4-F02), and establishment checked no
+computation envelope (R4-F03). The user approved C4-D01 to C4-D05,
+implemented by
+[NAA-WP3-C4](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp3-r4-and-naa-wp3-c4--final-resource-and-admission-corrections):
+completion ownership, precommit authority compatibility, refusal of
+incompatible establishment, an explicit SQLite page cache and resource-aware
+computation concurrency (`jobs::envelope`). NAA-WP3-R5 returned PASS WITH
+ASSIGNED RECEIVERS: R3-F03 and R4-F01 to R4-F03 closed, C4-D01 to C4-D05
+satisfied, structural G1 and bounded G2 suitability established. The user
+approved the corrected allocation contract in both computation
+configurations, installed by
+[NAA-WP3-F1](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp3-r5-and-naa-wp3-f1--final-allocation-implementation)
+(dormant, uncommitted). The independent final closeout NAA-WP3-FR1
+confirmed the cumulative result, and the user formally accepted NAA-WP3
+through F1: PASS WITH ASSIGNED RECEIVERS. The service stays dormant and
+uncommitted, with nothing activated or deployment-qualified. Production
+authentication startup allocation and connected lifecycle composition stay
+with DBF-L4-WP2B.
+
+**Legacy authority transfer (NAA-WP4-D01 to D06, NAA-WP4-R1 to R5;
+approved, implementation authorized as one dormant package).** An
+exclusive, recoverable, one-time conversion of the outgoing JSON authority
+and eligible historical application sessions into the independent
+authentication store, under continuous installation ownership and an
+affirmative handoff authority supplied only by the enclosing composition
+(DBF-L4-WP2B), with a supplementary `F_GETLK` probe for foreign holders of
+the application database. Boundaries: B1 `Preparing(Conversion)` evidence;
+B2 a prepared, validated store; B3 irreversible retirement (a directory
+sentinel exchanged into `auth-enablement.json` with `RENAME_EXCHANGE`, the
+credential retired by no-replace rename into
+`authentication-retired/<store identity>/`); B4 Active evidence. Before B3
+only positively identified conversion-owned artifacts may be removed and
+preparation repeated; after B3 recovery rolls forward only and fails closed
+without the exact prepared authority. Conversion resources are held in idle
+CredentialComputations capacity. Implemented dormant as
+`Installation::convert` in `authentication::conversion` (uncommitted;
+focused ext4 verification with the actual outgoing Node modules passed;
+not accepted). The independent review NAA-WP4-R1 returned REVISE:
+primitive qualification after B1 (R1-F01) and process-lifetime retention
+of probe descriptors (R1-F02). NAA-WP4-C1 corrects both (dormant,
+uncommitted, closeout pending): placement and primitives are qualified
+before B1 on the root's own mount with qualification objects removed by
+recorded identity, each probe descriptor lives for one probe and is opened
+and closed only while the process holds no other descriptor of the object,
+and a repeated preparation is examined only under the conversion
+reservation. Its closeout NAA-WP4-C1-R1 returned REVISE: an exceptional
+probe descriptor was retained unowned and repeatably (C1-R1-F01), and mount
+identification required Linux 5.8 (C1-R1-F02); NAA-WP4-C2 corrects both
+(dormant, uncommitted, final closeout pending). A probe descriptor that
+cannot be closed safely is owned by the enclosing installation owner's
+custody, under a process-wide probe fence that admits no further probing,
+so at most one exists in the process; it is closed only when no other
+descriptor of the file remains (C2 at the owner's drop, C3 by checked
+settlement, below). The handoff's in-process exclusion
+of the application database stays mandatory (DBF-L4-WP2B). The mount
+identity comes from `statx` where reported, otherwise from procfs fdinfo
+for a descriptor of the object itself, with no kernel minimum. Its final
+closeout NAA-WP4-C2-R1 returned REVISE: C1-R1-F02 (mount identification)
+is independently closed, but C1-R1-F01 stays open through C2-R1-F01, the
+sole remaining blocker: the owner's drop forgot a descriptor whose safe
+closure could not be confirmed and then released installation exclusion,
+and the enclosing lifecycle did not consider probe custody before release.
+Every other WP4 function remains independently suitable. NAA-WP4-C3
+corrects it (dormant, uncommitted): probe
+custody is settled by checked, non-consuming settlement within the
+installation's closure settlement, which `lifecycle::retire` requires for
+release eligibility. Unsettled custody keeps the descriptor owned, the
+installation in the execution root and its exclusion held, and is reported
+as `AuthError::ProbeCustody`; a later retirement settles and releases it.
+The fence is never reopened. Destruction contrary to eligibility is a
+defensive backstop, not settlement: descriptor and exclusion are kept for
+the process. The focused independent final closeout NAA-WP4-C3-R1 closed
+C2-R1-F01 and, cumulatively, C1-R1-F01 (C1-R1-F02 was already closed), and
+the user formally accepted NAA-WP4 through C3: PASS WITH ASSIGNED RECEIVERS.
+WP4 stays dormant and uncommitted. Nothing invokes it in production and no
+production activation is authorized; the in-process exclusion of the
+handoff, the connected lifecycle and production handoff stay with
+DBF-L4-WP2B, and storage and kernel qualification with deployment
+qualification.
+
+**Native authorization, CSRF and ownership (NAA-WP5; opening boundary
+NAA-WP5-P0, assessment only, no mechanism approved).** The mandatory
+pepper-loss receiving assessment (NAA-REC-01, NAA-SR05) is recorded in the
+[progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-p0--native-authorization-and-ownership-opening-assessment).
+Source-established: the pepper keys disabled-mode CSRF and Page deletion
+Undo directly (as its string) and every creation-operation key through HKDF
+(as hex-decoded bytes), including the installation identifier carried by
+every ticket; the creation ledger, its admitted and terminal receipts and the
+committed business content do not depend on the pepper, and admitted or
+terminal rows are never deleted. Pepper loss therefore makes historical
+ownership, tickets and fingerprints cryptographically unverifiable without
+changing any completed outcome; an admitted, unresolved operation can then
+no longer be completed, listed, inspected or closed by anyone, while it can
+also never execute. Whether that is acceptable is returned for decision; the
+destructive reconstruction portion of NAA-WP7 stays gated. The proposed
+request-bound authorization, CSRF and ownership mechanisms are returned for
+decision, not approved.
+
+*Subsequent standing (NAA-WP5-D, approved by the user; recorded before
+dependent implementation).* NAA-REC-01 is reconsidered: the original pepper
+stays in the consolidated authentication database, the sole operational
+authority; **Option C** makes it independently recoverable through a
+versioned, operator-managed, encrypted recovery export holding only the
+pepper and its bindings, in operator-confirmed independent custody, with no
+cloud upload, no Backup or Restore integration and no ordinary runtime
+dependency (NAA-REC-D01 to D07); **Option B** is the ultimate safe-loss
+fallback (accurate accounting of affected admitted creation operations,
+separately authorized no-effect closure only where no business effect and no
+later execution are established, otherwise preserved unresolved standing);
+**Option A is rejected** as a complete permanent solution. Export,
+encryption, recovery binding and reconstruction were then not implemented and needed
+later approval of their exact dependency, format and procedure (returned by
+NAA-WP7-A as NAA-WP7-A-D01 to D06, since approved and implemented by
+NAA-WP7-A; reconstruction implemented by NAA-WP7-B-RESUME-01). WP5-D01 to
+D03 with refinements WP5-R1 to R3 are approved: request-bound native
+authorization at actual protected operation acceptance with definitive
+ordering against security transitions (WP5-C), fixed-purpose native
+derivation and verification (WP5-A) and correlated multi-frame sensitive
+input on protocol 3 (WP5-B), in that sequence. The bounded WP5-A
+implementation is recorded in the
+[progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-a--permanent-native-security-derivations);
+nothing of it is activated, and no application request is authorized
+natively before WP5-C.
+
+*Subsequent standing.* The user formally accepted **NAA-WP5-A** after the
+independent review NAA-WP5-A-R1: PASS WITH ASSIGNED RECEIVERS. It stays
+dormant. Native refusal of malformed non-ASCII CSRF input is accepted; its
+HTTP presentation is assigned to WP5-C/WP6. The receivers are:
+
+- `ResolvedSession` confinement and `Security` reservation lifetime, by the
+  package that introduces the affected use.
+- The fingerprint set-sort workspace, by WP5-C unless an earlier package
+  introduces its first consuming path.
+
+**NAA-WP5-B** (permanent authentication communication) is authorized. It
+stopped at its mandatory allocation gate before any dependent implementation:
+
+- *Covered.* Multi-frame assembly into the final inputs under the request's
+  own authentication-owner reservation, and everything downstream of it.
+- *Not covered.* The per-session receiving state and the protected delivery
+  ownership of authentication results.
+
+The consolidated requirement NAA-WP5-B-ALLOC-01 is returned for approval
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-b--permanent-authentication-communication-allocation-gate)).
+No transport, Node.js or browser behaviour changed.
+
+*Subsequent standing.* The user **approved NAA-WP5-B-ALLOC-01** with the
+supervisory refinements ALLOC-R1 to R3, and WP5-B resumed (NAA-WP5-B-RESUME).
+The allocation-gate STOP standing is superseded; its evidence and procedural
+disclosures stay as recorded. The approved allowances are bounded ceilings,
+not startup allocations:
+
+- Native, per connected session: 16 delivery descriptors of 256 bytes, 16
+  receiving slots of 640 bytes, 16 recipient allocations of 64 bytes and a
+  32-byte table charge, 15,392 bytes in all. Descriptors 521 to 537;
+  protected communication 3,083,680 bytes; total communication 38,130,288
+  bytes.
+- Node.js, per connected session: 4,193,696 bytes of dedicated
+  communication, for a total of 175,900,304 bytes.
+- ALLOC-R1: the 16-entry bound holds from request assembly through
+  admission, execution, retention, delivery and actual consumption to
+  failure settlement; a unit is never reusable while its earlier delivery
+  ownership is unaccounted, and transmission alone is not consumption.
+- ALLOC-R2: stalled ordinary input never exhausts the receiving capacity
+  protected authentication operations and accepted-work settlement need; a
+  slot or protected descriptor establishes no authorization.
+- ALLOC-R3: every controllable sensitive buffer is cleared, duplication and
+  lifetime are minimized, and representations that cannot be cleared
+  (immutable JavaScript strings, runtime-managed copies) are disclosed, not
+  claimed cleared.
+
+No further capacity, redistribution, resource dimension, thread, exchange or
+frame limit, or deployment minimum is approved. WP5-A stays formally
+accepted; the WP3-F1 authentication allocations are unchanged.
+
+*Implementation standing (dormant, uncommitted, not accepted; NAA-WP5-B-R1
+returned REVISE, corrected by NAA-WP5-B-C1, see below).*
+
+- **Typed correlated requests.** A correlated job session that asks for the
+  `authentication` capability carries these on the protocol 3 transport:
+  - `auth_begin` declares the operation and the exact UTF-16 form of each
+    input.
+  - `auth_input` carries Base64 UTF-16LE pages within the 65,536-byte frame.
+  - `auth_query`, `auth_release` and `auth_resolve` are protected control
+    for the request's owner token.
+- **Worker side** (`protocol::authentication`). Each session holds a 16-slot
+  table:
+  - Receiving takes the slot, the fifth-pool descriptor and the owner's
+    reservation before any input exists.
+  - Each request is retained until its release.
+  - Its answers return through an owner-bound recipient, which hands an
+    undelivered answer back for disposal.
+  - The 10 credential slots are kept apart from the short operations.
+- **Node side** (`src/native/authentication-client.js`, one client per
+  session). It mirrors these bounds, releases a result only after the
+  caller's `consume` has finished, and settles an uncertain outcome once,
+  never replaying it. It limits no input: each page is encoded on its own,
+  under a page permit, into a cleared workspace of at most 36,864 bytes.
+  Each request is released at most once, and stays admitted until that
+  release is confirmed or the session's exit is.
+- **Secrets.** No persistent pepper, signing secret or CSRF secret
+  crosses the boundary.
+- **Clearing.** Controllable native and Node.js copies are cleared.
+  Immutable JavaScript strings and runtime or kernel copies are disclosed as
+  not cleared.
+- **Activation.** No composition installs an owner, so nothing is
+  activated.
+- **Remaining for WP5-C and WP6.** Application operation acceptance,
+  revocation ordering, fingerprint integration and HTTP presentation remain
+  with WP5-C and WP6.
+
+*Review standing (NAA-WP5-B-R1: REVISE).* The independent review found one
+blocking finding and three further corrections, all assigned to
+NAA-WP5-B-C1. C1 is implemented dormant and uncommitted, and its focused
+verification passed. It awaits focused independent closeout; WP5-B is not
+accepted.
+
+- **WP5-B-R1-F01 (blocking).** The Node.js client refused inputs above an
+  aggregate 102,380 UTF-16 code units and allocated a whole-request
+  UTF-16LE buffer, narrowing the supported HTTP contract (an out-of-body
+  operator username, URL-encoded and JSON disablement bodies, single fields
+  of enablement and password change).
+- **N1.** The progress record still listed NAA-WP5-B-ALLOC-01 as
+  unapproved.
+- **N2.** A failed consumed release was followed by a contradictory
+  surrendered release, whose failure was swallowed, and the client's
+  ownership counters were returned without a confirmed disposition.
+- **N3.** The worker's first typed decoding could keep an uncleared owned
+  copy of an escaped `auth_input` `data` string.
+
+*Corrections (NAA-WP5-B-C1).*
+
+- **F01.** The aggregate refusal is gone, and no other input limit replaces
+  it. Inputs are encoded page by page (36,864 bytes, 49,152 Base64
+  characters) into a workspace taken under a page permit and cleared on
+  every exit. Exact UTF-16 code units and field boundaries are kept, and
+  the native owner classifies capacity.
+- **N1.** The stale progress entry is corrected; the gate's STOP evidence
+  stays.
+- **N2.** Each request is released once: consumed after its consumer
+  finished, or surrendered after a failure. Ownership ends on a reported
+  release, or on the worker's answer that it holds no such request or
+  owner. A refused, unsent or unanswered release is never followed by
+  another; the admission stays counted until the session's confirmed exit.
+  A consumed result stands whatever its release's fate.
+- **N3.** The typed decoding's owned copies of escaped strings clear
+  themselves when dropped: on completion, on a refusal, on a parse failure
+  and when a duplicate replaces them. `serde_json`'s internal scratch is
+  disclosed as not cleared.
+
+ALLOC-01 is preserved: native 15,392 bytes per session and 537 descriptors;
+Node.js 4,193,696 dedicated bytes, of which the mutable workspace now uses at
+most 8 × 36,864.
+
+*Acceptance standing (recorded by NAA-WP5-C before its source changes).*
+The user **formally accepted NAA-WP5-B through C1: PASS WITH ASSIGNED
+RECEIVERS**. The independent closeout NAA-WP5-B-C1-R1 established that
+F01 (complete historical input compatibility), N1 (stale documentation), N2
+(confirmed result release ownership) and N3 (sensitive decoded-copy
+handling) are closed; that the approved allocations are preserved; that
+protected capacity and retirement are suitable; and it verified 144 native
+tests, 75/75 connected Node.js checks, and 206 Node.js unit tests passed
+with 5 skipped. No bounded WP5-B blocker remains. WP5-B stays dormant and
+uncommitted. A count correction: the connected run r03 cleared 532
+sensitive frames and the final run r05 cleared 534; the progress record had
+attributed 532 to both. The receiving requirement stays assigned: connected
+communication must not remain indefinitely degraded by accumulating
+inaccessible retained result ownership (WP6 and the connected lifecycle).
+**NAA-WP5-C (request-bound native admission with definitive ordering) is
+authorized**; WP5-C and cumulative WP5 are not accepted.
+
+*WP5-C implementation standing (dormant, uncommitted, not accepted; awaiting
+independent review).* Once a session's engine has an authentication owner
+(only the Rust-led connected composition of NAA-R11-02 installs one, in
+isolated qualification; the ordinary activation does not start it), the protocol dispatch accepts a
+protected request only under its own authority. That covers new work, control
+and the authorizing `job_proceed` page (state-changing); status, results and
+application reads that present no delivery owner (reading); and the recovery
+reads. The authority resolves that authority (`authorize`) from the request's
+own cookies, CSRF evidence and, for a keyed creation, its ticket and intent.
+Each resolution is consumed by one acceptance. The admission gate orders
+acceptance against every revoking transition:
+
+- Transitions commit under its exclusive side and advance the revision
+  afterwards.
+- Resolutions read the revision before the durable authority.
+- Acceptance re-checks revision, fence and expiry under its shared side,
+  which it holds until the engine has accepted.
+- An uncertain commitment fences admission until reconciliation.
+
+Accepted work is settled, retained, delivered and released under its
+acceptance's authority; subsequent user-directed actions need current
+authority. Native keyed category creation accepts only the claims, owner
+key, fingerprint and intent its request's authority derived. Residual
+Node.js services keep direct database capability and their own
+middleware until migrated, so application-wide containment of a
+compromised Node.js process is not claimed. Browser route adoption is
+WP6. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-c--authoritative-native-operation-admission).
+
+*Review standing and correction (NAA-WP5-C-C1, uncommitted, review
+pending).* The independent review NAA-WP5-C-R1 returned REVISE with four
+blocking findings: protected acceptance boundary bypasses (F01),
+authorization reservation ownership (F02), a one-frame limit on keyed
+creation input (F03) and cross-operation authorization substitution (F04).
+It also found the fixed-purpose native receiving interfaces incomplete; they
+stay within WP5. The security transition ordering, conservative global
+revision invalidation, keyed-creation binding, accepted-work settlement and
+WP5-B communication ownership were found suitable and are preserved. C1
+corrects the findings in place:
+
+- Every protected request needs its own authority, except `job_query`,
+  `job_status` and `result_read` presenting an `owner` the worker verifies
+  as this correlated session's own delivery owner of that job or result.
+- An authorization binds one typed action and a digest of the request's
+  actual target, compared again at acceptance. A keyed-creation binding
+  opens only the category-catalogue continuation's `job_proceed`.
+- Each authorization or fixed-purpose derivation is one Authentication unit
+  from admission to confirmed release, with every subordinate step inside
+  it.
+- Keyed-creation ticket and intent travel as paged authentication inputs.
+- Native fixed-purpose derivations serve pre-login and visitor CSRF, Page
+  Undo ownership and tokens, the creation owner key and installation
+  identity, ticket verification and the version-1 fingerprint, each for the
+  requester its own evidence establishes. No secret or generic signing
+  function is exposed.
+
+Creation ticket issuance is not native: its eligibility lives in the
+creation ledger the outgoing orchestrator writes, and the authority to
+establish it natively is returned as a policy decision. No allocation
+changed. WP5-C and cumulative WP5 are not accepted. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-c-c1--authoritative-admission-correction).
+
+*Creation ticket issuance (NAA-WP5-C-C2, approved; C1 delivered but not
+independently accepted).* The user approved Option C, decisions NAA-TKT-D01
+to D06 and the bounded C2 implementation. Option C composes the existing
+creation ledger with Rust authentication: the `creation_operations` ledger
+stays authoritative for an operation's identity, scope, generation,
+eligibility, ownership, deadline and standing, and Rust authentication for
+the requester, its CSRF evidence, the derived owner key, the pepper and
+ticket cryptography. This narrowly amends L3-D2 by moving generic original
+and recovery issuance and recovery eligibility into Rust, through the
+existing engine, writer and authentication owner. Authentication never
+writes the application database. There is no second ledger and no new
+schema. Browser adoption and retirement of the outgoing Node issuance stay
+with WP6.
+
+C2 is implemented dormant and uncommitted, pending review:
+
+- Four request-bound actions issue tickets. `creation_issue`,
+  `creation_prepare` and `creation_recover` need the request's own verified
+  CSRF; only `creation_resume`, which reads an accepted operation and issues
+  a verification-only ticket, needs none. (C2 classified `creation_prepare`
+  as a CSRF-free `GET` page; NAA-WP5-C-C3 corrected that: a form's `GET`
+  page issues nothing, and its original preparation is a CSRF-protected
+  request.) Each authorization binds the exact type, scope, ordinary or
+  exclusive issuance and recovered operation, and carries the owner key the
+  authority derived.
+- Acceptance is the engine's admission of one phased `creation_ticket`
+  continuation under that admission. The write owner then runs one ledger
+  transaction (`persistence::issuance`): issuance with its exclusive check,
+  or read-only recovery eligibility, under every registered type's own scope
+  rule.
+- Only after commitment does the authentication owner sign the `cco1`
+  ticket of the committed row, or the `ccr1` ticket of an eligible row.
+  There is no generic signing request.
+- A lost confirmation is reconciled by the exact operation identity. The
+  held result reports each failure and delivery disposition.
+
+No allocation changed. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-c-c2--native-creation-ticket-issuance).
+
+*Final corrective review NAA-WP5-C-FR1: REVISE (correction NAA-WP5-C-C3).*
+The independent reviewer closed WP5-C-R1 F01 to F04, the C1 fixed-purpose
+interfaces, historical multi-frame input compatibility, request-bound
+authorization confinement and single-parent authorization ownership. It found
+suitable the ordinary and exclusive issuance policy, the scope rules of all
+16 registered creation types, recovery eligibility and ticket semantics,
+definitive acceptance ordering, the separation of authentication and ledger
+authority, the existing generation fencing and the repository and evidence
+preservation. Three C2 blockers remain: B1, original issuance through
+`creation_prepare` without CSRF (the statement above that a native form's page
+issues an original ticket without CSRF is inaccurate: no production `GET`
+route legitimately issues a fresh deliver-capable ticket); B2, a retained
+ticket readable through `job_query` without the job's delivery owner; B3, a
+signing reservation made before the ledger write that does not hold the
+complete signing working allocation, so signing reserves more after
+commitment. Two product observations follow: N1, the four issuance requests
+lack submission ordering; N2, the retained ticket is an ordinary `String`.
+C3 corrects all five. WP5-C and cumulative WP5 are not accepted.
+
+*NAA-WP5-C-C3 corrections (dormant, uncommitted, review pending).*
+
+- **CSRF (B1).** `creation_prepare` is a write action: every original
+  issuance, ordinary or exclusive, in either authentication mode, needs
+  current request-bound authority and verified CSRF. `creation_resume` stays
+  a read: read-only, verification-only `ccr1`, never a row.
+- **Delivery (B2).** A `creation_ticket` job is queried, transitioned and
+  released only by the exact live delivery owner of that job (existing
+  correlated `Owners`); an ordinary `job_query` or `job_cancel`
+  authorization is no substitute, and a session without delivery ownership
+  can neither accept an issuance nor address its job. Other job kinds keep
+  their query semantics.
+- **Signing reservation (B3).** The request reserves its signing's complete
+  Authentication need before acceptance (`Sizing::ticket`: unit, request,
+  answer and `SIGNING_BYTES`, the operation bookkeeping, the keys' covering
+  reservation, the pepper's examination and the ticket's working texts). The
+  job holds it through the writer, commitment, reconciliation, signing and
+  settlement; signing runs within it and reserves nothing more. The keys
+  derive from the pepper alone, read into fixed storage, so the need no
+  longer depends on the authority's size, which a later authority-changing
+  operation may grow. A shortfall refuses only the unaccepted request,
+  retryably (`authentication_busy`).
+- **Ordering and clearing (N1, N2).** The four issuance requests share the
+  transport's submission key with `job_submit`. The signed ticket moves into
+  the retained outcome as a clearing representation (`Zeroizing<String>`;
+  `CreationTicket` clears on drop), and the reply tree's copy is cleared once
+  the frame is encoded.
+
+No allocation, capacity, thread or dimension changed. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp5-c-c3--creation-ticket-authority-and-settlement-correction).
+
+*Formal acceptance: NAA-WP5-C through C1, C2 and C3, and cumulative NAA-WP5
+(PASS WITH ASSIGNED RECEIVERS).* The user formally accepted both after
+NAA-WP5-C-C3-R1 independently established closure of every remaining product
+finding. Preserved: the closure of WP5-C-R1 F01 to F04 and of FR1 B1 to B3,
+N1 and N2; the complete fixed-purpose native security interfaces; native
+ticket issuance and recovery eligibility for all 16 registered creation
+types; definitive operation acceptance ordering; accepted-work settlement;
+and every approved allocation. Assigned receivers: NAA-WP6 (browser route
+adoption and HTTP presentation, including the ordinary refusal of malformed
+non-ASCII CSRF; adoption of the residual Node.js services and of native
+issuance, with retirement of the outgoing Node.js issuance; live transitions;
+the connected-session retained-ownership receiver; Social Preparation
+capability preservation; disabled mode over a connected installation),
+NAA-WP7 (NAA-REC-D01 to D07, recovery export, emergency recovery and
+deployment qualification) and DBF-L4-WP2B (connected lifecycle composition).
+
+*NAA-WP6 (authorized; stopped at its opening lifecycle dependency,
+NAA-WP6-DEP-01).* WP6 is authorized to connect the existing web frontend to
+the permanent Rust authentication authority in an isolated nonproduction
+composition. It requires a running native composition that holds installation
+ownership and an installed authentication owner over a ledger carrying the
+installation-specific authentication allocation. None exists: `lifecycle::start`
+has no caller outside tests, the protocol compositions construct engines with
+no authentication capacity, so every typed authentication request is answered
+`authentication_unavailable`, and `src/server.js` still composes the outgoing
+authority. Building that composition (installation ownership with conversion
+in startup order, accounted pre-ledger examination and startup allocation
+construction, owner launch through `lifecycle::start`, supervision, governed
+retirement, confirmed exit and release through `lifecycle::release`, and the
+in-process application-database exclusion of the handoff) is assigned to
+DBF-L4-WP2B, which receives the integration of the accepted NAA authority into
+the connected composition. WP6 stopped before any source change. The outgoing
+Node.js authentication remains the only operational authority, and no
+connected composition exists. WP6 and cumulative NAA are not accepted. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6--connected-web-authentication-and-authority-adoption).
+*Subsequent disposition:* NAA-WP6-DEP-01 is resolved by the formal acceptance
+of NAA-R11-02 through C1 (below), and WP6 resumed under NAA-WP6-RESUME-01,
+which adopts the accepted Rust-led composition. The record above is kept as
+the stop's historical standing.
+
+*Formal acceptance: NAA-R11-02 through NAA-R11-02-C1 (PASS WITH ASSIGNED
+RECEIVERS).* The independent review DBF-L4-WP2B-R11-02-C1-R1 established
+closure of F01 (premature installation ownership release), F02 (startup
+termination race and duplicate retirement deadline), F03 (governing
+documentation discrepancies) and N2 (inaccurate release-contention
+diagnostics), and the user formally accepted the permanent connected
+lifecycle prerequisite. This resolves NAA-WP6-DEP-01 and authorizes WP6 to
+resume. It implies no complete DBF-L4-WP2B, L4 or production acceptance.
+Assigned receivers: R1-N1, conservative interrupted-initialization disposal
+(NAA-WP7); R1-N3, exceptional frontend launch cleanup (remaining DBF-L4-WP2B
+process supervision and deployment qualification); R1-N4, qualification
+fixture residue (nonblocking, no further action); C1-R1-O1, secondary writer
+closure paths that discard close errors (a mandatory permanent Rust
+correction, remaining DBF-L4-WP2B); C1-R1-O2, exit-status alignment of a
+joined-thread closure failure (remaining DBF-L4-WP2B; the documented
+behavior is corrected below). The absence of direct writer-close-failure
+injection is an accepted bounded verification limitation. Every resource
+and deployment obligation (Q15 musl, A21 executable and image, supported
+storage, Windows-backed `EINVAL`, conditional descriptor and kernel
+facilities, cgroup compatibility, integrated aggregate resources, Docker's
+outer stop allowance) then stayed open (Q15, the A21 executable and image
+packaging, Windows-backed `EINVAL` through NAA-QUAL-D02 and the stop
+allowance for explicit invocation have since been dispositioned by
+NAA-QUAL-CLOSEOUT-01; the rest remain with their receivers), and
+production activation stays
+prohibited.
+
+*NAA-WP6-RESUME-01 connected web authentication (implemented, nonproduction,
+uncommitted; independent WP6 review pending; not accepted).* The existing web
+frontend is the covered frontend of the accepted Rust-led host. Launched by
+the host, `src/server.js` connects with `connectNativeHost`, waits for the
+native owner's readiness and composes the application over one native
+authority. It never falls back to outgoing authentication: without a usable
+channel it exits 1, and the end of the host session shuts it down. Every
+protected native request a web request causes is authorized from that
+request's own evidence when it is sent (request-scoped authorizers in
+[`request-authority.js`](src/native/request-authority.js), consumed by the job
+channel). Creation tickets are issued, recovered and resumed by the native
+`creation_*` jobs ([`native-creation-operations.js`](src/services/native-creation-operations.js)),
+and Node signs nothing. Live enablement and disablement follow NAA-ARCH-02
+([`native-security-transitions.js`](src/auth/native-security-transitions.js)):
+maintenance first, then the owner's own commitment, then adoption. A failed or
+unestablished adoption blocks new requests until an explicit restart, never
+reversing the commitment. Retained-ownership exhaustion ends the host session
+into its governed retirement. The native processing composition is still not
+supplied in production, and Restore is refused under the host. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-resume-01--connected-web-authentication).
+
+*NAA-WP6-R1 standing and NAA-WP6-C1 authorization (recorded by NAA-WP6-C1
+before its source changes).* The independent review NAA-WP6-R1 returned
+**REVISE**: B1 standalone Page double render; B2 direct-startup bypass of
+native installation authority and empty-channel composition selection; B3
+cross-request sharing of protected query authorization through coalescing; B4
+keyed native category creation authority not bound to the authorizing
+`job_proceed` page; B5 unbounded authentication and issuance waiting; B6
+interrupted accepted issuance not presented as outcome-unknown; O1 uncertain
+security transitions presented as definitive; O2 the existing disabled-mode
+visitor cookie behavior (preserved). The user authorized NAA-WP6-C1 to correct
+B1 to B6 and O1 and to complete the identified connected checks. The earlier
+statement that the candidate introduced no regression is withdrawn: it
+introduced 48 unhandled `ERR_HTTP_HEADERS_SENT` exceptions (B1). WP6 is not
+accepted. See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-c1--connected-web-authentication-corrections).
+
+*NAA-WP6-C1 corrections (implemented, nonproduction, uncommitted; focused
+independent review pending; WP6 not accepted).* No Rust source changed.
+
+- **Startup authority.**
+  - The presence of `CREATORCRATE_NATIVE_CHANNEL_FD` alone selects the
+    hosted composition; an empty or unusable value fails closed.
+  - A hosted start establishes the channel, handshake, capabilities and
+    owner readiness before it opens or migrates the application database.
+  - A direct start first examines `APP_DATA_ROOT` with `lstat`
+    ([`native-installation-guard.js`](src/auth/native-installation-guard.js)).
+    Native authority names, interrupted evidence or unexaminable evidence
+    refuse it before SQLite or any outgoing authentication.
+  - The conversion sentinel is unchanged.
+  - `main({ createNativeComposition })` lets a host-launched qualification
+    frontend supply the isolated native processing and recovery
+    composition. Ordinary startup supplies none.
+- **Request isolation.** A status query caused by a web request is never
+  shared with another request (`job-delivery.js` `query`).
+- **Keyed category creation.** The request's exact ticket and canonical
+  intent travel from `runNativeCreationDelivery` through
+  `createDisabled`, `manageCategoryCatalogue` and the job channel to the
+  authorizing `job_proceed` page only. There the native owner verifies the
+  ticket and binds the authority.
+- **Bounded waiting.**
+  - Authentication beyond the approved 16-request bound is refused at once
+    as retryable busy; there is no waiter queue.
+  - Issuance holds a delivery reservation before it enters the submission
+    order.
+  - An authorization that fails before sending is unsent, never a lost
+    acceptance.
+- **Issuance and transitions.**
+  - An accepted issuance whose result cannot be retrieved is outcome-unknown.
+  - Uncertain security transitions present only what the owner's standing
+    establishes.
+- **Revoked authorizing page.** A job whose authorizing page and stop are
+  both refused under revoked request authority can never run, but nothing
+  can end it. The session's governed retirement ends it.
+  NAA-WP6-C1-RQ1 returns the native requirement that would avoid this.
+  *(Superseded for sessions with delivery ownership by NAA-WP6-C2's owner
+  abandonment, below; C1's evidence of the blocked grant and the retirement
+  is preserved.)*
+
+*NAA-WP6-C1-RQ1 decision and NAA-WP6-C2 authorization (recorded by
+NAA-WP6-C2 before its source changes).* NAA-WP6-C1 is delivered but not
+independently accepted; its corrective review is pending and WP6 is not
+accepted.
+
+- **Defect (RQ1).** A job submitted under valid request authority keeps its
+  engine slot and execution grant when its initiating session is revoked
+  before its authorizing `job_proceed` page is accepted. The page is refused,
+  correctly, and so is `job_cancel`, which needs current authority. The job
+  can never settle, so later work on the same grant cannot progress. C1
+  resolves this by retiring the whole connected deployment, which is not a
+  suitable disposition for ordinary logout or invalidation.
+- **Decision.** The user approved **Option C**, narrow native owner-bound
+  abandonment, with:
+  - **NAA-RQ1-D01:** a distinct lifecycle operation by which the exact live
+    delivery owner abandons its own incomplete authorization-gated job. It is
+    internal resource settlement, not user-directed cancellation, and needs
+    no renewed browser authority. `job_cancel` keeps its authorization.
+  - **NAA-RQ1-D02:** Rust decides eligibility from the actual job and
+    continuation state: only before the authorizing acceptance boundary,
+    with no accepted execution or unresolved effect, for the exact owner.
+  - **NAA-RQ1-D03:** abandonment and authorizing acceptance are serialized
+    by the existing engine coordination and are mutually exclusive.
+  - **NAA-RQ1-D04:** eligible abandonment returns the continuation, grant,
+    specification, workspace and reservations, and keeps the terminal result
+    under its existing ownership, presented as not executed.
+  - **NAA-RQ1-D05:** the mechanism serves every gated consumer and replaces
+    C1's retirement fallback for ordinary authorization refusal. Retirement
+    stays for genuinely unusable communication.
+- **Authorization.** NAA-WP6-C2 implements this, bounded: no allocation
+  increase, schema expansion, retirement deadline, automatic restart or
+  production activation.
+
+**NAA-WP6-FR1 and browser gate.** Supervision upheld PASS WITH ASSIGNED RECEIVERS for C1 and C2. FR1 closed B1–B6, O1, NAA-RQ1-D01–D05 and applicable allocation preservation. O2 retains the existing disabled-mode cookie policy. The user authorized NAA-WP6-MAN-01 for rendered verification of the isolated Rust-led application. The hosted category composition remains a qualification-facing seam. The initial browser attempt stopped at the foreground process constraints recorded in the [progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-fr1-and-naa-wp6-man-01). WP6 awaits manual results and formal user acceptance.
+
+**NAA-WP6-MAN-01-RESUME-01.** Chromium passed nine of ten scenarios in the verified Rust-led fixture. Native category management failed its full acceptance scenario on the fixture's only project, which had no directory-ownership binding. The bound-project path remains unverified. The [verification record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-man-01-resume-01--rendered-browser-verification) records the result and governed release. EX01 expired after release. WP6 awaits supervisory disposition and formal user acceptance.
+
+**NAA-WP6-MAN-02.** EX02 authorized the targeted follow-up. The previous fixture inserted its project directly and bypassed normal directory establishment. The follow-up stopped before startup because the reviewed fixture helper was unavailable. Bound-project category acceptance remains outstanding. See the [progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-man-02--targeted-category-browser-verification).
+
+**NAA-WP6-MAN-03.** Docker engine access denial blocked execution before startup. Ordinary UI project establishment and category management remain unverified. See the [progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-man-03--real-user-workflow-verification).
+
+**NAA-WP6-MAN-03-RESUME-01.** The ordinary rendered workflow established a project with bound directory ownership and a matching marker. Its ten category workflows passed in the isolated native L3 composition. Docker forced termination after the shutdown timeout, leaving governed teardown and RET-01 unverified. WP6 remains formally unaccepted. See the [progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-man-03-resume-01--real-user-browser-verification).
+
+**NAA-WP6 formal acceptance.** The user formally accepted NAA-WP6: PASS WITH ASSIGNED RECEIVERS. The acceptance preserves FR1, the closure of B1–B6 and O1, O2 compatibility, NAA-RQ1-D01–D05, allocation preservation, the ten rendered category scenarios, ordinary UI project creation, native category management, the original incomplete-fixture failure and all procedural disclosures. The MAN-03 shutdown is an established fixture shutdown procedure defect with its exact signal-forwarding failure unresolved. It establishes neither a permanent Rust lifecycle defect nor an insufficient Docker stop allowance. It is not RET-01 retirement: forced container removal and the absence of package processes and listeners were verified, orderly retirement was not (the matching-loop-backing check did not establish the absence of every residual fixture attachment; NAA-WP7-A-C1 N04). Integrated qualification receives fixture signal forwarding, explicit PID 1 ownership and outer Docker stop-allowance qualification; DBF-L4-WP2B keeps R1-N3, C1-R1-O1 and C1-R1-O2. See the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6--formal-acceptance).
+
+**NAA-WP7-A.** The recovery export foundation stopped at its decision boundary with no source change. NAA-REC-D01 to D07 approve the architecture, not the exact authenticated encryption and dependency, recovery key handling, export format, pepper-binding evidence, publication or offline invocation. These are returned as NAA-WP7-A-D01 to D06 with recommendations. The authentication store remains the sole operational authority; no export, recovery key or lifecycle-evidence change exists. WP7 and cumulative NAA are not accepted. See the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-a--permanent-recovery-export-foundation).
+
+**NAA-WP7-A-RESUME-01 · Pepper recovery export (D01 to D06 approved by the user; not accepted, not activated).** The authentication store stays the sole operational authority; the export is an operator-held, encrypted copy of its exact pepper and never an authority of its own. `authentication/recovery.rs` seals the stored pepper text with RFC 8439 ChaCha20-Poly1305 (`chacha20poly1305 =0.11.0`) under a key HKDF-SHA256 derives from a fresh per-export 256-bit recovery key and salt, and opens an export only against the trusted installation identity and pepper binding. Lifecycle evidence version 2 (`authentication/evidence.rs`) adds that nonsecret binding: HMAC-SHA256 keyed by the decoded pepper over a domain label and the installation identity. The offline command `--export-pepper-recovery` (`authentication/recovery/export.rs`) owns the installation, reads the pepper alone through the checked store opening within the installation's approved allocation, migrates version-1 evidence to version 2 through the existing evidence publication procedure, publishes the key and then the export by exclusive no-replace creation, verifies both by independent reopening, and releases ownership only after confirmed closure. Application Backup and Restore are unaffected, ordinary operation never reads recovery material, and emergency reconstruction remains unimplemented and separately gated. After review NAA-WP7-A-R1 returned REVISE, NAA-WP7-A-C1 made the shared authority validation (`Installation::examine`, behind every standing and opening) check the stored pepper against version-2 evidence, so a store whose pepper contradicts its binding is the standing `MismatchedPepper`, refused by startup, initialization, conversion and the export and never repaired; it also corrected the export's publication dispositions and exit statuses and bounded the evidence and export decoding to the accounted eight-field table. Exact contract: [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa) *Pepper recovery export*; standing: the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-a-c1--recovery-export-corrections).
+
+**NAA-WP7-A formal acceptance.** The user formally accepted NAA-WP7-A through C1 and the independent corrective closeout C1-R1: PASS WITH ASSIGNED RECEIVERS. D01–D06, the R1 review, the C1 corrections, the verified structural resource coverage, the actual package-owned fixture release, the accepted unsupported-version classification disposition and all historical disclosures are preserved; the residual `/dev/loop2` attachment stays a separate operator and supervisory disposition. Not activated. [Record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-a--formal-acceptance).
+
+**NAA-WP7-B · Emergency authentication reconstruction (D01 to D08 approved by the user with supervisory refinements; implemented by NAA-WP7-B-RESUME-01 and corrected by NAA-WP7-B-C1; formally accepted by the user through C1: PASS WITH ASSIGNED RECEIVERS; dormant, uncommitted, not activated).** `authentication/reconstruction.rs` adds two offline operator commands under M1 installation ownership. `--examine-authentication-recovery` classifies the installation through the shared bounded classification, opens the operator's export only against the installation's own trusted version-2 evidence and reports, without changing anything, the condition, the consequences and a nonsecret reconstruction reference (SHA-256 over the trusted record, the condition, the identities and metadata of the root, the authentication directory, its files and any attempt directory, and the export's digest), or, for healthy authority, whether the material recovers exactly the operational pepper. `--reconstruct-authentication` repeats that under its own ownership, requires the reference in every confirmation and an explicit mode, prepares everything fallible (placement, reservation, terminal password entry and derivation in the accepted computation child), then commits `active` to `reconstructing` (the point of no return), renames the whole damaged `authentication/` without replacement into `authentication-retired/<replacement store>/authentication`, establishes and verifies a fresh store with the same installation identity, the exact recovered pepper and fresh credentials or the confirmed disabled mode, publishes `active`, re-examines, settles and releases; the operator restarts. Resumption is explicit and forward only from what exists, never rebuilding an established replacement or changing its mode or operator; ambiguity is refused unchanged. Lifecycle evidence keeps its format; only the two version-2 reconstruction transitions are added. Healthy-authority reset, Option B, identity adoption, ownership manufacture and Backup or Restore integration are not provided. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-b-resume-01--emergency-authentication-reconstruction).
+
+**NAA-WP7-B-C1 · Reconstruction safety correction (independent review NAA-WP7-B-R1: REVISE; corrected by NAA-WP7-B-C1, dormant, uncommitted; after the independent corrective closeout NAA-WP7-B-C1-R1, WP7-B formally accepted by the user through C1: PASS WITH ASSIGNED RECEIVERS).** Supervision upheld four blockers: examination mutated hot SQLite journals (B1), interrupted reconstruction misidentified incomplete replacement authority (B2), connected operational verification was incomplete (B3) and `^Z` during password entry left the terminal changed (B4); and four nonblocking findings (stale documentation, missing ignored-test counts, uncleared erased password bytes). The user approved **NAA-WP7-B-D09**: a durable nonsecret retirement-completion record, `authentication-retired/<S'>/reconstruction.json`, published only after the retirement disposition is durable and before any replacement is created, so `authentication/` is attributable to the attempt only once that record exists (`authentication/reconstruction/completion.rs`). Examination and pre-confirmation assessment are strictly read-only SQLite inspection (`Installation::inspect_only`, `store::inspect`): a hot journal leaves the standing unresolved and is never settled before confirmation; ordinary startup's read/write opening is unchanged. `^Z` during password entry cancels it with the terminal restored, and erased password bytes are cleared. Focused actual connected verification (the `--serve` lifecycle with the real Node.js frontend) covers login, sessions and creation ownership after reconstruction and governed retirement. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-b-c1--reconstruction-safety-and-operational-verification).
+
+**NAA-WP7-B2 · Healthy-authority emergency reset (NAA-WP7-B2-D01 to D06 approved by the user with supervisory refinements; implemented by NAA-WP7-B2-RESUME-01; after the independent review NAA-WP7-B2-R1, formally accepted by the user: PASS WITH ASSIGNED RECEIVERS (recorded by NAA-WP7-C), dormant, uncommitted, not activated; `native/creatorcrate-native/src/authentication/reset.rs`).** The native worker's offline `--examine-authentication-reset <APP_DATA_ROOT>` and `--reset-authentication-credentials <APP_DATA_ROOT> --acknowledge-session-invalidation <reference> --confirm-credential-reset <reference>` replace an inaccessible or forgotten operator password in an otherwise healthy, enabled native authority, without reconstruction, a second authentication architecture or a Node-side utility. Authorization is the installation owner's operating-system identity, exclusive M1 ownership, validated healthy enabled authority, a controlling terminal and two explicit confirmations of a nonsecret reference bound to the trusted lifecycle evidence, identities, generation and operator; examination and pre-confirmation validation are strictly read-only. One transaction through the existing authority write sets the new hash (derived in the accepted computation child from a password read by the WP7-B terminal entry), a fresh session-signing secret and generation + 1 and deletes every session; authentication stays enabled and the username, identities, pepper, lifecycle evidence and recovery exports are unchanged. An uncertain commitment is reconciled once by checked reopening (applied, not applied or unresolved), never replayed. **Superseded:** NAA-REC-02's healthy-reset outcome of durable disablement and L4-DEC-MAINTENANCE clause (10) for the native reset; the outgoing `auth:reset` is unchanged pending retirement. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-b2-d01-to-d06); [procedure](docs/native/DEPLOYMENT.md); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-b2-resume-01--healthy-authority-emergency-reset).
+
+**NAA-WP7-C · Irrecoverable-pepper safe loss (Option B of NAA-REC-D07; NAA-WP7-C-D01 to D10 approved by the user with supervisory refinements C-R01 to C-R05; implemented by NAA-WP7-C-RESUME-01 and corrected by NAA-WP7-C-C1 and NAA-WP7-C-C2; formally accepted by the user through C2: PASS WITH ASSIGNED RECEIVERS; dormant, uncommitted, not activated, not deployment-qualified; `native/creatorcrate-native/src/authentication/pepper_loss.rs` and `pepper_loss/record.rs`, `native/creatorcrate-native/src/persistence/pepper_loss.rs`).** The native worker's offline `--examine-pepper-loss <APP_DATA_ROOT>` (non-mutating: read-only authentication assessment, authoritative application examination — directory-relative no-follow object checks, refusal of any rollback journal, unsupported journal object or pending write-ahead log, the owner's foreign-holder probe, file-identity continuity into every connection, `immutable` reads only of a settled database — aggregate nonsecret accounting, a nonsecret confirmation reference binding the examined state and the exact closure population) and `--replace-lost-pepper <APP_DATA_ROOT> --mode <enabled|disabled> --declare-pepper-irrecoverable <reference> --acknowledge-ownership-loss <reference> --confirm-pepper-replacement <reference> [--confirm-disabled-authentication <reference>] [--operator-username <name>] [--close-unexecuted-creation-operations <reference>]` replace damaged authority (`AuthorityLost`, corrupt, inconsistent, mismatched pepper or store, retired store, under trusted version-1 or version-2 evidence) whose original pepper the operator declares irrecoverable. Authorization is the installation owner's operating-system identity, exclusive M1 ownership, three separate confirmations, an explicit mode (disabled separately confirmed) and terminal credential entry for enabled mode. The forward-only transition: the complete operator intent (`pepper-loss.json`: mode, operator, closure selection and population with its pending and previously closed counts, creation generation, application database identity, observed condition, former binding or its absence) durable in the attempt namespace first (prepared, it authorizes nothing); then commitment as a new version-2 `replacing` lifecycle standing (the point of no return), non-replacing retirement of the whole former `authentication/` into `authentication-retired/<S'>/`, the separate D09 retirement-completion record `reconstruction.json`, optional separately confirmed closure in one writer session ending checked and settled, a fresh `getrandom(2)` pepper and store, checked closure, then version-2 `active` with the new binding (the only transition that changes it). The installation identity, application database, creation generation, native operations and historical records are kept; former owner keys, tickets, recovery tickets, fingerprints and disabled-mode ownership become unverifiable and are never reissued or manufactured. Accepted unresolved creation operations are preserved by default; the optional closure writes `accepted → closed` with the reserved `CLOSED_AFTER_PEPPER_LOSS` through the native writer, only for current-generation rows of the database-model types (both proofs established from the repository's execution model), in pages of at most 500 advanced by an operation-id keyset cursor between one complete verification of the durably bound population digest before the sweep and one after (two traversals per sweep), reconciling interruption exactly and accounting earlier replacements' closures apart from the current attempt's, and only before activation. Interruption resumes explicitly and forward only, requiring the exact committed intent and refusing any change of mode, operator, closure selection, creation generation, database identity or population; ordinary startup refuses meanwhile. Former recovery exports are refused as `pepper-declared-lost` on trusted identification; a new verified export is required before the explicit restart. No new capacity, schema, dependency or endpoint. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [approved decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-approved); [procedure](docs/native/DEPLOYMENT.md); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-resume-01--irrecoverable-pepper-safe-loss-implementation). *Independent review NAA-WP7-C-R1: REVISE* ([R1 record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-r1)): B1 (the operator intent was not durable at the commitment), B2 (application database inspection and custody preconditions incomplete) and B3 (closure rescanned the whole ledger per page) upheld; N1 to N4 assigned. Corrected within the approved contract by [NAA-WP7-C-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c1--irrecoverable-loss-corrective-implementation) (implemented and verified, stopped for independent corrective review). *Corrective closeout NAA-WP7-C-C1-R1: REVISE solely for S07* ([record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-c1-r1)): binding the application database durably by device and inode refuses a committed attempt after an ordinary remount; the approved NAA-WP7-C-D11 (Option C) replaces that binding with a permanent random 128-bit logical database identity (`app_meta` `application_database_identity`), keeps device and inode as runtime continuity within one invocation, enrolls an unidentified database only inside the confirmed replacement preflight, and assigns the identity's lifecycle rules to DBF-L4 Backup, Restore and adoption ownership; implemented by [NAA-WP7-C-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c2--permanent-application-database-identity) (the native `persistence::identity` representation; enrollment by the native application writer only inside a confirmed replacement preflight, never by examination, startup or the Node.js application; `pepper-loss.json` binds the logical identity; resumption after an actual ext4 remount with changed device numbers verified, a database with another logical identity refused; exact copies and restored snapshots carry the same identity and are not distinguished), B1 to B3, N1 to N4 and S07 are independently closed. *Formal acceptance (recorded by NAA-QUAL-01):* after the independent final closeout NAA-WP7-C-C2-R1, the user formally accepted cumulative NAA-WP7-C: **PASS WITH ASSIGNED RECEIVERS**, which completes the WP7 implementation (WP7-A, WP7-B, WP7-B2 and WP7-C each formally accepted) and the planned permanent NAA implementation milestones; cumulative NAA acceptance (NAA-A01) is pending. C2-R1's accepted nonblocking limitation (a narrow checkpoint-on-close window while the closure writer is opened, reachable only through concurrent external modification or an I/O fault) is described in the [native contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa). The irrecoverable-loss commands stay dormant and unactivated; integrated deployment qualification (Q15, A21, production image and Compose, supported storage, resources, PID 1 and retirement) is recorded under [NAA-QUAL-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01--integrated-native-authentication-qualification) and its continuation [NAA-QUAL-01-RESUME-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01-resume-01--production-qualification). *Application-data storage (NAA-QUAL-D02, approved; not yet implemented):* QUAL-01 found that Docker Desktop's Windows-backed bind storage refuses the no-replace rename NAA uses to publish lifecycle evidence. The approved permanent contract makes Docker-managed named volumes the default storage for application data (both SQLite databases, installation metadata, lifecycle evidence and other internal state). Other storage remains permitted where its filesystem capabilities are established, and the deployment stays host-OS independent with SMB and host-directory project storage unchanged. The deployment configuration and a verified migration of existing installations belong to DBF-L4-WP2B; the current `compose.yaml` still bind-mounts `./data/app`. *Production qualification (NAA-QUAL-01-RESUME-01; independently reviewed by NAA-QUAL-01-R1, PASS WITH ASSIGNED RECEIVERS; formally accepted within its verified scope by [NAA-QUAL-CLOSEOUT-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-closeout-01--formal-bounded-qualification-acceptance-and-supervisory-return)):* the Dockerfile's static musl executable (`ddad6bb0829616cc6491ea5108eafffc9160f804f671eb16560bf06fce0cb732`) and runtime image packaging are qualified, as are Q15 and, by explicit invocation of the Rust entrypoint on named volumes, the Rust-led lifecycle (PID 1, exclusion, governed retirement on stop and interrupt, recovery after SIGKILL), authentication and pseudo-terminal parity, cryptographic recovery export verification, SMB project storage in one reference topology and resource observations in one tested cgroup envelope. This is bounded qualification acceptance, not production deployment acceptance. The image's default command is still `node src/server.js`, so default Rust startup, Compose `up`, `docker compose run` with a Docker-allocated terminal, the named-volume default and the verified existing-installation migration remain mandatory DBF-L4-WP2B gates, and cumulative NAA acceptance (NAA-A01) is pending. The planned permanent NAA implementation is complete; DBF-L4-WP2B is the next substantive implementation milestone, subject to master supervision.
+
+*Assessment that preceded approval (NAA-WP7-C, stopped at its decision boundary with no source change).* The approved Option B contract (NAA-REC-D07) governs: irrecoverability is an explicit operator declaration, never inferred from missing or wrong recovery material or temporary failure; no automatic replacement pepper, silent reconstruction or disablement; records and evidence preserved; no manufactured ownership, ticket reissue or automatic deletion; no-effect closure only with authoritative evidence of no effect and impossible later execution. The assessment establishes that creation-operation rows carry no pepper identity (after a replacement, former and later rows of one generation are indistinguishable), that every production creation adapter is the `database` execution model (an `accepted` row had no business effect), and that the creation generation binds native durable operations (so it is not rotated for pepper loss). The recommended procedure (separate offline commands, a new `replacing` lifecycle standing and loss record, explicitly confirmed closure with a reserved outcome code, aggregate operator-only accounting) awaited decision. *Subsequent standing:* NAA-WP7-C-D01 to D10 were approved by the user with supervisory refinements C-R01 to C-R05 ([approved record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-approved)) and are implemented by NAA-WP7-C-RESUME-01. [Decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-d01-to-d10); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c--irrecoverable-pepper-safe-loss-handling).
+
+*NAA-WP6-C2 native pre-execution abandonment (implemented, nonproduction,
+uncommitted; consolidated independent corrective review of WP6 through C1
+and C2 pending; WP6 not accepted; NAA-WP6 since formally accepted, above).*
+
+- **Operation.** `job_abandon` (`{ "job_id", "owner" }`, protocol 3,
+  `protocol.rs`) is protected control keyed with the job's other
+  transitions. It needs no request authority (`authority_needed` names no
+  action for it) and is accepted only with the exact live delivery owner of
+  that job: a missing owner is `owner_required`, a fabricated, released or
+  other session's owner `owner_unknown`, another job's owner
+  `owner_mismatch`; a session without correlated delivery ownership gets
+  `unsupported_message`. A presented browser authority substitutes for
+  nothing.
+- **Eligibility and ordering.** `Engine::abandon` (`jobs.rs`) decides under
+  the table lock that `proceed_admitted` holds to accept the authorizing
+  page. It accepts only a gated job whose gate is `Pending` (submitted,
+  queued), `Waiting` (selected, specification absent or incomplete,
+  authorization refused) or `Closed`. A gate `Authorized` or beyond, even
+  before the body takes the specification or a continuation its first step,
+  waiting for resources or settling, is `execution_accepted`; an ungated job
+  is `not_abandonable`. Each refusal changes nothing. Once abandoned, the
+  stop makes every later page `gate_unavailable`; once accepted, nothing is
+  stopped. `job_cancel` keeps its own authorization and semantics.
+- **Settlement.** Abandonment reuses the existing cancellation transitions:
+  a queued job settles as cancelled; a gated continuation's gate closes and
+  it settles without any step; a synchronous body waiting at its gate
+  observes the stop and settles. Its slot, grant, specification storage and
+  continuation unit return; a borne result stays recorded until its owner
+  passes it on with `job_release` and it is released. Nothing is presented
+  as executed or refused by the business.
+- **Web integration** (`src/native/job-delivery.js`). Whenever a delivery
+  ends a job it never authorized, it uses `job_abandon` when its channel
+  holds the job's delivery owner. Only a session without delivery ownership
+  keeps the C1 path (`job_cancel`, then governed retirement if that is
+  refused). An authorizing page the worker itself refuses (for example
+  `authority_stale`) is now a definitive refusal like a pre-send denial.
+  Uncertain acceptance (a lost reply) still retires the session. An
+  `execution_accepted` answer is followed as authorized work. The job is
+  reported `not_executed`, and the deployment keeps running.
+- **Resources.** No allocation, dimension, deadline or waiting allowance
+  changed: one request and reply frame of an existing protected control
+  exchange, decoded typed, with the same reply as `job_cancel`.
+
+*NAA-R11-02 (approved by the user; DEP-01 decided as Option T2, DEP-02 as
+Option B, DEP-03 as Option A and DEP-04 as Option A with MS-DEP04-R1 to R4;
+implemented through NAA-R11-02-C1, uncommitted; formally accepted through C1,
+PASS WITH ASSIGNED RECEIVERS).* The user approved advancing the bounded part of DBF-L4-WP2B that
+WP6 needs, then decided NAA-R11-02-DEP-01: **Option T2 is approved, and T1
+and T3 are rejected as permanent process architectures.** Rust is the
+permanent deployment entrypoint and the web frontend is its child
+(MS-R11-02-R1 to R5).
+
+**Process topology.** `creatorcrate-native-worker --serve <node> <frontend
+script> <codec adapter> <migrations>` (`native/creatorcrate-native/src/
+connected.rs`), configured by the frontend's own environment
+(`APP_DATA_ROOT`, `DATABASE_PATH`, `PROJECTS_ROOT`, `SESSION_TTL_HOURS`), is
+the one process that owns the installation. It launches the Node.js
+frontend as its only covered child: the installation's locked open file
+description is installed as the frontend's descriptor 3 at its `execve`,
+and the frontend's end of a Unix socket pair as descriptor 4, named by
+`CREATORCRATE_NATIVE_CHANNEL_FD`. Protocol 3 runs over that channel through
+the existing transport and the existing Node.js connection
+(`connectNativeHost` in `src/native/worker-supervisor.js`): no new
+transport, service or authentication backend. The frontend leads its own
+process group and dies with the native process (`PR_SET_PDEATHSIG`); the
+native process is its group's reaper (`PR_SET_CHILD_SUBREAPER`). The
+ordinary production activation is unchanged: the image still runs
+`node src/server.js`, which still composes the outgoing authentication. At
+NAA-R11-02 the entrypoint ran only in isolated qualification, then expected
+to await WP6 adoption. *Subsequent standing (NAA-QUAL-CLOSEOUT-01):* WP6
+established the hosted frontend composition under this entrypoint only
+within nonproduction qualification, and NAA-QUAL-01-RESUME-01 qualified its
+explicit invocation in the production image (formally accepted within
+scope); adoption as the default production entrypoint in the Dockerfile and
+Compose remains unimplemented and is assigned to DBF-L4-WP2B.
+
+**Ownership custody (MS-R11-02-R2).** The M1 lock stays one `flock` on one
+open file description. Its single approved extension,
+`InstallationOwnership::launch_frontend`, installs that description in the
+frontend at creation; nothing is transferred, adopted, unlocked or
+reacquired later, and no second lock exists. Exclusion therefore lasts while
+the native process, the frontend or any descendant holding the description
+survives: an abruptly killed native process leaves exclusion with its
+surviving frontend descendants until they end.
+
+**Startup order.**
+
+1. Installation ownership (`Installation::establish`), binding every
+   configured storage location (database, projects, backups, previews,
+   managed assets, temporary) away from the reserved authentication names.
+2. Outgoing-authority exclusion: the conversion probe refuses startup while
+   any other process holds the application database or its WAL shared
+   memory, before any component opens it.
+3. Authority establishment: an established installation proceeds; a
+   conversion interrupted after its exchange is rolled forward without a
+   handoff, within the reservation its manifest sizes; every other standing
+   is refused unchanged. Startup never provisions or converts: an `Absent`
+   installation and an interrupted initialization are refused with the
+   operator's initialization command named, and an unconverted installation
+   or a conversion interrupted before its exchange with the operator's
+   offline conversion command named.
+4. The two-step accounted pre-ledger examination and the engine's one ledger
+   (the installation-specific authentication allocation beside the approved
+   production capacities; one credential computation, C4-D05).
+5. The native initializer (generation; candidate schema, never creating the
+   database), the codec, the store and the reserved workspace.
+6. The frontend, launched last before the execution root; then
+   `lifecycle::start`, the write owner and read service, and the session.
+   Typed authentication answers `authentication_unavailable` until
+   `lifecycle::ready`; a failed opening begins the governed stop.
+
+**Retirement and release (MS-R11-02-R5).** A termination signal (received
+by one thread; the rest block it), a failed opening, the frontend closing
+its channel or the frontend exiting begins the engine's retirement within
+the one RET-01 deadline. A stop sends `SIGTERM` to the frontend's group;
+whatever of the group remains at the retirement's drain is killed and must
+be reaped by the deadline. The installation is released through
+`lifecycle::release` only after checked settlement and the frontend group's
+confirmed end, and release is confirmed by a fresh acquisition: a surviving
+holder outside the group keeps the installation owned and the retirement is
+reported incomplete. Status 0 is a normal retirement; 1 a failure, including
+authentication that never became ready, an unrequested abnormal frontend
+exit and a SQLite closure failure of a joined thread; 3 an incomplete
+retirement, including a read thread that was never joined and a missed
+retirement deadline. Wherever the application database's closure stays
+unconfirmed, under status 1 or 3, the installation stays owned until the
+process exits (aligning those statuses is remaining DBF-L4-WP2B, C1-R1-O2).
+Nothing restarts.
+
+**First initialization (NAA-R11-02-DEP-03 Option A, MS-DEP03-R1 and R2).**
+A genuinely new installation is established only by the operator's explicit
+one-time command `creatorcrate-native-worker --initialize-installation
+<APP_DATA_ROOT> <migrations>` (`authentication/initialization.rs`), whose
+named root must be the configured one. Under installation ownership it
+refuses unless the standing is `Absent`, the root is empty (a projects root
+beneath it excepted), no application database or companion exists and the
+projects root is absent or holds no content another installation manages
+(no `.creatorcrate…` entry and no project directory with a
+`.creatorcrate-owner` marker; an existing artwork library is admitted,
+NAA-R11-02-INIT-01); it never repairs, reconstructs (WP7) or initializes
+over an outgoing authority. Its authority is consumed by the
+provisioning's own `Preparing(Provisioning)` evidence, published first; the
+application database is created next (`Creation::Authorized`), then the
+authentication store (disabled, a fresh pepper, reserved within that
+authority's own allocation) is established and verified and `Active`
+evidence published. Ordinary startup then needs no confirmation. An
+interruption leaves `InterruptedPreparation(Provisioning)`: startup refuses
+it, and the same command completes it under the same identities, removing
+only the attempt's positively identified store. No environment flag or
+absence-based fallback exists.
+
+**Offline conversion of an existing installation (NAA-R11-02-DEP-04 Option
+A, MS-DEP04-R1 to R4).** An existing installation's outgoing authority is
+converted only by the operator's explicit one-time command
+`creatorcrate-native-worker --convert-installation <APP_DATA_ROOT>
+--outgoing-terminated --restart-prevented --exclusive-access`
+(`authentication/handoff.rs`), run after the operator has stopped the
+outgoing deployment and prevented its restart. The three confirmations are
+the handoff's basis (MS-R11-02-R6 as amended by MS-DEP04-R1): an approved
+operational precondition the native process does not verify, and the only
+production source of a `LegacyHandoff`. Under installation ownership, with
+the database-holder probe as supplementary refusal and no engine,
+persistence or frontend composed, the command consumes the standing
+(`Installation::convert_exclusively`): an outgoing authority is examined
+within the allocation of what its sizes establish, then converted by the
+accepted B1 to B4 against the converted authority's own approved allocation
+(the DEP-02 Option B examination, `examine_exclusively`); a conversion
+interrupted before its exchange is repeated as the same attempt, one
+interrupted after it only rolls forward, and an established installation is
+refused for good. It reports the conversion's allocations and the
+operational ledger separately from the deployment's complete memory
+requirement, which it does not establish. Serving startup never converts:
+it still rolls a post-exchange interruption forward and refuses every other
+unconverted standing with the command named. The cumulative review
+NAA-R11-02-R1 returned REVISE; NAA-R11-02-C1 corrected the connected
+lifecycle: the first stop records the process's one retirement standing,
+which the execution root takes at once (as its construction-time retirement
+when the stop precedes it, and as a pending authentication opening's
+retirement), with the frontend's publication and that standing one step;
+and the root releases the installation only after the application
+database's closure is confirmed (write owner and every read thread joined
+with their connections closed), an unconfirmed closure keeping it owned
+until the process exits. The prerequisite is formally accepted through C1
+(above); at that acceptance WP2B as a whole, WP6 and cumulative NAA were not
+accepted (WP6 has since been formally accepted, above; complete DBF-L4-WP2B
+and cumulative NAA-A01 remain pending). See
+[NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-r11-02-resume-03--exclusive-offline-legacy-conversion)
+and the
+[C1 record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-r11-02-c1--focused-connected-lifecycle-correction).
+
 **Migration scope (approved, SC-01 and SC-02).** The objective is the
 finished Rust backend, not a perfected intermediate hybrid backend.
 Permanent Rust defects are corrected; legacy Node.js defects are ordinarily
@@ -5452,7 +6514,10 @@ The browser polls `GET /processing/jobs/:id` for status and may request
 polling, not SSE or WebSockets. Queued and running jobs also block backup
 maintenance and application-context database or auth replacement (current
 behavior; the observable Restore and maintenance policy under the
-concurrency contract is a deferred decision). The job
+concurrency contract is a deferred decision for the current system, while the
+approved but unimplemented native lifecycle target decides it in
+L4-DEC-MAINTENANCE and L4-DEC-WORKSPACE, see
+[NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#approved-l4-lifecycle-target-dbf-l4)). The job
 registry is intentionally in-memory and restart-volatile. Terminal jobs are
 retained for up to five minutes, with at most 100 terminal completions kept;
 queued and running jobs are never retention-eviction candidates, and the
@@ -6375,6 +7440,23 @@ listening.
 ## 14. Authentication and security architecture
 
 Authentication is **optional, browser-managed, and outside the database.**
+
+**Two compositions.** What follows describes the outgoing composition, in
+which `src/server.js` is started directly and Node.js is the authority. Under
+the Rust-led host (the release worker's `--serve`, which launches
+`src/server.js` with `CREATORCRATE_NATIVE_CHANNEL_FD`), the native
+authentication owner is the only authority instead: it decides standing,
+credentials, throttling, sessions, transitions, pre-login and visitor CSRF,
+Page Undo and creation ownership, creation-ticket issuance and verification
+and every request-bound native authority, over
+[`native-authority.js`](src/auth/native-authority.js),
+[`native-auth.js`](src/middleware/native-auth.js) and
+[`routes/native-auth.js`](src/routes/native-auth.js). In that composition
+the managed files below are neither read nor written, Node holds no pepper or
+session secret, and a host that cannot serve authentication stops startup
+(no fallback). Cookie names, attributes, redirects and refusal presentation
+are the same in both. The connected composition is nonproduction (see the
+NAA-WP6-RESUME-01 record in section 1).
 
 **Identity lives in `APP_DATA_ROOT`, never in the environment and never in
 SQLite.** Two managed files, both written atomically with `0600` permissions

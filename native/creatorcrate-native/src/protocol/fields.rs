@@ -7,7 +7,8 @@
 //! other member, however large or deeply nested, is validated as a tree
 //! would be and skipped without building anything. Strings are borrowed
 //! from the frame; only a string written with escapes is copied, bounded by
-//! the frame. As in an object tree, the last of duplicated members wins.
+//! the frame, and that copy is cleared when dropped. As in an object tree,
+//! the last of duplicated members wins.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -15,6 +16,7 @@ use std::fmt;
 use serde::Deserializer as _;
 use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
+use zeroize::Zeroize;
 
 /// A skipped value, still validated as completely as a tree would be:
 /// `serde::de::IgnoredAny` skips string escapes without checking them, so a
@@ -133,12 +135,40 @@ impl dyn Fields + '_ {
     }
 }
 
+/// A string member: borrowed from the frame, or, when written with escapes,
+/// an owned copy that is cleared when dropped. Any member may be read before
+/// its request is validated, an authentication page's `data` included, so
+/// an owned copy never outlives its decoding uncleared: on completion, on a
+/// refusal, on a later member's parse failure or when a duplicate replaces
+/// it. `serde_json`'s own scratch copy of the escaped string is not
+/// reachable here and is not cleared.
+#[derive(Debug)]
+struct Text<'a>(Cow<'a, str>);
+
+impl Text<'_> {
+    fn clear(&mut self) {
+        if let Cow::Owned(text) = &mut self.0 {
+            text.zeroize();
+        }
+    }
+}
+
+impl Drop for Text<'_> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if matches!(self.0, Cow::Owned(_)) {
+            tests::CLEARED.with(|cleared| cleared.set(cleared.get() + 1));
+        }
+        self.clear();
+    }
+}
+
 /// A member value kept by typed decoding.
 #[derive(Debug, Default)]
 enum Loose<'a> {
     #[default]
     Absent,
-    Text(Cow<'a, str>),
+    Text(Text<'a>),
     Bool(bool),
     Number(Number),
     Object(Box<Nested<'a>>),
@@ -149,7 +179,7 @@ impl Loose<'_> {
     fn field(&self) -> Field<'_> {
         match self {
             Loose::Absent => Field::Absent,
-            Loose::Text(text) => Field::Text(text),
+            Loose::Text(text) => Field::Text(&text.0),
             Loose::Bool(value) => Field::Bool(*value),
             Loose::Number(number) => Field::Number(number),
             Loose::Object(nested) => Field::Object(&**nested),
@@ -222,15 +252,15 @@ impl<'de> Visitor<'de> for LooseVisitor {
     }
 
     fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Loose<'de>, E> {
-        Ok(Loose::Text(Cow::Borrowed(value)))
+        Ok(Loose::Text(Text(Cow::Borrowed(value))))
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Loose<'de>, E> {
-        Ok(Loose::Text(Cow::Owned(value.to_owned())))
+        Ok(Loose::Text(Text(Cow::Owned(value.to_owned()))))
     }
 
     fn visit_string<E>(self, value: String) -> Result<Loose<'de>, E> {
-        Ok(Loose::Text(Cow::Owned(value)))
+        Ok(Loose::Text(Text(Cow::Owned(value))))
     }
 
     fn visit_unit<E>(self) -> Result<Loose<'de>, E> {
@@ -280,12 +310,14 @@ impl<'de> de::DeserializeSeed<'de> for Seed {
 }
 
 /// The members any typed request reads.
-const MEMBERS: [&str; 24] = [
+const MEMBERS: [&str; 27] = [
     "type",
     "id",
     "owner",
     "job_id",
     "read_id",
+    // An authentication request's classification (`super::classify`).
+    "auth_id",
     "submission",
     "token",
     "offset",
@@ -306,6 +338,9 @@ const MEMBERS: [&str; 24] = [
     // `report_read`: which section, and where in it.
     "section",
     "cursor",
+    // A protected request's own authority (NAA-WP5-C).
+    "authority",
+    "authority_owner",
 ];
 
 /// A request decoded typed and borrowed from its frame.
@@ -491,7 +526,7 @@ pub enum Requested {
     Invalid,
     /// Which of the capabilities this worker knows were named; unknown
     /// names are read and not kept.
-    Names { jobs: bool, recovery: bool, correlated: bool },
+    Names { jobs: bool, recovery: bool, correlated: bool, authentication: bool },
 }
 
 /// A `hello` decoded typed on the session's reader: only what the handshake
@@ -529,6 +564,7 @@ enum Word {
     Jobs,
     Recovery,
     Correlated,
+    Authentication,
     Other,
     /// A value that is not a string (validated and skipped).
     NotText,
@@ -544,6 +580,7 @@ impl Word {
             super::JOBS_CAPABILITY => Word::Jobs,
             super::RECOVERY_CAPABILITY => Word::Recovery,
             super::CORRELATED_CAPABILITY => Word::Correlated,
+            super::AUTHENTICATION_CAPABILITY => Word::Authentication,
             _ => Word::Other,
         }
     }
@@ -693,7 +730,7 @@ impl<'de> Visitor<'de> for RequestedVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Requested, A::Error> {
         let (mut count, mut valid) = (0usize, true);
-        let (mut jobs, mut recovery, mut correlated) = (false, false, false);
+        let (mut jobs, mut recovery, mut correlated, mut authentication) = (false, false, false, false);
         // Read to the end whatever its length, so the array is validated as
         // a tree would be; nothing past the bound is kept.
         while let Some(word) = seq.next_element::<Word>()? {
@@ -704,6 +741,7 @@ impl<'de> Visitor<'de> for RequestedVisitor {
                 Word::Jobs => jobs = true,
                 Word::Recovery => recovery = true,
                 Word::Correlated => correlated = true,
+                Word::Authentication => authentication = true,
                 _ => {}
             }
         }
@@ -712,6 +750,7 @@ impl<'de> Visitor<'de> for RequestedVisitor {
                 jobs,
                 recovery,
                 correlated,
+                authentication,
             }
         } else {
             Requested::Invalid
@@ -829,6 +868,59 @@ mod tests {
         });
     }
 
+    thread_local! {
+        /// The owned string copies dropped on this thread, each cleared.
+        pub(super) static CLEARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn cleared() -> usize {
+        CLEARED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn an_escaped_string_is_an_owned_copy_cleared_in_place() {
+        let bytes = br#"{"type":"auth_input","auth_id":1,"field":"password","offset":0,"data":"QUFB\/w=="}"#;
+        let Ok(typed) = Typed::decode(bytes) else { panic!("decodes") };
+        let at = |name: &str| MEMBERS.iter().position(|member| *member == name).expect("a member");
+        assert!(matches!(&typed.members[at("data")], Loose::Text(Text(Cow::Owned(_)))), "escaped: copied");
+        assert!(matches!(&typed.members[at("type")], Loose::Text(Text(Cow::Borrowed(_)))), "unescaped: borrowed");
+        assert_eq!((&typed as &dyn Fields).text("data"), Some("QUFB/w=="), "conforming reading unchanged");
+        let before = cleared();
+        drop(typed);
+        assert_eq!(cleared() - before, 1, "the copy is cleared when its request is dropped");
+
+        let mut text = Text(Cow::Owned("correct horse battery staple".to_owned()));
+        let Cow::Owned(owned) = &text.0 else { unreachable!() };
+        let (address, capacity) = (owned.as_ptr(), owned.capacity());
+        text.clear();
+        let Cow::Owned(owned) = &text.0 else { unreachable!() };
+        assert!(owned.is_empty() && owned.as_ptr() == address && owned.capacity() == capacity, "cleared in place");
+        // SAFETY: `text` still owns this allocation (clearing keeps it), and
+        // clearing has written every byte of it.
+        let bytes = unsafe { std::slice::from_raw_parts(address, capacity) };
+        assert!(bytes.iter().all(|byte| *byte == 0), "every byte of the copy is zero");
+    }
+
+    #[test]
+    fn escaped_copies_are_cleared_when_replaced_or_when_decoding_fails() {
+        let before = cleared();
+        let replaced = br#"{"data":"A\/","type":"auth_input","data":"B\/"}"#;
+        let Ok(typed) = Typed::decode(replaced) else { panic!("decodes") };
+        assert_eq!(cleared() - before, 1, "the replaced duplicate is cleared at once");
+        assert_eq!((&typed as &dyn Fields).text("data"), Some("B/"));
+        drop(typed);
+        assert_eq!(cleared() - before, 2);
+
+        let before = cleared();
+        let failing = br#"{"type":"auth_input","data":"QUFB\/w==","auth_id":1,"offset":"#;
+        assert!(matches!(Typed::decode(failing), Err(NotObject::Invalid(_))));
+        assert_eq!(cleared() - before, 1, "a copy made before a parse failure is cleared");
+        let before = cleared();
+        let lone = br#"{"data":"QUFB\/w==","token":"\ud800"}"#;
+        assert!(matches!(Typed::decode(lone), Err(NotObject::Invalid(_))), "an unpaired escape is refused");
+        assert_eq!(cleared() - before, 1);
+    }
+
     #[test]
     fn the_last_duplicate_wins_as_in_a_tree() {
         let bytes = br#"{"type":"a","id":1,"id":2,"type":"b"}"#;
@@ -864,7 +956,8 @@ mod tests {
             Requested::Names {
                 jobs: false,
                 recovery: false,
-                correlated: true
+                correlated: true,
+                authentication: false
             }
         );
         let names = |count: usize| {
@@ -873,7 +966,7 @@ mod tests {
         };
         assert!(matches!(names(Hello::MAX_REQUESTED), Requested::Names { .. }));
         assert_eq!(names(Hello::MAX_REQUESTED + 1), Requested::Invalid);
-        assert_eq!(names(0), Requested::Names { jobs: false, recovery: false, correlated: false });
+        assert_eq!(names(0), Requested::Names { jobs: false, recovery: false, correlated: false, authentication: false });
         for refused in [r#"[1]"#, r#"["jobs",null]"#, r#"[["jobs"]]"#, r#"{}"#, r#"null"#, r#""jobs""#, r#"3"#] {
             let text = format!(r#"{{"type":"hello","protocol":3,"capabilities":{refused}}}"#);
             assert_eq!(hello(&text).capabilities, Requested::Invalid, "{refused}");

@@ -349,13 +349,23 @@ export function createNativeCategoryManagement({ processing, projects, categorie
      * The native delivery of a verified keyed disabled creation
      * (`orchestrator.completeNatively`'s `deliver`): one `create_disabled`
      * catalogue job whose admission and completion transactions the worker
-     * owns, resolved as the orchestrator's native ledger outcome.
+     * owns, resolved as the orchestrator's native ledger outcome. `ticket`
+     * is the request's exact original ticket: with the claims' type and scope
+     * and the canonical intent it is the creation the request's own native
+     * authority must bind when the job's specification is authorized.
      */
-    async createDisabled(projectId, { claims, fingerprint, intent }) {
+    async createDisabled(projectId, { claims, fingerprint, intent }, { ticket } = {}) {
       let summary;
       try {
         summary = await processing.manageCategoryCatalogue({
           projectId,
+          creation: {
+            ticket,
+            operationType: claims.operationType,
+            targetScope: claims.targetScope,
+            displayName: intent.displayName,
+            directorySlug: intent.directorySlug,
+          },
           specification: {
             project: projectId,
             operation: 'create_disabled',

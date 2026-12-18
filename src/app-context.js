@@ -8,6 +8,7 @@ import { createProcessingConcurrencyService } from './services/processing-concur
 import { createApplicationLogger } from './services/application-logger.js';
 import { createReleaseNotificationRuntime } from './services/release-notification-runtime.js';
 import { createComicRuntime } from './services/comic-runtime.js';
+import { createNativeSecurityTransitions } from './auth/native-security-transitions.js';
 
 /**
  * Phase 11.2 live-restore fix — the mutable application context that owns
@@ -115,11 +116,26 @@ export function createApplicationContext(
     }
   }
 
+  // The Rust-led connected composition's live security transitions
+  // (auth/native-security-transitions.js). A committed transition the graph
+  // could not adopt blocks every new request until an explicit restart.
+  const nativeAuthority = activeAppOpts.nativeAuthority ?? null;
+  let blocked = null;
+  const nativeSecurityTransitions = nativeAuthority ? createNativeSecurityTransitions({
+    authority: nativeAuthority,
+    currentMode: () => activeAppOpts.nativeAuthEnabled === true,
+    beginReplacement: () => beginReplacementAfterRebuild(),
+    adopt: (enabled, owner) => adoptNativeStanding(enabled, owner),
+    block: (reason) => { blocked ??= reason; },
+    applicationLogger,
+  }) : null;
+
   function buildApp(db, opts, applicationLogRepository = opts.applicationLogRepository) {
     const app = appFactory(
       { appName, db, projectsRoot, previewRoot },
       {
         ...opts,
+        ...(nativeSecurityTransitions ? { nativeSecurityTransitions } : {}),
         autoRenameSigningKey,
         projectOperationCoordinator,
         processingJobService,
@@ -313,12 +329,28 @@ export function createApplicationContext(
    * whatever managed-state files it had already written.
    */
   function replaceAuthConfig(newAuthConfig, maintenanceOwner) {
+    return replaceAuthentication({ authConfig: newAuthConfig }, maintenanceOwner);
+  }
+
+  /**
+   * Adopt the native owner's committed standing: the graph of
+   * `enabled`'s mode, with that mode's browser settings and nothing else of
+   * authentication, under the maintenance the transition already holds.
+   */
+  function adoptNativeStanding(enabled, maintenanceOwner) {
+    replaceAuthentication({
+      nativeAuthEnabled: enabled,
+      authConfig: enabled ? activeAppOpts.authSettings : null,
+    }, maintenanceOwner);
+  }
+
+  function replaceAuthentication(changes, maintenanceOwner) {
     const owner = maintenanceOwner ?? beginReplacement();
     try {
       managedUploadTracker.assertMaintenanceOwner(owner, current.db, current);
       assertNoActiveProcessingJobs();
       const previousLoggerRepository = applicationLogger.getRepository?.();
-      const candidateOpts = { ...activeAppOpts, authConfig: newAuthConfig };
+      const candidateOpts = { ...activeAppOpts, ...changes };
       let newApp;
       try {
         newApp = buildApp(current.db, candidateOpts, applicationLogRepository);
@@ -383,7 +415,17 @@ export function createApplicationContext(
     beginReplacement,
     beginReplacementAfterRebuild,
     replaceAuthConfig,
+    /** Why new requests are refused until restart, or null. */
+    get blocked() {
+      return blocked;
+    },
     handleRequest(req, res) {
+      if (blocked !== null && !/^\/health(?:[/?]|$)/.test(req.url ?? '')) {
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('CreatorCrate saved an authentication change it could not apply while running. '
+          + 'Restart CreatorCrate to continue. Work already in progress continues.\n');
+        return;
+      }
       current.app(req, res);
     },
   };

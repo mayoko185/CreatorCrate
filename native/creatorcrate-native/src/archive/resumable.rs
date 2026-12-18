@@ -958,6 +958,7 @@ impl StageArchives {
             declared,
             bytes,
             reservation: Some(storage),
+            ..
         } = specification
         else {
             return Next::Done(Err("the specification holds no specification capacity".to_owned()));
@@ -1779,6 +1780,7 @@ impl StagePrivately {
             declared,
             bytes,
             reservation: Some(storage),
+            ..
         } = specification
         else {
             return Next::Done(Err("the specification holds no specification capacity".to_owned()));

@@ -511,7 +511,7 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
   });
 
   it('the native management maps the worker\'s keyed summary to the ledger outcome', async () => {
-    const { native } = management({
+    const { native, calls } = management({
       catalogue: [{
         operation: 'create_disabled', outcome: 'committed', fields: null,
         category: { id: 5, project_id: 1, display_name: 'Sketches', display_order: 3, enabled: false },
@@ -519,8 +519,13 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
       }, new NativeProcessingError('outcome_unknown', 'lost'), new NativeProcessingError('not_executed', 'x')],
     });
     const verified = { claims: { operationId: 'o', generation: 'g', ownerKey: 'k', operationType: TYPE, targetScope: scope, admissionDeadline: 1, capability: 'deliver' }, fingerprint: { version: 1, digest: 'd' }, intent: { displayName: 'S', directorySlug: 's' } };
-    expect(await native.createDisabled(1, verified)).toMatchObject({
+    expect(await native.createDisabled(1, verified, { ticket: 'original-ticket' })).toMatchObject({
       disposition: 'committed', replayed: false, result: { state: 'available', id: 5, record: { id: 5 } },
+    });
+    // The request's exact original ticket and canonical intent are the
+    // creation its own native authority must bind.
+    expect(calls[0][1].creation).toEqual({
+      ticket: 'original-ticket', operationType: TYPE, targetScope: scope, displayName: 'S', directorySlug: 's',
     });
     expect(await native.createDisabled(1, verified)).toEqual({ disposition: 'outcome-unknown' });
     expect(await native.createDisabled(1, verified)).toEqual({ disposition: 'not-run' });

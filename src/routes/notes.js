@@ -4,6 +4,8 @@ import { createBookWithUploadedCover } from '../middleware/book-create-multipart
 import { updateBookWithUploadedCover } from '../middleware/book-edit-multipart.js';
 import { isSafeRedirectTarget } from '../middleware/auth.js';
 import { readDisabledModeVisitorSecret } from '../middleware/csrf.js';
+import { sendAuthenticationUnavailable } from '../middleware/native-auth.js';
+import { NativeAuthorityUnavailableError } from '../auth/native-authority.js';
 import { BookPrimaryImageError } from '../services/book-primary-image-service.js';
 import { BookExportError } from '../services/book-export-service.js';
 import { BookImportError, parseBookImportArchive } from '../services/book-import-service.js';
@@ -242,6 +244,8 @@ function resolvePageDeletionOwnerKey(req, res, noteService) {
   if (!noteService.isNoteDeletionUndoConfigured()) {
     throw new NoteOperationError('Page deletion Undo is not configured.', { code: 'UNDO_NOT_CONFIGURED' });
   }
+  // Natively derived for this request from its own evidence.
+  if (res.locals.pageUndoOwnerKey !== undefined) return res.locals.pageUndoOwnerKey;
   const auth = res.locals.auth;
   let owner = null;
   if (auth?.enabled === true && auth.authenticated && auth.csrfSecret) {
@@ -282,6 +286,7 @@ function preventPageDeletionCaching(_req, res, next) {
 }
 
 function sendPageDeletionFailure(req, res, err, details = {}) {
+  if (err instanceof NativeAuthorityUnavailableError) return sendAuthenticationUnavailable(req, res);
   if (err?.code === 'UNDO_NOT_CONFIGURED') {
     return res.status(503).json({
       status: 'error', code: err.code, message: 'Page deletion recovery is not available right now.',
@@ -624,6 +629,9 @@ export function createNotesRouter({
   // ID-04: the graph's creation orchestrator (keyed POST /notes and POST
   // /notes/projects/:projectId). Without it only unkeyed creation is served.
   creationOperationOrchestrator = null,
+  // `{ ownerKey(req), token(req, receipt), verify(req, receipt, submitted) }`
+  // over the native owner; absent, Undo keys come from the note service.
+  nativePageUndo = null,
 } = {}) {
   if (!bookService || typeof bookService.listBooks !== 'function') {
     throw new Error('createNotesRouter requires a bookService dependency.');
@@ -672,6 +680,24 @@ export function createNotesRouter({
 
   const router = express.Router();
   const projectRepository = projectService.repository;
+
+  // Page deletion Undo ownership is derived by the native owner from
+  // the request's own evidence, only for the requests that use it.
+  if (nativePageUndo) {
+    router.use(async (req, res, next) => {
+      const uses = req.path === '/page-deletions' || req.path.startsWith('/page-deletions/')
+        || (req.method === 'POST' && /^\/\d+\/delete$/.test(req.path))
+        || (req.query.notice === 'page_deleted' && typeof req.query.undo === 'string');
+      if (!uses) return next();
+      try {
+        res.locals.pageUndoOwnerKey = await nativePageUndo.ownerKey(req);
+      } catch (error) {
+        if (error instanceof NativeAuthorityUnavailableError) return sendAuthenticationUnavailable(req, res);
+        return next(error);
+      }
+      return next();
+    });
+  }
 
   function getPageDefaultsService(req) {
     const service = req.app?.locals?.pageDefaultsService;
@@ -1807,7 +1833,7 @@ export function createNotesRouter({
   // GET /notes/page-deletions/:deletionId — one owned deletion, with an action
   // token only while it can still be undone. An owned record of any state also
   // proves that its Delete committed, which settles a lost Delete response.
-  router.get('/page-deletions/:deletionId', preventPageDeletionCaching, (req, res) => {
+  router.get('/page-deletions/:deletionId', preventPageDeletionCaching, async (req, res) => {
     try {
       const ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
@@ -1815,7 +1841,13 @@ export function createNotesRouter({
       if (receipt.status === 'restored') return res.json(pageDeletionResponse(receipt));
       if (receipt.status === 'available') {
         const action = noteService.issueNoteDeletionUndoAction(req.params.deletionId, { ownerKey });
-        return res.json({ ...pageDeletionResponse(action), undoToken: action.undoToken });
+        const undoToken = nativePageUndo
+          ? await nativePageUndo.token(req, {
+            deletionId: action.deletionId, ownerKey, noteId: action.noteId, expiresAt: action.expiresAt,
+          })
+          : action.undoToken;
+        if (typeof undoToken !== 'string') throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
+        return res.json({ ...pageDeletionResponse(action), undoToken });
       }
       return res.status(410).json({
         ...pageDeletionResponse(receipt), code: 'UNDO_EXPIRED', message: PAGE_DELETION_UNDO_MESSAGES.UNDO_EXPIRED,
@@ -1827,13 +1859,22 @@ export function createNotesRouter({
 
   // POST /notes/page-deletions/:deletionId/restore — one attempt per request. The
   // token is read from the CSRF-protected body only.
-  router.post('/page-deletions/:deletionId/restore', preventPageDeletionCaching, (req, res) => {
+  router.post('/page-deletions/:deletionId/restore', preventPageDeletionCaching, async (req, res) => {
     let ownerKey = null;
     try {
       ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
+      let verifiedReceipt = null;
+      if (nativePageUndo) {
+        // The native owner verifies the token against the receipt's
+        // immutable identity first, as the outgoing service did.
+        const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
+        const identity = { deletionId: receipt.deletionId, ownerKey, noteId: receipt.noteId, expiresAt: receipt.expiresAt };
+        if (!await nativePageUndo.verify(req, identity, req.body?.undoToken)) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
+        verifiedReceipt = { noteId: receipt.noteId, expiresAt: receipt.expiresAt };
+      }
       const restored = noteService.restoreDeletedNote(req.params.deletionId, {
-        ownerKey, undoToken: req.body?.undoToken,
+        ownerKey, undoToken: req.body?.undoToken, verifiedReceipt,
       });
       return res.json({
         status: 'restored',
@@ -2131,7 +2172,7 @@ export function createNotesRouter({
       const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
       const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
       const bookContents = bookService.listBookContents(book.id);
-      const nativeCreation = prepareStandalonePageCreation(req, res, {
+      const nativeCreation = await prepareStandalonePageCreation(req, res, {
         scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
         resumeOperationId,
       });
@@ -2197,7 +2238,7 @@ export function createNotesRouter({
     return `${CREATION_RECOVERY_PATH}?${query.toString()}`;
   }
 
-  function prepareStandalonePageCreation(req, res, {
+  async function prepareStandalonePageCreation(req, res, {
     scope, resumeOperationId = null, retainedTicket = null, notice = null, fresh = true, prepare = false, readyNotice = null,
   }) {
     if (!creationOperationOrchestrator) return null;
@@ -2213,11 +2254,11 @@ export function createNotesRouter({
     const context = { orchestrator: creationOperationOrchestrator, req, res, operationType: NOTE_PAGE_CREATE_OPERATION, scope };
     if (retainedTicket) {
       const verification = retainedTicket.startsWith('ccr1.');
-      const operationId = nativeCreationTicketOperationId({ ...context, ticket: retainedTicket });
+      const operationId = await nativeCreationTicketOperationId({ ...context, ticket: retainedTicket });
       return model({ ticket: retainedTicket, operationId, mode: verification ? 'verify' : 'retained', verification });
     }
     if (resumeOperationId !== null) {
-      const prepared = prepareNativeCreationForm({ ...context, resumeOperationId });
+      const prepared = await prepareNativeCreationForm({ ...context, resumeOperationId });
       if (prepared.ok) {
         return model({
           ticket: prepared.ticket, operationId: prepared.operationId, mode: 'verify', verification: true, noticeTone: 'info',
@@ -2241,7 +2282,7 @@ export function createNotesRouter({
     const unprepared = (fields = {}) => model({ mode: 'unprepared', prepareUrl: STANDALONE_PREPARE_PATH, ...fields });
     // An ordinary visit: nothing is issued until a native Create prepares.
     if (!prepare) return unprepared();
-    const prepared = prepareNativeCreationForm({ ...context, exclusive: true });
+    const prepared = await prepareNativeCreationForm({ ...context, exclusive: true });
     if (prepared.ok) {
       return model({
         ticket: prepared.ticket, operationId: prepared.operationId, mode: 'fresh',
@@ -2298,7 +2339,21 @@ export function createNotesRouter({
   });
 
   function nativePageCreationRender(req, res, { body, hasChapterId, chapterId, bookId, scope, submittedTicket }) {
-    return (disposition, { status, message }) => {
+    // Preparing the next form may ask the native owner, so the outcome
+    // renders asynchronously. The returned promise is always defined, so
+    // sendCreationDisposition cannot see whether anything rendered: the
+    // explicit handled flag decides the error-page fallback here, and a
+    // response already started is never rendered twice.
+    return async (disposition, { status, message }) => {
+      try {
+        const handled = await renderNativePageOutcome(disposition, { status, message });
+        if (handled === true || res.headersSent) return undefined;
+        return res.render('error.njk', { status, message: message || 'Created.' });
+      } catch (error) {
+        return req.next(error);
+      }
+    };
+    async function renderNativePageOutcome(disposition, { status, message }) {
       const kind = disposition.disposition;
       let chapter;
       let book;
@@ -2306,7 +2361,7 @@ export function createNotesRouter({
         chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
         book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
       } catch (err) {
-        if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return undefined;
+        if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return false;
         throw err;
       }
       // WP04A-F1: a `fresh` outcome prepares the next form through the same
@@ -2316,7 +2371,7 @@ export function createNotesRouter({
         ? (disposition.message || 'The Page was not created. Correct it and create again.')
         : (NATIVE_PAGE_MESSAGES[kind] || message || 'The Page was not created.');
       const fields = disposition.fields && typeof disposition.fields === 'object' ? disposition.fields : {};
-      const nativeCreation = prepareStandalonePageCreation(req, res, {
+      const nativeCreation = await prepareStandalonePageCreation(req, res, {
         scope,
         retainedTicket: policy === 'retained' ? submittedTicket : null,
         fresh: policy === 'fresh',
@@ -2326,10 +2381,11 @@ export function createNotesRouter({
       // The outcome is what the user is told first, even where a fresh
       // form could not be issued (the fence's or issuance's own words follow).
       if (nativeCreation.notice !== text) nativeCreation.notice = `${text} ${nativeCreation.notice}`;
-      return renderStandaloneDraft(req, res, {
+      await renderStandaloneDraft(req, res, {
         body, hasChapterId, chapterId, bookId, book, chapter, nativeCreation, errors: fields, status,
       });
-    };
+      return true;
+    }
   }
 
   // The standalone New Page shown again with a submitted draft (a native
@@ -2381,7 +2437,7 @@ export function createNotesRouter({
     try {
       const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
       const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
-      const nativeCreation = prepareStandalonePageCreation(req, res, {
+      const nativeCreation = await prepareStandalonePageCreation(req, res, {
         scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
         prepare: true,
         readyNotice: STANDALONE_READY_NOTICE,

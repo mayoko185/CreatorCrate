@@ -34,16 +34,31 @@
 // possibly received by the worker). A session of a database fences it until
 // its exit is confirmed. A worker that does not grant `correlated` is served
 // one exchange at a time, as the original contract requires.
+//
+// A job composition started with `authentication: true` also asks for typed
+// authentication requests. Their request bodies and frames are cleared once
+// written and their reply frames once decoded; their decoded strings and the
+// stream's own chunks are the runtime's and are not cleared.
+//
+// In the Rust-led deployment (NAA-R11-02-DEP-01 Option T2) the native process
+// is the parent: it owns the installation, establishes authentication and
+// launches this process as its covered frontend, with the protocol channel
+// inherited as a descriptor (`connectNativeHost`). The connection is the same,
+// over that channel instead of a child's pipes; the host owns its own
+// process lifetime and this process's, so nothing here signals it.
 
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { constants as fsConstants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
-  BULK_REQUESTS, CONTROL_REQUESTS, CORRELATED_CAPABILITY, EXCHANGES, FrameReader, JOB_CAPABILITY,
-  READ_REQUESTS, RECOVERY_CAPABILITY, RECOVERY_REQUESTS, WorkerErrorResponse, WorkerProtocolError, decodeMessage,
-  encodeFrame,
+  AUTHENTICATION_CAPABILITY, AUTHENTICATION_CONTROL, AUTHENTICATION_REQUESTS, BULK_REQUESTS, CONTROL_REQUESTS,
+  CORRELATED_CAPABILITY, EXCHANGES, FrameReader, ISSUANCE_REQUESTS, JOB_CAPABILITY, READ_REQUESTS, RECOVERY_CAPABILITY, RECOVERY_REQUESTS,
+  WorkerErrorResponse, WorkerProtocolError, decodeMessage, encodeFrame,
   encodeRequestBody, helloMessage, isCanonicalDecimal, pingMessage, readHelloReply, readJobReply, readPingReply,
   requestExpectation, requestFrame, routedId, scanEnvelope,
 } from './worker-protocol.js';
@@ -64,6 +79,18 @@ const FRAME_BYTES = 4 + 64 * 1024;
  * objects of waiting new work, N9 transient decoding and stream reading, and
  * runtime headroom. Separate ordinary, protected and shared ownership: no
  * figure lends to another. Accounting ceilings, nothing preallocated.
+ *
+ * `authentication` is the dedicated allowance of a session granted the
+ * `authentication` capability (NAA-WP5-B-ALLOC-01), beyond the HTTP body
+ * parsing that produced its inputs: at most 16 admitted requests (10 of
+ * them credential requests), each charged up to 204,760 bytes of mutable
+ * representation, and at most 8 input pages in flight, each a page string of
+ * 49,152 characters and its frame of 65,540 bytes. The figures bound no
+ * input: a request never holds a representation of its whole input, only
+ * the UTF-16LE workspace of the one page it is encoding (at most 36,864
+ * bytes, taken under a page permit and cleared before the page is sent), so
+ * at most 8 workspaces exist at once. Requests, replies and their decoding
+ * are otherwise charged to the figures above.
  */
 export const NODE_COMMUNICATION = Object.freeze({
   frameBytes: FRAME_BYTES,
@@ -88,7 +115,16 @@ export const NODE_COMMUNICATION = Object.freeze({
   transient: 192 * 1024,
   headroom: 31_414_272,
   additional: 128 * MIB,
-  total: 171_706_608,
+  authentication: Object.freeze({
+    requests: 16,
+    credentialRequests: 10,
+    representationBytes: 204_760,
+    pages: 8,
+    pageCharacters: 49_152,
+    pageFrameBytes: 65_540,
+    total: 4_193_696,
+  }),
+  total: 175_900_304,
 });
 {
   const c = NODE_COMMUNICATION;
@@ -105,21 +141,30 @@ export const NODE_COMMUNICATION = Object.freeze({
     n47 === 20_293_632,
     c.ordinaryDecoded + c.protectedDecoded + c.resultConsumers + n47 + c.newWorkCallers + c.transient
       + c.headroom === c.additional,
-    c.additional + c.frameBacking.total === c.total,
+    c.authentication.requests * c.authentication.representationBytes
+      + c.authentication.pages * (c.authentication.pageCharacters + c.authentication.pageFrameBytes)
+      === c.authentication.total,
+    c.authentication.pageFrameBytes === FRAME_BYTES,
+    c.additional + c.frameBacking.total + c.authentication.total === c.total,
   ];
   if (checks.includes(false)) throw new Error('the Node communication allowance does not add up');
 }
 
 // Requests that start new work; every other request serves work already
 // under way or asks for status.
-const NEW_WORK = new Set(['job_submit', ...READ_REQUESTS.keys()]);
+const NEW_WORK = new Set(['job_submit', ...ISSUANCE_REQUESTS, 'auth_begin', ...READ_REQUESTS.keys()]);
+// Requests whose frames and replies carry credentials, session tokens or
+// CSRF tokens: their request bodies, frames and reply payloads are cleared
+// once the stream or the decoder is done with them.
+const SENSITIVE = new Set(AUTHENTICATION_REQUESTS);
 // The requests whose page replies may be consumed raw, and the reply type
 // each page arrives as: never decoded here, held until its consumer is done.
 const RAW_PAGES = new Map([['result_read', 'result_page'], ['report_read', 'report_page']]);
 // Requests a correlated session keeps in order with the job or read they name.
-const JOB_KEYED = new Set(['job_proceed', 'job_cancel', 'job_registration', 'job_report', 'job_release',
+const JOB_KEYED = new Set(['job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'job_release',
   'result_read', 'result_release', 'result_publish_report', 'report_read', 'report_release']);
 const READ_KEYED = new Set(['read_query', 'read_release']);
+const AUTH_KEYED = new Set(['auth_input', 'auth_query', 'auth_release', 'auth_resolve']);
 // A waiting lower class is served after this many consecutive higher ones,
 // as the worker's own writer does (transport::FAIRNESS).
 const FAIRNESS = 4;
@@ -235,6 +280,30 @@ async function resolveExecutable(executable) {
   return resolved;
 }
 
+// The environment variable through which the native host names the
+// inherited channel descriptor of its frontend.
+export const NATIVE_CHANNEL_VARIABLE = 'CREATORCRATE_NATIVE_CHANNEL_FD';
+
+// The host's channel presented as the connection's child: one duplex socket
+// for input and output, no stderr (the host writes its own diagnostics), and
+// "exit" when the channel has closed, the host having ended the session. It
+// is never signalled.
+function hostChannel(fd) {
+  const socket = new net.Socket({ fd, readable: true, writable: true, allowHalfOpen: false });
+  const channel = new EventEmitter();
+  channel.pid = process.ppid;
+  channel.stdin = socket;
+  channel.stdout = socket;
+  channel.stderr = new PassThrough();
+  channel.stderr.end();
+  channel.kill = () => false;
+  socket.once('close', () => {
+    channel.emit('exit', null, null);
+    channel.emit('close');
+  });
+  return channel;
+}
+
 function handshakeError(err) {
   const code = err.code === 'incompatible_protocol' ? 'incompatible_worker' : 'invalid_handshake';
   const source = err instanceof WorkerErrorResponse ? 'the worker rejected the handshake' : 'invalid handshake reply';
@@ -256,6 +325,7 @@ class NativeWorkerConnection {
   #jobs = false;
   #recovery = false;
   #correlated = false;
+  #authentication = false;
   // Exchanges held per class: from the write of a request until its reply
   // was received and decoded (or handed over raw).
   #held = { ordinary: 0, bulk: 0, control: 0, retirement: 0 };
@@ -314,6 +384,10 @@ class NativeWorkerConnection {
   get recovery() { return this.#recovery; }
   // True once the worker granted correlated exchanges.
   get correlated() { return this.#correlated; }
+  // True once the worker granted typed authentication requests
+  // (src/native/authentication-client.js). A grant is not an owner: a worker
+  // whose engine has none answers every request `authentication_unavailable`.
+  get authentication() { return this.#authentication; }
   // The worker session's identity, a canonical decimal, in a correlated job session.
   get session() { return this.#identity?.session ?? null; }
 
@@ -340,9 +414,11 @@ class NativeWorkerConnection {
       peaks: Object.freeze({ ...this.#peaks }),
     });
   }
-  // True for the production composition, which holds every job at its
-  // execution gate until `job_proceed`.
-  get gated() { return Boolean(this.#options.production); }
+  // True for the production composition (and the host's, which is one),
+  // which holds every job at its execution gate until `job_proceed`.
+  get gated() { return Boolean(this.#options.production || this.#options.host); }
+  // True when this process is the native host's frontend.
+  get hosted() { return Boolean(this.#options.host); }
   get failure() { return this.#failure; }
   // Set only from the child's 'exit' event (or a spawn that created no process).
   get exit() { return this.#exit; }
@@ -372,10 +448,9 @@ class NativeWorkerConnection {
     }
     const args = [...leadingArgs, PROTOCOL_FLAG, ...jobArgs];
     try {
-      this.#child = spawn(this.#executable, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
+      this.#child = this.#options.host
+        ? hostChannel(this.#options.host.fd)
+        : spawn(this.#executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch (err) {
       throw new NativeWorkerError('spawn_failed', `could not start ${this.#executable}: ${err.message}`, { cause: err });
     }
@@ -414,11 +489,15 @@ class NativeWorkerConnection {
   // A job composition asks for correlated exchanges; the qualification
   // handshake without jobs keeps the original reply.
   #requestedCapabilities() {
-    const { qualifyJobs, production } = this.#options;
-    if (production) return [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY];
-    if (!qualifyJobs) return undefined;
-    return qualifyJobs.recovery
-      ? [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY] : [JOB_CAPABILITY, CORRELATED_CAPABILITY];
+    const { qualifyJobs, production, authentication, host } = this.#options;
+    let requested;
+    if (production || host) requested = [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY];
+    else if (!qualifyJobs) return undefined;
+    else {
+      requested = qualifyJobs.recovery
+        ? [JOB_CAPABILITY, RECOVERY_CAPABILITY, CORRELATED_CAPABILITY] : [JOB_CAPABILITY, CORRELATED_CAPABILITY];
+    }
+    return authentication ? [...requested, AUTHENTICATION_CAPABILITY] : requested;
   }
 
   // Sends one qualification ping and resolves with the echoed payload. A
@@ -446,7 +525,7 @@ class NativeWorkerConnection {
 
   /**
    * Carries one request (`job_submit`, `job_query`, `job_status`,
-   * `job_cancel`, `job_release`, `job_proceed`, `job_registration`,
+   * `job_cancel`, `job_abandon`, `job_release`, `job_proceed`, `job_registration`,
    * `job_report`, `result_read`, `result_release`, `engine_query`,
    * `engine_drain` or `engine_shutdown`; with the recovery capability also
    * `recovery_view`, `recovery_obligations`, `recovery_result`, `read_query`
@@ -481,6 +560,9 @@ class NativeWorkerConnection {
     }
     if (this.#state === 'ready' && RECOVERY_REQUESTS.includes(type) && !this.#recovery) {
       return Promise.reject(unsent(new NativeWorkerError('capability_unavailable', 'the worker did not grant the recovery capability')));
+    }
+    if (this.#state === 'ready' && SENSITIVE.has(type) && !this.#authentication) {
+      return Promise.reject(unsent(new NativeWorkerError('capability_unavailable', 'the worker did not grant the authentication capability')));
     }
     let request = fields;
     try {
@@ -535,14 +617,17 @@ class NativeWorkerConnection {
     if (!this.#correlated) return 'ordinary';
     if (type === 'engine_shutdown' && this.#jobs) return 'retirement';
     if (owner !== undefined && CONTROL_REQUESTS.has(type)) return 'control';
+    if (owner !== undefined && this.#authentication && AUTHENTICATION_CONTROL.has(type)) return 'control';
     if (owner !== undefined && BULK_REQUESTS.has(type) && (type !== 'recovery_result' || this.#recovery)) return 'bulk';
     return 'ordinary';
   }
 
   static #keyOf(type, fields) {
-    if (type === 'job_submit') return 'submission';
+    // Issuances share the submission sequence, so they stay ordered with it.
+    if (type === 'job_submit' || ISSUANCE_REQUESTS.has(type)) return 'submission';
     if (JOB_KEYED.has(type) && fields.job_id !== undefined) return `job:${fields.job_id}`;
     if (READ_KEYED.has(type) && fields.read_id !== undefined) return `read:${fields.read_id}`;
+    if (AUTH_KEYED.has(type) && fields.auth_id !== undefined) return `auth:${fields.auth_id}`;
     return null;
   }
 
@@ -556,6 +641,7 @@ class NativeWorkerConnection {
       lane,
       key: NativeWorkerConnection.#keyOf(spec.type, spec.fields),
       body: null,
+      frame: null,
       expectation: null,
       callerCharge: 0,
       decodedCharge: 0,
@@ -707,6 +793,10 @@ class NativeWorkerConnection {
       entry.expectation.id = id;
       entry.body = null;
       const frame = requestFrame(body, id);
+      if (SENSITIVE.has(entry.type)) {
+        body.fill(0);
+        entry.frame = frame;
+      }
       this.#held[entry.cls] += 1;
       this.#peak(entry.cls, this.#held[entry.cls]);
       entry.state = 'writing';
@@ -732,6 +822,9 @@ class NativeWorkerConnection {
   // exchange stays held until its reply.
   #written(entry, err) {
     if (this.#writing === entry) this.#writing = null;
+    // The stream is done with the frame, whether it took it or failed.
+    entry.frame?.fill(0);
+    entry.frame = null;
     if (err) {
       this.#onStreamError(err);
       return;
@@ -746,6 +839,9 @@ class NativeWorkerConnection {
   }
 
   #settleUnsent(entry, error) {
+    // Waiting new work holds its encoded body until it is written.
+    if (SENSITIVE.has(entry.type)) entry.body?.fill(0);
+    entry.body = null;
     if (entry.callerCharge > 0) {
       this.#callerCharged -= entry.callerCharge;
       entry.callerCharge = 0;
@@ -1077,11 +1173,15 @@ class NativeWorkerConnection {
     try {
       message = decodeMessage(payload);
     } catch (err) {
+      if (SENSITIVE.has(entry.type)) payload.fill(0);
       this.#uncharge(entry);
       this.#failWith(entry, new NativeWorkerError('protocol_error', `${entry.label(entry.id)} failed: ${err.message}`, { cause: err }));
       return;
     }
     // Decoded: the frame is no longer held, and the exchange's credit returns.
+    // A sensitive reply's frame is cleared; its decoded strings are not
+    // clearable (immutable JavaScript strings).
+    if (SENSITIVE.has(entry.type)) payload.fill(0);
     this.#releaseExchange(entry.cls);
     this.#answered(entry);
     let value;
@@ -1170,20 +1270,21 @@ class NativeWorkerConnection {
         return;
       }
       this.#correlated = this.#identity.capabilities?.includes(CORRELATED_CAPABILITY) === true;
-      const { qualifyJobs, production } = this.#options;
-      if (qualifyJobs || production) {
+      const { qualifyJobs, production, host } = this.#options;
+      if (qualifyJobs || production || host) {
         if (!this.#identity.capabilities.includes(JOB_CAPABILITY)) {
           this.#fail(new NativeWorkerError('capability_unavailable', 'the worker did not grant the job capability'));
           return;
         }
         this.#jobs = true;
-        if (production || qualifyJobs.recovery) {
+        if (production || host || qualifyJobs.recovery) {
           if (!this.#identity.capabilities.includes(RECOVERY_CAPABILITY)) {
             this.#fail(new NativeWorkerError('capability_unavailable', 'the worker did not grant the recovery capability'));
             return;
           }
           this.#recovery = true;
         }
+        this.#authentication = this.#correlated && this.#identity.capabilities.includes(AUTHENTICATION_CAPABILITY);
       }
       clearTimeout(this.#startupTimer);
       this.#startupTimer = null;
@@ -1214,6 +1315,7 @@ class NativeWorkerConnection {
     this.#writing = null;
     for (const entry of sent) {
       clearTimeout(entry.timer);
+      if (SENSITIVE.has(entry.type)) entry.parked?.fill(0);
       entry.parked = null;
       this.#answered(entry);
       entry.state = 'done';
@@ -1263,6 +1365,17 @@ class NativeWorkerConnection {
       ? gracefulExitTimeoutMs
       : Math.max(0, Math.floor(this.#closeDeadline - this.terminationReserveMs - performance.now()));
     let escalation = 'none';
+    if (this.#options.host) {
+      // The host is never signalled: ending the channel ends the session,
+      // and the host closes it once its session has ended.
+      if (!this.#exit) this.#child.stdin.end();
+      if (!this.#exit && !(await settlesWithin(this.#exited, graceful + terminateTimeoutMs + killTimeoutMs))) {
+        const error = new NativeWorkerError('session_end_unconfirmed', 'the native host did not close the session channel');
+        this.#awaitingLateExit = true;
+        throw error;
+      }
+      return this.#finishTermination({ escalation });
+    }
     if (!this.#exit) {
       this.#child.stdin.end();
       if (!(await settlesWithin(this.#exited, graceful))) {
@@ -1364,9 +1477,13 @@ class NativeWorkerConnection {
 // fails startup without anything being adopted, created or changed.
 export async function startNativeWorker(options = {}) {
   const settings = {
-    ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, qualifyJobs: false, production: false, ...options,
+    ...NATIVE_WORKER_DEFAULTS, leadingArgs: [], hooks: undefined, qualifyJobs: false, production: false,
+    authentication: false, ...options,
   };
   const { qualifyJobs, production } = settings;
+  if (typeof settings.authentication !== 'boolean' || (settings.authentication && !qualifyJobs && !production)) {
+    throw new TypeError('authentication must be a boolean, and is asked for only by a job composition');
+  }
   if (production !== false) {
     const codec = production?.codec === undefined || production?.codec === true
       ? { node: process.execPath, adapter: CODEC_ADAPTER } : production.codec;
@@ -1450,6 +1567,39 @@ export async function startNativeWorker(options = {}) {
       unreleased.delete(fenced);
     }
     throw err;
+  }
+  return connection;
+}
+
+/**
+ * Connects this process, launched as the frontend of the Rust-led deployment
+ * (`creatorcrate-native-worker --serve`), to its native host over the
+ * inherited channel descriptor the host names in
+ * `CREATORCRATE_NATIVE_CHANNEL_FD`, and resolves once the handshake has been
+ * validated. The session is the host's production composition with typed
+ * authentication: `jobs`, `recovery`, `correlated` and `authentication` must
+ * all be granted. The host owns the installation, the database and both
+ * processes' lifetimes: `close()` ends the channel and waits for the host to
+ * close it, and never signals the host. Timeouts and `stderrLimitBytes` are
+ * as for `startNativeWorker`.
+ */
+export async function connectNativeHost(options = {}) {
+  const fd = options.fd ?? Number(process.env[NATIVE_CHANNEL_VARIABLE]);
+  if (!Number.isSafeInteger(fd) || fd < 3) {
+    throw new NativeWorkerError('host_unavailable', `this process was not launched by the native host (${NATIVE_CHANNEL_VARIABLE} is not a channel descriptor)`);
+  }
+  const settings = {
+    ...NATIVE_WORKER_DEFAULTS, ...options, leadingArgs: [], hooks: undefined, qualifyJobs: false, production: false,
+    authentication: true, host: { fd },
+  };
+  for (const name of ['startupTimeoutMs', 'requestTimeoutMs', 'gracefulExitTimeoutMs', 'terminateTimeoutMs', 'killTimeoutMs']) {
+    timeoutMs(name, settings[name]);
+  }
+  const connection = new NativeWorkerConnection('native host', settings);
+  await connection.start();
+  if (!connection.jobs || !connection.recovery || !connection.correlated || !connection.authentication) {
+    await connection.close().catch(() => {});
+    throw new NativeWorkerError('capability_unavailable', 'the native host did not grant its production composition with authentication');
   }
   return connection;
 }

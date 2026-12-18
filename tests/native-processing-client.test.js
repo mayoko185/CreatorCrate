@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { nativeJobChannel } from '../src/native/job-delivery.js';
 import { createNativeProcessingClient } from '../src/native/processing-client.js';
+import { runWithRequestAuthority } from '../src/native/request-authority.js';
 import { WorkerErrorResponse, encodeFrame, jobRequestMessage } from '../src/native/worker-protocol.js';
 import { NativeWorkerError } from '../src/native/worker-supervisor.js';
 import { PROCESSING_RECOVERY_REQUIRED_FAILURE } from '../src/services/processing-job-service.js';
@@ -18,7 +19,10 @@ const SPEC = '{"items":["a.png","b.png"]}';
 const token = (id) => `${'0'.repeat(16)}${id.toString(16).padStart(16, '0')}`;
 const refusal = (code) => new WorkerErrorResponse({ code, message: code, id: 0 });
 
-function fakeWorker({ specificationBytes = 32 << 20 } = {}) {
+// With `owners`, a correlated session: each admission issues its delivery
+// owner, and `job_abandon` by that owner ends a job whose execution was not
+// accepted, as the worker's `Engine::abandon` does.
+function fakeWorker({ specificationBytes = 32 << 20, owners = false } = {}) {
   const sent = [];
   const jobs = new Map();
   const denied = new Set();
@@ -53,24 +57,31 @@ function fakeWorker({ specificationBytes = 32 << 20 } = {}) {
     },
     refuseSubmit: null,
     // As the supervisor does: the reply is handed to the caller's consume.
-    jobRequest(type, fields, { consume = (reply) => reply } = {}) {
-      return worker.answer(type, fields).then((reply) => consume(reply));
+    jobRequest(type, fields, { consume = (reply) => reply, owner } = {}) {
+      return worker.answer(type, fields, owner).then((reply) => consume(reply));
     },
-    async answer(type, fields) {
+    async answer(type, fields, owner) {
       // As the supervisor does, a request that cannot be encoded is refused unwritten.
       try {
         encodeFrame(jobRequestMessage(1, type, fields));
       } catch (err) {
         throw Object.assign(new NativeWorkerError('invalid_request', err.message, { cause: err }), { sent: false });
       }
-      sent.push({ type, ...fields });
+      sent.push(owner === undefined ? { type, ...fields } : { type, ...fields, owner });
       if (worker.failure) throw worker.failure;
+      // A request written whose reply is lost.
+      if (worker.failOn?.has(type)) throw new NativeWorkerError('closed', 'connection lost');
       const job = jobs.get(fields.job_id);
       if (type === 'job_submit') {
         if (worker.refuseSubmit) throw refusal(worker.refuseSubmit);
         jobs.set(next, { kind: fields.job.kind, project: fields.job.project, state: 'queued', stop: false, received: '' });
         next += 1;
-        return snapshot(next - 1);
+        return owners ? { ...snapshot(next - 1), owner: String(900 + next - 1) } : snapshot(next - 1);
+      }
+      if (type === 'job_abandon') {
+        if (!owners) throw refusal('unsupported_message');
+        if (owner !== String(900 + fields.job_id)) throw refusal(owner === undefined ? 'owner_required' : 'owner_unknown');
+        if (job && !['waiting', 'closed', undefined].includes(job.gate?.state)) throw refusal('execution_accepted');
       }
       if (type === 'engine_shutdown') {
         for (const each of jobs.values()) stop(each);
@@ -79,8 +90,9 @@ function fakeWorker({ specificationBytes = 32 << 20 } = {}) {
       // As the worker tells a record pruned once terminal from an ID it never issued.
       if (!job) throw refusal(fields.job_id > 0 && fields.job_id < next ? 'job_expired' : 'unknown_job');
       if (denied.has(fields.job_id)) throw refusal('unknown_job');
-      if (type === 'job_cancel') stop(job);
+      if (type === 'job_cancel' || type === 'job_abandon') stop(job);
       if (type === 'job_proceed') {
+        if (fields.proceed && worker.refusePage) throw refusal(worker.refusePage);
         if (job.stop || job.gate?.state !== 'waiting') throw refusal('gate_unavailable');
         if (fields.token !== job.gate.token) throw refusal('gate_mismatch');
         const { specification } = fields;
@@ -183,6 +195,201 @@ function processing(fake, { coordinator, owned = () => {}, registration, events 
 const submission = (overrides = {}) => ({
   projectId: 7, operation: 'watermark', assetCount: 2, kind: 'watermark',
   plan: () => ({ specification: SPEC, paths: 2 }), present: (result) => ({ result }), ...overrides,
+});
+
+// A keyed disabled creation's authority, resolved from the
+// request's own evidence, is bound to the specification's authorizing page
+// only.
+describe('keyed category creation authority', () => {
+  const creation = {
+    ticket: 'original-ticket', operationType: 'projects.asset-category.disabled.create',
+    targetScope: 'project:7:asset-categories', displayName: 'Sketches', directorySlug: 'sketches',
+  };
+
+  it('carries the exact creation on the authorizing job_proceed page and on nothing else', async () => {
+    const fake = fakeWorker();
+    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const authorized = [];
+    const authorize = async (action, _target, send, bound) => {
+      authorized.push([action, bound ?? null]);
+      return send({ authority: 'A', authority_owner: 'O' });
+    };
+    // Long enough to be delivered in several pages.
+    const specification = { project: 7, operation: 'create_disabled', padding: 'x'.repeat(150_000) };
+    const pending = runWithRequestAuthority(authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification, creation }));
+    await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+    fake.select(1);
+    await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
+    fake.finish(1, 'succeeded', { category_catalogue: { keyed: { disposition: 'committed' } } });
+    expect(await pending).toEqual({ keyed: { disposition: 'committed' } });
+    expect(fake.jobs.get(1).received).toBe(JSON.stringify(specification));
+    const pages = fake.sent.filter(({ type }) => type === 'job_proceed');
+    expect(pages.length).toBeGreaterThan(1);
+    const protectedRequests = authorized.filter(([action]) => action === 'job_submit' || action === 'job_proceed');
+    expect(protectedRequests).toEqual([['job_submit', null], ['job_proceed', creation]]);
+  });
+
+  it('names a creation authority for a keyed disabled creation only, and requires one there', async () => {
+    const client = processing(fakeWorker(), { coordinator: createProjectOperationCoordinator() });
+    await expect(client.manageCategoryCatalogue({ projectId: 7, specification: { project: 7, operation: 'rename' }, creation }))
+      .rejects.toBeInstanceOf(TypeError);
+    await expect(client.manageCategoryCatalogue({ projectId: 7, specification: { project: 7, operation: 'create_disabled' } }))
+      .rejects.toBeInstanceOf(TypeError);
+  });
+
+  // A session without delivery ownership (no correlated exchanges) has no
+  // abandonment: as when a deletion races its own session's logout there, a
+  // revoked authorizing page sent nothing, so the job never runs. Its stop
+  // needs the same revoked authority; with no other way to end it, the
+  // session's governed retirement does, and the job is reported as not
+  // executed (never as an unknown outcome).
+  it('without delivery ownership, a revoked request\'s job is refused at its page and ended by governed retirement', async () => {
+    const fake = fakeWorker();
+    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    let revoked = false;
+    const authorize = async (action, _target, send) => {
+      if (revoked && (action === 'job_proceed' || action === 'job_cancel')) {
+        throw new WorkerErrorResponse({ code: 'authority_stale', message: 'revoked', id: null });
+      }
+      return send({ authority: 'A', authority_owner: 'O' });
+    };
+    const specification = { project: 7, operation: 'rename', category_id: 3, display_name: 'X' };
+    const pending = runWithRequestAuthority(authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification }));
+    await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+    revoked = true;
+    fake.select(1);
+    await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('close'));
+    fake.exit();
+    await expect(pending).rejects.toMatchObject({ code: 'not_executed' });
+    expect(fake.sent.filter(({ type, proceed }) => type === 'job_proceed' && proceed === true)).toEqual([]);
+    expect(fake.sent.map(({ type }) => type)).not.toContain('job_cancel');
+  });
+
+  it('a page denied while the stop is still admitted cancels the job and settles it as not executed', async () => {
+    const fake = fakeWorker();
+    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const authorize = async (action, _target, send) => {
+      if (action === 'job_proceed') throw new WorkerErrorResponse({ code: 'csrf_invalid', message: 'denied', id: null });
+      return send({ authority: 'A', authority_owner: 'O' });
+    };
+    const pending = runWithRequestAuthority(authorize, () => client.manageCategoryCatalogue({
+      projectId: 7, specification: { project: 7, operation: 'rename', category_id: 3, display_name: 'X' },
+    }));
+    await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+    fake.select(1);
+    await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('job_cancel'));
+    fake.settle(1);
+    await expect(pending).rejects.toMatchObject({ code: 'not_executed' });
+    expect(fake.sent.map(({ type }) => type)).not.toContain('close');
+  });
+
+  // NAA-RQ1-D05: the delivery owner abandons its own unaccepted job, so a
+  // revoked session neither retires the deployment nor leaves the grant held.
+  describe('owner abandonment of an unauthorized job (correlated session)', () => {
+    const rename = { project: 7, operation: 'rename', category_id: 3, display_name: 'X' };
+    const revocable = () => {
+      const state = { revoked: false, actions: [] };
+      state.authorize = async (action, _target, send) => {
+        state.actions.push(action);
+        if (state.revoked && action !== 'job_submit') {
+          throw new WorkerErrorResponse({ code: 'authority_stale', message: 'revoked', id: null });
+        }
+        return send({ authority: 'A', authority_owner: 'O' });
+      };
+      return state;
+    };
+
+    it('abandons a job whose authorizing page was denied before sending, and the same grant then progresses', async () => {
+      const fake = fakeWorker({ owners: true });
+      const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+      const authority = revocable();
+      const pending = runWithRequestAuthority(authority.authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification: rename }));
+      await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+      authority.revoked = true;
+      fake.select(1);
+      await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('job_abandon'));
+      expect(fake.sent.find(({ type }) => type === 'job_abandon')).toEqual({ type: 'job_abandon', job_id: 1, owner: '901' });
+      fake.settle(1);
+      await expect(pending).rejects.toMatchObject({ code: 'not_executed', cause: { code: 'authority_stale' } });
+      const types = fake.sent.map(({ type }) => type);
+      expect(types).not.toContain('close');
+      expect(types).not.toContain('job_cancel');
+      expect(fake.sent.filter(({ type, proceed }) => type === 'job_proceed' && proceed === true)).toEqual([]);
+      expect(authority.actions).not.toContain('job_abandon');
+      expect(types.at(-1)).toBe('job_release');
+
+      // A valid later request on the same grant completes without restart.
+      authority.revoked = false;
+      const next = runWithRequestAuthority(authority.authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification: rename }));
+      await vi.waitFor(() => expect(fake.jobs.get(2)?.state).toBe('queued'));
+      fake.select(2);
+      await vi.waitFor(() => expect(fake.jobs.get(2).gate.state).toBe('authorized'));
+      fake.finish(2, 'succeeded', { category_catalogue: { renamed: true } });
+      expect(await next).toEqual({ renamed: true });
+      expect(fake.sent.map(({ type }) => type)).not.toContain('close');
+    });
+
+    it('abandons a job whose authorizing page the worker refused, without retirement', async () => {
+      const fake = fakeWorker({ owners: true });
+      const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+      const authority = revocable();
+      fake.worker.refusePage = 'authority_stale';
+      const pending = runWithRequestAuthority(authority.authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification: rename }));
+      await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+      fake.select(1);
+      await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('job_abandon'));
+      fake.settle(1);
+      await expect(pending).rejects.toMatchObject({ code: 'not_executed', cause: { code: 'authority_stale' } });
+      expect(fake.sent.map(({ type }) => type)).not.toContain('close');
+    });
+
+    it('follows execution the worker accepted after all, and never stops it', async () => {
+      const fake = fakeWorker({ owners: true });
+      const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+      const authority = revocable();
+      fake.worker.refusePage = 'authority_stale';
+      const relay = fake.worker.answer;
+      // The stand-in's page refusal stands in for one whose acceptance the
+      // worker decided first: its gate reads authorized when abandoned.
+      fake.worker.answer = (type, fields, owner) => {
+        if (type === 'job_abandon') fake.jobs.get(fields.job_id).gate = { state: 'authorized' };
+        return relay(type, fields, owner);
+      };
+      const pending = runWithRequestAuthority(authority.authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification: rename }));
+      await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+      fake.select(1);
+      await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('job_abandon'));
+      expect(fake.jobs.get(1).stop).toBe(false);
+      fake.finish(1, 'succeeded', { category_catalogue: { renamed: true } });
+      expect(await pending).toEqual({ renamed: true });
+      const types = fake.sent.map(({ type }) => type);
+      expect(types).not.toContain('job_cancel');
+      expect(types).not.toContain('close');
+    });
+
+    it('keeps governed retirement for an abandonment whose reply is lost', async () => {
+      const fake = fakeWorker({ owners: true });
+      const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+      const authority = revocable();
+      fake.worker.failOn = new Set(['job_abandon']);
+      const pending = runWithRequestAuthority(authority.authorize, () => client.manageCategoryCatalogue({ projectId: 7, specification: rename }));
+      await vi.waitFor(() => expect(fake.jobs.get(1)?.state).toBe('queued'));
+      authority.revoked = true;
+      fake.select(1);
+      await vi.waitFor(() => expect(fake.sent.map(({ type }) => type)).toContain('close'));
+      fake.exit();
+      await expect(pending).rejects.toMatchObject({ code: 'not_executed' });
+    });
+  });
+
+  it('refuses to carry a creation on any request but an authorizing page', async () => {
+    const fake = fakeWorker();
+    const channel = nativeJobChannel(fake.worker);
+    const authorize = async (_action, _target, send) => send({ authority: 'A', authority_owner: 'O' });
+    await expect(runWithRequestAuthority(authorize, () => channel.request('job_cancel', { job_id: 1 }, undefined, { creation })))
+      .rejects.toBeInstanceOf(TypeError);
+    expect(fake.sent).toEqual([]);
+  });
 });
 
 describe('native processing client', () => {

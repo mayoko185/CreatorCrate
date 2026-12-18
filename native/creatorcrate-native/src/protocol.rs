@@ -68,11 +68,19 @@
 //! first page the gate accepts declares `"specification": { "bytes", "paths"
 //! }`, which the gate then reports and never accepts again; only an empty
 //! specification may be authorized without one. A refused page changes
-//! nothing. The production composition offers none of the qualification
-//! workloads. Its `archive_staging` kind (`{ "kind", "project" }`) receives
-//! its Archive plans as that specification and stages every planned archive
-//! privately, as continuation steps that wait for codec capacity holding no
-//! worker; it publishes nothing. Its `archive_create` kind receives the
+//! nothing. In a correlated session the job's delivery owner may instead
+//! end it with `job_abandon` (`{ "job_id", "owner" }`; protected control,
+//! no request authority): accepted only while its execution has not been
+//! accepted at its gate (`Engine::abandon`), it settles the job as
+//! cancelled without any step, and is otherwise refused as
+//! `execution_accepted` or `not_abandonable`, changing nothing. It is the
+//! settlement of work nothing authorized, never a cancellation of accepted
+//! work, which `job_cancel` alone performs under its own authority. The
+//! production composition offers none of the qualification workloads. Its
+//! `archive_staging` kind (`{ "kind", "project" }`) receives its Archive plans
+//! as that specification and stages every planned archive privately, as
+//! continuation steps that wait for codec capacity holding no worker; it
+//! publishes nothing. Its `archive_create` kind receives the
 //! same plans, with registration context and replacement authority, and
 //! performs Archive as one durable native operation: staging, publication
 //! or authorized replacement, registration and cleanup; its
@@ -135,6 +143,8 @@ use std::io::Write;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(target_os = "linux")]
+mod authentication;
 mod cursor;
 pub(crate) mod encode;
 mod fields;
@@ -156,8 +166,10 @@ pub use transport::Occupancy;
 use crate::archive::{ArchiveEntry, ArchiveJob, Container, MAX_ENTRIES};
 #[cfg(target_os = "linux")]
 use crate::codec::Codec;
+#[cfg(target_os = "linux")]
+use crate::authentication::admission::{Action, Authorization, Binding, Refused as AdmissionRefused, Target};
 use crate::jobs::{
-    AdmissionError, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
+    AbandonRefused, AdmissionError, SpecificationAuthority, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
     Passing, ProceedError, Progress, Released, ResultId, ResultRefused, Snapshot, Summary, UnknownJob, Work,
     WriteView,
 };
@@ -191,6 +203,9 @@ pub const RECOVERY_CAPABILITY: &str = "recovery";
 /// (`transport`). Offered by every composition; a client that does not ask
 /// for it keeps the original strictly ordered request/reply contract.
 pub const CORRELATED_CAPABILITY: &str = "correlated";
+/// Correlated authentication communication (WP5-D03, `authentication`):
+/// granted only together with `jobs` and `correlated`, on Linux.
+pub const AUTHENTICATION_CAPABILITY: &str = "authentication";
 const MAX_REQUESTED_CAPABILITIES: usize = Hello::MAX_REQUESTED;
 const _: () = assert!(MAX_REQUESTED_CAPABILITIES == 16);
 
@@ -200,6 +215,7 @@ pub(crate) struct Granted {
     jobs: bool,
     recovery: bool,
     correlated: bool,
+    authentication: bool,
 }
 
 pub struct Identity {
@@ -315,7 +331,8 @@ fn handshake(
             jobs,
             recovery,
             correlated,
-        } => Some((jobs, recovery, correlated)),
+            authentication,
+        } => Some((jobs, recovery, correlated, authentication)),
         Requested::Invalid => {
             return Err(Failure::new(
                 "malformed_message",
@@ -336,19 +353,24 @@ fn handshake(
         },
     });
     let mut granted = Granted::default();
-    if let Some((jobs_asked, recovery_asked, correlated_asked)) = requested {
+    if let Some((jobs_asked, recovery_asked, correlated_asked, authentication_asked)) = requested {
         // Unknown names are not granted, so a newer client can ask for
         // capabilities this worker does not have. Recovery runs as jobs, so
-        // it is granted only together with them.
+        // it is granted only together with them. Authentication requests
+        // are owned and correlated: granted only with both.
         granted.jobs = available.jobs && jobs_asked;
         granted.recovery = granted.jobs && available.recovery && recovery_asked;
         granted.correlated = correlated_asked;
+        granted.authentication = granted.jobs && granted.correlated && available.authentication && authentication_asked;
         let mut names = Vec::new();
         if granted.jobs {
             names.push(JOBS_CAPABILITY);
         }
         if granted.recovery {
             names.push(RECOVERY_CAPABILITY);
+        }
+        if granted.authentication {
+            names.push(AUTHENTICATION_CAPABILITY);
         }
         if granted.correlated {
             names.push(CORRELATED_CAPABILITY);
@@ -381,6 +403,10 @@ enum Reply {
     /// lock, without a copy of the result.
     #[cfg(target_os = "linux")]
     ReadQuery { id: u64, read_id: u64 },
+    /// `auth_query`: encoded from the request's receiving slot, under its
+    /// lock, its result never copied.
+    #[cfg(target_os = "linux")]
+    Authentication { id: u64, auth_id: u64 },
     /// `result_read`: one page of a retained result, encoded from the
     /// cursor checked out of its descriptor `token`, which it returns to.
     #[cfg(target_os = "linux")]
@@ -455,6 +481,8 @@ pub(crate) fn job_reply_frame(id: u64, job: Snapshot) -> Vec<u8> {
         jobs: None,
         identity: &IDENTITY,
         owners: None,
+        #[cfg(target_os = "linux")]
+        authentication: None,
         granted: Granted::default(),
     };
     let mut backing = Backing::default();
@@ -488,6 +516,7 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::category::summary(result))
                     .or_else(|| crate::category::management::summary(result))
                     .or_else(|| crate::category::creation::summary(result))
+                    .or_else(|| crate::issuance::summary(result))
                 {
                     envelope["result"] = summary;
                 } else if let Some(summary) = crate::generated::summary_view(result)
@@ -502,6 +531,8 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                 }
             }
             encode::frame(backing, &envelope, Some(id));
+            #[cfg(target_os = "linux")]
+            crate::issuance::clear_summary(&mut envelope);
         }
         #[cfg(target_os = "linux")]
         Reply::ReadQuery { id, read_id } => {
@@ -536,6 +567,15 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                 encode::frame(backing, &error_message(&failure), Some(id));
             }
         }
+        #[cfg(target_os = "linux")]
+        Reply::Authentication { id, auth_id } => match session.authentication {
+            Some(channel) => channel.encode_query(backing, id, auth_id),
+            None => encode::frame(
+                backing,
+                &json!({ "type": "error", "id": id, "code": "unknown_authentication", "message": "no authentication request is held" }),
+                Some(id),
+            ),
+        },
         #[cfg(target_os = "linux")]
         Reply::Page {
             header,
@@ -804,6 +844,9 @@ impl Jobs<'_> {
             #[cfg(not(target_os = "linux"))]
             recovery: false,
             correlated: false,
+            // A protocol capability: whether the engine has an installed
+            // authentication owner is answered per request.
+            authentication: cfg!(target_os = "linux"),
         }
     }
 }
@@ -1110,17 +1153,20 @@ fn unknown_job(job_id: u64, unknown: UnknownJob) -> (&'static str, String) {
 
 /// The transitions of one job, which a correlated session keeps in arrival
 /// order and, for a job with a delivery owner, serves only to that owner.
-const JOB_TRANSITIONS: [&str; 5] = ["job_proceed", "job_cancel", "job_registration", "job_report", "job_release"];
+const JOB_TRANSITIONS: [&str; 6] =
+    ["job_proceed", "job_cancel", "job_abandon", "job_registration", "job_report", "job_release"];
 /// The retrieval and release of one job's retained result, which a
 /// correlated session keeps in arrival order with that job's transitions,
 /// and serves only to the result's owner.
 const RESULT_REQUESTS: [&str; 3] = ["result_read", "result_release", "result_publish_report"];
 /// Protected control: an owner's gate progression, queued cancellation,
-/// registration reports, legacy reports, a result's report publication
-/// (D3-DEC15) and its acknowledgement or surrender.
-const CONTROL_REQUESTS: [&str; 6] = [
+/// abandonment of its own unaccepted job, registration reports, legacy
+/// reports, a result's report publication (D3-DEC15) and its
+/// acknowledgement or surrender.
+const CONTROL_REQUESTS: [&str; 7] = [
     "job_proceed",
     "job_cancel",
+    "job_abandon",
     "job_registration",
     "job_report",
     "result_release",
@@ -1344,7 +1390,7 @@ fn page_request(object: &dyn Fields) -> Result<cursor::Request, String> {
     }
 }
 
-fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> Result<Reply, Failure> {
+fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admission: SpecificationAuthority) -> Result<Reply, Failure> {
     let Some(jobs) = session.granted_jobs() else {
         return Err(Failure {
             code: "unsupported_message",
@@ -1367,11 +1413,29 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> R
         })
     };
     let snapshot = |job: Snapshot| Reply::Job { id, job, owner: None };
+    // A creation ticket is a credential for its derived owner: a job that
+    // retains one is queried, transitioned and released only by the exact
+    // live delivery owner of that job, never under an ordinary query's
+    // authorization, and never in a session without delivery ownership.
+    #[cfg(target_os = "linux")]
+    let bears_ticket = |job: u64| jobs.engine.status(job).is_ok_and(|job| job.kind == crate::issuance::KIND);
+    #[cfg(not(target_os = "linux"))]
+    let bears_ticket = |_: u64| false;
+    let ticket_required = |job: u64| {
+        fail((
+            "owner_required",
+            format!("job {job}'s creation ticket is its delivery owner's; \"{kind}\" must present that \"owner\""),
+        ))
+    };
     // In a correlated session, the transitions of a job with a delivery
-    // owner are its owner's alone; any request may still query it.
+    // owner are its owner's alone; any request may still query any other job.
+    let addressed = JOB_TRANSITIONS.contains(&kind) || kind == "job_query";
     let owner = match (session.owners, integer_field(object, "job_id")) {
-        (Some(owners), Some(job)) if JOB_TRANSITIONS.contains(&kind) || kind == "job_query" => {
+        (Some(owners), Some(job)) if addressed => {
             let presented = presented_owner(object, session, id, Bound::Job(job))?;
+            if presented.is_none() && bears_ticket(job) {
+                return Err(ticket_required(job));
+            }
             if presented.is_none() && kind != "job_query" && owners.holder(Bound::Job(job)).is_some() {
                 return Err(fail((
                     "owner_required",
@@ -1380,6 +1444,7 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> R
             }
             presented
         }
+        (None, Some(job)) if addressed && bears_ticket(job) => return Err(ticket_required(job)),
         _ => None,
     };
     match kind {
@@ -1474,6 +1539,41 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> R
             match jobs.engine.cancel(job_id) {
                 Ok(job) => Ok(snapshot(job)),
                 Err(unknown) => Err(fail(unknown_job(job_id, unknown))),
+            }
+        }
+        "job_abandon" => {
+            let job_id = job_id()?;
+            // Settlement of its own unaccepted work by the exact live
+            // delivery owner of the job (NAA-RQ1-D01), which the owner check
+            // above verified; it never substitutes for request authority:
+            // without that owner it is refused, whatever else is presented.
+            let Some(owners) = session.owners else {
+                return Err(fail((
+                    "unsupported_message",
+                    format!("\"job_abandon\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"),
+                )));
+            };
+            let Some(token) = owner else {
+                return Err(fail((
+                    "owner_required",
+                    format!("job {job_id} is abandoned only by its delivery owner; \"job_abandon\" must present its \"owner\""),
+                )));
+            };
+            match jobs.engine.abandon(job_id) {
+                Ok(job) => Ok(snapshot(job)),
+                Err(AbandonRefused::Unknown(unknown)) => {
+                    // A record no longer retained ends its owner's delivery.
+                    owners.free(token);
+                    Err(fail(unknown_job(job_id, unknown)))
+                }
+                Err(AbandonRefused::Ungated) => Err(fail((
+                    "not_abandonable",
+                    format!("job {job_id} has no execution gate: its admission accepted it, and only its settlement ends it"),
+                ))),
+                Err(AbandonRefused::Accepted) => Err(fail((
+                    "execution_accepted",
+                    format!("job {job_id}'s execution was accepted at its gate; only its settlement ends it"),
+                ))),
             }
         }
         "job_release" => {
@@ -1785,13 +1885,14 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session) -> R
                     format!("a {kind} job carries no specification"),
                 )));
             }
-            let answer = jobs.engine.proceed(
+            let answer = jobs.engine.proceed_admitted(
                 job_id,
                 page.token,
                 page.declaration,
                 page.offset,
                 page.data.as_bytes(),
                 page.proceed,
+                admission,
             );
             match answer {
                 Ok(job) => Ok(snapshot(job)),
@@ -2050,14 +2151,19 @@ fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
             "specification_unavailable",
             format!("the {declared} bytes of job {job_id}'s specification cannot be allocated"),
         ),
+        ProceedError::CreationMisplaced => (
+            "authority_mismatch",
+            format!("job {job_id} is not a keyed creation: a creation's authority opens no other gate"),
+        ),
     }
 }
 
-const JOB_REQUESTS: [&str; 16] = [
+const JOB_REQUESTS: [&str; 17] = [
     "job_submit",
     "job_query",
     "job_status",
     "job_cancel",
+    "job_abandon",
     "job_release",
     "result_read",
     "result_release",
@@ -2227,12 +2333,27 @@ fn reserve(owners: &Owners, pool: Pool, gone: impl Fn(Bound) -> bool) -> Option<
     })
 }
 
+/// What a creation-ticket issuance request names.
+const ISSUANCE_MEMBERS: [&str; 9] =
+    ["type", "id", "submission", "operation_type", "scope", "issuance", "operation_id", "authority", "authority_owner"];
+
 /// The requests whose validation reads members whole, as object trees: the
 /// members each reads whole, and those whose presence alone it reads.
-const WHOLE: [(&str, &[&str], &[&str]); 3] = [
-    ("job_submit", &["type", "id", "submission", "job"], &["specification"]),
-    ("recovery_view", &["type", "id", "scope", "after", "reports"], &[]),
-    ("recovery_obligations", &["type", "id", "scope", "operation_id", "decision", "offset"], &[]),
+const WHOLE: [(&str, &[&str], &[&str]); 7] = [
+    // Creation-ticket issuance (NAA-WP5-C-C2).
+    ("creation_issue", &ISSUANCE_MEMBERS, &[]),
+    ("creation_prepare", &ISSUANCE_MEMBERS, &[]),
+    ("creation_recover", &ISSUANCE_MEMBERS, &[]),
+    ("creation_resume", &ISSUANCE_MEMBERS, &[]),
+    // `authority` and `authority_owner` name the request's own authority
+    // (NAA-WP5-C).
+    ("job_submit", &["type", "id", "submission", "job", "authority", "authority_owner"], &["specification"]),
+    ("recovery_view", &["type", "id", "scope", "after", "reports", "authority", "authority_owner"], &[]),
+    (
+        "recovery_obligations",
+        &["type", "id", "scope", "operation_id", "decision", "offset", "authority", "authority_owner"],
+        &[],
+    ),
 ];
 
 /// An ordinary request, accepting every shape each request kind has always
@@ -2242,6 +2363,10 @@ const WHOLE: [(&str, &[&str], &[&str]); 3] = [
 /// skipped, so no ignored member of any size or depth is ever built.
 fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
     let typed = parse_typed(payload)?;
+    #[cfg(target_os = "linux")]
+    if let Some(answer) = authentication_request(&typed, payload, session) {
+        return answer;
+    }
     let whole = (&typed as &dyn Fields)
         .text("type")
         .and_then(|kind| WHOLE.iter().find(|(whole, ..)| *whole == kind));
@@ -2256,7 +2381,44 @@ fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
 /// A protected or retirement request, decoded typed and borrowed.
 fn respond_typed(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
     let typed = parse_typed(payload)?;
+    #[cfg(target_os = "linux")]
+    if let Some(answer) = authentication_request(&typed, payload, session) {
+        return answer;
+    }
     dispatch(&typed, session)
+}
+
+/// An authentication request (`authentication::REQUESTS`), answered by the
+/// session's authentication communication, which decodes its frame itself,
+/// borrowed; `None` for any other request.
+#[cfg(target_os = "linux")]
+fn authentication_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Option<Result<Reply, Failure>> {
+    let kind = object.text("type").filter(|kind| authentication::REQUESTS.contains(kind))?;
+    let id = request_id(object);
+    let fail = |code, message: String| Failure { code, message, id };
+    let (Some(channel), Some(owners), Some(jobs), true) =
+        (session.authentication, session.owners, session.granted_jobs(), session.granted.authentication)
+    else {
+        return Some(Err(fail(
+            "unsupported_message",
+            format!("\"{kind}\" requires the negotiated \"{AUTHENTICATION_CAPABILITY}\" capability"),
+        )));
+    };
+    let Some(id) = id else {
+        return Some(Err(fail("malformed_message", format!("\"{kind}\" requires an integer \"id\" from 0 to 2^53-1"))));
+    };
+    let context = authentication::Context { channel, owners, engine: jobs.engine };
+    Some(
+        authentication::respond(kind, payload, id, &context)
+            .map(|answered| match answered {
+                authentication::Answered::Tree(reply) => Reply::Tree(reply),
+                authentication::Answered::Query { id, auth_id } => Reply::Authentication { id, auth_id },
+            })
+            .map_err(|failed| match failed {
+                authentication::Failed::Owner(refusal) => owner_failure(id, refusal),
+                authentication::Failed::Code(code, message) => Failure { code, message, id: Some(id) },
+            }),
+    )
 }
 
 fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
@@ -2282,11 +2444,50 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         })
     };
     let jobs = session.granted_jobs();
+    // Request-bound admission (NAA-WP5-C): once the session's engine has an
+    // authentication owner, a protected request is accepted only under its
+    // own authority, admitted here and held (shared) until its acceptance
+    // below is complete, so no revoking transition commits in between.
+    #[cfg(target_os = "linux")]
+    let gate;
+    #[cfg(target_os = "linux")]
+    let mut admitting = None;
+    #[cfg(target_os = "linux")]
+    if let (Some(action), Some(granted)) = (authority_needed(kind, object, session), jobs)
+        && let Some(submitter) = granted.engine.authentication()
+    {
+        gate = submitter.gate().ok_or_else(|| {
+            fail(
+                "authentication_unavailable",
+                "the session's authentication authority is not established; no protected request is accepted",
+            )
+        })?;
+        let presented = presented_binding(action, object).map_err(|message| fail("malformed_message", &message))?;
+        let authorization = presented_authority(kind, object, request_id()?, session, granted.engine)?;
+        admitting = Some(gate.admit(*authorization, presented).map_err(|refused| {
+            fail(refused.code(), &format!("\"{kind}\" is not accepted: its authority is {}", refused_text(refused)))
+        })?);
+    }
+    #[cfg(target_os = "linux")]
+    let issuance = admitting.as_mut().and_then(|admitting| admitting.take_issuance());
+    #[cfg(target_os = "linux")]
+    let admission = match admitting.as_mut() {
+        Some(admitting) => SpecificationAuthority::Authorized { creation: admitting.take_creation() },
+        None => SpecificationAuthority::Unbound,
+    };
+    // An issuance is accepted here, still under its admission (NAA-TKT-D04).
+    #[cfg(target_os = "linux")]
+    if crate::issuance::REQUESTS.contains(&kind) {
+        let id = request_id()?;
+        return creation_issuance(kind, object, id, session, issuance);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let admission = SpecificationAuthority::Unbound;
     if JOB_REQUESTS.contains(&kind) {
         if jobs.is_none() {
             return Err(required(JOBS_CAPABILITY));
         }
-        return job_request(kind, object, request_id()?, session);
+        return job_request(kind, object, request_id()?, session, admission);
     }
     #[cfg(target_os = "linux")]
     if recovery::REQUESTS.contains(&kind) || READ_REQUESTS.contains(&kind) {
@@ -2353,6 +2554,223 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
     }
 }
 
+/// The action a request's acceptance needs its own authority for once the
+/// session's engine has an authentication owner (NAA-WP5-C; WP5-R2): new
+/// work, control, the acceptance of a specification and a user-directed
+/// report expiry change state; status, results, reports and the recovery
+/// views read. Indispensable settlement of accepted work needs none: its
+/// owner's releases, abandonment of its own job before its execution was
+/// accepted (`job_abandon`), registration and legacy reports, report publication,
+/// the retrieval and release of reads it accepted, and the engine's
+/// supervision. Status and result retrieval need none only for the verified
+/// delivery owner of exactly the job or result the request names
+/// ([`verified_owner`]): a delivery owner is held only by the component that
+/// accepted the work. An `owner` member's presence proves nothing, and
+/// neither a protected lane nor an omitted capability admits anything.
+#[cfg(target_os = "linux")]
+fn authority_needed(kind: &str, object: &dyn Fields, session: &Session) -> Option<Action> {
+    match kind {
+        // Earlier pages prepare; the page that authorizes execution accepts.
+        "job_proceed" => matches!(object.field("proceed"), Field::Bool(true)).then_some(Action::JobProceed),
+        "job_query" | "job_status" | "result_read" if verified_owner(kind, object, session) => None,
+        kind => Action::parse(kind),
+    }
+}
+
+/// Whether the request presents the live delivery owner of exactly what it
+/// names, in a correlated session: the job (`job_query`), the job or its
+/// retained result (`job_status`), or the retained result itself
+/// (`result_read`). An uncorrelated session has no delivery owners, so it
+/// never has this exception.
+#[cfg(target_os = "linux")]
+fn verified_owner(kind: &str, object: &dyn Fields, session: &Session) -> bool {
+    let (Some(owners), Some(owner), Some(job)) = (session.owners, object.text("owner"), integer_field(object, "job_id")) else {
+        return false;
+    };
+    let result = result_identity(object).ok();
+    let expects = |bound: Bound| match (kind, bound) {
+        ("job_query" | "job_status", Bound::Job(held)) => held == job,
+        ("job_status", Bound::Result(held)) => held.job == job,
+        ("result_read", Bound::Result(held)) => held.job == job && result == Some(held),
+        _ => false,
+    };
+    owners.check(owner, expects).is_ok()
+}
+
+/// What the request itself addresses, derived from it as its acceptance
+/// reads it: compared with what its authorization was resolved for.
+#[cfg(target_os = "linux")]
+fn presented_binding(action: Action, object: &dyn Fields) -> Result<Binding, String> {
+    let job = || integer_field(object, "job_id").ok_or_else(|| format!("\"{}\" requires an integer \"job_id\" from 0 to 2^53-1", action.name()));
+    let target = match action {
+        Action::JobSubmit => {
+            let tree = object.tree().ok_or("\"job_submit\" is decoded only whole")?;
+            let submission = integer_field(object, "submission").ok_or("\"job_submit\" requires an integer \"submission\" from 0 to 2^53-1")?;
+            let described = tree.get("job").and_then(Value::as_object);
+            let text = |name: &str| described.and_then(|job| job.get(name)).and_then(Value::as_str);
+            return Ok(Binding::of(action, &Target::Submission { submission, kind: text("kind"), project: text("project") }));
+        }
+        Action::JobCancel | Action::JobProceed | Action::JobQuery | Action::JobStatus => Target::Job(job()?),
+        Action::ResultRead | Action::ReportRead | Action::ReportRelease => {
+            let result = result_identity(object)?;
+            Target::Result { job: job()?, session: result.session }
+        }
+        Action::RecoveryView | Action::RecoveryObligations => Target::None,
+        Action::RecoveryResult => integer_field(object, "job_id").map_or(Target::None, Target::Job),
+        Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume => {
+            let name = action.name();
+            let recovery = matches!(action, Action::CreationRecover | Action::CreationResume);
+            let text = |member: &str| object.text(member).ok_or_else(|| format!("\"{name}\" requires a string \"{member}\""));
+            let submission = integer_field(object, "submission").ok_or_else(|| format!("\"{name}\" requires an integer \"submission\" from 0 to 2^53-1"))?;
+            let exclusive = match (recovery, object.field("issuance")) {
+                (false, Field::Text("ordinary")) => false,
+                (false, Field::Text("exclusive")) => true,
+                (true, Field::Absent) => false,
+                (false, _) => return Err(format!("\"{name}\" requires its \"issuance\": \"ordinary\" or \"exclusive\"")),
+                (true, _) => return Err(format!("\"{name}\" names no \"issuance\"")),
+            };
+            let operation = match (recovery, object.field("operation_id")) {
+                (true, _) => Some(text("operation_id")?),
+                (false, Field::Absent) => None,
+                (false, _) => return Err(format!("\"{name}\" names no \"operation_id\"")),
+            };
+            return Ok(Binding::of(
+                action,
+                &Target::Creation { submission, operation_type: text("operation_type")?, scope: text("scope")?, exclusive, operation },
+            ));
+        }
+    };
+    Ok(Binding::of(action, &target))
+}
+
+/// Accepts one creation-ticket issuance (NAA-WP5-C-C2): what it names is
+/// checked, its signing's complete Authentication reservation and its
+/// delivery owner reserved, and its job admitted, all while the request's
+/// admission holds the gate, so its acceptance is ordered against every
+/// revoking transition. It is accepted only with the owner its own
+/// authorization derived, and only in a session with delivery ownership,
+/// the ticket's only way out: a composition without an authentication
+/// owner, or a recovery composition, issues nothing.
+#[cfg(target_os = "linux")]
+fn creation_issuance(
+    kind: &str,
+    object: &dyn Fields,
+    id: u64,
+    session: &Session,
+    owner: Option<crate::authentication::security::IssuanceOwner>,
+) -> Result<Reply, Failure> {
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
+    let Some(jobs) = session.granted_jobs() else {
+        return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{JOBS_CAPABILITY}\" capability"))));
+    };
+    let (Some(owner), Some(submitter), Some(recovery)) = (owner, jobs.engine.authentication(), &jobs.recovery) else {
+        return Err(fail((
+            "authentication_unavailable",
+            format!("\"{kind}\" is accepted only under the session's established authentication authority"),
+        )));
+    };
+    // Its ticket is delivered only to the job's delivery owner, so a session
+    // without delivery ownership could never receive what it accepted.
+    let Some(owners) = session.owners else {
+        return Err(fail((
+            "unsupported_message",
+            format!("\"{kind}\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"),
+        )));
+    };
+    let submission = integer_field(object, "submission")
+        .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+    let text = |member: &str| object.text(member).unwrap_or_default();
+    let request = crate::issuance::Request::new(
+        kind,
+        &owner,
+        text("operation_type"),
+        text("scope"),
+        object.text("issuance") == Some("exclusive"),
+        object.text("operation_id"),
+    )
+    .map_err(fail)?;
+    // The signing's complete reservation is made before acceptance and held
+    // by the job until it ends: an accepted issuance never needs ordinary
+    // Authentication capacity again. A shortfall refuses only this request,
+    // before anything is accepted or written.
+    let signing = submitter.reserve(&request.signing()).map_err(|error| {
+        fail(match error {
+            crate::authentication::service::ServiceError::Capacity { never: false, .. } => (
+                "authentication_busy",
+                "the authentication capacity a creation ticket's signing needs is in use; try again shortly".into(),
+            ),
+            crate::authentication::service::ServiceError::Capacity { never: true, resource } => (
+                "authentication_limit",
+                format!("a creation ticket's signing can never fit the authentication {} capacity", resource.name()),
+            ),
+            other => ("authentication_unavailable", other.to_string()),
+        })
+    })?;
+    let work = Work::Continuation(Box::new(crate::issuance::Issuing::new(
+        Arc::clone(recovery.composition),
+        signing,
+        owner,
+        request,
+    )));
+    let token = reserve(owners, Pool::Active, |bound| match bound {
+        Bound::Job(job) => jobs.engine.status(job).is_err(),
+        _ => false,
+    })
+    .ok_or_else(|| fail(("delivery_capacity", "every delivery owner of the session is held; try again once one is released".into())))?;
+    let admitted = jobs.engine.submit_issuance(submission, crate::issuance::PROJECT, work);
+    match &admitted {
+        Ok(job) => owners.bind(token, Bound::Job(job.id)),
+        Err(_) => owners.free(token),
+    }
+    match admitted {
+        Ok(job) => Ok(Reply::Job { id, job, owner: Some(token) }),
+        Err(AdmissionError::Invalid(message)) => Err(fail(("malformed_message", message.into()))),
+        Err(AdmissionError::Duplicate) => {
+            Err(fail(("duplicate_submission", format!("submission {submission} is not above the last admitted submission"))))
+        }
+        Err(AdmissionError::CapacityReached) => Err(fail(("capacity_reached", "the waiting queue is full".into()))),
+        Err(AdmissionError::Closed) => Err(fail(("admission_closed", "the job engine is no longer admitting jobs".into()))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refused_text(refused: AdmissionRefused) -> &'static str {
+    match refused {
+        AdmissionRefused::Stale => "no longer current: a security transition came first",
+        AdmissionRefused::Expired => "an expired session",
+        AdmissionRefused::Csrf => "not a verified state change",
+        AdmissionRefused::Mismatch => "for another action or target",
+    }
+}
+
+/// The request's own authority (`"authority"`, an `authorize` request of
+/// this session, and its `"authority_owner"`), taken for this acceptance.
+#[cfg(target_os = "linux")]
+fn presented_authority(
+    kind: &str,
+    object: &dyn Fields,
+    id: u64,
+    session: &Session,
+    engine: &Engine,
+) -> Result<Box<Authorization>, Failure> {
+    let required = || Failure {
+        code: "authority_required",
+        message: format!("\"{kind}\" is accepted only under its request's own \"authority\" and \"authority_owner\""),
+        id: Some(id),
+    };
+    let (Some(auth_id), Some(owner)) = (integer_field(object, "authority"), object.text("authority_owner")) else {
+        return Err(required());
+    };
+    let (Some(channel), Some(owners), true) = (session.authentication, session.owners, session.granted.authentication) else {
+        return Err(required());
+    };
+    let context = authentication::Context { channel, owners, engine };
+    authentication::take_authorization(&context, auth_id, owner).map_err(|failed| match failed {
+        authentication::Failed::Owner(refusal) => owner_failure(id, refusal),
+        authentication::Failed::Code(code, message) => Failure { code, message, id: Some(id) },
+    })
+}
+
 /// Routes one request of a correlated session: its class, from the
 /// delivery ownership it presents and what it names, and the key it stays
 /// ordered by. Decoded typed: whatever else the frame holds is skipped. A
@@ -2375,12 +2793,26 @@ fn classify(payload: &[u8], session: &Session) -> Head {
     let job_id = integer_field(object, "job_id");
     let read_id = integer_field(object, "read_id");
     let reads = matches!(kind, "read_query" | "read_release");
+    #[cfg(target_os = "linux")]
+    let (authenticating, auth_id) = (authentication::NAMED.contains(&kind), integer_field(object, "auth_id"));
+    #[cfg(not(target_os = "linux"))]
+    let (authenticating, auth_id) = (false, None);
+    #[cfg(target_os = "linux")]
+    let issuing = crate::issuance::REQUESTS.contains(&kind);
+    #[cfg(not(target_os = "linux"))]
+    let issuing = false;
     let key = match kind {
+        // An issuance is admitted as a job under the same strictly increasing
+        // submission identifiers, so it is dispatched in their arrival order.
         "job_submit" => Key::Submission,
+        _ if issuing => Key::Submission,
         kind if JOB_TRANSITIONS.contains(&kind) || RESULT_REQUESTS.contains(&kind) => {
             job_id.map_or(Key::None, Key::Job)
         }
         _ if reads => read_id.map_or(Key::None, Key::Read),
+        // The pages, settlement and release of one authentication request
+        // stay in arrival order.
+        _ if authenticating => auth_id.map_or(Key::None, Key::Authentication),
         _ => Key::None,
     };
     let class = if kind == "engine_shutdown" && session.granted_jobs().is_some() && id.is_some() {
@@ -2394,12 +2826,24 @@ fn classify(payload: &[u8], session: &Session) -> Head {
         } else if kind == "job_status" {
             owners.check(owner, |bound| result_of(bound) || job_id.map(Bound::Job) == Some(bound)).is_ok()
         } else {
-            let names = if reads { read_id.map(Bound::Read) } else { job_id.map(Bound::Job) };
+            let names = if reads {
+                read_id.map(Bound::Read)
+            } else if authenticating {
+                auth_id.map(Bound::Authentication)
+            } else {
+                job_id.map(Bound::Job)
+            };
             names.is_some_and(|names| owners.check(owner, |bound| bound == names).is_ok())
         };
         // Recovery paging is protected only where it can be answered.
         let applicable = kind != "recovery_result" || session.granted.recovery;
-        if owned && CONTROL_REQUESTS.contains(&kind) {
+        // An authentication request's settlement, query and release are
+        // protected control for its owner; its input pages stay ordinary.
+        #[cfg(target_os = "linux")]
+        let settling = session.granted.authentication && authentication::CONTROL.contains(&kind);
+        #[cfg(not(target_os = "linux"))]
+        let settling = false;
+        if owned && (CONTROL_REQUESTS.contains(&kind) || settling) {
             Class::Control
         } else if owned && applicable && BULK_REQUESTS.contains(&kind) {
             Class::Bulk
@@ -3491,6 +3935,7 @@ mod tests {
                 declared,
                 bytes: b"{\"a\":[1]}".to_vec(),
                 reservation: None,
+                admission: crate::jobs::SpecificationAuthority::Unbound,
             }))
         );
     }
@@ -3664,6 +4109,8 @@ mod tests {
             jobs: None,
             identity: &IDENTITY,
             owners: None,
+            #[cfg(target_os = "linux")]
+            authentication: None,
             granted,
         }
     }

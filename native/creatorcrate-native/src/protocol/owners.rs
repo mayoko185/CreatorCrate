@@ -29,6 +29,13 @@
 //! production configuration is checked at compile time, and a session refuses
 //! to start over an engine with more result slots (`transport::run`).
 //!
+//! The authentication pool (NAA-WP5-B-ALLOC-01) is a fifth, independent
+//! pool of one descriptor per authentication receiving slot
+//! (`super::authentication`): reserved only after its slot, and freed no
+//! later than its slot, so a held slot always finds a descriptor. It neither
+//! lends nor borrows. A descriptor grants protected service only; it never
+//! authorizes anything.
+//!
 //! Each retained-result descriptor also owns the delivery cursor of its
 //! result ([`super::cursor::Cursor`]): at most one per result, holding the
 //! result's one reader, stored beside the descriptor and checked out while a
@@ -42,10 +49,16 @@ use crate::jobs::ResultId;
 pub const ACTIVE_DELIVERY: usize = 256;
 pub const RETAINED_RESULTS: usize = 256;
 pub const READS: usize = 8;
+/// The authentication communication pool (NAA-WP5-B-ALLOC-01): one
+/// descriptor per receiving slot of `super::authentication`, which checks
+/// that the two agree.
+pub const AUTHENTICATION: usize = 16;
 /// The dedicated retirement descriptor, held by the retirement exchange.
 pub const RETIREMENT: usize = 1;
-pub const DESCRIPTORS: usize = ACTIVE_DELIVERY + RETAINED_RESULTS + READS + RETIREMENT;
-const _: () = assert!(DESCRIPTORS == 521);
+pub const DESCRIPTORS: usize = ACTIVE_DELIVERY + RETAINED_RESULTS + READS + AUTHENTICATION + RETIREMENT;
+const _: () = assert!(DESCRIPTORS == 537);
+/// The provisional allowance of one descriptor (D3-2 K1).
+pub const DESCRIPTOR_BYTES: usize = 256;
 // Every result the production engine can hold has a retained-result
 // descriptor to pass to (see the module documentation).
 const _: () = assert!(crate::jobs::PRODUCTION_RESULT_SLOTS <= RETAINED_RESULTS);
@@ -85,6 +98,10 @@ pub enum Bound {
     /// Reserved for a read not yet accepted.
     ReadReserved,
     Read(u64),
+    /// Reserved for an authentication request not yet received.
+    AuthenticationReserved,
+    /// The receiving and delivery ownership of one authentication request.
+    Authentication(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,16 +109,18 @@ pub enum Pool {
     Active,
     Retained,
     Reads,
+    Authentication,
 }
 
 impl Pool {
     fn range(self) -> std::ops::Range<usize> {
+        const READS_START: usize = ACTIVE_DELIVERY + RETAINED_RESULTS;
+        const AUTHENTICATION_START: usize = READS_START + READS;
         match self {
             Pool::Active => 0..ACTIVE_DELIVERY,
-            Pool::Retained => ACTIVE_DELIVERY..ACTIVE_DELIVERY + RETAINED_RESULTS,
-            Pool::Reads => {
-                ACTIVE_DELIVERY + RETAINED_RESULTS..ACTIVE_DELIVERY + RETAINED_RESULTS + READS
-            }
+            Pool::Retained => ACTIVE_DELIVERY..READS_START,
+            Pool::Reads => READS_START..AUTHENTICATION_START,
+            Pool::Authentication => AUTHENTICATION_START..AUTHENTICATION_START + AUTHENTICATION,
         }
     }
 }
@@ -277,6 +296,7 @@ impl Owners {
         descriptor.token = self.token(index, descriptor.generation);
         descriptor.bound = match pool {
             Pool::Reads => Bound::ReadReserved,
+            Pool::Authentication => Bound::AuthenticationReserved,
             _ => Bound::Reserved,
         };
         Some(descriptor.token)
@@ -363,7 +383,7 @@ impl Owners {
             pool.range()
                 .filter(|index| table[*index].token != 0)
                 .map(|index| (table[index].token, table[index].bound))
-                .filter(|(_, bound)| !matches!(bound, Bound::Reserved | Bound::ReadReserved))
+                .filter(|(_, bound)| !matches!(bound, Bound::Reserved | Bound::ReadReserved | Bound::AuthenticationReserved))
                 .collect()
         };
         for (token, bound) in held {

@@ -644,3 +644,50 @@ fn the_catalogue_job_fits_the_existing_capacity_and_decodes_each_operation() {
         assert!(parsed(refused.clone()).is_err(), "{refused}");
     }
 }
+
+/// Under request-bound authority (NAA-WP5-C) a keyed creation is accepted
+/// only exactly as its request's authority bound it: its claims, owner key,
+/// fingerprint and intent; never on the form of what the client sent.
+#[test]
+fn an_authorized_keyed_creation_is_accepted_only_as_bound() {
+    use crate::authentication::admission::{CreationBinding, CreationParts};
+    let value = create("0123456789abcdef0123456789abcdef", "Drafts", "drafts");
+    let deadline = value["claims"]["admission_deadline"].as_i64().unwrap();
+    let bound = |owner_key: &str, fingerprint: &str, display_name: &str| {
+        CreationBinding::of(&CreationParts {
+            owner_key,
+            operation_id: "0123456789abcdef0123456789abcdef",
+            generation: GENERATION,
+            operation_type: ledger::OPERATION_TYPE,
+            target_scope: "project:7:asset-categories",
+            admission_deadline: deadline,
+            capability: "deliver",
+            fingerprint_version: 1,
+            fingerprint,
+            display_name,
+            directory_slug: "drafts",
+        })
+    };
+    let parse = |authority: SpecificationAuthority| Specified::parse_admitted(value.to_string().as_bytes(), &grant(7), authority);
+    let authorized = |binding| SpecificationAuthority::Authorized { creation: Some(binding) };
+    assert!(matches!(
+        parse(authorized(bound(KEY, FP, "Drafts"))),
+        Ok(Specified { request: Request::CreateDisabled { .. }, .. })
+    ));
+    let other_owner = "3".repeat(64);
+    let other_print = "2".repeat(64);
+    for (binding, what) in [
+        (bound(&other_owner, FP, "Drafts"), "an owner key the authority did not derive"),
+        (bound(KEY, &other_print, "Drafts"), "a fingerprint the authority did not derive"),
+        (bound(KEY, FP, "Drafts "), "another intent"),
+    ] {
+        assert!(parse(authorized(binding)).is_err(), "{what}");
+    }
+    // Under authority, a keyed creation without its binding is refused; a
+    // creation binding binds nothing else; unbound compositions are as before.
+    assert!(parse(SpecificationAuthority::Authorized { creation: None }).is_err());
+    let rename = json!({ "project": 7, "operation": "rename", "category": 1, "display_name": "a" });
+    assert!(Specified::parse_admitted(rename.to_string().as_bytes(), &grant(7), authorized(bound(KEY, FP, "Drafts"))).is_err());
+    assert!(Specified::parse_admitted(rename.to_string().as_bytes(), &grant(7), SpecificationAuthority::Authorized { creation: None }).is_ok());
+    assert!(parse(SpecificationAuthority::Unbound).is_ok());
+}

@@ -567,6 +567,109 @@ fn codec_slots(parallelism: Option<usize>) -> usize {
     parallelism.unwrap_or(1).clamp(1, 4)
 }
 
+/// The deployment's processor and memory envelope and the credential
+/// computation concurrency it supports (NAA-WP3-C4-D05), beside the codec
+/// slots' sizing.
+pub(crate) mod envelope {
+    use std::thread;
+
+    /// What the deployment grants this process: the processors it may use at
+    /// once and the memory it may hold, each `None` when it cannot be
+    /// established.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Envelope {
+        pub(crate) processors: Option<usize>,
+        pub(crate) memory: Option<u64>,
+    }
+
+    impl Envelope {
+        /// Reads the envelope from the process's own control group (cgroup v2:
+        /// the CPU quota `cpu.max` and `memory.max` of its group and every
+        /// ancestor, the tightest applying), the available parallelism (which
+        /// the scheduler's affinity bounds) and the machine's memory. A container
+        /// limited to one CPU on a larger host is one processor, not the host's
+        /// count.
+        pub(crate) fn detect() -> Envelope {
+            let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+            let groups = read(std::path::Path::new("/proc/self/cgroup"))
+                .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(str::to_owned)))
+                .map(|group| cgroup_ancestry(std::path::Path::new("/sys/fs/cgroup"), &group))
+                .unwrap_or_default();
+            let tightest = |file: &str, parse: fn(&str) -> Option<u64>| {
+                groups.iter().filter_map(|dir| read(&dir.join(file)).as_deref().and_then(parse)).min()
+            };
+            let quota = tightest("cpu.max", |text| quota_processors(text).map(|n| n as u64)).map(|n| n as usize);
+            let parallelism = thread::available_parallelism().ok().map(|n| n.get());
+            let processors = match (parallelism, quota) {
+                (Some(parallelism), Some(quota)) => Some(parallelism.min(quota)),
+                (parallelism, quota) => parallelism.or(quota),
+            };
+            let machine = read(std::path::Path::new("/proc/meminfo")).as_deref().and_then(machine_memory);
+            let memory = match (tightest("memory.max", memory_limit), machine) {
+                (Some(limit), Some(machine)) => Some(limit.min(machine)),
+                (limit, machine) => limit.or(machine),
+            };
+            Envelope { processors, memory }
+        }
+    }
+
+    /// The directories of the cgroup v2 group `group` (as `/proc/self/cgroup`
+    /// names it) under `root`, from the group up to the root.
+    pub(crate) fn cgroup_ancestry(root: &std::path::Path, group: &str) -> Vec<std::path::PathBuf> {
+        let mut dirs = vec![root.to_path_buf()];
+        let mut dir = root.to_path_buf();
+        for part in group.split('/').filter(|part| !part.is_empty() && *part != "." && *part != "..") {
+            dir.push(part);
+            dirs.push(dir.clone());
+        }
+        dirs.reverse();
+        dirs
+    }
+
+    /// The whole processors a cgroup v2 `cpu.max` (`"<quota> <period>"`) grants,
+    /// at least one; `None` when unlimited (`max`) or unreadable.
+    pub(crate) fn quota_processors(cpu_max: &str) -> Option<usize> {
+        let mut fields = cpu_max.split_whitespace();
+        let quota = fields.next()?;
+        let period: u64 = fields.next()?.parse().ok()?;
+        if quota == "max" || period == 0 {
+            return None;
+        }
+        let quota: u64 = quota.parse().ok()?;
+        Some(usize::try_from(quota / period).unwrap_or(usize::MAX).max(1))
+    }
+
+    /// A cgroup v2 `memory.max` in bytes; `None` when unlimited or unreadable.
+    pub(crate) fn memory_limit(memory_max: &str) -> Option<u64> {
+        memory_max.trim().parse().ok()
+    }
+
+    /// `MemTotal` of `/proc/meminfo` in bytes.
+    pub(crate) fn machine_memory(meminfo: &str) -> Option<u64> {
+        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        kib.checked_mul(1024)
+    }
+
+    /// How many credential computations may run at once (NAA-WP3-C4-D05): the
+    /// count of the authentication `CredentialComputations` capacity. One on a
+    /// single processor, and whenever the envelope cannot be established; two
+    /// where at least two processors are granted and the memory holds `beside`
+    /// (everything else the deployment keeps) and two computations of
+    /// `computation` bytes each. Never more than two. Their byte capacity is a
+    /// numerical allocation, not decided here.
+    pub(crate) fn credential_computations(envelope: Envelope, computation: u64, beside: u64) -> usize {
+        match envelope {
+            Envelope { processors: Some(processors), memory: Some(memory) }
+                if processors >= 2 && beside.saturating_add(computation.saturating_mul(2)) <= memory =>
+            {
+                2
+            }
+            _ => 1,
+        }
+    }
+}
+
 /// The finite set of job bodies the engine can execute.
 pub enum Work {
     /// Private staging qualification workload, admitted only by the
@@ -837,6 +940,20 @@ pub enum Wait {
         class: WriteClass,
         reservation: Reservation,
     },
+    /// One command to the session's authentication owner
+    /// (`crate::authentication::owner`), under `reservation`, which the
+    /// owner's own ledger reservation made from the command's declared sizes
+    /// before its inputs were materialized (`Submitter::reserve`). The
+    /// owner, independent of the workers, accepts it, drives it and delivers
+    /// its typed answer ([`Completion::Authenticated`]), with the
+    /// reservations of its result; the job holds no worker meanwhile.
+    /// Neither a stop nor the retirement ends this wait: the owner answers
+    /// every command it accepted, interrupted ones included.
+    #[cfg(target_os = "linux")]
+    Authenticate {
+        command: crate::authentication::owner::Command,
+        reservation: crate::authentication::owner::Admitted,
+    },
     /// The settlement of a child the job entered ([`Execution::enter_child`])
     /// since it last joined, or at once when none is outstanding or one
     /// already settled: resumes with [`Completion::Joined`]. Holding no
@@ -887,6 +1004,28 @@ pub enum Completion {
     /// After [`Wait::Join`]: a child settled, or none is outstanding. What a
     /// child established is the domain's to deliver, not the engine's.
     Joined,
+    /// After [`Wait::Authenticate`]: the authentication owner's typed answer,
+    /// or its refusal before acceptance (with the command and reservation
+    /// handed back).
+    #[cfg(target_os = "linux")]
+    Authenticated(Authenticated),
+}
+
+/// How a [`Wait::Authenticate`] ended.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum Authenticated {
+    Answered(crate::authentication::owner::Answer),
+    /// Not accepted: nothing of it was attempted.
+    Refused {
+        rejection: crate::authentication::owner::Rejection,
+        // Handed back whole: dropping the refusal clears the command and
+        // returns its reservation.
+        #[cfg_attr(not(test), expect(dead_code, reason = "handed back to be dropped; only tests inspect it"))]
+        command: crate::authentication::owner::Command,
+        #[cfg_attr(not(test), expect(dead_code, reason = "handed back to be dropped; only tests inspect it"))]
+        reservation: crate::authentication::owner::Admitted,
+    },
 }
 
 /// A job's ownership of one operation that outlives the step that took it
@@ -1128,13 +1267,37 @@ pub struct Specification {
     /// retains the specification or what it decodes from it. `None` for a
     /// synchronous body's, which its execution slot bounds instead.
     pub reservation: Option<Reservation>,
+    /// How the page that authorized execution was admitted (NAA-WP5-C).
+    pub admission: SpecificationAuthority,
 }
 
 /// Equal content; what capacity holds it is not compared.
 impl PartialEq for Specification {
     fn eq(&self, other: &Specification) -> bool {
-        self.declared == other.declared && self.bytes == other.bytes
+        self.declared == other.declared && self.bytes == other.bytes && self.admission == other.admission
     }
+}
+
+/// What binds a keyed creation's specification to its request's own
+/// authority (`crate::authentication::admission`): fixed-size, never a
+/// claim of the client's.
+#[cfg(target_os = "linux")]
+pub type CreationBinding = crate::authentication::admission::CreationBinding;
+#[cfg(not(target_os = "linux"))]
+pub type CreationBinding = ();
+
+/// How a gated job's specification was accepted (NAA-WP5-C). The page that
+/// authorizes execution is the specification's actual acceptance, so its
+/// request's own authority is admitted there, not at the job's submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpecificationAuthority {
+    /// The session's composition has no authentication owner, so no
+    /// request-bound authority exists (the dormant compositions).
+    #[default]
+    Unbound,
+    /// Under the authorizing request's own admitted authority, with the
+    /// binding of the keyed creation it carried, if any.
+    Authorized { creation: Option<CreationBinding> },
 }
 
 impl Eq for Specification {}
@@ -1296,6 +1459,20 @@ pub enum ProceedError {
     Incomplete { received: usize, declared: usize },
     /// The storage for the declared specification could not be allocated.
     Unavailable { declared: usize },
+    /// A keyed creation's binding (NAA-WP5-C-C1, F04) authorizes only the
+    /// specification of a category catalogue job: never another
+    /// continuation, synchronous body or legacy job.
+    CreationMisplaced,
+}
+
+/// Why [`Engine::abandon`] refused. A refusal changes nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AbandonRefused {
+    Unknown(UnknownJob),
+    /// The job has no execution gate: its admission accepted its work.
+    Ungated,
+    /// Its execution was accepted at its gate; only its settlement ends it.
+    Accepted,
 }
 
 /// The result a body retained, shared with every snapshot that reports it.
@@ -1732,6 +1909,23 @@ pub struct Retired {
     /// Write requests the write owner ended unsettled at its drain deadline.
     #[cfg(target_os = "linux")]
     pub abandoned: Vec<writer::Abandoned>,
+    /// The authentication owner's retirement, if the session had one.
+    #[cfg(target_os = "linux")]
+    pub authentication: Option<AuthenticationRetired>,
+}
+
+/// How the session's authentication owner retired: released only once its
+/// authority settled completely and released the installation; otherwise
+/// it retains custody, says what is outstanding, and the owner's custody
+/// handle, which the session never held, still settles it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticationRetired {
+    pub released: bool,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the connected composition reports custody through the execution root"))]
+    pub custody: crate::authentication::owner::Custody,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the connected composition reports custody through the execution root"))]
+    pub report: Option<crate::authentication::service::Settlement>,
 }
 
 impl Retired {
@@ -1740,11 +1934,12 @@ impl Retired {
         self.summary.settled() && self.workers_joined
     }
 
-    /// Settled, the write owner joined, and nothing it held was ended
-    /// unsettled: no known outcome was left unrecorded by this session.
+    /// Settled, the write owner joined, any authentication authority
+    /// released, and nothing either held was ended unsettled: no known
+    /// outcome was left unrecorded by this session.
     pub fn complete(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let abandoned = self.abandoned.is_empty();
+        let abandoned = self.abandoned.is_empty() && self.authentication.is_none_or(|retired| retired.released);
         #[cfg(not(target_os = "linux"))]
         let abandoned = true;
         self.settled() && self.writer_joined && abandoned
@@ -2177,6 +2372,10 @@ enum Suspension {
     /// and delivers it back with its completion.
     #[cfg(target_os = "linux")]
     Writing(RequestId),
+    /// Handed to the session's authentication owner with its command; the
+    /// owner's recipient holds the continuation and delivers it back.
+    #[cfg(target_os = "linux")]
+    Authenticating(u64),
     /// A gated continuation job waiting at its gate for its client's
     /// authorization ([`Engine::proceed`]), before its first step.
     Gated(Box<dyn Continuation>),
@@ -2340,21 +2539,30 @@ struct Table {
 
 /// The deadlines of a retirement in progress.
 #[derive(Clone, Copy, Debug)]
-struct Retirement {
+pub(crate) struct Retirement {
     /// By when the session must have retired.
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     /// Until when settlement goes on: the write owner attempts what it
     /// holds and protected capacity waits stay open.
-    drain: Instant,
+    pub(crate) drain: Instant,
 }
 
 impl Retirement {
     /// A retirement beginning at `now` that must end by `deadline`.
-    fn new(now: Instant, deadline: Instant) -> Retirement {
+    pub(crate) fn new(now: Instant, deadline: Instant) -> Retirement {
         let budget = deadline.saturating_duration_since(now);
         Retirement {
             deadline,
             drain: deadline - SETTLE_MARGIN.min(budget / 4),
+        }
+    }
+
+    /// Both boundaries of two retirements of the same session: neither
+    /// may be extended by a later request, whenever it is computed.
+    pub(crate) fn earliest(self, other: Retirement) -> Retirement {
+        Retirement {
+            deadline: self.deadline.min(other.deadline),
+            drain: self.drain.min(other.drain),
         }
     }
 }
@@ -3706,6 +3914,39 @@ pub fn processing_failure(
     failure.map(str::to_owned).or_else(incomplete)
 }
 
+/// The authentication owner's recipient of one continuation's command: the
+/// continuation travels with the command, as with the write owner, and is
+/// made ready again with the answer.
+#[cfg(target_os = "linux")]
+struct AuthenticationRecipient {
+    engine: Weak<Shared>,
+    job: u64,
+    request: u64,
+    continuation: Box<dyn Continuation>,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::authentication::owner::Recipient for AuthenticationRecipient {
+    /// The engine takes the answer over with the job's continuation: the
+    /// answer's reservations stay with it, in the job's record, until the
+    /// continuation resumes with it. An engine already gone has no job left
+    /// to resume: the answer is handed back, never silently dropped, for
+    /// the owner's explicit disposition.
+    fn receive(
+        self: Box<Self>,
+        answer: crate::authentication::owner::Answer,
+    ) -> Result<(), crate::authentication::owner::Answer> {
+        let AuthenticationRecipient { engine, job, request, continuation } = *self;
+        match engine.upgrade() {
+            Some(shared) => {
+                shared.deliver_authenticated(job, request, continuation, Authenticated::Answered(answer));
+                Ok(())
+            }
+            None => Err(answer),
+        }
+    }
+}
+
 /// Ends the process after an unexpected internal engine failure. Writes go to
 /// the unlocked stderr handle so this cannot wait on a lock another thread
 /// holds.
@@ -3754,6 +3995,11 @@ struct Shared {
     /// Locked only before `table`, never while it is held.
     #[cfg(target_os = "linux")]
     writer: Mutex<Option<Arc<writer::Writer>>>,
+    /// What the session holds of its authentication owner, once installed
+    /// ([`Engine::install_authentication`]): submission and retirement,
+    /// never custody. Locked only before `table`, never while it is held.
+    #[cfg(target_os = "linux")]
+    authentication: Mutex<Option<crate::authentication::owner::Submitter>>,
     /// The session's published reports (EA-15). Locked only after `table`
     /// where both are held; it never calls into the engine.
     #[cfg(target_os = "linux")]
@@ -3771,6 +4017,29 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn authentication(&self) -> Option<crate::authentication::owner::Submitter> {
+        self.authentication.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Delivers the answer to authentication command `request` of job `id`,
+    /// whose continuation becomes ready to resume. Called by the owner's
+    /// recipient ([`AuthenticationRecipient`]) on the owner's thread, holding
+    /// none of the owner's locks.
+    #[cfg(target_os = "linux")]
+    fn deliver_authenticated(&self, id: u64, request: u64, continuation: Box<dyn Continuation>, answer: Authenticated) {
+        let mut table = self.lock();
+        let Some(job) = table.jobs.get_mut(&id) else {
+            fail_stop("an authentication answer has no job");
+        };
+        if !matches!(job.step, Some(Suspension::Authenticating(waited)) if waited == request) {
+            fail_stop("an authentication answer for a job not waiting for it");
+        }
+        table.make_ready(id, continuation, Completion::Authenticated(answer));
+        drop(table);
+        self.dispatch.notify_all();
     }
 
     /// Wakes what a look at the capacity waiters served: workers for the
@@ -3820,6 +4089,10 @@ impl Shared {
         #[cfg(target_os = "linux")]
         let writer = matches!(wait, Wait::Write { .. })
             .then(|| self.writer())
+            .flatten();
+        #[cfg(target_os = "linux")]
+        let authentication = matches!(wait, Wait::Authenticate { .. })
+            .then(|| self.authentication())
             .flatten();
         let mut table = self.lock();
         let drained = table.drained(Instant::now());
@@ -4006,6 +4279,33 @@ impl Shared {
                     }
                 } else {
                     refused(Refusal::NoWriter, continuation, reservation)
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Wait::Authenticate { command, reservation } => {
+                use crate::authentication::owner::Rejection;
+                let refused = |rejection, command, reservation, continuation| {
+                    Suspension::Ready(continuation, Completion::Authenticated(Authenticated::Refused { rejection, command, reservation }))
+                };
+                match authentication {
+                    // The recipient's delivery takes the table lock, held
+                    // here until the job records this suspension.
+                    Some(owner) => {
+                        let recipient = AuthenticationRecipient {
+                            engine: self.this.clone(),
+                            job: id,
+                            request: 0,
+                            continuation,
+                        };
+                        let bind = |recipient: &mut AuthenticationRecipient, request| recipient.request = request;
+                        match owner.submit_with(command, reservation, recipient, bind) {
+                            Ok(request) => Suspension::Authenticating(request),
+                            Err((rejection, command, reservation, recipient)) => {
+                                refused(rejection, command, reservation, recipient.continuation)
+                            }
+                        }
+                    }
+                    None => refused(Rejection::Ended, command, reservation, continuation),
                 }
             }
         };
@@ -5562,6 +5862,8 @@ impl Engine {
             resources,
             #[cfg(target_os = "linux")]
             writer: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            authentication: Mutex::new(None),
             this: this.clone(),
             threads: Mutex::new(Vec::new()),
             table: Mutex::new(Table {
@@ -5655,6 +5957,18 @@ impl Engine {
         self.admit(submission, project, work, true, true)
     }
 
+    /// Admits a creation-ticket issuance continuation (NAA-WP5-C-C2). Its
+    /// request was admitted under its own authority, which this admission
+    /// completes, so it has no gate; being phased, it takes no grant and
+    /// holds up no other job. Only a phased continuation is admitted so.
+    #[cfg(target_os = "linux")]
+    pub fn submit_issuance(&self, submission: u64, project: &str, work: Work) -> Result<Snapshot, AdmissionError> {
+        if !matches!(&work, Work::Continuation(continuation) if continuation.phased()) {
+            return Err(AdmissionError::Invalid("only a phased continuation is admitted without a gate or grant"));
+        }
+        self.admit_as(submission, project, work, false, false, true)
+    }
+
     fn admit(
         &self,
         submission: u64,
@@ -5662,6 +5976,18 @@ impl Engine {
         work: Work,
         gated: bool,
         owned: bool,
+    ) -> Result<Snapshot, AdmissionError> {
+        self.admit_as(submission, project, work, gated, owned, false)
+    }
+
+    fn admit_as(
+        &self,
+        submission: u64,
+        project: &str,
+        work: Work,
+        gated: bool,
+        owned: bool,
+        ungated_phased: bool,
     ) -> Result<Snapshot, AdmissionError> {
         if project.is_empty() || project.len() > MAX_PROJECT_BYTES {
             return Err(AdmissionError::Invalid(
@@ -5719,9 +6045,10 @@ impl Engine {
         let session = table.nonce;
         let continuation = work.holds_unit();
         let handover = continuation && !matches!(work, Work::Continuation(_));
-        // Exact operation authority is for gated continuations only: the gate
-        // is where it prepares without a grant.
-        let phased = gated && matches!(&work, Work::Continuation(continuation) if continuation.phased());
+        // Exact operation authority is for gated continuations, whose gate is
+        // where they prepare without a grant, and for issuance continuations,
+        // accepted under their request's own authority (`submit_issuance`).
+        let phased = (gated || ungated_phased) && matches!(&work, Work::Continuation(continuation) if continuation.phased());
         let ready_at = table.next_readiness();
         let job = Job {
             continuation,
@@ -5813,6 +6140,59 @@ impl Engine {
         Ok(snapshot)
     }
 
+    /// Abandons job `id` before its execution is accepted (NAA-RQ1-D01 to
+    /// D04): the settlement its delivery owner makes of its own incomplete
+    /// gated job, which needs no request authority because it can only end
+    /// work nothing authorized. Decided under the table lock that
+    /// [`Engine::proceed_admitted`] holds to accept the authorizing page, so
+    /// the two exclude each other: once abandoned, no page is accepted; once
+    /// accepted (the gate `Authorized` or beyond, even before the body takes
+    /// the specification), abandonment is refused and changes nothing, so a
+    /// stop never overtakes accepted work here, unlike [`Engine::cancel`].
+    ///
+    /// A queued job settles as cancelled and never runs; one waiting at its
+    /// gate is stopped and its gate closed, settling as cancelled without
+    /// any step, which returns its slot, grant, specification storage and
+    /// claims (`settle_execution`). A synchronous body waiting at its gate
+    /// settles once it observes the stop. A job already ended before its gate
+    /// passed is answered as it stands, so a repetition changes nothing. A
+    /// borne result stays recorded for its owner's release.
+    pub fn abandon(&self, id: u64) -> Result<Snapshot, AbandonRefused> {
+        let (mut table, now) = self.shared.lock_pruned();
+        let job = table.job(id).map_err(AbandonRefused::Unknown)?;
+        match &job.gate {
+            None => return Err(AbandonRefused::Ungated),
+            Some(Gate::Pending | Gate::Waiting { .. } | Gate::Closed) => {}
+            Some(_) => return Err(AbandonRefused::Accepted),
+        }
+        let state = job.state.clone();
+        let stop = Arc::clone(&job.stop);
+        let mut discarded = None;
+        let mut closed = None;
+        match state {
+            JobState::Queued => {
+                discarded = table.cancel_queued(id, now);
+                table.prune(now, &self.shared.limits);
+            }
+            JobState::Running => {
+                stop.store(true, Ordering::Release);
+                closed = table.close_gated(id, now);
+            }
+            _ => {}
+        }
+        let snapshot = table.job(id).map_err(AbandonRefused::Unknown)?.snapshot(id);
+        drop(table);
+        if discarded.is_some() || closed.is_some() {
+            self.shared.settled.notify_all();
+        }
+        self.shared.dispatch.notify_all();
+        self.shared.codec_free.notify_all();
+        self.shared.gate.notify_all();
+        drop(discarded);
+        drop(closed);
+        Ok(snapshot)
+    }
+
     /// Delivers one page of the specification of the job waiting at the gate
     /// `token`, starting at byte `offset` of it, and with `authorize` opens
     /// the gate once the declared specification is complete. The first page
@@ -5821,6 +6201,7 @@ impl Engine {
     /// declaration is fixed. Every check precedes every change, so a refused
     /// page changes nothing. A job with an accepted stop is no longer
     /// waiting: its gate is closing.
+    #[cfg(test)]
     pub fn proceed(
         &self,
         id: u64,
@@ -5829,6 +6210,22 @@ impl Engine {
         offset: usize,
         page: &[u8],
         authorize: bool,
+    ) -> Result<Snapshot, ProceedError> {
+        self.proceed_admitted(id, token, declaration, offset, page, authorize, SpecificationAuthority::Unbound)
+    }
+
+    /// [`Engine::proceed`], recording how the authorizing page was admitted
+    /// with the specification it completes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn proceed_admitted(
+        &self,
+        id: u64,
+        token: &str,
+        declaration: Option<Declared>,
+        offset: usize,
+        page: &[u8],
+        authorize: bool,
+        admission: SpecificationAuthority,
     ) -> Result<Snapshot, ProceedError> {
         let limits = self.shared.limits;
         let (mut table, _) = self.shared.lock_pruned();
@@ -5848,6 +6245,13 @@ impl Engine {
         };
         if token != expected {
             return Err(ProceedError::Mismatch);
+        }
+        #[cfg(target_os = "linux")]
+        if authorize
+            && matches!(admission, SpecificationAuthority::Authorized { creation: Some(_) })
+            && !matches!(&job.step, Some(Suspension::Gated(continuation)) if continuation.kind() == crate::category::management::KIND)
+        {
+            return Err(ProceedError::CreationMisplaced);
         }
         let declared = match (declaration, *accepted) {
             (Some(_), Some(_)) => return Err(ProceedError::AlreadyDeclared),
@@ -5917,6 +6321,7 @@ impl Engine {
                 declared,
                 bytes: std::mem::take(received),
                 reservation: job.specification.take(),
+                admission,
             };
             match job.step.take() {
                 // A continuation waiting at its gate is ready for its first
@@ -6391,6 +6796,11 @@ impl Engine {
         self.begin_retirement(Instant::now() + budget, false)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retirement(&self) -> Option<Retirement> {
+        self.shared.lock().retirement
+    }
+
     /// The deadline of the retirement in progress, if it has begun.
     pub fn retirement_deadline(&self) -> Option<Instant> {
         self.shared.lock().retirement.map(|retirement| retirement.deadline)
@@ -6401,16 +6811,22 @@ impl Engine {
     /// lock acquisition as the stop requests, so a body that sees the stop its
     /// retirement requested also sees the retirement.
     fn begin_retirement(&self, deadline: Instant, retire: bool) -> Summary {
+        self.begin_bounded(|begun| Retirement::new(begun, deadline), retire)
+    }
+
+    /// Retires the session within a retirement that began elsewhere, such
+    /// as before this engine existed: its drain is kept as given, not
+    /// recomputed from the time this call happens to run.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_within(&self, bound: Retirement) -> Summary {
+        self.begin_bounded(|_| bound, true)
+    }
+
+    fn begin_bounded(&self, requested: impl FnOnce(Instant) -> Retirement, retire: bool) -> Summary {
         let (mut table, now) = self.shared.lock_pruned();
         let begun = Instant::now();
-        let retirement = match table.retirement {
-            Some(current) if current.deadline <= deadline => current,
-            Some(current) => Retirement {
-                deadline,
-                drain: current.drain.min(Retirement::new(begun, deadline).drain),
-            },
-            None => Retirement::new(begun, deadline),
-        };
+        let requested = requested(begun);
+        let retirement = table.retirement.map_or(requested, |current| current.earliest(requested));
         table.retirement = Some(retirement);
         table.retired |= retire;
         table.admission = Admission::Stopping;
@@ -6446,6 +6862,12 @@ impl Engine {
         if let Some(writer) = self.shared.writer() {
             writer.retire(retirement.drain);
             writer.interrupt_drained();
+        }
+        // The authentication owner interrupts its accepted operations at
+        // once and settles its authority by the same deadline.
+        #[cfg(target_os = "linux")]
+        if let Some(owner) = self.shared.authentication() {
+            owner.retire(retirement.drain, retirement.deadline);
         }
         self.shared.dispatch.notify_all();
         self.shared.settled.notify_all();
@@ -6602,7 +7024,7 @@ impl Engine {
     #[cfg(target_os = "linux")]
     #[cfg_attr(not(test), expect(dead_code, reason = "the worker starts its write owner with the store it opened (`start_writer_with`)"))]
     pub fn start_writer(&self, database: &std::path::Path, generation: &str) -> io::Result<()> {
-        self.install_writer(generation, writer::Source::Open(database.to_owned()))
+        self.install_writer(generation, writer::Source::Open(database.to_owned())).map_err(|(error, _)| error)
     }
 
     /// Starts the write owner with a store opened beforehand, such as by the
@@ -6611,27 +7033,42 @@ impl Engine {
     /// contention at once before its first attempt, whatever busy timeout it
     /// was opened with (`Store::make_prompt`).
     #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the worker hands its store over with `start_writer_returning`"))]
     pub fn start_writer_with(&self, store: Store) -> io::Result<()> {
+        self.start_writer_returning(store).map_err(|(error, _)| error)
+    }
+
+    /// [`Engine::start_writer_with`], handing a refused store back unclosed,
+    /// so its caller can close it and confirm the closure. A store the write
+    /// owner had already taken when it failed is not handed back.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_writer_returning(&self, store: Store) -> Result<(), (io::Error, Option<Store>)> {
         let generation = store.generation().to_owned();
-        self.install_writer(&generation, writer::Source::Store(store))
+        self.install_writer(&generation, writer::Source::Store(store)).map_err(|(error, source)| {
+            let store = match source {
+                Some(writer::Source::Store(store)) => Some(store),
+                _ => None,
+            };
+            (error, store)
+        })
     }
 
     #[cfg(target_os = "linux")]
-    fn install_writer(&self, generation: &str, source: writer::Source) -> io::Result<()> {
+    fn install_writer(&self, generation: &str, source: writer::Source) -> Result<(), (io::Error, Option<writer::Source>)> {
         let mut slot = self
             .shared
             .writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if slot.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the session's write owner has already started",
+            return Err((
+                io::Error::new(io::ErrorKind::AlreadyExists, "the session's write owner has already started"),
+                Some(source),
             ));
         }
         let table = self.shared.lock();
         if table.retirement.is_some() {
-            return Err(io::Error::other("the session is retiring"));
+            return Err((io::Error::other("the session is retiring"), Some(source)));
         }
         let capacity = self
             .shared
@@ -6646,7 +7083,8 @@ impl Engine {
             generation.to_owned(),
             capacity,
             source,
-        )?;
+        )
+        .map_err(|error| (error, None))?;
         drop(table);
         *slot = Some(writer);
         Ok(())
@@ -6685,6 +7123,11 @@ impl Engine {
     /// running at the deadline is reported, not joined: the process's exit
     /// is what ends it.
     pub fn join_by(&self, deadline: Instant) -> Retired {
+        self.join_until(deadline, true)
+    }
+
+    /// Polling must not shorten the drain just to observe pending workers.
+    pub(crate) fn join_until(&self, deadline: Instant, wait: bool) -> Retired {
         self.retire_by(deadline);
         let Some(retirement) = self.shared.lock().retirement else {
             unreachable!("retirement began above");
@@ -6713,7 +7156,7 @@ impl Engine {
                 .then(|| now + writer::INTERRUPT_AGAIN);
             #[cfg(not(target_os = "linux"))]
             let renew: Option<Instant> = None;
-            if now >= retirement.deadline {
+            if !wait || now >= retirement.deadline {
                 break;
             }
             let until = if expired {
@@ -6723,6 +7166,7 @@ impl Engine {
             };
             table = unpoisoned(self.shared.settled.wait_timeout(table, until - now)).0;
         }
+        let until = if wait { retirement.deadline } else { Instant::now() };
         let workers_joined = table.threads == 0;
         let unfinished = table.unfinished();
         drop(table);
@@ -6749,12 +7193,25 @@ impl Engine {
                 if workers_joined {
                     writer.close();
                 }
-                (writer.join_by(retirement.deadline), writer.abandoned())
+                (writer.join_by(until), writer.abandoned())
             }
             None => (true, Vec::new()),
         };
         #[cfg(not(target_os = "linux"))]
         let writer_joined = true;
+        // The authentication owner settles by the same deadline whether or
+        // not every continuation has; once they have, nothing more comes.
+        // Its custody stays with its handle's holder: the session only
+        // reports whether the authority was released.
+        #[cfg(target_os = "linux")]
+        let authentication = self.shared.authentication().map(|owner| {
+            if workers_joined {
+                owner.close();
+            }
+            let released = owner.released_by(until);
+            let (custody, report) = owner.report();
+            AuthenticationRetired { released, custody, report }
+        });
         Retired {
             summary: self.summary(),
             workers_joined,
@@ -6762,7 +7219,47 @@ impl Engine {
             unfinished,
             #[cfg(target_os = "linux")]
             abandoned,
+            #[cfg(target_os = "linux")]
+            authentication,
         }
+    }
+
+    /// Installs the session's authentication owner
+    /// (`crate::authentication::owner`), started over this engine's ledger:
+    /// at most one per session; refused once the session has retired. The
+    /// session is lent a submitter; custody stays with `owner`'s holder,
+    /// whom neither a refusal nor the session's destruction deprives of
+    /// it. The owner is retired with the session and settles by its
+    /// deadline.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_authentication(&self, owner: &crate::authentication::owner::AuthenticationOwner) -> io::Result<()> {
+        if !Arc::ptr_eq(owner.ledger(), &self.shared.resources) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the authentication owner reserves in another ledger"));
+        }
+        let mut slot = self.shared.authentication.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the session's authentication owner is installed"));
+        }
+        if self.shared.lock().retirement.is_some() {
+            return Err(io::Error::other("the session is retiring"));
+        }
+        *slot = Some(owner.submitter());
+        Ok(())
+    }
+
+    /// What the session holds of its installed authentication owner, if
+    /// any: submission and observation, never custody. A protocol session
+    /// asks for it per request, since installation follows the owner's
+    /// asynchronous opening (`crate::lifecycle::ready`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn authentication(&self) -> Option<crate::authentication::owner::Submitter> {
+        self.shared.authentication()
+    }
+
+    /// The engine's ledger, for a component that reserves in it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn ledger(&self) -> Arc<Ledger> {
+        Arc::clone(&self.shared.resources)
     }
 
     /// After [`Engine::join_by`]: whether the write owner, if the session
@@ -6924,6 +7421,8 @@ fn execute(shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    mod abandonment;
+
     use super::*;
     use std::env;
     use std::process::{Command, Output};
@@ -7905,6 +8404,7 @@ mod tests {
                 declared,
                 bytes: b"abcdef".to_vec(),
                 reservation: None,
+                admission: SpecificationAuthority::Unbound,
             }))
         );
         assert_eq!(state(&engine, 1), JobState::Succeeded);
@@ -8351,6 +8851,7 @@ mod tests {
                 declared,
                 bytes: bytes.to_vec(),
                 reservation: None,
+                admission: SpecificationAuthority::Unbound,
             }))
         );
 
@@ -8371,6 +8872,7 @@ mod tests {
                 declared: Declared::default(),
                 bytes: Vec::new(),
                 reservation: None,
+                admission: SpecificationAuthority::Unbound,
             }))
         );
     }
@@ -8393,6 +8895,40 @@ mod tests {
         for (parallelism, slots) in [(None, 1), (Some(0), 1), (Some(3), 3), (Some(64), 4)] {
             assert_eq!(codec_slots(parallelism), slots);
         }
+    }
+
+    /// NAA-WP3-C4-D05: the container's own CPU quota and memory decide
+    /// whether one or two credential computations run at once.
+    #[test]
+    fn credential_computations_follow_the_container_envelope() {
+        use super::envelope::{Envelope, credential_computations, machine_memory, memory_limit, quota_processors};
+        assert_eq!(quota_processors("max 100000\n"), None);
+        assert_eq!(quota_processors("100000 100000\n"), Some(1));
+        assert_eq!(quota_processors("150000 100000"), Some(1), "a fraction is not a processor");
+        assert_eq!(quota_processors("50000 100000"), Some(1), "at least one");
+        assert_eq!(quota_processors("200000 100000"), Some(2));
+        assert_eq!(quota_processors("garbage"), None);
+        assert_eq!(quota_processors("100 0"), None);
+        assert_eq!(memory_limit("536870912\n"), Some(536_870_912));
+        assert_eq!(memory_limit("max\n"), None);
+        assert_eq!(machine_memory("MemTotal:        8000000 kB\nMemFree: 1 kB\n"), Some(8_192_000_000));
+        assert_eq!(machine_memory("MemFree: 1 kB\n"), None);
+        let ancestry = super::envelope::cgroup_ancestry(std::path::Path::new("/sys/fs/cgroup"), "/a/b");
+        let ancestry: Vec<_> = ancestry.iter().map(|dir| dir.to_string_lossy().into_owned()).collect();
+        assert_eq!(ancestry, ["/sys/fs/cgroup/a/b", "/sys/fs/cgroup/a", "/sys/fs/cgroup"]);
+        const MIB: u64 = 1024 * 1024;
+        let (computation, beside) = (22 * MIB, 128 * MIB);
+        let at = |processors: Option<usize>, memory: Option<u64>| credential_computations(Envelope { processors, memory }, computation, beside);
+        assert_eq!(at(Some(1), Some(512 * MIB)), 1, "one CPU: one computation");
+        assert_eq!(at(Some(2), Some(512 * MIB)), 2);
+        assert_eq!(at(Some(64), Some(64 << 30)), 2, "never more than two");
+        assert_eq!(at(Some(2), Some(beside + 2 * computation - 1)), 1, "memory for only one");
+        assert_eq!(at(Some(2), Some(beside + 2 * computation)), 2);
+        assert_eq!(at(None, Some(512 * MIB)), 1, "processors unknown");
+        assert_eq!(at(Some(4), None), 1, "memory unknown");
+        let detected = Envelope::detect();
+        eprintln!("ENVELOPE detected {detected:?} selects {}", credential_computations(detected, computation, beside));
+        assert!(detected.processors.is_some_and(|n| n >= 1));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 import express from 'express';
 import { BackupError } from '../services/backup-service.js';
 import { invalidateAllSessionsForDb } from '../services/auth-service.js';
-import { clearSessionCookie } from '../middleware/auth.js';
+import { clearSessionCookie, getSessionToken } from '../middleware/auth.js';
+import { NativeAuthorityUnavailableError, credentialProblems } from '../auth/native-authority.js';
 import { formatLocalDate, formatLocalTime, formatRelativeTime } from '../util/date.js';
 import {
   AssetCategoryValidationError,
@@ -105,6 +106,26 @@ const NOTICES = {
   auth_transition_failed: {
     variant: 'error',
     text: 'Could not change the authentication setting. The previous configuration is still active.',
+  },
+  auth_transition_unresolved: {
+    variant: 'warning',
+    text: 'The authentication change could not be confirmed. The setting currently reads unchanged, but the change may still take effect. Check this page again before trying again.',
+  },
+  auth_transition_busy: {
+    variant: 'error',
+    text: 'Authentication is busy, so nothing was changed. Try again in a moment.',
+  },
+  auth_transition_observed_disabled: {
+    variant: 'warning',
+    text: 'The change could not be confirmed, but authentication now reads as disabled, and CreatorCrate is using that setting. Anyone who can reach this server can access CreatorCrate.',
+  },
+  password_uncertain: {
+    variant: 'warning',
+    text: 'The password change could not be confirmed. If you are signed out, sign in with the new password; otherwise try again.',
+  },
+  restore_unavailable: {
+    variant: 'error',
+    text: 'Restore is not available while CreatorCrate runs under its native host. The database was left unchanged.',
   },
   category_added: { variant: 'success', text: 'Asset category default added.' },
   category_updated: { variant: 'success', text: 'Asset category default updated.' },
@@ -1140,6 +1161,161 @@ function transitionFailureNotice(result) {
   return 'auth_transition_failed';
 }
 
+// The notice of a native transition that was refused, or whose own outcome
+// is unresolved while the standing still reads the previous mode.
+function nativeTransitionNotice(result) {
+  if (result.outcome === 'conflict') return 'auth_transition_conflict';
+  if (result.outcome === 'busy') return 'auth_transition_busy';
+  if (result.outcome === 'unresolved') return 'auth_transition_unresolved';
+  const code = result.refusal?.code;
+  if (code === 'already_enabled') return 'auth_already_enabled';
+  if (code === 'already_disabled' || code === 'authentication_disabled') return 'auth_already_disabled';
+  if (code === 'superseded') return 'auth_transition_conflict';
+  return 'auth_transition_failed';
+}
+
+// A transition after which the running application refuses new requests
+// until it is restarted: confirmed but not adopted, observed in the
+// standing but not adopted, or unresolved with the standing unreadable.
+function renderAdoptionFailed(res, result = { outcome: 'adoption_failed' }) {
+  res.status(503);
+  res.set('Cache-Control', 'no-store');
+  let message;
+  if (result.outcome === 'observed_adoption_failed') {
+    message = `The change could not be confirmed, but authentication now reads as ${result.enabled ? 'enabled' : 'disabled'}. `
+      + 'CreatorCrate could not apply that setting while running. Restart CreatorCrate to apply it. Work already in progress continues.';
+  } else if (result.outcome === 'unresolved_blocked') {
+    message = 'The authentication change could not be confirmed, and CreatorCrate could not read the current setting. '
+      + 'Restart CreatorCrate, then check Settings > Security. Work already in progress continues.';
+  } else {
+    message = 'The authentication change was saved, but CreatorCrate could not apply it while running. '
+      + 'Restart CreatorCrate to finish applying it. Work already in progress continues.';
+  }
+  return res.render('error.njk', { status: 503, message });
+}
+
+const BLOCKING_TRANSITION_OUTCOMES = new Set(['adoption_failed', 'observed_adoption_failed', 'unresolved_blocked']);
+
+/**
+ * Settings > Security over the native authentication owner: the
+ * same pages, fields, notices and redirects as the outgoing workflows; the
+ * owner validates, verifies and commits every change
+ * (auth/native-security-transitions.js).
+ */
+function mountNativeSecurityRoutes(router, { appName, nativeSecurity, cookieOptions, applicationLogger }) {
+  const { transitions, enabled, unavailable } = nativeSecurity;
+
+  if (enabled) {
+    router.get('/security', (req, res) => {
+      res.render('settings/security.njk', {
+        appName, notice: resolveNotice(req.query.notice), errors: [], currentPasswordError: null,
+      });
+    });
+
+    router.post('/security/password', async (req, res, next) => {
+      try {
+        const result = await transitions.changePassword(getSessionToken(req, cookieOptions), {
+          current: req.body?.currentPassword, next: req.body?.newPassword, confirmation: req.body?.confirmPassword,
+        });
+        if (result.outcome === 'committed') {
+          logSettingsActivity(applicationLogger, 'security.password_changed');
+          clearSessionCookie(res, cookieOptions);
+          return res.redirect('/login?notice=password_rotated');
+        }
+        if (result.outcome === 'no_session' || result.refusal?.code === 'initiating_session_invalid') {
+          clearSessionCookie(res, cookieOptions);
+          return res.redirect('/login');
+        }
+        if (result.outcome === 'uncertain') return res.redirect('/settings/security?notice=password_uncertain');
+        const code = result.refusal?.code;
+        if (code === 'current_password_incorrect' || code === 'invalid_new_credentials') {
+          res.status(400);
+          return res.render('settings/security.njk', {
+            appName,
+            notice: null,
+            errors: code === 'invalid_new_credentials' ? credentialProblems(result.refusal) : [],
+            currentPasswordError: code === 'current_password_incorrect' ? 'Current password is incorrect.' : null,
+          });
+        }
+        return res.redirect(`/settings/security?notice=${nativeTransitionNotice(result)}`);
+      } catch (error) {
+        if (error instanceof NativeAuthorityUnavailableError) return unavailable(req, res);
+        return next(error);
+      }
+    });
+
+    router.get('/security/disable', (_req, res) => {
+      res.render('settings/disable-confirm.njk', { appName, currentPasswordError: null });
+    });
+
+    router.post('/security/disable', async (req, res, next) => {
+      try {
+        const result = await transitions.disable(getSessionToken(req, cookieOptions), {
+          username: res.locals.auth?.username, current: req.body?.currentPassword,
+        });
+        if (result.outcome === 'committed') {
+          logSettingsActivity(applicationLogger, 'security.disabled');
+          clearSessionCookie(res, cookieOptions);
+          return res.redirect('/settings/security?notice=authentication_disabled');
+        }
+        // The standing reads disabled and is in use; whether this request
+        // made the change is not established, so it is not reported as done.
+        if (result.outcome === 'observed_adopted') {
+          clearSessionCookie(res, cookieOptions);
+          return res.redirect('/settings/security?notice=auth_transition_observed_disabled');
+        }
+        if (BLOCKING_TRANSITION_OUTCOMES.has(result.outcome)) return renderAdoptionFailed(res, result);
+        if (result.outcome === 'no_session' || result.refusal?.code === 'initiating_session_invalid') {
+          clearSessionCookie(res, cookieOptions);
+          return res.redirect('/login');
+        }
+        if (result.refusal?.code === 'current_password_incorrect') {
+          res.status(400);
+          return res.render('settings/disable-confirm.njk', { appName, currentPasswordError: 'Current password is incorrect.' });
+        }
+        return res.redirect(`/settings/security?notice=${nativeTransitionNotice(result)}`);
+      } catch (error) {
+        if (error instanceof NativeAuthorityUnavailableError) return unavailable(req, res);
+        return next(error);
+      }
+    });
+    return;
+  }
+
+  router.get('/security', (req, res) => {
+    res.render('settings/security-disabled.njk', {
+      appName, notice: resolveNotice(req.query.notice), errors: [], retainedUsername: '',
+    });
+  });
+
+  router.post('/security/enable', async (req, res, next) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    try {
+      const result = await transitions.enable({
+        username, password: req.body?.password, confirmation: req.body?.confirmPassword,
+      });
+      if (result.outcome === 'committed') {
+        logSettingsActivity(applicationLogger, 'security.enabled');
+        return res.redirect('/login?notice=authentication_enabled');
+      }
+      // The standing reads enabled and is in use; whether this request made
+      // the change (and with these credentials) is not established.
+      if (result.outcome === 'observed_adopted') return res.redirect('/login?notice=authentication_observed_enabled');
+      if (BLOCKING_TRANSITION_OUTCOMES.has(result.outcome)) return renderAdoptionFailed(res, result);
+      if (result.refusal?.code === 'invalid_new_credentials') {
+        res.status(400);
+        return res.render('settings/security-disabled.njk', {
+          appName, notice: null, errors: credentialProblems(result.refusal), retainedUsername: username,
+        });
+      }
+      return res.redirect(`/settings/security?notice=${nativeTransitionNotice(result)}`);
+    } catch (error) {
+      if (error instanceof NativeAuthorityUnavailableError) return unavailable(req, res);
+      return next(error);
+    }
+  });
+}
+
 function parseCategoryId(value) {
   const id = Number.parseInt(value, 10);
   if (!Number.isInteger(id) || id < 1 || String(id) !== String(value)) {
@@ -1369,6 +1545,7 @@ export function createSettingsRouter({
   applicationLogDefaultPageSize,
   applicationLogger,
   creationOperationOrchestrator = null,
+  nativeSecurity = null,
 } = {}) {
   if (!assetBrowserPreferenceService) {
     throw new Error('createSettingsRouter requires an assetBrowserPreferenceService dependency.');
@@ -1473,7 +1650,7 @@ export function createSettingsRouter({
     const backups = backupService.listBackups();
     res.render('settings/index.njk', {
       appName,
-      authEnabled: Boolean(authService),
+      authEnabled: nativeSecurity ? nativeSecurity.enabled : Boolean(authService),
       username: res.locals.auth?.username || null,
       latestBackup: backups[0] || null,
       latestBackupRelative: backups[0] ? formatRelativeTime(backups[0].createdAt) : null,
@@ -2160,7 +2337,9 @@ export function createSettingsRouter({
     }
   });
 
-  if (authService) {
+  if (nativeSecurity) {
+    mountNativeSecurityRoutes(router, { appName, nativeSecurity, cookieOptions, applicationLogger });
+  } else if (authService) {
     router.get('/security', (req, res) => {
       res.render('settings/security.njk', {
         appName,
@@ -2292,6 +2471,11 @@ export function createSettingsRouter({
   });
 
   router.post('/backups/:filename/restore', async (req, res, next) => {
+    // Under the native host the native process holds the application
+    // database open; replacing its file from here would pull it out from
+    // under that holder. Database lifecycle there belongs to the native
+    // authority (DBF), so Restore is refused before anything is touched.
+    if (nativeSecurity) return res.redirect('/settings/backups?notice=restore_unavailable');
     if (backupService.hasActiveBackups?.()) {
       return res.redirect('/settings/backups?notice=restore_conflict');
     }

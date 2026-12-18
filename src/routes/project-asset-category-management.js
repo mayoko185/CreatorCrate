@@ -403,7 +403,7 @@ function deliverDisabledCategoryCreation(req, res, next, projectId) {
   if (nativeCategoryManagement) {
     return runNativeCreationDelivery({
       ...delivery,
-      deliverNatively: (verified) => nativeCategoryManagement.createDisabled(projectId, verified),
+      deliverNatively: (verified, { ticket }) => nativeCategoryManagement.createDisabled(projectId, verified, { ticket }),
     }).catch(failed);
   }
   try {

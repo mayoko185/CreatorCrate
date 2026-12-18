@@ -32,21 +32,33 @@ impl Backing {
         &self.bytes
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
     }
 
     pub fn capacity(&self) -> usize {
         self.bytes.capacity()
     }
 
+    /// Empties the storage. On Linux, where a reply may carry an issued
+    /// session token (ALLOC-R3), what it held is cleared first,
+    /// and again when the storage is released.
     fn clear(&mut self) {
+        #[cfg(target_os = "linux")]
+        zeroize::Zeroize::zeroize(&mut self.bytes);
         self.bytes.clear();
     }
 
     /// The payload bytes written so far into a frame [`open`] started.
     pub fn payload_len(&self) -> usize {
         self.bytes.len().saturating_sub(HEADER_BYTES)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Backing {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bytes);
     }
 }
 

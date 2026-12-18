@@ -1,8 +1,10 @@
 //! Native effect persistence in the application's existing SQLite database.
 //!
-//! The worker never runs migrations and never creates the database or its
-//! tables: [`Store::open`] refuses a database whose configuration, candidate
-//! schema or database generation is not what native writes require.
+//! Only the explicitly invoked initializer ([`initialize`]) runs migrations,
+//! creates the database or installs the candidate tables. A Store never
+//! does: [`Store::open`] refuses a missing database and a database whose
+//! configuration, candidate schema or database generation is not what
+//! native writes require.
 //!
 //! Every write runs in one short `BEGIN IMMEDIATE` transaction that first
 //! re-reads the database generation, so a write against a database that has
@@ -36,7 +38,11 @@
 pub mod catalogue;
 pub mod category;
 pub mod generated;
+pub mod identity;
+pub mod initialize;
+pub mod issuance;
 pub mod legacy;
+pub mod pepper_loss;
 pub mod records;
 pub mod registration;
 mod schema;
@@ -56,9 +62,11 @@ use records::{ItemRecord, OperationId, OperationRecord, Write};
 /// a managed Restore adopts another database.
 const GENERATION_KEY: &str = "creation_operation_generation";
 /// The `app_meta` key of the token that binds this database to the reserved
-/// native workspace, which holds the same token in its ownership marker. The
-/// only `app_meta` key Rust writes. It is independent of the generation, so
-/// it survives a generation rotation and travels with the database file.
+/// native workspace, which holds the same token in its ownership marker. It
+/// is independent of the generation, so it survives a generation rotation
+/// and travels with the database file. Beside it Rust writes only the
+/// logical database identity ([`identity::IDENTITY_KEY`]), enrolled by the
+/// confirmed pepper replacement alone.
 pub const WORKSPACE_TOKEN_KEY: &str = "native_workspace_ownership_token";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -496,11 +504,23 @@ impl Store {
         Ok(value)
     }
 
+    /// Opens an existing database as [`Store::open`] does, refusing a
+    /// symbolic link at the path itself (`SQLITE_OPEN_NOFOLLOW`): the
+    /// authoritative writer of `pepper_loss`, which also requires its
+    /// descriptor to be the examined file's.
+    pub(crate) fn open_unfollowed(path: &Path) -> Result<Store, PersistenceError> {
+        Ok(Store::open_flagged(path, BUSY_TIMEOUT, OpenFlags::SQLITE_OPEN_NOFOLLOW)?.0)
+    }
+
     fn open_with(path: &Path, busy_timeout: Duration) -> Result<(Store, schema::Shape), PersistenceError> {
+        Store::open_flagged(path, busy_timeout, OpenFlags::empty())
+    }
+
+    fn open_flagged(path: &Path, busy_timeout: Duration, extra: OpenFlags) -> Result<(Store, schema::Shape), PersistenceError> {
         // No SQLITE_OPEN_CREATE: a missing database is an error, not a new file.
         let conn = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra,
         )?;
         configure(&conn, busy_timeout)?;
         let shape = schema::validate(&conn)?;
@@ -918,7 +938,7 @@ pub fn is_workspace_token(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {

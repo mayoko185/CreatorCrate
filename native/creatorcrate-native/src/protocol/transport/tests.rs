@@ -284,10 +284,12 @@ fn ownership_confers_protection_and_one_jobs_transitions_keep_their_order() {
             jobs: Some(&jobs),
             identity: &IDENTITY,
             owners: Some(&owners_of),
+            authentication: None,
             granted: Granted {
                 jobs: true,
                 recovery: false,
                 correlated: true,
+                authentication: false,
             },
         };
         let token = owners_of.reserve(super::super::owners::Pool::Active).unwrap();
@@ -300,6 +302,14 @@ fn ownership_confers_protection_and_one_jobs_transitions_keep_their_order() {
         assert_eq!(classed(cancel(8, json!(decimal(token)))), Class::Ordinary, "another job's owner");
         assert_eq!(classed(cancel(9, json!(9))), Class::Ordinary);
         assert_eq!(classed(json!({ "type": "job_cancel", "id": 1, "job_id": 9 })), Class::Ordinary);
+        // Abandonment is protected control for the job's owner alone.
+        let abandon = |job: u64, owner: Value| json!({ "type": "job_abandon", "id": 1, "job_id": job, "owner": owner });
+        assert_eq!(classed(abandon(9, json!(decimal(token)))), Class::Control);
+        assert_eq!(classed(abandon(8, json!(decimal(token)))), Class::Ordinary, "another job's owner");
+        assert_eq!(classed(abandon(9, json!("9"))), Class::Ordinary, "a job number is no owner");
+        assert_eq!(classed(json!({ "type": "job_abandon", "id": 1, "job_id": 9 })), Class::Ordinary);
+        let key = super::super::classify(&serde_json::to_vec(&abandon(9, json!(decimal(token)))).unwrap(), &session).key;
+        assert_eq!(key, Key::Job(9), "ordered with the job's other transitions");
 
         // On the wire: a bare job number, another job's token, and no token.
         peer.send(&json!({ "type": "job_cancel", "id": 10, "job_id": 1, "owner": "1" }));
@@ -856,10 +866,12 @@ fn only_an_owned_recovery_result_is_protected_bulk() {
             jobs: Some(&jobs),
             identity: &IDENTITY,
             owners: Some(&owners),
+            authentication: None,
             granted: Granted {
                 jobs: true,
                 recovery,
                 correlated: true,
+                authentication: false,
             },
         };
         super::super::classify(&serde_json::to_vec(&request).unwrap(), &session).class
@@ -874,6 +886,35 @@ fn only_an_owned_recovery_result_is_protected_bulk() {
     assert_eq!(classed(true, json!({ "type": "recovery_result", "id": 1, "job_id": 9 })), Class::Ordinary);
     owners.free(token);
     assert_eq!(classed(true, paging(9, json!(decimal(token)))), Class::Ordinary, "a released owner");
+    engine.join();
+}
+
+/// Every creation-ticket issuance request carries a
+/// submission identifier the engine admits only strictly increasing, so it
+/// is ordered with job submission, whatever its class; nothing else changes
+/// key.
+#[cfg(target_os = "linux")]
+#[test]
+fn issuance_requests_are_ordered_with_job_submission() {
+    let engine = engine();
+    let jobs = gated(&engine);
+    let owners = Owners::new(engine.session());
+    let session = Session {
+        jobs: Some(&jobs),
+        identity: &IDENTITY,
+        owners: Some(&owners),
+        authentication: None,
+        granted: Granted { jobs: true, recovery: false, correlated: true, authentication: true },
+    };
+    let head = |request: Value| super::super::classify(&serde_json::to_vec(&request).unwrap(), &session);
+    let submit = head(json!({ "type": "job_submit", "id": 1, "submission": 1, "job": { "kind": "noop", "project": "p" } }));
+    assert_eq!((submit.key, submit.class), (Key::Submission, Class::Ordinary));
+    for kind in crate::issuance::REQUESTS {
+        let issuing = head(json!({ "type": kind, "id": 2, "submission": 2, "operation_type": "settings.tag.create", "scope": "tags" }));
+        assert_eq!((issuing.key, issuing.class), (Key::Submission, Class::Ordinary), "{kind}");
+    }
+    assert_eq!(head(json!({ "type": "job_query", "id": 3, "job_id": 1 })).key, Key::None, "a query keeps its key");
+    assert_eq!(head(json!({ "type": "job_cancel", "id": 4, "job_id": 1 })).key, Key::Job(1));
     engine.join();
 }
 

@@ -72,9 +72,29 @@ pub enum Resource {
     /// never waits for capacity after an effect, and eviction of completed,
     /// acknowledged, unpinned reports is what makes room for later ones.
     Reports,
+    /// Accepted authentication operations (NAA-WP3-C1-D05): one unit each
+    /// and the bytes they hold in the parent from acceptance until terminal
+    /// settlement: retained credential inputs at their actual capacity, the
+    /// authority snapshot (sized before it is read), the computation request
+    /// and response buffers and prepared results. No approved capacity: it
+    /// is zero outside fixtures, so no operation is admitted.
+    Authentication,
+    /// Credential computation children (NAA-WP3-C1-D05): one unit per child
+    /// process from before it is created until it is reaped, and the bytes
+    /// of its complete computation need (KDF working set, conversion,
+    /// output, request and copies) plus the authority's per-child process
+    /// allowance. No approved capacity: zero outside fixtures.
+    CredentialComputations,
+    /// Protected authentication settlement (NAA-WP3-C1-D05): one unit and
+    /// the bytes of an accepted operation's mutation facts (pre- and
+    /// post-state, issued row, retained token), reserved at acceptance and
+    /// carried through completion, uncertainty and reconciliation until
+    /// terminal settlement, so settling accepted work never needs fresh
+    /// admission. No approved capacity: zero outside fixtures.
+    AuthenticationSettlement,
 }
 
-const RESOURCES: usize = 8;
+const RESOURCES: usize = 11;
 
 impl Resource {
     pub const ALL: [Resource; RESOURCES] = [
@@ -86,6 +106,9 @@ impl Resource {
         Resource::Codecs,
         Resource::Structures,
         Resource::Reports,
+        Resource::Authentication,
+        Resource::CredentialComputations,
+        Resource::AuthenticationSettlement,
     ];
 
     pub(crate) fn index(self) -> usize {
@@ -98,6 +121,9 @@ impl Resource {
             Resource::Codecs => 5,
             Resource::Structures => 6,
             Resource::Reports => 7,
+            Resource::Authentication => 8,
+            Resource::CredentialComputations => 9,
+            Resource::AuthenticationSettlement => 10,
         }
     }
 
@@ -111,6 +137,9 @@ impl Resource {
             Resource::Codecs => "codecs",
             Resource::Structures => "structures",
             Resource::Reports => "reports",
+            Resource::Authentication => "authentication",
+            Resource::CredentialComputations => "credential_computations",
+            Resource::AuthenticationSettlement => "authentication_settlement",
         }
     }
 }
@@ -261,6 +290,9 @@ impl Capacities {
     ///   chain's representation (`crate::jobs::capacities`).
     /// - Reports: [`REPORT_BYTES`], approved (EA-15), not provisional; no
     ///   count and no protected share.
+    /// - Authentication, credential computations and authentication
+    ///   settlement: none. No numerical allocation is approved
+    ///   (NAA-WP3-C1-R04), so nothing is admitted to them outside fixtures.
     pub fn provisional(
         waiting_jobs: usize,
         operation_items: usize,
@@ -459,6 +491,79 @@ impl Ledger {
         ))
     }
 
+    /// Reserves as [`Ledger::reserve`] does, only if `class` could still
+    /// reserve every need of `keep` beside the reservation once it is made,
+    /// count and bytes each: decided and debited under one lock, so work that
+    /// must leave capacity to other work of its class never takes it even
+    /// momentarily. Refused as in use when `keep` would not stay free, and as
+    /// never satisfiable when the class limit could not hold both at once.
+    #[cfg_attr(not(test), expect(dead_code, reason = "dormant until an authorized composition starts authentication"))]
+    pub(crate) fn reserve_keeping(
+        self: &Arc<Ledger>,
+        class: Class,
+        needs: &[(Resource, Need)],
+        keep: &[(Resource, Need)],
+    ) -> Result<Reservation, Exhausted> {
+        self.reserve_beside(class, needs, keep, &[])
+    }
+
+    /// Reserves as [`Ledger::reserve_keeping`] does, judging whether waiting
+    /// could ever satisfy it against the complete simultaneous demand rather
+    /// than the increment alone: `beside` is what its holder already holds of
+    /// `class` and keeps for as long as this reservation lives (its standing
+    /// ownership, the operation's own earlier reservation). Refused as never
+    /// satisfiable when `beside`, the reservation and `keep` together exceed
+    /// the class limit, so an increment that fits on its own is never
+    /// reported as temporary contention when it can never fit beside what it
+    /// must coexist with; refused as in use only when what makes it fail is
+    /// occupancy that can be released. `beside` must already be reserved:
+    /// it only classifies, it is not charged again.
+    pub(crate) fn reserve_beside(
+        self: &Arc<Ledger>,
+        class: Class,
+        needs: &[(Resource, Need)],
+        keep: &[(Resource, Need)],
+        beside: &[(Resource, Need)],
+    ) -> Result<Reservation, Exhausted> {
+        let wanted = wanted(needs);
+        let kept = self::wanted(keep);
+        let coexisting = self::wanted(beside);
+        let mut accounts = self.accounts();
+        for resource in Resource::ALL {
+            let index = resource.index();
+            if wanted[index].is_zero() && kept[index].is_zero() {
+                continue;
+            }
+            let (limit, _) = limit(class, self.capacities.get(resource), accounts[index]);
+            // Need::plus saturates, so a demand too large to count is never
+            // satisfiable as well.
+            if !coexisting[index].plus(wanted[index]).plus(kept[index]).fits(limit) {
+                return Err(Exhausted { resource, never: true });
+            }
+        }
+        self.fits(&accounts, class, &wanted)?;
+        let held = match class {
+            Class::Ordinary => Class::Ordinary,
+            Class::Protected | Class::Entry => Class::Protected,
+        };
+        let mut trial = *accounts;
+        for resource in Resource::ALL {
+            let account = &mut trial[resource.index()];
+            let want = wanted[resource.index()];
+            match held {
+                Class::Ordinary => account.ordinary = account.ordinary.plus(want),
+                Class::Protected | Class::Entry => account.protected = account.protected.plus(want),
+            }
+        }
+        let left = self.left(&trial, class);
+        if let Some(resource) = Resource::ALL.into_iter().find(|r| !kept[r.index()].fits(left[r.index()])) {
+            return Err(Exhausted { resource, never: false });
+        }
+        *accounts = trial;
+        drop(accounts);
+        Ok(Reservation { ledger: Some(Arc::clone(self)), class: held, held: wanted })
+    }
+
     /// Whether every need of `needs` could be reserved for `class` now,
     /// reserving nothing: as [`Ledger::reserve`] would answer at this
     /// moment.
@@ -616,7 +721,6 @@ impl Reservation {
 
 impl Reservation {
     /// A reservation that holds nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "its caller, the live registration, is not activated"))]
     pub fn empty(class: Class) -> Reservation {
         Reservation {
             ledger: None,
@@ -631,7 +735,6 @@ impl Reservation {
 
     /// Takes over everything `other` holds, charging nothing again. Refused,
     /// returning `other` unchanged, if it belongs to another ledger or class.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no activated continuation combines two reservations"))]
     pub fn merge(&mut self, mut other: Reservation) -> Result<(), Reservation> {
         if other.held.iter().all(|need| need.is_zero()) {
             return Ok(());
@@ -737,6 +840,75 @@ mod tests {
                 .unwrap_err()
                 .never
         );
+    }
+
+    #[test]
+    fn a_reservation_keeping_capacity_free_leaves_it_to_other_work() {
+        let (ledger, _) = ledger(capacities(outcomes(10, 1000, Need::default())));
+        let keep = [(Resource::Outcomes, Need::new(2, 200))];
+        let held = ledger
+            .reserve_keeping(Class::Ordinary, &[(Resource::Outcomes, Need::new(7, 100))], &keep)
+            .unwrap();
+        // A count that would leave fewer than two free, or bytes that would
+        // leave fewer than 200, is refused as in use; nothing is taken.
+        for need in [Need::new(2, 1), Need::new(1, 701)] {
+            assert_eq!(
+                ledger.reserve_keeping(Class::Ordinary, &[(Resource::Outcomes, need)], &keep).unwrap_err(),
+                Exhausted { resource: Resource::Outcomes, never: false }
+            );
+        }
+        assert_eq!(ledger.in_use(Resource::Outcomes), Need::new(7, 100));
+        // Work that keeps nothing still takes what was kept.
+        let other = ledger.reserve(Class::Ordinary, &[(Resource::Outcomes, Need::new(3, 900))]).unwrap();
+        // A need that could never fit beside what is kept is refused as such.
+        drop((held, other));
+        assert_eq!(
+            ledger.reserve_keeping(Class::Ordinary, &[(Resource::Outcomes, Need::new(9, 1))], &keep).unwrap_err(),
+            Exhausted { resource: Resource::Outcomes, never: true }
+        );
+        assert_eq!(ledger.in_use(Resource::Outcomes), Need::default());
+    }
+
+    /// R3-F03: a refusal is classified against the complete simultaneous
+    /// demand, the holder's coexisting reservations included, not the
+    /// increment alone; only releasable occupancy is reported as in use.
+    #[test]
+    fn refusals_are_classified_beside_what_the_holder_keeps() {
+        let (ledger, _) = ledger(capacities(outcomes(10, 1000, Need::default())));
+        let keep = [(Resource::Outcomes, Need::new(1, 100))];
+        // The holder's standing and its operation's earlier reservation.
+        let standing = ledger.reserve(Class::Ordinary, &[(Resource::Outcomes, Need::new(1, 400))]).unwrap();
+        let own = ledger.reserve(Class::Ordinary, &[(Resource::Outcomes, Need::new(1, 300))]).unwrap();
+        let beside = [(Resource::Outcomes, standing.holds(Resource::Outcomes)), (Resource::Outcomes, own.holds(Resource::Outcomes))];
+        // Growth of 250 fits the capacity on its own, but never beside 700
+        // held and 100 kept: a resource limit, nothing taken.
+        let growth = [(Resource::Outcomes, Need::new(0, 250))];
+        assert_eq!(ledger.reserve_keeping(Class::Ordinary, &growth, &keep).unwrap_err(), Exhausted { resource: Resource::Outcomes, never: false });
+        assert_eq!(
+            ledger.reserve_beside(Class::Ordinary, &growth, &keep, &beside).unwrap_err(),
+            Exhausted { resource: Resource::Outcomes, never: true }
+        );
+        assert_eq!(ledger.in_use(Resource::Outcomes), Need::new(2, 700));
+        // Growth that fits beside them is refused only while unrelated,
+        // releasable occupancy holds the rest, and admitted once it is gone.
+        let growth = [(Resource::Outcomes, Need::new(0, 150))];
+        let unrelated = ledger.reserve(Class::Ordinary, &[(Resource::Outcomes, Need::new(1, 100))]).unwrap();
+        assert_eq!(
+            ledger.reserve_beside(Class::Ordinary, &growth, &keep, &beside).unwrap_err(),
+            Exhausted { resource: Resource::Outcomes, never: false }
+        );
+        drop(unrelated);
+        let grown = ledger.reserve_beside(Class::Ordinary, &growth, &keep, &beside).unwrap();
+        assert_eq!(ledger.in_use(Resource::Outcomes), Need::new(2, 850));
+        // Counts alike: units the holder keeps count beside a new unit.
+        let units = [(Resource::Outcomes, Need::new(9, 0))];
+        assert!(!ledger.check(Class::Ordinary, &units).unwrap_err().never, "nine units alone would fit");
+        assert!(ledger.reserve_beside(Class::Ordinary, &units, &[], &beside).unwrap_err().never);
+        // A demand too large to count is never satisfiable.
+        let huge = [(Resource::Outcomes, Need::new(0, u64::MAX))];
+        assert!(ledger.reserve_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 1))], &[], &huge).unwrap_err().never);
+        drop((standing, own, grown));
+        assert_eq!(ledger.in_use(Resource::Outcomes), Need::default());
     }
 
     #[test]

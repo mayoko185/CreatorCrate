@@ -607,7 +607,8 @@ describe('native recovery client', () => {
         waiting(4), waiting(4), job(4, 'cancelled'),
       ],
       job_proceed: [authorized, authorized, authorized],
-      job_cancel: [job(4, 'running', { stop_requested: true, gate: { state: 'closed' } })],
+      // Never authorized: its delivery owner abandons it (NAA-RQ1-D01).
+      job_abandon: [job(4, 'running', { stop_requested: true, gate: { state: 'closed' } })],
     });
     worker.gated = true;
     const requests = presented(worker);
@@ -617,9 +618,12 @@ describe('native recovery client', () => {
     expect(await recovery.checkAgain(7)).toMatchObject({ jobId: 1, state: 'succeeded' });
     expect(await recovery.keep(7, OP)).toMatchObject({ jobId: 2, refused: true });
     expect(await recovery.acknowledge(7, OP)).toMatchObject({ jobId: 3, state: 'failed', failure: 'the native database cannot be opened' });
-    // Refused at its gate: never authorized, stopped, and released before the refusal is reported.
+    // Refused at its gate: never authorized, abandoned by its own owner, and
+    // released before the refusal is reported.
     owned = () => { throw Object.assign(new Error('Project directory belongs to a different project.'), { code: 'MARKER_MISMATCH' }); };
     await expect(recovery.dispose(7, OP, { ordinal: 0, mode: 'file' })).rejects.toMatchObject({ code: 'project_not_owned' });
+    expect(requests.filter(([type]) => type === 'job_abandon')).toEqual([['job_abandon', 4, owner(4)]]);
+    expect(requests.some(([type]) => type === 'job_cancel')).toBe(false);
     // Each release presents the job's own owner, once, after the terminal status it settled from.
     for (const jobId of [1, 2, 3, 4]) {
       const mine = requests.filter(([, id]) => id === jobId);
