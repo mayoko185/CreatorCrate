@@ -106,10 +106,17 @@ COPY downloads ./downloads
 # /app and everything under it stay root-owned and not writable by the runtime
 # user, so the bundled worker cannot be replaced directly or by renaming any
 # containing directory. Runtime writes belong in the mounted APP_DATA_ROOT and
-# PROJECTS_ROOT and the temporary directory. The worker stays dormant: nothing
-# starts it.
+# PROJECTS_ROOT and the temporary directory.
 COPY --from=native-build --chmod=0755 /out/creatorcrate-native-worker ./native/bin/creatorcrate-native-worker
 COPY --from=native-build --chmod=0644 /out/creatorcrate-native-worker.build-record ./native/bin/creatorcrate-native-worker.build-record
+
+# Mount point of the application-data named volume, which holds APP_DATA_ROOT
+# as a directory beneath it. An empty volume takes this directory's owner when
+# first mounted, so the runtime user can create the installation root there.
+# APP_DATA_ROOT itself is deliberately absent from the image: startup creates
+# and initializes it only where nothing shows a previous installation, and a
+# migration needs it absent.
+RUN mkdir -p /data/application && chown creatorcrate:creatorcrate /data/application && chmod 0750 /data/application
 
 USER creatorcrate
 
@@ -118,6 +125,23 @@ USER creatorcrate
 RUN node -e "import('sharp').then(m => { const v = m.default.versions; if (!v.sharp || !v.vips) { process.exit(1); } console.log('sharp ' + v.sharp + ' vips ' + v.vips); })"
 RUN ./native/bin/creatorcrate-native-worker --build-info
 
+# The container starts with root privileges only for the worker's bounded
+# storage preparation (DBF-L4-WP2B-DEP-F03-C1). Before anything else runs, the
+# worker gives an empty APP_DATA_ROOT that the runtime user cannot use (such as
+# a root-owned host directory bind-mounted there) to that user, changing
+# nothing else, then irrevocably reduces itself to the creatorcrate user: the
+# application server and its Node.js frontend never run as root. Its
+# installation operator commands reduce themselves the same way. Run any other
+# command in the container with --user creatorcrate.
+USER root
+
 EXPOSE 3000
 
-CMD ["node", "src/server.js"]
+# The Rust worker is the application server and the container's PID 1 (the
+# Node.js entrypoint script execs it): it owns the installation and its
+# authentication and launches the Node.js web frontend as its child, which it
+# retires on SIGTERM, SIGINT or SIGHUP within Docker's default stop allowance.
+# It is configured by APP_DATA_ROOT, DATABASE_PATH and PROJECTS_ROOT. It
+# initializes a fresh installation by itself where nothing shows a previous
+# installation, and never converts or migrates one; see docs/native/DEPLOYMENT.md.
+CMD ["/app/native/bin/creatorcrate-native-worker", "--serve", "/usr/local/bin/node", "/app/src/server.js", "/app/src/native/codec-adapter.js", "/app/migrations"]

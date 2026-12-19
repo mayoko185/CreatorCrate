@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use rustix::fs::{FileType, Mode};
+use rustix::io::Errno;
 
-use super::evidence::{Evidence, Identity, Origin};
+use super::evidence::{Cleanup, Evidence, Identity, Operation, Origin, Phase, Unpublished};
 use super::layout::{DATABASE, DIRECTORY, EVIDENCE, JOURNAL};
 use super::*;
 use crate::filesystem::workspace::tests::Scratch;
@@ -1074,22 +1075,255 @@ fn evidence_publication_never_replaces_unverified_evidence() {
         store: provisioned.store,
         origin: Origin::Provisioning,
     };
+    // The temporary written before the refused rename is removed again.
     assert_eq!(
         evidence::publish_first(&installation.root, &preparing),
-        Err(PublicationError::NotPublished { reason: evidence::Unpublished::Exists, remnant: false })
+        Err(PublicationError::NotPublished { phase: Phase::First, reason: Unpublished::Exists, cleanup: Cleanup::Removed })
     );
     // The present evidence is not the stated predecessor.
     assert_eq!(
         evidence::replace(&installation.root, &preparing, &active),
-        Err(PublicationError::NotPublished { reason: evidence::Unpublished::PredecessorChanged, remnant: false })
+        Err(PublicationError::NotPublished {
+            phase: Phase::Replacement,
+            reason: Unpublished::PredecessorChanged,
+            cleanup: Cleanup::NoTemporary
+        })
     );
     // Only completion of a provisioning preparation is authorized here.
     assert_eq!(
         evidence::replace(&installation.root, &active, &preparing),
-        Err(PublicationError::NotPublished { reason: evidence::Unpublished::Unauthorized, remnant: false })
+        Err(PublicationError::NotPublished {
+            phase: Phase::Replacement,
+            reason: Unpublished::Unauthorized,
+            cleanup: Cleanup::NoTemporary
+        })
     );
     assert_eq!(fs::read(fx.evidence()).unwrap(), before);
     assert_eq!(names(&fx.root), [DIRECTORY, EVIDENCE], "no temporary remains");
+}
+
+fn not_published(phase: Phase, operation: Operation, errno: Errno, cleanup: Cleanup) -> Result<(), PublicationError> {
+    Err(PublicationError::NotPublished { phase, reason: Unpublished::Failed { operation, errno }, cleanup })
+}
+
+/// The evidence publication temporaries in `root`.
+fn temporaries(root: &Path) -> Vec<String> {
+    names(root).into_iter().filter(|name| name.starts_with(".authentication-lifecycle.json.")).collect()
+}
+
+/// Whether permission bits are enforced against this process (not root).
+fn unprivileged() -> bool {
+    !rustix::process::geteuid().is_root()
+}
+
+/// A first publication reports which operation failed and what became of
+/// its temporary: none before it was created, removed after, and, when its
+/// removal also fails, the original failure beside a temporary that remains
+/// and keeps the installation's standing ambiguous.
+#[test]
+fn a_failed_first_publication_reports_its_operation_and_its_temporary() {
+    let preparing = || Evidence::Preparing {
+        installation: Identity::generate().unwrap(),
+        store: Identity::generate().unwrap(),
+        origin: Origin::Provisioning,
+    };
+    let first = Phase::First;
+
+    // Before the temporary: nothing was created.
+    let fx = fixture();
+    let installation = fx.establish();
+    for operation in [Operation::NameTemporary, Operation::CreateTemporary] {
+        evidence::fault::fail(operation, Errno::ACCESS);
+        let failed = evidence::publish_first(&installation.root, &preparing());
+        assert_eq!(failed, not_published(first, operation, Errno::ACCESS, Cleanup::NoTemporary));
+        assert!(names(&fx.root).is_empty(), "{operation:?}");
+    }
+    // The same for an installation root this user may not write.
+    if unprivileged() {
+        let mode = fs::metadata(&fx.root).unwrap().permissions();
+        fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = evidence::publish_first(&installation.root, &preparing());
+        fs::set_permissions(&fx.root, mode).unwrap();
+        assert_eq!(failed, not_published(first, Operation::CreateTemporary, Errno::ACCESS, Cleanup::NoTemporary));
+        assert!(names(&fx.root).is_empty());
+    }
+
+    // After the temporary: it was removed again, and nothing changed.
+    for operation in [
+        Operation::ModeTemporary,
+        Operation::WriteTemporary,
+        Operation::SyncTemporary,
+        Operation::InspectTemporary,
+        Operation::RenameNoReplace,
+    ] {
+        evidence::fault::fail(operation, Errno::ACCESS);
+        let failed = evidence::publish_first(&installation.root, &preparing());
+        assert_eq!(failed, not_published(first, operation, Errno::ACCESS, Cleanup::Removed));
+        assert!(names(&fx.root).is_empty(), "{operation:?}");
+    }
+    assert!(!evidence::fault::armed());
+    assert_eq!(installation.standing().unwrap(), Standing::Absent);
+
+    // Its removal fails too: the original failure is kept, the temporary
+    // remains, and the next examination refuses the installation as an
+    // ambiguous publication remnant, never as a new one.
+    evidence::fault::fail(Operation::SyncTemporary, Errno::IO);
+    evidence::fault::fail_cleanup(Errno::ACCESS);
+    let failed = installation.published(evidence::publish_first(&installation.root, &preparing()));
+    assert_eq!(
+        failed.err(),
+        Some(AuthError::Publication(PublicationError::NotPublished {
+            phase: first,
+            reason: Unpublished::Failed { operation: Operation::SyncTemporary, errno: Errno::IO },
+            cleanup: Cleanup::NotRemoved(Errno::ACCESS),
+        }))
+    );
+    assert!(!evidence::fault::armed());
+    assert_eq!(installation.fenced(), None, "nothing was published: no uncertainty");
+    assert_eq!(temporaries(&fx.root).len(), 1, "the temporary that could not be removed remains");
+    assert!(!fx.evidence().exists());
+    assert_eq!(installation.standing().unwrap(), Standing::Ambiguous(Ambiguity::PublicationRemnant));
+    assert_eq!(
+        installation.provision(ProvisioningAuthority::affirmed(), initial(true)).err(),
+        Some(AuthError::ProvisioningRefused(Standing::Ambiguous(Ambiguity::PublicationRemnant)))
+    );
+
+    // A rename whose outcome is not known stays uncertain and fences; the
+    // temporary it may have consumed is not removed.
+    let fx = fixture();
+    let installation = fx.establish();
+    evidence::fault::fail(Operation::RenameNoReplace, Errno::IO);
+    let failed = installation.published(evidence::publish_first(&installation.root, &preparing()));
+    assert_eq!(failed.err(), Some(AuthError::Publication(PublicationError::Uncertain(Errno::IO))));
+    assert_eq!(installation.fenced(), Some(Fence::EvidencePublication));
+    assert_eq!(temporaries(&fx.root).len(), 1);
+}
+
+/// The same for a replacement of verified evidence, whose predecessor is
+/// read first: the evidence is never changed by a failure that left the
+/// name unchanged, and a remaining temporary beside it changes no standing.
+#[test]
+fn a_failed_replacement_reports_its_operation_and_its_temporary() {
+    let fx = fixture();
+    let installation = fx.establish();
+    let (identity, store) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let preparing = Evidence::Preparing { installation: identity, store, origin: Origin::Provisioning };
+    let active = Evidence::Active { installation: identity, store };
+    evidence::publish_first(&installation.root, &preparing).unwrap();
+    let before = fs::read(fx.evidence()).unwrap();
+    let interrupted = Standing::InterruptedPreparation(Origin::Provisioning);
+    let replacement = Phase::Replacement;
+    let unchanged = |operation: Operation| {
+        assert_eq!(fs::read(fx.evidence()).unwrap(), before, "{operation:?}");
+        assert_eq!(names(&fx.root), [EVIDENCE], "{operation:?}");
+    };
+
+    // Before the temporary: the predecessor could not be read.
+    for operation in [Operation::OpenPredecessor, Operation::ReadPredecessor] {
+        evidence::fault::fail(operation, Errno::ACCESS);
+        let failed = evidence::replace(&installation.root, &preparing, &active);
+        assert_eq!(failed, not_published(replacement, operation, Errno::ACCESS, Cleanup::NoTemporary));
+        unchanged(operation);
+    }
+    if unprivileged() {
+        fs::set_permissions(fx.evidence(), fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = evidence::replace(&installation.root, &preparing, &active);
+        fs::set_permissions(fx.evidence(), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(failed, not_published(replacement, Operation::OpenPredecessor, Errno::ACCESS, Cleanup::NoTemporary));
+        unchanged(Operation::OpenPredecessor);
+    }
+    // A predecessor that is not acceptable as it is stays a changed one.
+    fs::set_permissions(fx.evidence(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        evidence::replace(&installation.root, &preparing, &active),
+        Err(PublicationError::NotPublished {
+            phase: replacement,
+            reason: Unpublished::PredecessorChanged,
+            cleanup: Cleanup::NoTemporary
+        })
+    );
+    fs::set_permissions(fx.evidence(), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // After the temporary: it was removed again.
+    for operation in [
+        Operation::CreateTemporary,
+        Operation::ModeTemporary,
+        Operation::WriteTemporary,
+        Operation::SyncTemporary,
+        Operation::InspectTemporary,
+        Operation::RenameReplace,
+    ] {
+        let cleanup = if operation == Operation::CreateTemporary { Cleanup::NoTemporary } else { Cleanup::Removed };
+        evidence::fault::fail(operation, Errno::ACCESS);
+        let failed = evidence::replace(&installation.root, &preparing, &active);
+        assert_eq!(failed, not_published(replacement, operation, Errno::ACCESS, cleanup));
+        unchanged(operation);
+    }
+    assert!(!evidence::fault::armed());
+
+    // Its removal fails too: the original failure is kept and the
+    // temporary remains beside the unchanged evidence, which stays the
+    // interrupted preparation it was.
+    evidence::fault::fail(Operation::WriteTemporary, Errno::NOSPC);
+    evidence::fault::fail_cleanup(Errno::BUSY);
+    assert_eq!(
+        evidence::replace(&installation.root, &preparing, &active),
+        not_published(replacement, Operation::WriteTemporary, Errno::NOSPC, Cleanup::NotRemoved(Errno::BUSY))
+    );
+    assert_eq!(fs::read(fx.evidence()).unwrap(), before);
+    assert_eq!(temporaries(&fx.root).len(), 1);
+    assert_eq!(installation.standing().unwrap(), interrupted);
+
+    // A replacing rename whose outcome is not known stays uncertain.
+    evidence::fault::fail(Operation::RenameReplace, Errno::IO);
+    let failed = installation.published(evidence::replace(&installation.root, &preparing, &active));
+    assert_eq!(failed.err(), Some(AuthError::Publication(PublicationError::Uncertain(Errno::IO))));
+    assert_eq!(installation.fenced(), Some(Fence::EvidencePublication));
+    assert_eq!(installation.standing().unwrap(), interrupted);
+    assert_eq!(installation.fenced(), None);
+
+    // Once nothing fails, the replacement publishes and verifies.
+    evidence::replace(&installation.root, &preparing, &active).unwrap();
+    assert_eq!(evidence::read(&installation.root).unwrap().map(|(found, _)| found), Some(active));
+}
+
+/// A publication failure is one bounded line naming its phase, operation,
+/// target, operating-system error and cleanup, with no identity or record
+/// contents.
+#[test]
+fn a_publication_failure_names_its_phase_operation_and_cleanup() {
+    let text = |error: PublicationError| AuthError::Publication(error).to_string();
+    let created = text(PublicationError::NotPublished {
+        phase: Phase::First,
+        reason: Unpublished::Failed { operation: Operation::CreateTemporary, errno: Errno::ACCESS },
+        cleanup: Cleanup::NoTemporary,
+    });
+    assert_eq!(
+        created,
+        "lifecycle evidence publication: first publication of preparing evidence not published, the evidence name is unchanged: \
+         exclusive creation (openat O_CREAT|O_EXCL) of the evidence temporary .authentication-lifecycle.json.<random>.tmp \
+         in the installation root failed: Permission denied (os error 13); no temporary was created"
+    );
+    let kept = text(PublicationError::NotPublished {
+        phase: Phase::Replacement,
+        reason: Unpublished::Failed { operation: Operation::SyncTemporary, errno: Errno::IO },
+        cleanup: Cleanup::NotRemoved(Errno::ACCESS),
+    });
+    assert!(kept.starts_with("lifecycle evidence publication: replacement publication not published"), "{kept}");
+    assert!(kept.contains("synchronizing (fsync) the evidence temporary") && kept.contains("Input/output error (os error 5)"), "{kept}");
+    assert!(kept.ends_with("the temporary could not be removed (Permission denied (os error 13)) and may remain in the installation root"), "{kept}");
+    let renamed = text(PublicationError::NotPublished {
+        phase: Phase::Replacement,
+        reason: Unpublished::Failed { operation: Operation::RenameReplace, errno: Errno::ACCESS },
+        cleanup: Cleanup::Removed,
+    });
+    assert!(renamed.contains("renaming (renameat) the evidence temporary over the present evidence authentication-lifecycle.json"), "{renamed}");
+    assert!(renamed.ends_with("; the temporary was removed"), "{renamed}");
+    let uncertain = text(PublicationError::Uncertain(Errno::IO));
+    assert!(uncertain.starts_with("lifecycle evidence publication: outcome uncertain (Input/output error (os error 5))"), "{uncertain}");
+    for line in [created, kept, renamed, uncertain] {
+        assert!(line.len() < 512 && !line.contains('\n') && !line.contains('{'), "{line}");
+    }
 }
 
 #[test]

@@ -202,7 +202,11 @@ impl Request<'_> {
 /// units whose UTF-8 conversion takes `conversion` bytes, beside the
 /// request, responses and margin: sized from the counts alone.
 fn verification(units: usize, conversion: u64, encoded: &str) -> Need {
-    match inspect(encoded) {
+    verification_inspected(units, conversion, inspect(encoded))
+}
+
+fn verification_inspected(units: usize, conversion: u64, inspected: Inspected) -> Need {
+    match inspected {
         Inspected::Usable { cost, salt, key } => {
             Need { kdf_working: cost.working_bytes(), conversion, output: key as u64, retained: (units * 2 + salt + key) as u64 }
         }
@@ -215,8 +219,14 @@ fn verification(units: usize, conversion: u64, encoded: &str) -> Need {
 /// bytes, computed from the counts: no password is materialized to size
 /// it, so an allocation can be calculated before any input exists.
 pub(crate) fn verification_bound(units: usize, conversion: u64, encoded: &str) -> u64 {
-    let mut need = verification(units, conversion, encoded);
-    need.retained += request_len(&[units], Some(encoded.len())) as u64 + 2 * RESPONSE_MAX as u64 + ALLOCATION_MARGIN;
+    verification_bound_inspected(units, conversion, inspect(encoded), encoded.len())
+}
+
+/// [`verification_bound`] of an encoded credential of `encoded_len` UTF-8
+/// bytes that [`inspect`] finds `inspected`, from those facts alone.
+pub(crate) fn verification_bound_inspected(units: usize, conversion: u64, inspected: Inspected, encoded_len: usize) -> u64 {
+    let mut need = verification_inspected(units, conversion, inspected);
+    need.retained += request_len(&[units], Some(encoded_len)) as u64 + 2 * RESPONSE_MAX as u64 + ALLOCATION_MARGIN;
     need.total()
 }
 

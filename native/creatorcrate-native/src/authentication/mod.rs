@@ -94,6 +94,8 @@ use rustix::io::Errno;
 use crate::installation_ownership::{InstallationOwnership, OwnershipError};
 
 pub(crate) use evidence::{Damage, Evidence, Identity, Origin, PublicationError};
+#[cfg(test)]
+pub(crate) use evidence::{Operation as EvidenceOperation, fault as evidence_fault};
 pub(crate) use layout::{Defect, ManagedPath, ManagedRole};
 pub(crate) use store::{AuthenticationStore, Authority, Outcome};
 
@@ -270,7 +272,7 @@ impl fmt::Display for AuthError {
             AuthError::NotAdmitted(standing) => write!(f, "not admitted: {}", standing_name(standing)),
             AuthError::ProvisioningRefused(standing) => write!(f, "provisioning refused: {}", standing_name(standing)),
             AuthError::InvalidAuthority => f.write_str("initial authority is not a consistent record"),
-            AuthError::Publication(error) => write!(f, "lifecycle evidence publication: {error:?}"),
+            AuthError::Publication(error) => write!(f, "lifecycle evidence publication: {error}"),
             AuthError::UncertainCommit => f.write_str("authentication transaction outcome unknown"),
             AuthError::Oversized { bytes } => write!(f, "the authentication authority needs {bytes} bytes beyond its reservation"),
             AuthError::ProbeCustody(errno) => write!(f, "a withheld probe descriptor cannot be closed safely yet: {errno}"),
@@ -303,8 +305,10 @@ fn standing_name(standing: &Standing) -> &'static str {
 
 /// Affirmative, trusted authority to provision a new installation. It is
 /// neither an option nor a flag: in production only
-/// [`initialization::initialize`], which the operator's explicit
-/// initialization command alone calls, constructs it.
+/// [`initialization::initialize`] constructs it, and only over an
+/// installation examined as showing no evidence of a previous one (by
+/// ordinary startup or the explicit initialization command) or to complete
+/// an initialization whose authority was already consumed durably.
 pub(crate) struct ProvisioningAuthority {
     _affirmed: (),
 }
@@ -386,13 +390,33 @@ impl Installation {
     /// may reach the reserved authentication names. A failure releases
     /// nothing anyone else holds and changes nothing.
     pub(crate) fn establish(root: &Path, configured: &[ManagedPath]) -> Result<Installation, AuthError> {
+        Self::bind(root, configured, None)
+    }
+
+    /// [`Installation::establish`] with the root's ownership already held:
+    /// the ownership the deployment's storage preparation acquired before it
+    /// prepared the root (`elevation`), so no other holder can own the
+    /// prepared root in between. It is bound exactly as an acquired one is;
+    /// a failure releases it.
+    pub(crate) fn establish_owned(
+        root: &Path,
+        configured: &[ManagedPath],
+        ownership: InstallationOwnership,
+    ) -> Result<Installation, AuthError> {
+        Self::bind(root, configured, Some(ownership))
+    }
+
+    fn bind(root: &Path, configured: &[ManagedPath], held: Option<InstallationOwnership>) -> Result<Installation, AuthError> {
         if !root.is_absolute() {
             return Err(AuthError::Location(LocationError::NotAbsolute));
         }
         let object = Object::Root;
         let fd = rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|errno| AuthError::Access { object, errno })?;
-        let ownership = InstallationOwnership::acquire(root).map_err(AuthError::Ownership)?;
+        let ownership = match held {
+            Some(ownership) => ownership,
+            None => InstallationOwnership::acquire(root).map_err(AuthError::Ownership)?,
+        };
         // The owned object is locked, so a lock request through another
         // open description of the same object is refused. One that succeeds
         // reached another object; closing `fd` on return releases it.

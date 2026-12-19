@@ -21,14 +21,26 @@
 //!    nonparticipating web process is refused before anything is opened.
 //! 3. Authority establishment ([`establish_authority`]): an established
 //!    installation proceeds; a conversion interrupted after its exchange is
-//!    rolled forward; every other standing is refused unchanged. Startup
-//!    never provisions: a new installation, and an interrupted
-//!    initialization, are established only by the operator's explicit
-//!    initialization command (`authentication::initialization`,
-//!    NAA-R11-02-DEP-03). Likewise a fresh conversion, and the repetition of
-//!    one interrupted before its exchange, run only in the operator's
-//!    offline conversion command (`authentication::handoff`,
-//!    NAA-R11-02-DEP-04), never in serving startup.
+//!    rolled forward; an interrupted initialization, whose authority its
+//!    preparing evidence already consumed, is completed by the accepted
+//!    initialization (`authentication::initialization`); every other
+//!    standing is refused unchanged. A fresh installation is initialized
+//!    directly by the accepted initialization, with no operator step
+//!    (DBF-L4-WP2B-C-C2), but only where everything it examines under the
+//!    installation's ownership shows no evidence of a previous installation
+//!    ([`initialization::examine`]): an empty application volume and a
+//!    projects root holding nothing an installation manages (artwork alone
+//!    is no such evidence). Damaged, lost or ambiguous authority, an
+//!    application database without authority, another installation's
+//!    projects, a migration in progress and unmounted storage are refused
+//!    unchanged, never initialized over. A complete loss of every such
+//!    evidence cannot be told from a new installation, and is accepted as
+//!    one. An absent root (a new application volume) is examined outside
+//!    first, then created empty, owned and examined again before anything
+//!    is initialized. A fresh conversion, and the repetition of one
+//!    interrupted before its exchange, run only in the operator's offline
+//!    conversion command (`authentication::handoff`, NAA-R11-02-DEP-04),
+//!    never in serving startup.
 //! 4. Pre-ledger examination ([`allocation::examine`]) and the
 //!    installation-specific allocation ([`Allocation::selected`]) beside the
 //!    approved production capacities, in the engine's one ledger.
@@ -36,7 +48,11 @@
 //!    runs while this process owns the installation and no frontend exists),
 //!    the codec, the store and the reserved native workspace.
 //! 6. The frontend ([`Client::Frontend`]): launched with the installation's
-//!    locked description inherited and its end of the protocol channel.
+//!    locked description inherited and its end of the protocol channel. A
+//!    launch that fails once its child exists keeps that child in custody,
+//!    killed; the installation is released only once its group is confirmed
+//!    ended within the one retirement standing, and otherwise stays owned
+//!    until this process exits ([`refuse`]).
 //! 7. The execution root ([`lifecycle::start`]), the write owner and read
 //!    service, and the protocol session over the channel, served at once.
 //!
@@ -75,12 +91,28 @@
 //! naming the holder. A closure left unconfirmed, or a retirement that does
 //! not settle by the deadline, is reported and exits with the incomplete
 //! retirement status, the installation still owned by this process (and by
-//! whatever frontend process survives) until it exits. Nothing is
-//! restarted, and no deadline is added.
+//! whatever frontend process survives) until it exits. Settlement, and the
+//! end of a frontend's group, count only when confirmed before the deadline:
+//! one confirmed at or after it, however it came about, is reported as
+//! eventual, not timely, and is incomplete retirement too. The same deadline
+//! governs the installation's release itself, on every path that ends a
+//! retirement standing ([`relinquish`]): it is read again at the release
+//! boundary, after whatever ran since settlement was observed, and an
+//! installation reached only at or after it is kept, not released late; and
+//! a fresh acquisition that confirms the release only at or after it shows
+//! the installation eventually available, never a timely retirement. Nothing
+//! is restarted, and no deadline is added.
+//!
+//! Exit status (A-D01): 0 for a successful governed retirement; 1 for an
+//! ordinary startup or runtime failure whose governed retirement was
+//! confirmed; [`INCOMPLETE_RETIREMENT`] (3) for an incomplete governed
+//! retirement, which takes precedence over an earlier ordinary failure,
+//! whose diagnostics are kept.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -88,6 +120,7 @@ use std::time::{Duration, Instant};
 
 use crate::authentication::allocation::{self, Allocation};
 use crate::authentication::conversion::ConversionError;
+use crate::authentication::initialization::{self, Eligible, InitializationError, Initialized, Obstacle};
 use crate::authentication::owner::{Custody, Program, system_clock};
 use crate::authentication::service::Settings;
 use crate::authentication::{Installation, ManagedPath, ManagedRole, Origin, Standing};
@@ -133,6 +166,10 @@ pub(crate) struct Configuration<'a> {
     /// The Node.js executable and the codec adapter script.
     pub(crate) codec: (&'a Path, &'a Path),
     pub(crate) settings: Settings,
+    /// The installation root's ownership, held since the deployment's storage
+    /// preparation prepared the root (`elevation`): startup binds it instead
+    /// of acquiring its own, so exclusion is continuous from preparation on.
+    pub(crate) prepared: Option<InstallationOwnership>,
 }
 
 /// The frontend program: the Node.js executable and its script.
@@ -163,8 +200,10 @@ struct Governed {
     retirement: Option<Retirement>,
     /// The launched frontend, in custody until its group has ended.
     frontend: Option<Frontend>,
-    /// An installation whose application database closed unconfirmed before
-    /// the execution root took it: owned until the process exits.
+    /// An installation kept until the process exits: its application
+    /// database closed unconfirmed or a failed launch's frontend was not
+    /// confirmed ended in time before the execution root took it, or the
+    /// retirement's deadline passed before it was relinquished.
     retained: Option<Installation>,
 }
 
@@ -239,19 +278,97 @@ fn signal_frontend(signal: libc::c_int) {
 /// Ends a composition that failed before the execution root took the
 /// installation: ownership is released, by the installation's own checked
 /// closure settlement, only once the application database's store closed
-/// under confirmation; otherwise the installation stays owned until the
-/// process exits.
-fn refuse(installation: Installation, store: crate::persistence::Store, err: &mut impl Write) -> u8 {
-    if close_store(store, err) {
-        drop(installation);
-    } else {
-        let _ = writeln!(
-            err,
-            "{NAME}: the application database's closure was not confirmed; the installation stays owned until this process exits; retirement incomplete"
-        );
-        governed().retained = Some(installation);
+/// under confirmation and any frontend whose launch failed was confirmed
+/// ended by the standing's deadline ([`end_launched`]), and then as
+/// [`abandon`] releases it: under the retirement standing a failed launch
+/// or an earlier stop recorded, only within that standing's deadline and
+/// confirmed by a fresh acquisition ([`relinquish`]). Otherwise the
+/// installation stays owned until the process exits, and the status is
+/// incomplete retirement ([`incomplete`]), never the ordinary failure's.
+fn refuse(root: &Path, installation: Installation, store: crate::persistence::Store, err: &mut impl Write) -> u8 {
+    let closed = close_store(store, err);
+    let launched = governed().frontend.is_some();
+    let ended = !launched || end_launched(err);
+    if closed && ended {
+        return abandon(root, installation, err);
     }
-    1
+    let _ = writeln!(
+        err,
+        "{NAME}: {}; the installation stays owned until this process exits; retirement incomplete",
+        match (closed, ended) {
+            (false, false) => "the application database's closure and the frontend's timely end were not confirmed",
+            (false, true) => "the application database's closure was not confirmed",
+            _ => "the frontend's end was not confirmed by the retirement's deadline",
+        }
+    );
+    governed().retained = Some(installation);
+    incomplete(1, err)
+}
+
+/// Releases the installation of a startup that failed (status 1) before the
+/// execution root took it, once nothing else of it is held. With no
+/// retirement standing recorded this is an ordinary startup failure, which
+/// dropping the installation releases. A recorded standing (a stop during
+/// startup, or a failed launch's cleanup) governs the release as every
+/// retirement's ([`relinquish`]): the failure's own success in closing the
+/// store never erases that standing's expiry.
+fn abandon(root: &Path, installation: Installation, err: &mut impl Write) -> u8 {
+    match recorded() {
+        Some(timing) => relinquish(root, installation, timing, 1, err),
+        None => {
+            drop(installation);
+            1
+        }
+    }
+}
+
+/// Ends the frontend a failed launch left in custody, within the process's
+/// one retirement standing ([`begin`]; a failed startup is a stop): it was
+/// killed when its launch failed, whatever of its group remains at the drain
+/// is killed again, and its members are reaped as they end. Returns whether
+/// its group was confirmed ended by the standing's deadline. A group
+/// confirmed ended leaves custody, even when confirmed only after the
+/// deadline; one not confirmed ended stays in it. Never waits beyond that
+/// deadline.
+fn end_launched(err: &mut impl Write) -> bool {
+    let (timing, _) = begin(proposed(None));
+    let mut killed = false;
+    loop {
+        #[cfg(test)]
+        hook::run(&hook::BEFORE_CLEANUP_OBSERVATION);
+        let observed = governed().frontend.as_mut().map(Frontend::observe);
+        #[cfg(test)]
+        let observed = hook::unended(observed);
+        // Read once the observation is complete: its confirmation shows only
+        // that the group ended by now, so one made at or after the deadline
+        // (a standing already expired, or this thread delayed across it)
+        // establishes an eventual end, never a timely one (RET-01).
+        let now = Instant::now();
+        let late = now >= timing.deadline;
+        if observed.is_none_or(|observed| observed.group_ended) {
+            if let Some(exit) = observed.and_then(|observed| observed.exit) {
+                let _ = writeln!(err, "{NAME}: frontend exited: {exit}");
+            }
+            governed().frontend = None;
+            if late && observed.is_some() {
+                let _ = writeln!(
+                    err,
+                    "{NAME}: the frontend's process group was confirmed ended only after the retirement's deadline: it ended eventually, not in time"
+                );
+                return false;
+            }
+            return true;
+        }
+        if late {
+            let _ = writeln!(err, "{NAME}: the frontend's process group had not ended by the retirement's deadline; it stays in custody");
+            return false;
+        }
+        if !killed && now >= timing.drain {
+            killed = true;
+            signal_frontend(libc::SIGKILL);
+        }
+        thread::sleep(OBSERVATION.min(timing.deadline.saturating_duration_since(now)));
+    }
 }
 
 /// Runs the connected composition for `client` with the credential
@@ -262,37 +379,69 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     client: Client<'_, R, W>,
     err: &mut (impl Write + Send),
 ) -> u8 {
-    let Configuration { installation: root, database, generation, projects, managed, codec: (node, adapter), settings } = configuration;
+    let Configuration { installation: root, database, generation, projects, managed, codec: (node, adapter), settings, prepared } =
+        configuration;
     let mut configured = vec![
         ManagedPath { role: ManagedRole::ApplicationDatabase, path: database.to_owned() },
         ManagedPath { role: ManagedRole::Projects, path: projects.to_owned() },
     ];
     configured.extend(managed);
-    let installation = match Installation::establish(root, &configured) {
+    let establishing = Establishing {
+        root,
+        database,
+        projects,
+        migrations: match generation {
+            Generation::Initialized(migrations) => Some(migrations),
+            Generation::Expected(_) => None,
+        },
+    };
+    let established = match prepared {
+        Some(ownership) => Installation::establish_owned(root, &configured, ownership),
+        None => Installation::establish(root, &configured),
+    };
+    let installation = match established {
         Ok(installation) => installation,
         Err(e) => {
-            let _ = writeln!(err, "{NAME}: cannot own the installation: {e}");
-            return 1;
+            let absent = std::fs::symlink_metadata(root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let Some(migrations) = establishing.migrations.filter(|_| absent) else {
+                let _ = writeln!(err, "{NAME}: cannot own the installation: {e}");
+                if absent {
+                    let _ = writeln!(
+                        err,
+                        "{NAME}: APP_DATA_ROOT {} does not exist and this composition cannot initialize a new installation: for an existing installation run --migrate-installation into it; then start again",
+                        root.display()
+                    );
+                }
+                return 1;
+            };
+            match initialize_absent(&establishing, &configured, migrations, err) {
+                Ok(installation) => installation,
+                Err(e) => {
+                    let _ = writeln!(err, "{NAME}: {e}");
+                    return 1;
+                }
+            }
         }
     };
-    // From here until the root takes it, a failure drops the installation:
-    // its checked closure settlement, then its ownership's release.
-    if let Err(e) = establish_authority(&installation, database, err) {
+    // From here until the root takes it, a failure abandons the installation
+    // ([`abandon`]): its checked closure settlement, then its ownership's
+    // release, within any retirement standing a stop recorded meanwhile.
+    if let Err(e) = establish_authority(&installation, &establishing, err) {
         let _ = writeln!(err, "{NAME}: {e}");
-        return 1;
+        return abandon(root, installation, err);
     }
     let facts = match allocation::examine(&installation) {
         Ok(facts) => facts,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot examine the installation's authentication: {e}");
-            return 1;
+            return abandon(root, installation, err);
         }
     };
     let allocation = match Allocation::selected(facts, Envelope::detect(), None) {
         Ok(allocation) => allocation,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: the installation's authentication cannot be allocated: {e}");
-            return 1;
+            return abandon(root, installation, err);
         }
     };
     let limits = jobs::Limits::production();
@@ -306,7 +455,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
                 Ok(initialized) => initialized.generation,
                 Err(e) => {
                     let _ = writeln!(err, "{NAME}: cannot initialize the application database: {}", initialize::report::failure_line(&e));
-                    return 1;
+                    return abandon(root, installation, err);
                 }
             }
         }
@@ -315,21 +464,21 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         Ok(codec) => Arc::new(codec),
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot use the codec: {e}");
-            return 1;
+            return abandon(root, installation, err);
         }
     };
     let mut store = match crate::persistence::Store::open_expecting(database, &generation) {
         Ok(store) => store,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot open the native database: {e}");
-            return 1;
+            return abandon(root, installation, err);
         }
     };
     let composition = match crate::reserved_workspace(&mut store, database, projects) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
-            return refuse(installation, store, err);
+            return refuse(root, installation, store, err);
         }
     };
     #[cfg(test)]
@@ -342,7 +491,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         Client::Frontend(program) => {
             if recorded().is_some() {
                 let _ = writeln!(err, "{NAME}: stopped before the frontend was launched");
-                return refuse(installation, store, err);
+                return refuse(root, installation, store, err);
             }
             #[cfg(test)]
             hook::run(&hook::BEFORE_LAUNCH);
@@ -353,7 +502,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
                 }
                 Err(e) => {
                     let _ = writeln!(err, "{NAME}: cannot launch the frontend: {e}");
-                    return refuse(installation, store, err);
+                    return refuse(root, installation, store, err);
                 }
             }
         }
@@ -399,6 +548,8 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
             return settle(timing, 1, Ending { root, covered, requested: true }, err);
         }
     };
+    #[cfg(test)]
+    hook::before_handover(&store);
     let reads = match crate::own_database(&engine, database, &generation, store, err) {
         Ok(reads) => reads,
         Err(closed) => {
@@ -428,13 +579,133 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     retire(engine, Some(reads), true, timing, code, Ending { root, covered, requested: !first }, err)
 }
 
+/// What startup establishes an installation for.
+struct Establishing<'a> {
+    root: &'a Path,
+    database: &'a Path,
+    projects: &'a Path,
+    /// The application's migrations, with which an initialization creates
+    /// the application database; `None` where the composition cannot
+    /// initialize an installation.
+    migrations: Option<&'a Path>,
+}
+
+impl Establishing<'_> {
+    /// Runs the accepted initialization over `installation`: a fresh
+    /// installation's, or the completion of an interrupted one.
+    fn initialize(&self, installation: &Installation, migrations: &Path) -> Result<Initialized, InitializationError> {
+        use crate::persistence::initialize::{self, Creation, Installation as Candidate};
+        let mut create_database = || {
+            initialize::initialize(self.database, migrations, Creation::Authorized, Candidate::Authorized)
+                .map(drop)
+                .map_err(|error| initialize::report::failure_line(&error))
+        };
+        initialization::initialize(
+            installation,
+            initialization::Request { database: self.database, projects: self.projects, create_database: &mut create_database },
+        )
+    }
+}
+
+/// The way forward for an installation whose authority is damaged, lost,
+/// ambiguous or interrupted in recovery: startup never repairs or replaces
+/// it, and never initializes over it (fresh initialization and established
+/// recovery stay separate).
+const RECOVERY_GUIDANCE: &str = "startup never repairs, replaces or initializes over it, and nothing was changed: restore the application volume, or follow the authentication recovery procedures (--examine-authentication-recovery and --reconstruct-authentication with the independent recovery export, or the command an interrupted recovery names) in docs/native/DEPLOYMENT.md";
+
+/// Why an installation that has no authority is not initialized, with the
+/// operator's way forward. Nothing was changed.
+fn not_new(e: &InitializationError) -> String {
+    let next = match e {
+        InitializationError::NotPristine(Obstacle::ApplicationContent(_)) => {
+            "this deployment's application data is missing or not mounted: restore or mount it; a new installation is never initialized over another installation's projects"
+        }
+        InitializationError::NotPristine(_) => {
+            "if this deployment held CreatorCrate data, its application storage is incomplete, missing or not mounted: restore or mount it; to move an existing installation here use --migrate-installation"
+        }
+        _ => "resolve the reason above, then start again",
+    };
+    format!("the installation has no authentication authority but is not a new installation, so it is not initialized: {e}; {next}; nothing was changed")
+}
+
+/// Initializes a fresh installation at the absent installation root of
+/// `establishing` (a new application volume): only where its parent exists,
+/// no migration into it is in progress and nothing outside it shows a
+/// previous installation. The root is then created empty, made durable and
+/// owned, and the accepted initialization examines everything again under
+/// that ownership before it acts. An interruption after the root's creation
+/// leaves an empty root or an interrupted initialization, which the next
+/// start initializes or completes. Returns the initialized installation, or
+/// why it was not initialized.
+fn initialize_absent(
+    establishing: &Establishing<'_>,
+    configured: &[ManagedPath],
+    migrations: &Path,
+    err: &mut impl Write,
+) -> Result<Installation, String> {
+    let root = establishing.root;
+    let parent = root.parent().filter(|parent| std::fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir())).ok_or_else(|| {
+        format!(
+            "APP_DATA_ROOT {} does not exist, nor does the directory meant to hold it: the application storage is not mounted; nothing was created",
+            root.display()
+        )
+    })?;
+    migration_remnant(root)?;
+    initialization::examine_outside(establishing.database, establishing.projects).map_err(|e| not_new(&e))?;
+    fresh(root, err);
+    std::fs::DirBuilder::new()
+        .mode(0o750)
+        .create(root)
+        .map_err(|e| format!("APP_DATA_ROOT {} could not be created: {e}; nothing was initialized", root.display()))?;
+    // The root's entry is made durable before anything is published in it.
+    std::fs::File::open(parent).and_then(|directory| directory.sync_all()).map_err(|e| {
+        format!("the creation of APP_DATA_ROOT {} could not be made durable: {e}; nothing was initialized", root.display())
+    })?;
+    let installation =
+        Installation::establish(root, configured).map_err(|e| format!("cannot own the new installation root: {e}; nothing was initialized"))?;
+    let initialized = establishing.initialize(&installation, migrations).map_err(|e| format!("the installation was not initialized: {e}"))?;
+    initialized_fresh(&initialized, err);
+    Ok(installation)
+}
+
+/// Refuses initialization while a migration into `root` is in progress or
+/// was interrupted: its work directory or publication commitment lies beside
+/// the root, and only the migration command may complete it.
+fn migration_remnant(root: &Path) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Ok(()) };
+    for suffix in [".migration", ".migration-publication.json"] {
+        let mut remnant = std::ffi::OsString::from(".");
+        remnant.push(name);
+        remnant.push(suffix);
+        let path = parent.join(remnant);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(format!(
+                "a migration into APP_DATA_ROOT {} is in progress or was interrupted ({} exists): complete it with --migrate-installation; nothing was initialized or created",
+                root.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn fresh(root: &Path, err: &mut impl Write) {
+    let _ = writeln!(err, "{NAME}: no CreatorCrate installation exists at APP_DATA_ROOT {}: initializing a new installation", root.display());
+}
+
+fn initialized_fresh(initialized: &Initialized, err: &mut impl Write) {
+    let _ = writeln!(err, "{NAME}: new installation {:?} initialized; authentication disabled", initialized.installation);
+}
+
 /// Establishes the installation's authentication authority before anything
-/// else of the installation is used, or refuses unchanged.
-fn establish_authority(installation: &Installation, database: &Path, err: &mut impl Write) -> Result<(), String> {
+/// else of the installation is used, or refuses unchanged. An installation
+/// examined as fresh is initialized directly.
+fn establish_authority(installation: &Installation, establishing: &Establishing<'_>, err: &mut impl Write) -> Result<(), String> {
     installation
-        .refuse_foreign_database_holders(database)
+        .refuse_foreign_database_holders(establishing.database)
         .map_err(|e| format!("another process holds the application database, so this deployment does not start: {e}"))?;
-    let standing = installation.standing().map_err(|e| format!("cannot establish the installation's standing: {e}"))?;
+    let standing =
+        installation.standing().map_err(|e| format!("cannot establish the installation's standing: {e}; {RECOVERY_GUIDANCE}"))?;
     match standing {
         Standing::Established { .. } => Ok(()),
         Standing::InterruptedPreparation(Origin::Conversion) => match installation.recover_conversion() {
@@ -452,19 +723,54 @@ fn establish_authority(installation: &Installation, database: &Path, err: &mut i
             ),
             Err(e) => Err(format!("the interrupted conversion could not be recovered: {e}")),
         },
-        Standing::Absent => Err(
-            "the installation has no authentication authority; a new installation is established only by the operator's explicit initialization command (--initialize-installation), never by startup; nothing was provisioned"
-                .to_owned(),
-        ),
-        Standing::InterruptedPreparation(Origin::Provisioning) => Err(
-            "the installation's initialization was interrupted; complete it with the operator's initialization command (--initialize-installation); nothing was changed"
-                .to_owned(),
-        ),
+        // Fresh only once the accepted examination finds no evidence of a
+        // previous installation under this ownership.
+        Standing::Absent => {
+            let Some(migrations) = establishing.migrations else {
+                return Err(
+                    "the installation has no authentication authority and this composition cannot initialize a new installation; nothing was provisioned"
+                        .to_owned(),
+                );
+            };
+            match initialization::examine(installation, establishing.database, establishing.projects) {
+                Ok(Eligible::New) => {}
+                Ok(Eligible::Interrupted { .. }) => return Err("the installation's standing changed while it was examined; nothing was changed".to_owned()),
+                Err(e) => return Err(not_new(&e)),
+            }
+            fresh(establishing.root, err);
+            let initialized =
+                establishing.initialize(installation, migrations).map_err(|e| format!("the installation was not initialized: {e}"))?;
+            initialized_fresh(&initialized, err);
+            Ok(())
+        }
+        // The initialization that began it consumed its authority durably
+        // by its preparing evidence, and completes only the attempt's own
+        // identities.
+        Standing::InterruptedPreparation(Origin::Provisioning) => {
+            let Some(migrations) = establishing.migrations else {
+                return Err(
+                    "the installation's initialization was interrupted and this composition cannot complete it; complete it with the operator's initialization command (--initialize-installation); nothing was changed"
+                        .to_owned(),
+                );
+            };
+            let initialized = establishing
+                .initialize(installation, migrations)
+                .map_err(|e| format!("the installation's interrupted initialization could not be completed: {e}"))?;
+            let _ = writeln!(
+                err,
+                "{NAME}: the interrupted initialization was completed: installation {:?}; authentication disabled",
+                initialized.installation
+            );
+            Ok(())
+        }
         Standing::Unconverted | Standing::UnexaminedLegacy => Err(
             "the outgoing authentication authority awaits conversion, which only the operator's offline conversion command performs (--convert-installation), never startup; nothing was converted"
                 .to_owned(),
         ),
-        other => Err(format!("the installation's authentication is not admitted: {}", crate::authentication::AuthError::NotAdmitted(other))),
+        other => Err(format!(
+            "the installation's authentication is not admitted: {}; {RECOVERY_GUIDANCE}",
+            crate::authentication::AuthError::NotAdmitted(other)
+        )),
     }
 }
 
@@ -517,15 +823,22 @@ fn launch<'a, R, W>(installation: &Installation, program: &FrontendProgram<'_>, 
         .ok_or_else(|| "the frontend program, its arguments or the environment hold a NUL byte".to_owned())?;
     let launched = installation.launch_frontend(&prepared, theirs.as_fd()).map_err(|e| e.to_string())?;
     drop(theirs);
-    let exited = launched.exited().try_clone_to_owned().map_err(|e| {
-        // Dropping the frontend kills it.
-        format!("cannot watch the frontend: {e}")
-    });
-    let exited = match exited {
+    #[cfg(test)]
+    let mut launched = launched;
+    #[cfg(test)]
+    if hook::unwatched() {
+        hook::run(&hook::BEFORE_UNWATCH);
+        launched.lose_watch();
+    }
+    let exited = match launched.exited().and_then(|exited| exited.try_clone_to_owned()) {
         Ok(exited) => exited,
         Err(e) => {
-            drop(launched);
-            return Err(e);
+            // The child exists and may hold the installation's locked
+            // description: it stays in custody, killed, until its group is
+            // confirmed ended ([`refuse`]), never dropped unconfirmed.
+            launched.signal(libc::SIGKILL);
+            governed().frontend = Some(launched);
+            return Err(format!("cannot watch the frontend: {e}; it was killed"));
         }
     };
     #[cfg(test)]
@@ -609,42 +922,78 @@ fn retire(
     let retired = crate::retire_services(&engine, reads.as_ref(), code, err);
     // Only what was verified above confirms closure. Dropping the read
     // service never does: a thread it could not join keeps its connection.
-    lifecycle::database_closed(closed && retired.closed);
+    let confirmed = closed && retired.closed;
+    lifecycle::database_closed(confirmed);
     drop(reads);
     drop(engine);
-    settle(timing, retired.code, ending, err)
+    // An unconfirmed closure keeps the installation owned until this process
+    // exits, whether a thread was never joined or a joined one failed to
+    // close its connection: either is incomplete retirement, never the
+    // ordinary failure `retire_services` reports for the latter to a
+    // worker session, whose exit releases its connections.
+    let code = if confirmed { retired.code } else { incomplete(code, err) };
+    settle(timing, code, ending, err)
+}
+
+/// The status of a retirement left incomplete, its installation owned until
+/// this process exits: always [`INCOMPLETE_RETIREMENT`] (A-D01), which takes
+/// precedence over an earlier ordinary failure, so that failure can never
+/// conceal it. The earlier failure was reported where it happened; its
+/// status is named here too.
+fn incomplete(code: u8, err: &mut impl Write) -> u8 {
+    if code != 0 && code != INCOMPLETE_RETIREMENT {
+        let _ = writeln!(err, "{NAME}: incomplete retirement takes precedence over the earlier failure (status {code})");
+    }
+    INCOMPLETE_RETIREMENT
 }
 
 /// Polls the root's retirement within the recorded standing `timing` and the
 /// frontend until the installation is eligible for release and the
 /// frontend's group has ended, kills what remains of that group at the
-/// drain, then releases the installation and confirms the release; or
-/// reports why not, once the frontend's group has ended or by the deadline,
-/// and keeps it owned until the process exits.
+/// drain, then releases the installation and confirms the release within the
+/// same standing ([`relinquish`]); or reports why not, once the frontend's
+/// group has ended or by the deadline, and keeps it owned until the process
+/// exits. Settlement and the group's end count only when both were confirmed
+/// before the deadline: a poll that confirms them at or after it reports an
+/// eventual, not a timely, settlement, which is incomplete retirement and
+/// releases nothing.
 fn settle(timing: Retirement, code: u8, ending: Ending<'_>, err: &mut impl Write) -> u8 {
     let mut killed = false;
     loop {
+        #[cfg(test)]
+        hook::before_settlement(timing);
         let Some(report) = lifecycle::retire_within(timing) else {
+            // Whatever held the installation is gone already; that is timely
+            // only before the deadline.
             let _ = writeln!(err, "{NAME}: connected execution had no root to settle");
+            if Instant::now() >= timing.deadline {
+                let _ = writeln!(err, "{NAME}: the retirement's deadline passed before it ended; retirement incomplete");
+                return incomplete(code.max(1), err);
+            }
             return code.max(1);
         };
         #[cfg(test)]
         hook::settling(report.retirement);
         let observed = ending.covered.then(|| governed().frontend.as_mut().map(Frontend::observe)).flatten();
         let ended = observed.is_none_or(|observed| observed.group_ended);
+        // Read once both observations are complete: what they confirm holds
+        // by now, which is timely only before the deadline.
+        let late = Instant::now() >= report.retirement.deadline;
         if !ended && !killed && Instant::now() >= report.retirement.drain {
             killed = true;
             signal_frontend(libc::SIGKILL);
             let _ = writeln!(err, "{NAME}: the frontend's process group had not ended by the retirement's drain; it was killed");
         }
-        if report.eligible && ended && let Some(installation) = lifecycle::release() {
+        // Eligibility observed in time only admits the release: the deadline
+        // still governs the release itself ([`relinquish`]).
+        if !late && report.eligible && ended && let Some(installation) = lifecycle::release() {
             describe_opening(report.opening.as_ref(), err);
             let code = describe_frontend(observed.and_then(|observed| observed.exit), &ending, code, err);
             governed().frontend = None;
-            drop(installation);
-            return confirm_release(ending.root, readiness(report.opening.as_ref(), code, err), err);
+            let code = readiness(report.opening.as_ref(), code, err);
+            return relinquish(ending.root, installation, report.retirement, code, err);
         }
-        let expired = report.escalation_due() || Instant::now() >= report.retirement.deadline;
+        let expired = late || report.escalation_due();
         if expired || (report.unreleasable() && ended) {
             describe_opening(report.opening.as_ref(), err);
             let code = match observed.filter(|observed| observed.group_ended) {
@@ -654,7 +1003,11 @@ fn settle(timing: Retirement, code: u8, ending: Ending<'_>, err: &mut impl Write
             let _ = writeln!(
                 err,
                 "{NAME}: connected retirement {}: engine {}, authentication {:?}, unsettled {:?}, application database {}, frontend {}; the installation stays owned until this process and every frontend process holding it have exited",
-                if expired { "did not settle by its deadline" } else { "is incomplete" },
+                match (expired, report.eligible && ended) {
+                    (false, _) => "is incomplete",
+                    (true, true) => "settled only after its deadline, eventually and not in time",
+                    (true, false) => "did not settle by its deadline",
+                },
                 if report.engine_ended { "ended" } else { "not ended" },
                 report.authentication.as_ref().map(|(custody, _)| *custody),
                 report.unsettled,
@@ -670,7 +1023,7 @@ fn settle(timing: Retirement, code: u8, ending: Ending<'_>, err: &mut impl Write
                     Some(observed) => format!("not ended (leader {})", observed.exit.map_or("running".to_owned(), |exit| exit.to_string())),
                 },
             );
-            return if code == 0 { INCOMPLETE_RETIREMENT } else { code.max(1) };
+            return incomplete(code, err);
         }
         if matches!(report.authentication, Some((Custody::Retained, _))) {
             lifecycle::resettle();
@@ -679,13 +1032,49 @@ fn settle(timing: Retirement, code: u8, ending: Ending<'_>, err: &mut impl Write
     }
 }
 
+/// Ends a retirement standing `timing` by releasing the installation this
+/// process still holds, then confirming the release ([`confirm_release`]).
+/// The deadline is read again here, at the release boundary, after whatever
+/// ran since settlement or the frontend's end was observed (diagnostics,
+/// custody updates, scheduling): an earlier observation made in time does
+/// not make a later release timely (RET-01). An installation reached only at
+/// or after the deadline is not relinquished: it is kept until the process
+/// exits, and retirement is incomplete.
+fn relinquish(root: &Path, installation: Installation, timing: Retirement, code: u8, err: &mut impl Write) -> u8 {
+    #[cfg(test)]
+    hook::before_relinquishment(timing);
+    if Instant::now() >= timing.deadline {
+        let _ = writeln!(
+            err,
+            "{NAME}: the retirement's deadline passed before this process relinquished the installation; it is kept, not released late, and stays owned until this process exits; retirement incomplete"
+        );
+        governed().retained = Some(installation);
+        return incomplete(code, err);
+    }
+    drop(installation);
+    #[cfg(test)]
+    hook::before_confirmation(timing);
+    confirm_release(root, timing, code, err)
+}
+
 /// Confirms that dropping the last owner of this process released the
 /// installation: a fresh acquisition succeeds only when no holder of the
 /// locked description survives. Contention does not say who holds it.
-fn confirm_release(root: &Path, code: u8, err: &mut impl Write) -> u8 {
+/// Confirmation counts only once complete before the deadline of `timing`:
+/// one complete at or after it shows the installation eventually available,
+/// which this process no longer owns, never a timely retirement.
+fn confirm_release(root: &Path, timing: Retirement, code: u8, err: &mut impl Write) -> u8 {
     match InstallationOwnership::acquire(root) {
         Ok(confirmation) => {
             drop(confirmation);
+            // Read once the acquisition and its own release are complete.
+            if Instant::now() >= timing.deadline {
+                let _ = writeln!(
+                    err,
+                    "{NAME}: this process relinquished the installation, but a fresh acquisition confirmed it free only after the retirement's deadline: it became available eventually, not in time; retirement incomplete"
+                );
+                return incomplete(code, err);
+            }
             let _ = writeln!(err, "{NAME}: installation released");
             code
         }
@@ -694,11 +1083,11 @@ fn confirm_release(root: &Path, code: u8, err: &mut impl Write) -> u8 {
                 err,
                 "{NAME}: installation release not confirmed: its ownership is still held by a holder this process cannot identify; retirement incomplete"
             );
-            if code == 0 { INCOMPLETE_RETIREMENT } else { code }
+            incomplete(code, err)
         }
         Err(e) => {
             let _ = writeln!(err, "{NAME}: installation release not confirmed: {e}; retirement incomplete");
-            if code == 0 { INCOMPLETE_RETIREMENT } else { code }
+            incomplete(code, err)
         }
     }
 }
@@ -736,23 +1125,115 @@ fn describe_opening(opening: Option<&Result<(), crate::authentication::service::
 /// Lets a test act at the composition's startup points, where nothing else
 /// can reach: between the startup examination and the frontend, just before
 /// the frontend is launched, between its launch and its publication, and
-/// between its publication and the execution root; and observe the read
-/// service before retirement and the retirement settlement polls.
+/// between its publication and the execution root; make the launched
+/// frontend's exit unwatchable, acting just before; act just before the
+/// first observation of a failed launch's cleanup, or make its observations
+/// never confirm the group's end, as a member that cannot be ended would;
+/// act on the application store just before its handover to the write
+/// owner; observe the read service before retirement and act before and
+/// observe the retirement settlement polls; and act, with the governing
+/// standing, just before the installation's release boundary and between
+/// its release and the confirming acquisition, as delayed work would.
 #[cfg(test)]
 pub(crate) mod hook {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::installation_ownership::frontend::Observed;
     use crate::jobs::Retirement;
+    use crate::persistence::Store;
     use crate::reads::Reads;
 
     type Work = Box<dyn FnOnce() + Send>;
     pub(crate) type Point = Mutex<Option<Work>>;
     static BEFORE_EXECUTION: Point = Mutex::new(None);
     pub(crate) static BEFORE_LAUNCH: Point = Mutex::new(None);
+    pub(crate) static BEFORE_UNWATCH: Point = Mutex::new(None);
     pub(crate) static BEFORE_PUBLICATION: Point = Mutex::new(None);
     pub(crate) static BEFORE_ROOT: Point = Mutex::new(None);
+    pub(crate) static BEFORE_CLEANUP_OBSERVATION: Point = Mutex::new(None);
+    static UNWATCHED: AtomicBool = AtomicBool::new(false);
+    static UNENDED: AtomicBool = AtomicBool::new(false);
+    type Handing = Box<dyn FnOnce(&Store) + Send>;
+    static BEFORE_HANDOVER: Mutex<Option<Handing>> = Mutex::new(None);
     type Retiring = Box<dyn FnOnce(&Reads) + Send>;
     static BEFORE_RETIREMENT: Mutex<Option<Retiring>> = Mutex::new(None);
+    type Settling = Box<dyn FnOnce(Retirement) + Send>;
+    static BEFORE_SETTLEMENT: Mutex<Option<Settling>> = Mutex::new(None);
+    static BEFORE_RELINQUISHMENT: Mutex<Option<Settling>> = Mutex::new(None);
+    static BEFORE_CONFIRMATION: Mutex<Option<Settling>> = Mutex::new(None);
+
+    /// Runs `work` with the governing standing once, just before the
+    /// installation's release boundary reads the deadline.
+    pub(crate) fn arm_relinquishment(work: impl FnOnce(Retirement) + Send + 'static) {
+        *BEFORE_RELINQUISHMENT.lock().unwrap() = Some(Box::new(work));
+    }
+
+    pub(super) fn before_relinquishment(timing: Retirement) {
+        let work = BEFORE_RELINQUISHMENT.lock().unwrap().take();
+        if let Some(work) = work {
+            work(timing);
+        }
+    }
+
+    /// Runs `work` with the governing standing once, after this process
+    /// released the installation and before the confirming acquisition.
+    pub(crate) fn arm_confirmation(work: impl FnOnce(Retirement) + Send + 'static) {
+        *BEFORE_CONFIRMATION.lock().unwrap() = Some(Box::new(work));
+    }
+
+    pub(super) fn before_confirmation(timing: Retirement) {
+        let work = BEFORE_CONFIRMATION.lock().unwrap().take();
+        if let Some(work) = work {
+            work(timing);
+        }
+    }
+
+    /// The next launched frontend's exit cannot be watched, as when its
+    /// pidfd cannot be opened.
+    pub(crate) fn arm_unwatched() {
+        UNWATCHED.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn unwatched() -> bool {
+        UNWATCHED.swap(false, Ordering::SeqCst)
+    }
+
+    /// No observation of a failed launch's cleanup confirms its group's end.
+    pub(crate) fn arm_unended() {
+        UNENDED.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn unended(observed: Option<Observed>) -> Option<Observed> {
+        match observed {
+            Some(observed) if UNENDED.load(Ordering::SeqCst) => Some(Observed { group_ended: false, ..observed }),
+            observed => observed,
+        }
+    }
+
+    /// Runs `work` with the recorded standing once, just before the first
+    /// settlement poll.
+    pub(crate) fn arm_settlement(work: impl FnOnce(Retirement) + Send + 'static) {
+        *BEFORE_SETTLEMENT.lock().unwrap() = Some(Box::new(work));
+    }
+
+    pub(super) fn before_settlement(timing: Retirement) {
+        let work = BEFORE_SETTLEMENT.lock().unwrap().take();
+        if let Some(work) = work {
+            work(timing);
+        }
+    }
+
+    pub(crate) fn arm_handover(work: impl FnOnce(&Store) + Send + 'static) {
+        *BEFORE_HANDOVER.lock().unwrap() = Some(Box::new(work));
+    }
+
+    pub(super) fn before_handover(store: &Store) {
+        let work = BEFORE_HANDOVER.lock().unwrap().take();
+        if let Some(work) = work {
+            work(store);
+        }
+    }
     /// The retirement every settlement poll of the last composition ran
     /// within, if they all agreed; `None` inside once two differed.
     static SETTLED: Mutex<Option<Option<Retirement>>> = Mutex::new(None);
@@ -803,10 +1284,16 @@ pub(crate) mod hook {
     }
 
     pub(crate) fn reset() {
-        for point in [&BEFORE_EXECUTION, &BEFORE_LAUNCH, &BEFORE_PUBLICATION, &BEFORE_ROOT] {
+        for point in [&BEFORE_EXECUTION, &BEFORE_LAUNCH, &BEFORE_UNWATCH, &BEFORE_PUBLICATION, &BEFORE_ROOT, &BEFORE_CLEANUP_OBSERVATION] {
             *point.lock().unwrap() = None;
         }
+        UNWATCHED.store(false, Ordering::SeqCst);
+        UNENDED.store(false, Ordering::SeqCst);
+        *BEFORE_HANDOVER.lock().unwrap() = None;
         *BEFORE_RETIREMENT.lock().unwrap() = None;
+        *BEFORE_SETTLEMENT.lock().unwrap() = None;
+        *BEFORE_RELINQUISHMENT.lock().unwrap() = None;
+        *BEFORE_CONFIRMATION.lock().unwrap() = None;
         *SETTLED.lock().unwrap() = None;
     }
 }
@@ -817,13 +1304,32 @@ pub(crate) fn standing() -> Option<Retirement> {
     recorded()
 }
 
-/// Clears the process's stop state between in-process compositions.
+/// Records `standing` as the process's retirement standing, as a stop
+/// would, for tests.
+#[cfg(test)]
+pub(crate) fn record(standing: Retirement) -> Retirement {
+    begin(standing).0
+}
+
+/// Whether a launched frontend is still in custody, and whether an
+/// installation is retained until the process exits, for tests.
+#[cfg(test)]
+pub(crate) fn custody() -> (bool, bool) {
+    let governed = governed();
+    (governed.frontend.is_some(), governed.retained.is_some())
+}
+
+/// Clears the process's stop state between in-process compositions, ending
+/// what a composition kept until the process exits as that exit would.
 #[cfg(test)]
 pub(crate) fn reset_stop() {
     let mut governed = governed();
     governed.retirement = None;
-    governed.frontend = None;
+    let frontend = governed.frontend.take();
+    let retained = governed.retained.take();
     drop(governed);
+    drop(frontend);
+    drop(retained);
     hook::reset();
 }
 

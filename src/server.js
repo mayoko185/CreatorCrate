@@ -7,7 +7,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConfig, ConfigError } from './config.js';
 import { validateMounts, FilesystemError } from './filesystem.js';
 import { ensurePreviewRoot, StorageError } from './storage/path-manager.js';
-import { openDatabase, runMigrations, closeDatabase, DatabaseError } from './db.js';
+import {
+  openDatabase, runMigrations, assertMigrationsApplied, closeDatabase, DatabaseError,
+} from './db.js';
 import { createBackupService } from './services/backup-service.js';
 import { createAutomaticProjectScanScheduler } from './services/automatic-project-scan-scheduler.js';
 import { createReleaseNotificationScheduler } from './services/release-notification-scheduler.js';
@@ -362,14 +364,22 @@ export async function main({ createNativeComposition = null } = {}) {
 
   let db;
   try {
-    db = openDatabase(config.databasePath);
+    db = openDatabase(config.databasePath, { existing: Boolean(hosted) });
   } catch (err) {
     await endHostSession();
     throw err;
   }
 
   try {
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    const migrations = fileURLToPath(new URL('../migrations', import.meta.url));
+    if (hosted) {
+      // The host's native initializer is the only migration authority of the
+      // hosted composition; it ran under installation ownership before this
+      // frontend was launched, so this only confirms its result.
+      assertMigrationsApplied(db, migrations);
+    } else {
+      runMigrations(db, migrations);
+    }
   } catch (err) {
     closeDatabase(db);
     await endHostSession();

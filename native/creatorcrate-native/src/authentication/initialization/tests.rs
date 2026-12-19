@@ -1,9 +1,11 @@
-//! The operator's initialization: positive authority over a genuinely new
-//! installation only, durable consumption, accurate classification and
-//! completion of an interrupted initialization, refusal of everything else
-//! unchanged, and (ignored unless the fixture names the release worker) the
-//! actual command and the deployment entrypoint across process boundaries.
+//! Initialization: positive authority over a genuinely new installation
+//! only, durable consumption, accurate classification and completion of an
+//! interrupted initialization, refusal of everything else unchanged, and
+//! (ignored unless the fixture names the release worker) the actual command
+//! and the deployment entrypoint's direct initialization across process
+//! boundaries.
 
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -325,75 +327,95 @@ fn the_initialization_reserves_within_the_new_authority_allocation() {
     eprintln!("INITIALIZATION reservation bytes={opening} allocation total={:?}", calculated.total_bytes());
 }
 
-/// The release worker's operator command and deployment entrypoint, as
-/// separate processes: a competing owner refuses the command, the command
-/// initializes once and then refuses, an interrupted initialization made
-/// here is refused by startup and completed by the command, and startup
-/// then proceeds without confirmation, launching its frontend only then and
-/// releasing the installation at its end. Needs `CREATORCRATE_CONNECTED_WORKER`.
+/// The release worker's deployment entrypoint and operator command, as
+/// separate processes. Ordinary startup initializes a fresh installation
+/// directly, over an existing empty root and over an absent one, and
+/// launches the frontend at once; a later start initializes nothing and
+/// keeps the authority; and an interrupted initialization is completed by
+/// ordinary startup. The operator command, kept for administrative use,
+/// refuses a competing owner, initializes once and then refuses.
+/// Needs `CREATORCRATE_CONNECTED_WORKER`.
 #[test]
 #[ignore = "runs the release worker; the fixture names it"]
 fn the_operator_command_and_startup_across_processes() {
     let worker = PathBuf::from(std::env::var_os("CREATORCRATE_CONNECTED_WORKER").expect("CREATORCRATE_CONNECTED_WORKER"));
     let site = Site::new();
+    std::fs::create_dir(&site.projects).unwrap();
+    std::fs::write(site.projects.join("artwork.png"), b"artwork").unwrap();
     let marker = site.scratch.path.join("launched");
     let frontend = site.scratch.path.join("frontend.sh");
     std::fs::write(&frontend, format!("#!/bin/sh\ntouch {}\nsleep 2\nexit 0\n", marker.display())).unwrap();
     std::fs::set_permissions(&frontend, std::fs::Permissions::from_mode(0o755)).unwrap();
     let initialize = |site: &Site| worker_run(&worker, site, &["--initialize-installation".as_ref(), site.root.as_os_str(), migrations().as_os_str()]);
-    let serve = |site: &Site| {
-        let sh = Path::new("/bin/sh");
-        worker_run(&worker, site, &["--serve".as_ref(), sh.as_os_str(), frontend.as_os_str(), frontend.as_os_str(), migrations().as_os_str()])
-    };
+    let sh = Path::new("/bin/sh");
+    let migrations = migrations();
+    let serve_args = [OsStr::new("--serve"), sh.as_os_str(), frontend.as_os_str(), frontend.as_os_str(), migrations.as_os_str()];
+    let serve = |site: &Site| worker_run(&worker, site, &serve_args);
 
-    // Startup never initializes, and launches no frontend.
+    // A fresh installation is initialized by ordinary startup and served at once.
     let (code, text) = serve(&site);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(text.contains("established only by the operator's explicit initialization command"), "{text}");
-    assert!(!marker.exists() && site.listing().is_empty());
-
-    // A competing owner (this process) refuses the command unchanged.
-    let held = InstallationOwnership::acquire(&site.root).unwrap();
-    let (code, text) = initialize(&site);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(text.contains("cannot own the installation"), "{text}");
-    drop(held);
-    assert!(site.listing().is_empty());
-
-    let (code, text) = initialize(&site);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("initialized: installation"), "{text}");
+    assert!(text.contains("initializing a new installation") && text.contains("frontend launched"), "{text}");
+    assert!(text.contains("authentication was ready") && text.contains("installation released"), "{text}");
+    assert!(marker.exists(), "the frontend launched after establishment");
+    let established = site.standing();
+    assert!(matches!(established, Standing::Established { .. }));
+    assert_eq!(std::fs::read(site.projects.join("artwork.png")).unwrap(), b"artwork");
+
+    // A later start initializes nothing and keeps the authority; the command refuses.
+    std::fs::remove_file(&marker).unwrap();
+    let (code, text) = serve(&site);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(marker.exists() && !text.contains("new installation"), "{text}");
+    assert_eq!(site.standing(), established);
     let (code, text) = initialize(&site);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("already initialized"), "{text}");
 
-    // Ordinary startup proceeds with no confirmation, and releases.
-    std::fs::create_dir(&site.projects).unwrap();
-    let (code, text) = serve(&site);
+    // An absent root (a new application volume) is created and initialized.
+    let absent = Site::new();
+    std::fs::remove_dir(&absent.root).unwrap();
+    std::fs::create_dir(&absent.projects).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    let (code, text) = serve(&absent);
     assert_eq!(code, Some(0), "{text}");
-    assert!(marker.exists(), "the frontend launched after establishment");
-    assert!(text.contains("authentication was ready") && text.contains("installation released"), "{text}");
-    assert!(InstallationOwnership::acquire(&site.root).is_ok());
+    assert!(text.contains("initializing a new installation") && marker.exists(), "{text}");
+    assert!(matches!(absent.standing(), Standing::Established { .. }));
 
-    // An interrupted initialization: startup refuses it, the command completes it.
+    // The administrative command: a competing owner (this process) refuses
+    // it unchanged; it initializes once and then refuses.
+    let admin = Site::new();
+    let held = InstallationOwnership::acquire(&admin.root).unwrap();
+    let (code, text) = initialize(&admin);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("cannot own the installation"), "{text}");
+    drop(held);
+    assert!(admin.listing().is_empty());
+    let (code, text) = initialize(&admin);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("initialized: installation"), "{text}");
+    let (code, text) = initialize(&admin);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("already initialized"), "{text}");
+
+    // An interrupted initialization is completed by ordinary startup.
     let interrupted = Site::new();
+    std::fs::create_dir(&interrupted.projects).unwrap();
     std::fs::remove_file(&marker).unwrap();
     stop::arm(Stop::AfterDatabase);
     interrupted.initialize().unwrap_err();
-    let (code, text) = serve(&interrupted);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(text.contains("initialization was interrupted") && !marker.exists(), "{text}");
     assert_eq!(interrupted.standing(), Standing::InterruptedPreparation(Origin::Provisioning));
-    let (code, text) = initialize(&interrupted);
+    let (code, text) = serve(&interrupted);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("an interrupted initialization completed"), "{text}");
+    assert!(text.contains("the interrupted initialization was completed") && !text.contains("initializing a new installation"), "{text}");
+    assert!(marker.exists());
     assert!(matches!(interrupted.standing(), Standing::Established { .. }));
 }
 
 /// Runs the release worker with `args` in `site`'s configuration (its own
 /// temporary directory, outside the installation root); its exit status and
 /// output.
-fn worker_run(worker: &Path, site: &Site, args: &[&std::ffi::OsStr]) -> (Option<i32>, String) {
+fn worker_run(worker: &Path, site: &Site, args: &[&OsStr]) -> (Option<i32>, String) {
     let temporary = site.scratch.path.join("tmp");
     std::fs::create_dir_all(&temporary).unwrap();
     let output = Command::new(worker)

@@ -448,6 +448,144 @@ pub(crate) fn inspect(encoded: &str) -> Inspected {
     }
 }
 
+/// [`node_base64_len`] of a field read one character at a time: the bytes
+/// emitted and the decoder's bound, from counters alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Base64Count {
+    units: usize,
+    /// What the walk emits before any bound applies; the bound only cuts it
+    /// short, so the bounded count is the smaller of the two.
+    walked: usize,
+    held: u8,
+    /// An `=` unit ended the walk.
+    stopped: bool,
+    /// Whether the last character, and the one before it, is `=`.
+    last: bool,
+    before_last: bool,
+}
+
+impl Base64Count {
+    pub(crate) fn push(&mut self, c: char) {
+        let mut units = [0u16; 2];
+        for &unit in c.encode_utf16(&mut units).iter() {
+            self.units += 1;
+            if self.stopped {
+                continue;
+            }
+            match unit as u8 {
+                b'=' => self.stopped = true,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'/' | b'_' => {
+                    self.held += 1;
+                    if self.held >= 2 {
+                        self.walked += 1;
+                    }
+                    if self.held == 4 {
+                        self.held = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.before_last = self.last;
+        self.last = c == '=';
+    }
+
+    /// The bytes emitted and the decoder's bound.
+    pub(crate) fn finish(&self) -> (usize, usize) {
+        let (last, before_last) = (self.last, self.before_last);
+        let capacity = base64_capacity(self.units, |i| match self.units - 1 - i {
+            0 => last,
+            1 => last && before_last,
+            _ => false,
+        });
+        (self.walked.min(capacity), capacity)
+    }
+}
+
+/// [`inspect`] of an encoded credential read one character at a time, for
+/// sizing a credential held inside a larger record without materializing
+/// it: the same fields, parameters and decoded lengths, and the encoded
+/// form's UTF-8 length. It keeps only counters, three saturating parameters
+/// and whether the algorithm field still reads `scrypt`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Inspection {
+    /// The `$`-separated field being read: 0 to 5, then too many.
+    field: usize,
+    /// Characters of the current field.
+    length: usize,
+    /// The algorithm field is not `scrypt`.
+    algorithm_differs: bool,
+    parameters: [u64; 3],
+    /// A parameter is not `^[1-9]\d*$`, or the salt or key field is empty.
+    malformed: bool,
+    salt: Base64Count,
+    key: Base64Count,
+    bytes: usize,
+}
+
+impl Inspection {
+    pub(crate) fn push(&mut self, c: char) {
+        self.bytes = self.bytes.saturating_add(c.len_utf8());
+        if c == '$' {
+            self.end_field();
+            self.field = self.field.saturating_add(1);
+            self.length = 0;
+            return;
+        }
+        match self.field {
+            0 => {
+                if !c.is_ascii() || "scrypt".as_bytes().get(self.length) != Some(&(c as u8)) {
+                    self.algorithm_differs = true;
+                }
+            }
+            1..=3 => {
+                let parameter = &mut self.parameters[self.field - 1];
+                match c {
+                    '0' if self.length == 0 => self.malformed = true,
+                    '0'..='9' => *parameter = parameter.saturating_mul(10).saturating_add(u64::from(c as u8 - b'0')),
+                    _ => self.malformed = true,
+                }
+            }
+            4 => self.salt.push(c),
+            5 => self.key.push(c),
+            _ => {}
+        }
+        self.length = self.length.saturating_add(1);
+    }
+
+    pub(crate) fn push_str(&mut self, text: &str) {
+        text.chars().for_each(|c| self.push(c));
+    }
+
+    fn end_field(&mut self) {
+        match self.field {
+            0 if self.length != "scrypt".len() => self.algorithm_differs = true,
+            1..=5 if self.length == 0 => self.malformed = true,
+            _ => {}
+        }
+    }
+
+    /// What [`inspect`] finds for the characters pushed, and their UTF-8
+    /// length.
+    pub(crate) fn finish(mut self) -> (Inspected, usize) {
+        self.end_field();
+        if self.field != 5 || self.algorithm_differs || self.malformed {
+            return (Inspected::Invalid, self.bytes);
+        }
+        let (key, _) = self.key.finish();
+        if key == 0 {
+            return (Inspected::EmptyKey, self.bytes);
+        }
+        let (salt, _) = self.salt.finish();
+        let [n, r, p] = self.parameters;
+        let inspected = match Cost::admit(n, r, p) {
+            Ok(cost) => Inspected::Usable { cost, salt, key },
+            Err(refusal) => Inspected::Refused(refusal),
+        };
+        (inspected, self.bytes)
+    }
+}
+
 /// Reads `encoded` as `isValidPasswordHash` and `verifyPassword` do. It
 /// holds only the decoded salt and key, each allocated at exactly the size
 /// [`inspect`] reports.

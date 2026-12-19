@@ -1,13 +1,17 @@
-//! Explicit one-time operator initialization of a genuinely new installation
-//! (NAA-R11-02-DEP-03 Option A, MS-DEP03-R1 and R2).
+//! One-time initialization of a genuinely new installation
+//! (NAA-R11-02-DEP-03 Option A, MS-DEP03-R1 and R2, as amended by
+//! DBF-L4-WP2B-C-C1 and the user-approved direct automatic initialization
+//! of DBF-L4-WP2B-C-C2).
 //!
 //! [`initialize`] is the only production constructor of a
-//! [`ProvisioningAuthority`], and only the operator's
-//! `--initialize-installation` command calls it, naming the installation
-//! root it is meant for; startup never does. Missing files never authorize
-//! anything: the command itself is the operator's positive authority, and
-//! it is exercised only where everything it can examine under the
-//! installation's ownership is consistent with a genuinely new installation:
+//! [`ProvisioningAuthority`]. Its callers are ordinary startup
+//! (`connected`), which initializes a fresh installation directly, with no
+//! operator step, and completes an interrupted initialization; and the
+//! operator's `--initialize-installation` command, kept for administrative
+//! use. The authority is exercised only where everything examinable under
+//! the installation's ownership shows no evidence of a previous
+//! installation ([`examine`]). A complete loss of every such evidence
+//! cannot be told from a new installation, and is accepted as one:
 //!
 //! - no other process holds the application database (the supplementary
 //!   probe);
@@ -28,17 +32,17 @@
 //!
 //! Every other standing is refused unchanged: an established installation,
 //! an outgoing authority awaiting conversion, ambiguity and damaged or lost
-//! authority (whose reconstruction is NAA-WP7's, never this command's).
+//! authority (whose reconstruction is NAA-WP7's, never initialization's).
 //!
 //! **Consumption.** The authority is consumed durably by the provisioning's
 //! own `Preparing(Provisioning)` evidence, published first: from then on the
 //! installation is no longer absent. The application database is created
 //! next (the native initializer, `Creation::Authorized`), then the
 //! authentication store is established and verified, and `Active` evidence
-//! completes the installation, after which ordinary startup proceeds without
-//! any confirmation and this command refuses. An interruption leaves
-//! `InterruptedPreparation(Provisioning)`, which startup refuses as an
-//! incomplete initialization and only this command completes: under the same
+//! completes the installation, after which ordinary startup proceeds as for
+//! any established installation and initialization refuses. An interruption leaves
+//! `InterruptedPreparation(Provisioning)`, which ordinary startup and the
+//! operator's command both complete, and nothing else does: under the same
 //! identities, once the root still holds nothing but what the attempt itself
 //! creates, the attempt's own authentication storage (positively identified)
 //! is removed and established again with a fresh pepper (no frontend ran, so
@@ -201,21 +205,54 @@ pub(crate) mod stop {
     }
 }
 
-/// Initializes the new installation `installation` owns for `request`, or
-/// completes its interrupted initialization (see the module documentation).
-/// Only the operator's initialization command calls it.
-pub(crate) fn initialize(installation: &Installation, request: Request<'_>) -> Result<Initialized, InitializationError> {
+/// What [`examine`] found eligible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Eligible {
+    /// A genuinely new installation: no evidence of a previous one.
+    New,
+    /// An interrupted initialization of these identities, whose authority
+    /// its preparing evidence already consumed.
+    Interrupted { installation: Identity, store: Identity },
+}
+
+/// Examines, changing nothing, whether `installation` may be initialized for
+/// the application database `database` and the projects root `projects`:
+/// exactly the conditions [`initialize`] establishes before it acts.
+pub(crate) fn examine(installation: &Installation, database: &Path, projects: &Path) -> Result<Eligible, InitializationError> {
     installation.admissible()?;
-    installation.refuse_foreign_database_holders(request.database).map_err(InitializationError::Holder)?;
-    let attempt = match installation.standing()? {
-        Standing::Absent => None,
+    installation.refuse_foreign_database_holders(database).map_err(InitializationError::Holder)?;
+    let eligible = match installation.standing()? {
+        Standing::Absent => Eligible::New,
         Standing::InterruptedPreparation(Origin::Provisioning) => match evidence::read(&installation.root)? {
-            Some((Evidence::Preparing { installation, store, origin: Origin::Provisioning }, _)) => Some((installation, store)),
+            Some((Evidence::Preparing { installation, store, origin: Origin::Provisioning }, _)) => {
+                Eligible::Interrupted { installation, store }
+            }
             _ => return Err(InitializationError::Unidentified),
         },
         other => return Err(InitializationError::Standing(other)),
     };
-    pristine(installation, &request, attempt.is_some())?;
+    pristine(installation, database, projects, eligible != Eligible::New)?;
+    Ok(eligible)
+}
+
+/// Examines, changing nothing and owning nothing, what lies outside an
+/// installation root that does not exist yet: the application database and
+/// its companions must be absent, and the projects root absent or free of
+/// another installation's content. Advisory only: [`initialize`] examines
+/// everything again under the new root's ownership.
+pub(crate) fn examine_outside(database: &Path, projects: &Path) -> Result<(), InitializationError> {
+    database_absent(database)?;
+    projects_eligible(projects)
+}
+
+/// Initializes the new installation `installation` owns for `request`, or
+/// completes its interrupted initialization (see the module documentation).
+/// Called only by the callers the module documentation names.
+pub(crate) fn initialize(installation: &Installation, request: Request<'_>) -> Result<Initialized, InitializationError> {
+    let attempt = match examine(installation, request.database, request.projects)? {
+        Eligible::New => None,
+        Eligible::Interrupted { installation, store } => Some((installation, store)),
+    };
 
     let pepper = secrets::pepper().map_err(|error| InitializationError::Random(error.0))?;
     let (identity, store) = match attempt {
@@ -278,7 +315,7 @@ pub(super) fn authority_octets(record: &Authority) -> u64 {
 /// Confirms that the installation holds nothing a genuinely new
 /// installation does not, beside what an interrupted initialization
 /// (`interrupted`) itself creates.
-fn pristine(installation: &Installation, request: &Request<'_>, interrupted: bool) -> Result<(), InitializationError> {
+fn pristine(installation: &Installation, database_path: &Path, projects_path: &Path, interrupted: bool) -> Result<(), InitializationError> {
     // The canonical root the installation was established at.
     let root = installation.directory_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let beneath = |path: &Path| {
@@ -288,8 +325,8 @@ fn pristine(installation: &Installation, request: &Request<'_>, interrupted: boo
             _ => None,
         }
     };
-    let database = beneath(request.database);
-    let projects = beneath(request.projects);
+    let database = beneath(database_path);
+    let projects = beneath(projects_path);
 
     let listing = rustix::fs::Dir::read_from(&installation.root).map_err(|errno| AuthError::Access { object: Object::Root, errno })?;
     for entry in listing {
@@ -310,18 +347,31 @@ fn pristine(installation: &Installation, request: &Request<'_>, interrupted: boo
         }
     }
     if !interrupted {
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let mut path = request.database.as_os_str().to_owned();
-            path.push(suffix);
-            match std::fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(InitializationError::NotPristine(Obstacle::Database(PathBuf::from(path)))),
-            }
+        database_absent(database_path)?;
+    }
+    projects_eligible(projects_path)
+}
+
+/// Confirms that neither the application database nor any of its companions
+/// exists.
+fn database_absent(database: &Path) -> Result<(), InitializationError> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(InitializationError::NotPristine(Obstacle::Database(PathBuf::from(path)))),
         }
     }
-    match std::fs::symlink_metadata(request.projects) {
+    Ok(())
+}
+
+/// Confirms that the projects root is absent, or a readable directory
+/// holding no content another installation manages.
+fn projects_eligible(projects: &Path) -> Result<(), InitializationError> {
+    match std::fs::symlink_metadata(projects) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(metadata) if metadata.is_dir() => projects_without_application_content(request.projects),
+        Ok(metadata) if metadata.is_dir() => projects_without_application_content(projects),
         _ => Err(InitializationError::NotPristine(Obstacle::Projects)),
     }
 }

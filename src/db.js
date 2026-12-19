@@ -10,15 +10,17 @@ export class DatabaseError extends Error {
   }
 }
 
-function readMigrations(migrationsDir) {
-  const entries = fs.readdirSync(migrationsDir);
-  return entries
+function migrationFilenames(migrationsDir) {
+  return fs.readdirSync(migrationsDir)
     .filter((name) => name.endsWith('.sql'))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
-    .map((name) => ({
-      filename: name,
-      sql: fs.readFileSync(path.join(migrationsDir, name), 'utf8'),
-    }));
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+function readMigrations(migrationsDir) {
+  return migrationFilenames(migrationsDir).map((name) => ({
+    filename: name,
+    sql: fs.readFileSync(path.join(migrationsDir, name), 'utf8'),
+  }));
 }
 
 /**
@@ -54,9 +56,15 @@ export function registerSqlFunctions(db) {
   return db;
 }
 
-export function openDatabase(databasePath) {
+/**
+ * Opens the application database. With `existing`, as a frontend launched by
+ * the native host opens it, only an existing file is attached: the host's
+ * initializer has already established it, and a missing file is never
+ * created here.
+ */
+export function openDatabase(databasePath, { existing = false } = {}) {
   try {
-    const db = new Database(databasePath);
+    const db = new Database(databasePath, { fileMustExist: existing });
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     registerSqlFunctions(db);
@@ -113,6 +121,45 @@ export function runMigrations(db, migrationsDir) {
     } finally {
       db.pragma(`foreign_keys = ${priorForeignKeys ? 'ON' : 'OFF'}`);
     }
+  }
+}
+
+/**
+ * Confirms, without changing anything, that every migration in
+ * `migrationsDir` is recorded as applied. A frontend launched by the native
+ * host never migrates the application database: the host's native
+ * initializer is the composition's only migration authority and runs under
+ * installation ownership before the frontend exists. A pending migration
+ * here means the frontend and its host disagree, so startup is refused
+ * rather than migrating outside that ownership.
+ *
+ * The ledger is found as the native initializer finds it: SQLite table names
+ * are case-insensitive, so any case of `schema_migrations` is the ledger, and
+ * a database the host accepted is never refused here for its table name's
+ * case. Recorded filenames are still compared exactly.
+ */
+export function assertMigrationsApplied(db, migrationsDir) {
+  const ledger = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations' COLLATE NOCASE")
+    .pluck()
+    .get();
+  if (!ledger) {
+    throw new DatabaseError('The application database has no migration ledger; the native host initializes it before launching the frontend.');
+  }
+  let recorded;
+  try {
+    recorded = db.prepare('SELECT filename FROM schema_migrations').pluck().all();
+  } catch (err) {
+    throw new DatabaseError('The application database\'s migration ledger cannot be read; the native host initializes it before launching the frontend.', { cause: err });
+  }
+  const completed = new Set(recorded);
+  const pending = migrationFilenames(migrationsDir).filter((filename) => !completed.has(filename));
+  if (pending.length > 0) {
+    const named = pending.slice(0, 5).join(', ');
+    const more = pending.length > 5 ? ` and ${pending.length - 5} more` : '';
+    throw new DatabaseError(
+      `The native host has not applied migration(s) ${named}${more}; a frontend launched by the native host never migrates the application database.`,
+    );
   }
 }
 

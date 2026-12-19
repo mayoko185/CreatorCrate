@@ -134,15 +134,30 @@ pub(super) fn lookup(dir: impl AsFd, name: &str, object: Object) -> Result<Optio
 /// symbolic link and never blocking on a FIFO, and accepts it only as an
 /// acceptable `object`. `None` when nothing has that name.
 pub(super) fn open_file(dir: impl AsFd, name: &str, object: Object) -> Result<Option<(File, FileId)>, AuthError> {
+    open_file_traced(dir, name, object).map_err(|(_, error)| error)
+}
+
+/// The step of [`open_file`] an error came from, for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Opening {
+    /// Opening the name.
+    Open,
+    /// Identifying and checking the opened object.
+    Inspect,
+}
+
+/// [`open_file`], naming the step each error came from.
+pub(super) fn open_file_traced(dir: impl AsFd, name: &str, object: Object) -> Result<Option<(File, FileId)>, (Opening, AuthError)> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let fd = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => return Err(questionable(object, Defect::SymbolicLink)),
-        Err(errno) => return Err(AuthError::Access { object, errno }),
+        Err(Errno::LOOP) => return Err((Opening::Open, questionable(object, Defect::SymbolicLink))),
+        Err(errno) => return Err((Opening::Open, AuthError::Access { object, errno })),
     };
-    let stat = rustix::fs::fstat(&fd).map_err(|errno| AuthError::Access { object, errno })?;
-    check(&stat, object)?;
+    let inspect = |error| (Opening::Inspect, error);
+    let stat = rustix::fs::fstat(&fd).map_err(|errno| inspect(AuthError::Access { object, errno }))?;
+    check(&stat, object).map_err(inspect)?;
     Ok(Some((File::from(fd), FileId::of(&stat))))
 }
 
@@ -405,7 +420,7 @@ pub(super) fn credential_valid(record: &serde_json::Map<String, serde_json::Valu
 }
 
 /// `^[a-z0-9](?:[a-z0-9_.-]{1,62}[a-z0-9])?$`.
-fn username_valid(username: &str) -> bool {
+pub(super) fn username_valid(username: &str) -> bool {
     let b = username.as_bytes();
     let edge = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let inner = |c: &u8| edge(c) || matches!(c, b'_' | b'.' | b'-');

@@ -23,9 +23,13 @@
 //! descriptor, clears its signal mask and executes the program with the
 //! prepared environment.
 //!
-//! **Custody.** The frontend is held from `fork` until it is reaped. Its exit
-//! is observed through a pidfd, which does not reap it; it is reaped only by
-//! [`Frontend::observe`]. Its process group is signalled only while the
+//! **Custody.** The frontend is held from `fork` until it is reaped: once a
+//! child exists, every outcome of the launch hands it over in custody, never
+//! reaps or abandons it here. Its exit is observed through a pidfd, which does
+//! not reap it; a child whose pidfd cannot be opened is still in custody, its
+//! exit unwatchable ([`Frontend::exited`] fails), and its caller ends it as a
+//! failed launch. It is reaped only by [`Frontend::observe`], which never
+//! waits. Its process group is signalled only while the
 //! group can still exist under its number: before the leader is reaped, or
 //! while the group is not yet confirmed empty. Members of the group that this
 //! process inherits as orphans (it is their reaper as PID 1 of a container)
@@ -113,16 +117,14 @@ impl std::fmt::Display for Exit {
     }
 }
 
-/// Why no frontend was launched. Nothing is in custody.
+/// Why no frontend was launched: no child was created, so nothing is in
+/// custody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchError {
     /// Preparing `/dev/null` failed (`errno`).
     Prepare(i32),
     /// `fork` failed (`errno`).
     Fork(i32),
-    /// The child was created but its exit cannot be observed (`pidfd_open`
-    /// failed, `errno`); it was killed and, where possible, reaped.
-    Watch(i32),
 }
 
 impl std::fmt::Display for LaunchError {
@@ -130,7 +132,6 @@ impl std::fmt::Display for LaunchError {
         match self {
             LaunchError::Prepare(errno) => write!(f, "preparing the launch failed (errno {errno})"),
             LaunchError::Fork(errno) => write!(f, "fork failed (errno {errno})"),
-            LaunchError::Watch(errno) => write!(f, "the frontend's exit cannot be observed (errno {errno}); it was killed"),
         }
     }
 }
@@ -148,7 +149,9 @@ pub(crate) struct Observed {
 /// The launched frontend in custody.
 pub(crate) struct Frontend {
     pid: libc::pid_t,
-    pidfd: OwnedFd,
+    /// Readable once the leader has exited; `Err` holds why its pidfd could
+    /// not be opened (`errno`).
+    pidfd: Result<OwnedFd, i32>,
     exit: Option<Exit>,
     group_ended: bool,
 }
@@ -215,21 +218,19 @@ pub(super) fn launch(program: &Program, ownership: BorrowedFd<'_>, channel: Borr
     unsafe {
         libc::setpgid(pid, pid);
     }
+    // A child exists from here on, so it is handed over in custody whatever
+    // follows: reaping it here would need a wait no deadline bounds, and
+    // killing only its leader could leave members of its group holding the
+    // locked description unconfirmed.
     // SAFETY: pidfd_open on the unreaped child; the result is checked.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if pidfd < 0 {
-        let error = errno();
-        // SAFETY: the child is unreaped, so its identifier still names it.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            let mut status = 0;
-            libc::waitpid(pid, &mut status, 0);
-        }
-        return Err(LaunchError::Watch(error));
-    }
-    // SAFETY: pidfd_open returned a new descriptor owned here alone; it is
-    // close-on-exec by definition.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
+    let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let pidfd = if opened < 0 {
+        Err(errno())
+    } else {
+        // SAFETY: pidfd_open returned a new descriptor owned here alone; it
+        // is close-on-exec by definition.
+        Ok(unsafe { OwnedFd::from_raw_fd(opened as RawFd) })
+    };
     Ok(Frontend { pid, pidfd, exit: None, group_ended: false })
 }
 
@@ -293,9 +294,20 @@ unsafe fn exec_child(
 }
 
 impl Frontend {
-    /// Readable once the leader has exited (reaped or not).
-    pub(crate) fn exited(&self) -> BorrowedFd<'_> {
-        self.pidfd.as_fd()
+    /// Readable once the leader has exited (reaped or not); fails when the
+    /// leader's pidfd could not be opened at launch.
+    pub(crate) fn exited(&self) -> io::Result<BorrowedFd<'_>> {
+        match &self.pidfd {
+            Ok(pidfd) => Ok(pidfd.as_fd()),
+            Err(errno) => Err(io::Error::from_raw_os_error(*errno)),
+        }
+    }
+
+    /// A launch whose exit cannot be watched, as when `pidfd_open` fails: the
+    /// child is in custody without its pidfd.
+    #[cfg(test)]
+    pub(crate) fn lose_watch(&mut self) {
+        self.pidfd = Err(libc::EMFILE);
     }
 
     /// Reaps the leader once it has exited, then every member of its group

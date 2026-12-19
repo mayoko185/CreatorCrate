@@ -27,6 +27,8 @@ mod durable;
 #[cfg(target_os = "linux")]
 mod effects_qualification;
 #[cfg(target_os = "linux")]
+mod elevation;
+#[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod fs_qualification;
@@ -42,6 +44,8 @@ mod issuance;
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "borrowing through the root (`serve`) awaits its web adoption")]
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod migration;
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod persistence;
@@ -123,14 +127,16 @@ const PRODUCTION_FLAG: &str = "--production";
 #[cfg(target_os = "linux")]
 const SERVE_FLAG: &str = "--serve";
 /// The operator's explicit one-time initialization of a genuinely new
-/// installation (NAA-R11-02-DEP-03), followed by the installation root it is
+/// installation (NAA-R11-02-DEP-03), kept for administrative use: ordinary
+/// startup initializes a fresh installation itself through the same
+/// initialization (DBF-L4-WP2B-C-C2). Followed by the installation root it is
 /// meant for, which must be the configured `APP_DATA_ROOT`, and the
 /// application's migration directory, both absolute; configured by the same
 /// environment as [`SERVE_FLAG`] (`APP_DATA_ROOT`, `DATABASE_PATH`,
 /// `PROJECTS_ROOT`). It owns the installation, creates the application
 /// database and provisions authentication (disabled, a fresh pepper), or
 /// completes an interrupted initialization, and refuses anything else
-/// (`authentication::initialization`). Startup never runs it.
+/// (`authentication::initialization`), as startup does.
 #[cfg(target_os = "linux")]
 const INITIALIZE_INSTALLATION_FLAG: &str = "--initialize-installation";
 /// The operator's explicit one-time offline conversion of an existing
@@ -145,6 +151,19 @@ const INITIALIZE_INSTALLATION_FLAG: &str = "--initialize-installation";
 /// and refuses anything else. Startup never runs it.
 #[cfg(target_os = "linux")]
 const CONVERT_INSTALLATION_FLAG: &str = "--convert-installation";
+/// The operator's offline migration of an existing installation's
+/// application data to the approved storage (NAA-QUAL-D02), followed by the
+/// existing installation root, the new installation root, which must be the
+/// configured `APP_DATA_ROOT` and must not exist yet, and the same three
+/// confirmations as [`CONVERT_INSTALLATION_FLAG`], in any order; configured
+/// by the same environment as [`SERVE_FLAG`], the application database
+/// located within each root as `DATABASE_PATH` is within `APP_DATA_ROOT`.
+/// It owns the existing installation, qualifies the destination storage,
+/// copies and verifies the complete installation and publishes it in one
+/// no-replace rename (`migration`). The existing installation is never
+/// changed. Startup never runs it.
+#[cfg(target_os = "linux")]
+const MIGRATE_INSTALLATION_FLAG: &str = "--migrate-installation";
 /// The operator's offline pepper recovery export (NAA-WP7-A-D06), followed by
 /// the installation root it is for, which must be the configured
 /// `APP_DATA_ROOT`, then the export file and the key file to create, all
@@ -219,6 +238,21 @@ const EXAMINE_PEPPER_LOSS_FLAG: &str = "--examine-pepper-loss";
 /// interrupted replacement. Startup never runs it, and it restarts nothing.
 #[cfg(target_os = "linux")]
 const REPLACE_PEPPER_FLAG: &str = "--replace-lost-pepper";
+/// The installation operator commands, which never run with root privileges
+/// ([`elevation::operator`]).
+#[cfg(target_os = "linux")]
+const OPERATOR_FLAGS: [&str; 10] = [
+    INITIALIZE_INSTALLATION_FLAG,
+    CONVERT_INSTALLATION_FLAG,
+    MIGRATE_INSTALLATION_FLAG,
+    EXPORT_RECOVERY_FLAG,
+    EXAMINE_RECOVERY_FLAG,
+    RECONSTRUCT_FLAG,
+    EXAMINE_RESET_FLAG,
+    RESET_FLAG,
+    EXAMINE_PEPPER_LOSS_FLAG,
+    REPLACE_PEPPER_FLAG,
+];
 #[cfg(target_os = "linux")]
 const PEPPER_REPLACEMENT_OPTIONS: &str = "--mode <enabled|disabled> --declare-pepper-irrecoverable <reference> --acknowledge-ownership-loss <reference> --confirm-pepper-replacement <reference> [--confirm-disabled-authentication <reference>] [--operator-username <name>] [--close-unexecuted-creation-operations <reference>]";
 /// Followed by the application database, the migration directory, `create`
@@ -272,7 +306,7 @@ fn build_info() -> String {
 fn usage() -> String {
     #[cfg(target_os = "linux")]
     let qualify = format!(
-        " | {INITIALIZE_INSTALLATION_FLAG} <app-data-root> <migrations> | {CONVERT_INSTALLATION_FLAG} <app-data-root> {} | {EXPORT_RECOVERY_FLAG} <app-data-root> <export-file> <key-file> | {EXAMINE_RECOVERY_FLAG} <app-data-root> <export-file> <key-file> | {RECONSTRUCT_FLAG} <app-data-root> <export-file> <key-file> {RECONSTRUCTION_OPTIONS} | {EXAMINE_RESET_FLAG} <app-data-root> | {RESET_FLAG} <app-data-root> {RESET_OPTIONS} | {EXAMINE_PEPPER_LOSS_FLAG} <app-data-root> | {REPLACE_PEPPER_FLAG} <app-data-root> {PEPPER_REPLACEMENT_OPTIONS} | {QUALIFY_FS_FLAG} <disposable-directory> [{LARGE_FILE_FLAG} <n>]",
+        " | {INITIALIZE_INSTALLATION_FLAG} <app-data-root> <migrations> | {CONVERT_INSTALLATION_FLAG} <app-data-root> {0} | {MIGRATE_INSTALLATION_FLAG} <existing-app-data-root> <app-data-root> {0} | {EXPORT_RECOVERY_FLAG} <app-data-root> <export-file> <key-file> | {EXAMINE_RECOVERY_FLAG} <app-data-root> <export-file> <key-file> | {RECONSTRUCT_FLAG} <app-data-root> <export-file> <key-file> {RECONSTRUCTION_OPTIONS} | {EXAMINE_RESET_FLAG} <app-data-root> | {RESET_FLAG} <app-data-root> {RESET_OPTIONS} | {EXAMINE_PEPPER_LOSS_FLAG} <app-data-root> | {REPLACE_PEPPER_FLAG} <app-data-root> {PEPPER_REPLACEMENT_OPTIONS} | {QUALIFY_FS_FLAG} <disposable-directory> [{LARGE_FILE_FLAG} <n>]",
         authentication::handoff::CONFIRMATIONS.join(" ")
     );
     #[cfg(not(target_os = "linux"))]
@@ -300,10 +334,13 @@ fn session_settings(hours: &OsString) -> Option<authentication::service::Setting
 /// Runs the deployment entrypoint ([`SERVE_FLAG`]) with the paths
 /// `[node, script, adapter, migrations]` and the configuration `variable`
 /// reads. An unusable configuration is a usage error (2) before anything is
-/// owned or started. Termination signals are blocked on the calling (main)
-/// thread before any other thread exists, so every thread inherits the
-/// block, and one thread receives them and begins the governed stop
-/// ([`connected::stop`]).
+/// owned or started. Started with root privileges, the process then prepares
+/// the internal application root and irrevocably reduces itself to the
+/// runtime account ([`elevation::serve`]) while it is still single-threaded;
+/// nothing below ever runs elevated. Termination signals are blocked on the
+/// calling (main) thread before any other thread exists, so every thread
+/// inherits the block, and one thread receives them and begins the governed
+/// stop ([`connected::stop`]).
 #[cfg(target_os = "linux")]
 fn deployment(
     [node, script, adapter, migrations]: [&Path; 4],
@@ -325,6 +362,10 @@ fn deployment(
         let _ = write!(err, "{}", usage());
         return 2;
     }
+    let prepared = match elevation::serve(&root, &projects, err) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
     let managed = managed_paths(&root);
     if let Err(e) = receive_termination() {
         let _ = writeln!(err, "{NAME}: cannot receive termination signals: {e}");
@@ -353,6 +394,7 @@ fn deployment(
         managed,
         codec: (node, adapter),
         settings,
+        prepared,
     };
     let frontend = connected::FrontendProgram { node, script };
     connected::serve(configuration, program, connected::Client::<io::Empty, io::Sink>::Frontend(frontend), err)
@@ -449,6 +491,12 @@ fn installation_conversion(
     convert_installation(&configuration, affirmation, out)
 }
 
+/// The operator's disposition of a conversion refused because the stored
+/// operator credential needs more than the installation's approved
+/// allocation (limitation A).
+#[cfg(target_os = "linux")]
+const LIMITATION_A_NEXT: &str = "next: nothing was converted and the installation is unchanged; its stored operator credential cannot be converted within this installation's approved allocation, which conversion never enlarges. Do not start this installation. Replace the credential through the outgoing deployment's Settings > Security password change (it stores an ordinary credential), stop that deployment again and convert again; for a migrated copy, return to the preserved original only as the cutover policy permits, replace the credential there and migrate again into a new installation root (docs/native/DEPLOYMENT.md)";
+
 /// The conversion of [`installation_conversion`] for its usable
 /// `configuration` under the operator's `affirmation`.
 #[cfg(target_os = "linux")]
@@ -478,6 +526,16 @@ fn convert_installation(
         Err(e) => {
             writeln!(out, "not converted: {e}")?;
             writeln!(out, "standing: {}", standing.unwrap_or_default())?;
+            if let handoff::HandoffError::Conversion(authentication::conversion::ConversionError::Unsupported {
+                resource: jobs::resources::Resource::CredentialComputations,
+                ..
+            }) = &e
+            {
+                // Limitation A: the stored credential's own computation does
+                // not fit the installation's approved allocation, which
+                // conversion never enlarges.
+                writeln!(out, "{LIMITATION_A_NEXT}")?;
+            }
             return Ok(1);
         }
     };
@@ -499,11 +557,14 @@ fn convert_installation(
     match completed.exclusive.accounting {
         Some(accounting) => writeln!(
             out,
-            "examination: legacy files {} + {} bytes; reservation {} bytes, held first in the sizing allocation ({} bytes), then in the conversion allocation ({} bytes)",
+            "examination: legacy files {} + {} bytes; bounded pre-examination reservation {} bytes in the sizing allocation ({} bytes); installed credential computation {}; reservation {} bytes, held first in the examination allocation ({} bytes), then in the conversion allocation ({} bytes)",
             sizing.enablement,
             sizing.credential,
-            sizing.reserved,
+            accounting.scan,
             accounting.sizing.total_bytes().unwrap_or(u64::MAX),
+            accounting.installed.map_or_else(|| "not established by the pre-examination".to_owned(), |bytes| format!("{bytes} bytes")),
+            sizing.reserved,
+            accounting.examination.total_bytes().unwrap_or(u64::MAX),
             accounting.conversion.total_bytes().unwrap_or(u64::MAX),
         )?,
         None => writeln!(out, "examination: none (roll-forward); reservation {} bytes as the attempt's manifest sizes it", sizing.reserved)?,
@@ -517,6 +578,155 @@ fn convert_installation(
         ledger,
     )?;
     Ok(0)
+}
+
+/// Runs the operator's migration ([`MIGRATE_INSTALLATION_FLAG`]) of the
+/// installation at `existing` to the new installation root `named` under the
+/// operator's `confirmations`, as configured by `variable`. Reports one
+/// nonsecret JSON line on `out` (see [`migration_report`]): exit status 0
+/// once the destination is published, verified, its evidence removed and
+/// both installations' custody settled and released; 1 when not migrated
+/// (nothing of this migration was published and the existing installation
+/// is unchanged); 2 for an unusable invocation, configuration or
+/// confirmation (nothing owned or changed); 3 when the destination was
+/// published (or its commitment says so) but its durability, verification,
+/// cleanup or either installation's custody settlement did not complete.
+#[cfg(target_os = "linux")]
+fn installation_migration(
+    existing: &Path,
+    named: &Path,
+    confirmations: [&OsString; 3],
+    variable: &dyn Fn(&str) -> Option<OsString>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    use authentication::handoff::{Affirmation, CONFIRMATIONS};
+    let Some(affirmation) = Affirmation::confirmed(confirmations.map(OsString::as_os_str)) else {
+        writeln!(
+            err,
+            "{NAME}: migration needs the operator's explicit confirmation of each condition, once: {} (the outgoing deployment has terminated, its automatic or competing restart is prevented, and the installation is exclusively available); nothing was migrated",
+            CONFIRMATIONS.join(" ")
+        )?;
+        return Ok(2);
+    };
+    let Some(OperatorConfiguration { root, database, projects, paths }) =
+        operator_configuration(&[existing, named], named, "migrated", variable, err)?
+    else {
+        return Ok(2);
+    };
+    let Some(relative) = database.strip_prefix(&root).ok().filter(|relative| !relative.as_os_str().is_empty()) else {
+        writeln!(err, "{NAME}: DATABASE_PATH must lie within APP_DATA_ROOT, as the application requires; nothing was migrated")?;
+        return Ok(2);
+    };
+    let request = migration::Request { source: existing, destination: &root, database: relative, projects: &projects, configured: &paths, affirmation };
+    let report = migration::migrate(request);
+    let (line, code) = migration_report(existing, &root, &report);
+    writeln!(out, "{line}")?;
+    Ok(code)
+}
+
+/// The migration's one report line, a JSON object in a fixed field order
+/// naming identities, paths, counts and dispositions only, and its exit
+/// status. A completed migration whose existing installation's custody did
+/// not settle is `unsettled` (3), as an export's is; a custody failure is
+/// reported beside the operation's own failure, never in its place.
+#[cfg(target_os = "linux")]
+fn migration_report(existing: &Path, destination: &Path, report: &migration::Report) -> (String, u8) {
+    use migration::{Custody, DatabaseStanding, Failure, Kind, Progress};
+    use serde_json::Value;
+    let text = |value: &str| Value::String(value.to_owned());
+    let path = |value: &Path| text(&value.to_string_lossy());
+    let settlement = |custody: &Custody| match custody {
+        Custody::Retained(error) => text(&error.to_string()),
+        Custody::NotAcquired | Custody::Released => Value::Null,
+    };
+    let uncertain = matches!(report.failure, Some(Failure::PublicationUncertain(_)));
+    let unsettled = matches!(report.source, Custody::Retained(_));
+    let (outcome, code) = match (&report.failure, report.progress) {
+        (None, Progress::Completed) if !unsettled => ("migrated", 0),
+        (None, Progress::Completed) => ("unsettled", 3),
+        (_, Progress::Published | Progress::Completed) if uncertain => ("uncertain", 3),
+        (_, Progress::Published | Progress::Completed) => ("incomplete", 3),
+        (_, Progress::Unchanged | Progress::Staged) => ("not-migrated", 1),
+    };
+    // Retrying completes what remains only where nothing needs resolving
+    // first; otherwise the evidence is kept for the operator's disposition.
+    let retryable = matches!(
+        report.failure,
+        Some(Failure::PublicationUncertain(_) | Failure::Cleanup(_) | Failure::DestinationOwnership(_) | Failure::WorkContended)
+    );
+    let (installation, store) = match report.kind {
+        Some(Kind::Established { installation, store }) => (text(&installation.hex()), text(&store.hex())),
+        _ => (Value::Null, Value::Null),
+    };
+    let database = match report.database {
+        Some(DatabaseStanding::Established(identity)) => text(identity.hex().as_str()),
+        Some(DatabaseStanding::Absent) => text("absent"),
+        Some(DatabaseStanding::Invalid) => text("invalid (carried unchanged)"),
+        None => Value::Null,
+    };
+    // Only a verified destination (`migrated` or `unsettled`) is ever named
+    // as the one to start, and then only after its remaining activation
+    // prerequisites; an unconverted installation is converted first. A
+    // failure after publication keeps its own guidance whatever the existing
+    // installation's custody: `unsettled` describes a completed migration
+    // only.
+    let activation = match report.kind {
+        Some(Kind::Unconverted | Kind::UnexaminedLegacy) => {
+            "convert the migrated installation with --convert-installation, then create and verify an independent recovery export, configure the deployment with APP_DATA_ROOT at the destination only and start it when activation is authorized"
+        }
+        _ => "create and verify an independent recovery export unless one already verifies against it, configure the deployment with APP_DATA_ROOT at the destination only and start it when activation is authorized",
+    };
+    let next = match outcome {
+        "migrated" => format!("{activation}; never start the existing installation again: it is retained recovery material, not a rollback target"),
+        "unsettled" => format!(
+            "the destination is published and verified, but this process kept the existing installation's ownership unsettled until it ended; do not run this command again (it refuses the existing destination); resolve the reason, then {activation}; never start the existing installation again"
+        ),
+        _ if code == 3 && retryable => {
+            "run the same command again to verify the destination and complete the migration; start neither installation until it reports migrated".to_owned()
+        }
+        _ if code == 3 => {
+            "the migration cannot complete automatically: keep the destination, the work directory and the publication commitment as they are, start neither installation, and resolve the reason before running the same command again".to_owned()
+        }
+        _ => "nothing of this migration was published and the existing installation is unchanged; resolve the reason and run the same command again".to_owned(),
+    };
+    let fields = [
+        ("outcome", text(outcome)),
+        ("source", path(existing)),
+        ("destination", path(destination)),
+        ("source_standing", report.kind.map_or(Value::Null, |kind| text(kind.name()))),
+        ("installation", installation),
+        ("store", store),
+        ("application_database_identity", database),
+        (
+            "inventory",
+            serde_json::json!({
+                "directories": report.totals.directories,
+                "files": report.totals.files,
+                "bytes": report.totals.bytes,
+            }),
+        ),
+        ("destination_filesystem", report.filesystem.map_or(Value::Null, |magic| text(&format!("0x{magic:x}")))),
+        ("progress", text(report.progress.name())),
+        ("resumed", text(report.resumed.name())),
+        ("work_directory", text(report.work.name())),
+        ("source_copy", text(if report.source_unchanged { "unchanged-throughout" } else { "not-copied" })),
+        ("source_ownership", text(report.source.name())),
+        ("source_settlement_failure", settlement(&report.source)),
+        ("destination_ownership", text(report.destination.name())),
+        ("destination_settlement_failure", settlement(&report.destination)),
+        ("refusal", report.failure.as_ref().map_or(Value::Null, |failure| text(failure.name()))),
+        (
+            "reason",
+            match (&report.failure, &report.source) {
+                (Some(failure), _) => text(&failure.to_string()),
+                (None, Custody::Retained(error)) => text(&format!("the existing installation's custody was not settled: {error}")),
+                (None, _) => Value::Null,
+            },
+        ),
+        ("next", text(&next)),
+    ];
+    (json_line(&fields), code)
 }
 
 /// Runs the operator's initialization ([`INITIALIZE_INSTALLATION_FLAG`]) of
@@ -1771,6 +1981,15 @@ fn run(
             installation_conversion(Path::new(named), [first, second, third], &|name| env::var_os(name), ends.out, err)
         }
         #[cfg(target_os = "linux")]
+        [flag, existing, named, first, second, third] if flag == MIGRATE_INSTALLATION_FLAG => installation_migration(
+            Path::new(existing),
+            Path::new(named),
+            [first, second, third],
+            &|name| env::var_os(name),
+            ends.out,
+            err,
+        ),
+        #[cfg(target_os = "linux")]
         [flag, named, export, key] if flag == EXPORT_RECOVERY_FLAG => {
             recovery_export(Path::new(named), [Path::new(export), Path::new(key)], &|name| env::var_os(name), ends.out, err)
         }
@@ -2073,7 +2292,11 @@ struct ServicesRetired {
     closed: bool,
 }
 
-/// [`retire_session`], also returning the database's closure standing.
+/// [`retire_session`], also returning the database's closure standing. A
+/// close that failed on a joined thread fails a worker session (1), whose
+/// exit releases its connections; the connected composition, whose
+/// installation an unconfirmed closure keeps owned, classifies it as
+/// incomplete retirement instead (`connected::retire`).
 #[cfg(target_os = "linux")]
 fn retire_services(
     engine: &jobs::Engine,
@@ -2335,6 +2558,16 @@ fn process(args: &[OsString]) -> io::Result<u8> {
         let mut diagnostics = protocol::wire::Diagnostics::over(io::stderr(), NAME);
         return run(args, &mut io::stdin().lock(), &mut io::stdout(), &mut diagnostics, true);
     }
+    // The image starts processes with root privileges for the deployment's
+    // storage preparation, so an installation operator command run in it
+    // (`docker compose run`) first becomes the runtime account it ran as
+    // before; it never runs elevated.
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|flag| OPERATOR_FLAGS.iter().any(|operator| flag == *operator)) {
+        if let Err(code) = elevation::operator(&mut io::stderr()) {
+            return Ok(code);
+        }
+    }
     run(
         args,
         &mut io::stdin().lock(),
@@ -2424,6 +2657,9 @@ mod tests {
             &["--convert-installation", "/data/app"],
             &["--convert-installation", "/data/app", "--outgoing-terminated", "--restart-prevented"],
             &["--convert-installation", "/data/app", "--outgoing-terminated", "--restart-prevented", "--exclusive-access", "extra"],
+            &["--migrate-installation", "/data/old", "/data/app"],
+            &["--migrate-installation", "/data/old", "/data/app", "--outgoing-terminated", "--restart-prevented"],
+            &["--migrate-installation", "/data/old", "/data/app", "--outgoing-terminated", "--restart-prevented", "--exclusive-access", "extra"],
             &["--export-pepper-recovery", "/data/app", "/media/export"],
             &["--export-pepper-recovery", "/data/app", "/media/export", "/media/key", "extra"],
             &["--examine-authentication-recovery", "/data/app", "/media/export"],
@@ -2682,6 +2918,8 @@ mod tests {
         // how many are eligible now is not asserted here.
         assert!(out.contains("authentication enabled; sessions: 16 rows examined") && out.contains("converted and retired"), "{out}");
         assert!(out.contains("examination: legacy files") && out.contains("then in the conversion allocation"), "{out}");
+        assert!(out.contains("bounded pre-examination reservation") && out.contains("bytes, held first in the examination allocation"), "{out}");
+        assert!(out.contains("installed credential computation ") && !out.contains("not established by the pre-examination"), "{out}");
         assert!(out.contains("not the deployment's complete memory requirement); ordinary startup may now proceed"), "{out}");
         eprintln!("COMMAND {out}");
         assert!(matches!(standing(), authentication::Standing::Established { .. }));
@@ -3090,6 +3328,7 @@ mod tests {
         );
         assert!(usage().contains("--initialize-installation <app-data-root> <migrations>"));
         assert!(usage().contains("--convert-installation <app-data-root> --outgoing-terminated --restart-prevented --exclusive-access"));
+        assert!(usage().contains("--migrate-installation <existing-app-data-root> <app-data-root> --outgoing-terminated --restart-prevented --exclusive-access"));
         assert!(usage().contains("--export-pepper-recovery <app-data-root> <export-file> <key-file>"));
         assert!(usage().contains("--examine-authentication-recovery <app-data-root> <export-file> <key-file>"));
         assert!(usage().contains("--reconstruct-authentication <app-data-root> <export-file> <key-file> --mode <enabled|disabled> --acknowledge-authority-loss <reference> --confirm-reconstruction <reference> [--confirm-disabled-authentication <reference>] [--operator-username <name>]"));

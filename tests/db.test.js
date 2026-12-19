@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import {
+  openDatabase, runMigrations, assertMigrationsApplied, closeDatabase, DatabaseError,
+} from '../src/db.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -686,5 +688,109 @@ describe('database and migrations', () => {
       { name: 'generated_variant', type: 'TEXT', notnull: 0, dflt_value: null, pk: 0 },
        { name: 'generated_watermark_id', type: 'INTEGER', notnull: 0, dflt_value: null, pk: 0 },
     ]);
+  });
+});
+
+// A frontend launched by the native host only confirms the host
+// initializer's result; it never migrates (assertMigrationsApplied).
+describe('hosted migration confirmation', () => {
+  let tmpDir;
+  let db;
+
+  const schemaOf = (connection) => connection
+    .prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+    .all();
+  const ledgerOf = (connection) => connection
+    .prepare('SELECT filename, applied_at FROM schema_migrations ORDER BY filename')
+    .all();
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-hosted-db-'));
+    db = openDatabase(path.join(tmpDir, 'test.db'));
+  });
+
+  afterEach(() => {
+    closeDatabase(db);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('accepts a database whose every migration is recorded and changes nothing', () => {
+    runMigrations(db, MIGRATIONS_DIR);
+    const schema = schemaOf(db);
+    const ledger = ledgerOf(db);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).not.toThrow();
+    expect(schemaOf(db)).toEqual(schema);
+    expect(ledgerOf(db)).toEqual(ledger);
+  });
+
+  it('refuses a database without a migration ledger and creates nothing', () => {
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(DatabaseError);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/no migration ledger/);
+    expect(schemaOf(db)).toEqual([]);
+  });
+
+  it('attaches only an existing database file when asked to, creating nothing', () => {
+    const missing = path.join(tmpDir, 'missing.db');
+    expect(() => openDatabase(missing, { existing: true })).toThrow(DatabaseError);
+    expect(fs.existsSync(missing)).toBe(false);
+    const existing = openDatabase(path.join(tmpDir, 'test.db'), { existing: true });
+    closeDatabase(existing);
+  });
+
+  it('refuses a pending migration, naming it, without applying it', () => {
+    runMigrations(db, MIGRATIONS_DIR);
+    const [first] = ledgerOf(db);
+    db.prepare('DELETE FROM schema_migrations WHERE filename = ?').run(first.filename);
+    const schema = schemaOf(db);
+    const ledger = ledgerOf(db);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(DatabaseError);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(new RegExp(`${first.filename}.*never migrates`));
+    expect(schemaOf(db)).toEqual(schema);
+    expect(ledgerOf(db)).toEqual(ledger);
+  });
+
+  // The native initializer finds the ledger case-insensitively, as SQLite
+  // resolves table names; a ledger it accepts is accepted here too.
+  const renameLedger = (connection, name) => {
+    connection.exec(`ALTER TABLE schema_migrations RENAME TO ledger_rename; ALTER TABLE ledger_rename RENAME TO ${name}`);
+  };
+
+  it('accepts a ledger whose table name differs only in case and changes nothing', () => {
+    runMigrations(db, MIGRATIONS_DIR);
+    const recorded = ledgerOf(db);
+    renameLedger(db, 'SCHEMA_MIGRATIONS');
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'SCHEMA_MIGRATIONS'").pluck().get())
+      .toBe('SCHEMA_MIGRATIONS');
+    expect(db.prepare("SELECT count(*) FROM sqlite_master WHERE name = 'schema_migrations'").pluck().get()).toBe(0);
+    const schema = schemaOf(db);
+    expect(recorded.length).toBeGreaterThan(0);
+    expect(ledgerOf(db)).toEqual(recorded);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).not.toThrow();
+    expect(schemaOf(db)).toEqual(schema);
+    expect(ledgerOf(db)).toEqual(recorded);
+  });
+
+  it('still compares recorded filenames exactly in a case-variant ledger', () => {
+    runMigrations(db, MIGRATIONS_DIR);
+    renameLedger(db, 'Schema_Migrations');
+    const [first] = ledgerOf(db);
+    db.prepare('UPDATE schema_migrations SET filename = ? WHERE filename = ?').run(first.filename.toUpperCase(), first.filename);
+    const schema = schemaOf(db);
+    const ledger = ledgerOf(db);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(new RegExp(`${first.filename}.*never migrates`));
+    expect(schemaOf(db)).toEqual(schema);
+    expect(ledgerOf(db)).toEqual(ledger);
+  });
+
+  it('refuses a ledger that is not a table, or that cannot be read, and changes nothing', () => {
+    db.exec("CREATE VIEW schema_migrations AS SELECT '001_initial.sql' AS filename");
+    let schema = schemaOf(db);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/no migration ledger/);
+    expect(schemaOf(db)).toEqual(schema);
+    db.exec('DROP VIEW schema_migrations; CREATE TABLE SCHEMA_MIGRATIONS (name TEXT)');
+    schema = schemaOf(db);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(DatabaseError);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/migration ledger cannot be read/);
+    expect(schemaOf(db)).toEqual(schema);
   });
 });

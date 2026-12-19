@@ -1,11 +1,13 @@
 //! Focused tests of the connected composition itself (`connected::serve`,
 //! the function the `--serve` entrypoint runs): installation ownership
 //! before examination and mutation, authority establishment (an interrupted
-//! conversion rolled forward, unestablished installations refused
-//! unchanged), the startup examination and the installation-specific ledger,
+//! conversion rolled forward, a fresh installation initialized directly and
+//! an interrupted initialization completed, other unestablished
+//! installations refused unchanged), the startup examination and the installation-specific ledger,
 //! readiness and the refusal of premature operation, competing authority,
 //! retirement during partial establishment, ordinary failure settlement and
-//! checked, confirmed release. The covered frontend runs as a real child
+//! checked, confirmed release, the release and its confirmation governed by
+//! the one retirement deadline on every path. The covered frontend runs as a real child
 //! process (a shell script): its inherited ownership, its descriptors and
 //! group, its exit ending the session, the killing of what remains of its
 //! group at the drain, and a surviving holder outside its group that keeps
@@ -79,6 +81,7 @@ impl Site {
             managed: Vec::new(),
             codec: (&self.codec, &self.codec),
             settings: Settings::default(),
+            prepared: None,
         }
     }
 
@@ -184,6 +187,28 @@ fn installation_ownership_precedes_examination_and_every_mutation() {
     assert!(!contended(&site.root));
 }
 
+/// A composition that cannot initialize (no migrations) never creates the
+/// installation root: an absent `APP_DATA_ROOT` is refused, nothing created,
+/// with the migration command named.
+#[test]
+fn an_absent_installation_root_without_migrations_is_refused_naming_migration() {
+    let _turn = turn();
+    let scratch = Scratch::new();
+    let root = scratch.path.join("app");
+    let site = Site::with(None, root.clone());
+    let (code, out, err) = site.run(io::empty());
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot own the installation") && err.contains("cannot initialize a new installation"), "{err}");
+    assert!(err.contains("--migrate-installation"), "{err}");
+    assert!(out.is_empty() && !root.exists(), "nothing created or served");
+    // A root that exists but cannot be owned keeps the ownership refusal alone.
+    let site = Site::over(Harness::new(true));
+    let held = InstallationOwnership::acquire(&site.root).unwrap();
+    let (code, _, err) = site.run(io::empty());
+    assert!(code == 1 && !err.contains("cannot initialize"), "{err}");
+    drop(held);
+}
+
 #[test]
 fn an_installation_without_established_authentication_is_refused_unchanged() {
     let _turn = turn();
@@ -192,7 +217,7 @@ fn an_installation_without_established_authentication_is_refused_unchanged() {
     let site = Site::with(None, root.clone());
     let (code, _, err) = site.run(io::empty());
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("established only by the operator's explicit initialization command") && err.contains("nothing was provisioned"), "{err}");
+    assert!(err.contains("no authentication authority and this composition cannot initialize a new installation") && err.contains("nothing was provisioned"), "{err}");
     assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "nothing provisioned or created");
     assert!(!site.bound() && !contended(&root), "no mutation; ownership released");
 
@@ -286,12 +311,13 @@ fn an_operator_converted_installation_is_served_without_further_confirmation() {
     assert_eq!(standing(&root), established, "the same authority");
 }
 
-/// An installation the operator's command initialized is served by
-/// ordinary startup with no further confirmation, its application database
-/// the one the command created; an interrupted initialization is refused
-/// unchanged, launching no frontend.
+/// An initialization interrupted after its preparing evidence is completed
+/// by ordinary startup under the attempt's own identities, before the
+/// frontend is launched; a composition that cannot create the application
+/// database (no migrations) refuses it unchanged. An initialized
+/// installation is then served with nothing initialized or completed.
 #[test]
-fn an_operator_initialized_installation_is_served_and_an_interrupted_one_refused() {
+fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
     use crate::authentication::initialization::{self, Request, stop};
     use crate::persistence::initialize::{self as database_initialize, Creation, Installation as Candidate};
     let _turn = turn();
@@ -305,39 +331,69 @@ fn an_operator_initialized_installation_is_served_and_an_interrupted_one_refused
         };
         initialization::initialize(&installation, Request { database, projects, create_database: &mut create_database })
     };
-    // Interrupted: refused, nothing changed, no frontend.
+    for interruption in [stop::Stop::AfterIntent, stop::Stop::AfterDatabase] {
+        let scratch = Scratch::new();
+        let root = scratch.subdir("app");
+        let site = Site::with(None, root.clone());
+        let database = root.join("creatorcrate.db");
+        stop::arm(interruption);
+        assert!(initialize(&root, &database, &site.projects).is_err());
+        assert_eq!(standing(&root), Standing::InterruptedPreparation(Origin::Provisioning));
+        let listing = |root: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = listing(&root);
+
+        // Without migrations: refused unchanged.
+        let (code, _, err) = Site::with(None, root.clone()).run(io::empty());
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("cannot complete it") && err.contains("nothing was changed"), "{err}");
+        assert_eq!(listing(&root), before, "nothing changed");
+        assert_eq!(standing(&root), Standing::InterruptedPreparation(Origin::Provisioning));
+
+        // Ordinary startup completes it, then launches the frontend.
+        reset_stop();
+        let marker = site.path("launched");
+        let script = site.path("frontend.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // As the deployment is: the composition reaps the frontend's group.
+        // SAFETY: prctl with integer arguments only.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) }, 0);
+        let mut err = Vec::new();
+        let client = Client::<io::Empty, io::Sink>::Frontend(FrontendProgram { node: Path::new("/bin/sh"), script: &script });
+        let served = Configuration {
+            installation: &root,
+            database: &database,
+            generation: Generation::Initialized(&migrations),
+            projects: &site.projects,
+            managed: Vec::new(),
+            codec: (&site.codec, &site.codec),
+            settings: Settings::default(),
+            prepared: None,
+        };
+        let code = serve(served, program(), client, &mut err);
+        let err = String::from_utf8_lossy(&err).into_owned();
+        // The frontend exits without its handshake, so whether authentication
+        // became ready first is a race; the native side settles either way.
+        assert!(code == 0 || code == 1, "{code} {err}");
+        assert!(err.contains("the interrupted initialization was completed") && err.contains("frontend launched"), "{err}");
+        assert!(err.contains("installation released"), "{err}");
+        assert!(!err.contains("initializing a new installation"), "{err}");
+        assert!(marker.exists() && database.exists() && !contended(&root));
+        assert!(matches!(standing(&root), Standing::Established { .. }));
+        reset_stop();
+    }
+
+    // An initialized installation is served with nothing initialized again.
     let scratch = Scratch::new();
     let root = scratch.subdir("app");
     let site = Site::with(None, root.clone());
     let database = root.join("creatorcrate.db");
-    stop::arm(stop::Stop::AfterIntent);
-    assert!(initialize(&root, &database, &scratch.path.join("none")).is_err());
-    assert_eq!(standing(&root), Standing::InterruptedPreparation(Origin::Provisioning));
-    let marker = site.path("launched");
-    let script = site.path("frontend.sh");
-    std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut err = Vec::new();
-    let client = Client::<io::Empty, io::Sink>::Frontend(FrontendProgram { node: Path::new("/bin/sh"), script: &script });
-    let served = Configuration {
-        installation: &root,
-        database: &database,
-        generation: Generation::Initialized(&migrations),
-        projects: &site.projects,
-        managed: Vec::new(),
-        codec: (&site.codec, &site.codec),
-        settings: Settings::default(),
-    };
-    let code = serve(served, program(), client, &mut err);
-    let err = String::from_utf8_lossy(&err).into_owned();
-    assert_eq!(code, 1, "{err}");
-    assert!(err.contains("initialization was interrupted") && err.contains("nothing was changed"), "{err}");
-    assert!(!marker.exists() && !database.exists() && !contended(&root));
-    assert_eq!(standing(&root), Standing::InterruptedPreparation(Origin::Provisioning));
-
-    // Completed by the command, then served without confirmation.
-    let completed = initialize(&root, &database, &scratch.path.join("none")).unwrap();
-    assert!(completed.completed);
+    let initialized = initialize(&root, &database, &site.projects).unwrap();
+    assert!(!initialized.completed);
     let (reader, mut writer) = io::pipe().unwrap();
     writer.write_all(&hello()).unwrap();
     std::thread::scope(|scope| {
@@ -353,6 +409,7 @@ fn an_operator_initialized_installation_is_served_and_an_interrupted_one_refused
                 managed: Vec::new(),
                 codec: (&site.codec, &site.codec),
                 settings: Settings::default(),
+                prepared: None,
             };
             let code = serve(configuration, program(), client, &mut err);
             (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
@@ -365,6 +422,289 @@ fn an_operator_initialized_installation_is_served_and_an_interrupted_one_refused
         assert!(err.contains("authentication was ready") && err.contains("installation released"), "{err}");
     });
     assert!(matches!(standing(&root), Standing::Established { .. }) && !contended(&root));
+}
+
+/// A deployment's paths for a fresh installation: the installation root
+/// (absent unless created), its application database and a projects root
+/// beside it.
+struct Fresh {
+    _scratch: Scratch,
+    root: PathBuf,
+    database: PathBuf,
+    projects: PathBuf,
+    migrations: PathBuf,
+    codec: PathBuf,
+}
+
+impl Fresh {
+    fn new() -> Fresh {
+        let scratch = Scratch::new();
+        let root = scratch.path.join("volume").join("app");
+        std::fs::create_dir(root.parent().unwrap()).unwrap();
+        Fresh {
+            database: root.join("creatorcrate.db"),
+            projects: scratch.subdir("projects"),
+            migrations: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
+            codec: std::env::current_exe().unwrap(),
+            root,
+            _scratch: scratch,
+        }
+    }
+
+    /// One composition as the deployment composes it, able to initialize.
+    fn run(&self, input: impl Read) -> (u8, String, String) {
+        self.run_prepared(input, None)
+    }
+
+    /// [`Fresh::run`] with the root's ownership held by its preparation.
+    fn run_prepared(&self, mut input: impl Read, prepared: Option<InstallationOwnership>) -> (u8, String, String) {
+        let configuration = Configuration {
+            installation: &self.root,
+            database: &self.database,
+            generation: Generation::Initialized(&self.migrations),
+            projects: &self.projects,
+            managed: Vec::new(),
+            codec: (&self.codec, &self.codec),
+            settings: Settings::default(),
+            prepared,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let client = Client::Ends(Ends { input: &mut input, out: &mut out, stdio: false });
+        let code = serve(configuration, program(), client, &mut err);
+        (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+    }
+
+    /// Serves one session over a connected client that ends it once
+    /// authentication is ready: the exit status and diagnostics.
+    fn serve_session(&self) -> (u8, String) {
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&hello()).unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.run(reader));
+            wait_for("authentication installed", || lifecycle::serve(|_, _| ()).is_some());
+            drop(writer);
+            let (code, out, err) = first.join().unwrap();
+            assert!(code != 0 || out.contains("\"authentication\""), "{out}");
+            (code, err)
+        })
+    }
+
+    /// Whatever exists beneath the volume and the projects root.
+    fn listing(&self) -> Vec<PathBuf> {
+        let mut names = Vec::new();
+        let mut pending = vec![self.root.parent().unwrap().to_owned(), self.projects.clone()];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                names.push(path);
+            }
+        }
+        names.sort();
+        names
+    }
+}
+
+/// A fresh installation is initialized directly by ordinary startup, with
+/// no operator step, and served at once: over an absent root (a new
+/// application volume, created `0750`) and over an existing empty one.
+/// Existing artwork in the projects root is no evidence of a previous
+/// installation and is left as it is. A later start (a recreated container)
+/// serves the same authority and initializes nothing.
+#[test]
+fn a_fresh_installation_is_initialized_directly_and_then_served() {
+    for existing in [false, true] {
+        let _turn = turn();
+        let fresh = Fresh::new();
+        if existing {
+            std::fs::create_dir(&fresh.root).unwrap();
+        }
+        std::fs::create_dir(fresh.projects.join("artwork")).unwrap();
+        std::fs::write(fresh.projects.join("artwork/sketch.png"), b"artwork").unwrap();
+        std::fs::write(fresh.projects.join("cover.png"), b"cover").unwrap();
+
+        let (code, err) = fresh.serve_session();
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("initializing a new installation") && err.contains("initialized; authentication disabled"), "{err}");
+        assert!(err.contains("authentication was ready") && err.contains("installation released"), "{err}");
+        let established = standing(&fresh.root);
+        assert!(matches!(established, Standing::Established { .. }), "{established:?}");
+        assert!(fresh.database.exists() && !contended(&fresh.root));
+        if !existing {
+            assert_eq!(std::fs::metadata(&fresh.root).unwrap().permissions().mode() & 0o777, 0o750);
+        }
+        assert_eq!(std::fs::read(fresh.projects.join("artwork/sketch.png")).unwrap(), b"artwork");
+        assert_eq!(std::fs::read(fresh.projects.join("cover.png")).unwrap(), b"cover");
+
+        reset_stop();
+        let (code, err) = fresh.serve_session();
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("new installation"), "nothing initialized again: {err}");
+        assert_eq!(standing(&fresh.root), established, "the same authority");
+    }
+}
+
+/// A root the deployment's elevated phase prepared (`elevation`) is
+/// initialized and served under the ownership that preparation acquired,
+/// so no other holder can own it in between; startup acquires none of its
+/// own. A handed ownership that does not hold the root is refused and
+/// nothing is initialized.
+#[test]
+fn a_prepared_root_is_initialized_under_the_ownership_its_preparation_held() {
+    let _turn = turn();
+    let fresh = Fresh::new();
+    std::fs::create_dir(&fresh.root).unwrap();
+    let elsewhere = InstallationOwnership::acquire(&fresh.projects).unwrap();
+    let (code, _, err) = fresh.run_prepared(io::empty(), Some(elsewhere));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot own the installation") && !err.contains("initializing"), "{err}");
+    assert_eq!(standing(&fresh.root), Standing::Absent, "nothing was initialized");
+    assert_eq!(std::fs::read_dir(&fresh.root).unwrap().count(), 0);
+
+    reset_stop();
+    let prepared = InstallationOwnership::acquire(&fresh.root).unwrap();
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(&hello()).unwrap();
+    let (code, err) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| fresh.run_prepared(reader, Some(prepared)));
+        wait_for("authentication installed", || lifecycle::serve(|_, _| ()).is_some());
+        assert!(contended(&fresh.root), "owned throughout");
+        drop(writer);
+        let (code, out, err) = first.join().unwrap();
+        assert!(code != 0 || out.contains("\"authentication\""), "{out}");
+        (code, err)
+    });
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("initializing a new installation") && err.contains("initialized; authentication disabled"), "{err}");
+    assert!(err.contains("installation released") && !contended(&fresh.root), "{err}");
+    assert!(matches!(standing(&fresh.root), Standing::Established { .. }));
+    reset_stop();
+}
+
+/// A fresh installation whose preparing evidence cannot be published is
+/// refused, its ordinary startup output naming the publication's phase, the
+/// failed operation and its target, the operating system's error and what
+/// became of the temporary. With nothing left behind, the next start
+/// initializes it; a temporary that could not be removed keeps the next
+/// start from initializing over it.
+#[test]
+fn a_failed_evidence_publication_is_reported_by_operation_at_startup() {
+    use crate::authentication::{Ambiguity, EvidenceOperation as Operation, evidence_fault as fault};
+    use rustix::io::Errno;
+    let _turn = turn();
+
+    let fresh = Fresh::new();
+    fault::fail(Operation::CreateTemporary, Errno::ACCESS);
+    let (code, out, err) = fresh.run(io::empty());
+    assert!(code == 1 && out.is_empty() && !fault::armed(), "{err}");
+    let expected = "creatorcrate-native-worker: the installation was not initialized: authentication storage: \
+                    lifecycle evidence publication: first publication of preparing evidence not published, the evidence name is unchanged: \
+                    exclusive creation (openat O_CREAT|O_EXCL) of the evidence temporary .authentication-lifecycle.json.<random>.tmp \
+                    in the installation root failed: Permission denied (os error 13); no temporary was created";
+    assert!(err.lines().any(|line| line == expected), "{err}");
+    assert_eq!(standing(&fresh.root), Standing::Absent, "nothing was published");
+    reset_stop();
+    let (code, err) = fresh.serve_session();
+    assert_eq!(code, 0, "{err}");
+    assert!(matches!(standing(&fresh.root), Standing::Established { .. }));
+
+    let fresh = Fresh::new();
+    fault::fail(Operation::WriteTemporary, Errno::ACCESS);
+    fault::fail_cleanup(Errno::BUSY);
+    let (code, _, err) = fresh.run(io::empty());
+    assert!(code == 1 && !fault::armed(), "{err}");
+    let line = err.lines().find(|line| line.contains("lifecycle evidence publication")).unwrap_or_else(|| panic!("{err}"));
+    assert!(line.contains("first publication of preparing evidence not published"), "{line}");
+    assert!(line.contains("writing (write) the evidence temporary") && line.contains("failed: Permission denied (os error 13)"), "{line}");
+    assert!(
+        line.ends_with("the temporary could not be removed (Device or resource busy (os error 16)) and may remain in the installation root"),
+        "{line}"
+    );
+    let remnant = Standing::Ambiguous(Ambiguity::PublicationRemnant);
+    assert_eq!(standing(&fresh.root), remnant);
+    reset_stop();
+    let (code, _, err) = fresh.run(io::empty());
+    assert!(code == 1 && err.contains("not admitted: ambiguous") && !err.contains("initializing a new installation"), "{err}");
+    assert_eq!(standing(&fresh.root), remnant, "never initialized over");
+    reset_stop();
+}
+
+/// Only a fresh installation is initialized. Missing authority beside an
+/// application database, another installation's projects, a migration in
+/// progress, unmounted storage, an outgoing installation and lost authority
+/// are each refused unchanged, with their guidance, and nothing initialized.
+#[test]
+fn an_installation_that_is_not_fresh_is_never_initialized() {
+    let refused = |fresh: &Fresh, expected: &[&str]| {
+        let before = fresh.listing();
+        let (code, out, err) = fresh.run(io::empty());
+        assert_eq!(code, 1, "{err}");
+        assert!(out.is_empty() && !err.contains("initializing a new installation"), "{err}");
+        for text in expected {
+            assert!(err.contains(text), "{text}: {err}");
+        }
+        assert_eq!(fresh.listing(), before, "nothing changed");
+        reset_stop();
+    };
+    let _turn = turn();
+
+    // An application database without authentication authority.
+    let fresh = Fresh::new();
+    std::fs::create_dir(&fresh.root).unwrap();
+    std::fs::write(&fresh.database, b"").unwrap();
+    refused(&fresh, &["not a new installation", "creatorcrate.db", "restore or mount it"]);
+
+    // Another installation's projects beside an absent (lost) root.
+    let fresh = Fresh::new();
+    std::fs::create_dir(fresh.projects.join("000001-alpha")).unwrap();
+    std::fs::write(fresh.projects.join("000001-alpha/.creatorcrate-owner"), b"{}").unwrap();
+    refused(&fresh, &["not a new installation", "000001-alpha", "missing or not mounted"]);
+    let fresh = Fresh::new();
+    std::fs::create_dir(fresh.projects.join(".creatorcrate-native")).unwrap();
+    refused(&fresh, &["another installation's projects"]);
+    // The same beside an existing empty root.
+    let fresh = Fresh::new();
+    std::fs::create_dir(&fresh.root).unwrap();
+    std::fs::create_dir(fresh.projects.join("000001-alpha")).unwrap();
+    std::fs::write(fresh.projects.join("000001-alpha/.creatorcrate-owner"), b"{}").unwrap();
+    refused(&fresh, &["not a new installation", "000001-alpha"]);
+    assert_eq!(standing(&fresh.root), Standing::Absent, "nothing provisioned");
+
+    // A migration into the root in progress or interrupted.
+    let fresh = Fresh::new();
+    std::fs::create_dir(fresh.root.parent().unwrap().join(".app.migration")).unwrap();
+    refused(&fresh, &["migration into APP_DATA_ROOT", "--migrate-installation"]);
+
+    // Storage not mounted: the root's parent is missing.
+    let fresh = Fresh::new();
+    std::fs::remove_dir(fresh.root.parent().unwrap()).unwrap();
+    refused(&fresh, &["not mounted", "nothing was created"]);
+
+    // An outgoing installation awaiting conversion.
+    let (_fixture, root) = crate::authentication::conversion::tests::unconverted();
+    let mut fresh = Fresh::new();
+    fresh.database = root.join("data/app/creatorcrate.db");
+    fresh.root = root;
+    let (code, _, err) = fresh.run(io::empty());
+    assert!(code == 1 && err.contains("awaits conversion") && !err.contains("initializing a new installation"), "{err}");
+    assert!(matches!(standing(&fresh.root), Standing::Unconverted | Standing::UnexaminedLegacy), "nothing converted");
+    reset_stop();
+
+    // Established authority lost.
+    let site = Site::over(Harness::new(true));
+    std::fs::remove_dir_all(site.root.join("authentication")).unwrap();
+    let lost = standing(&site.root);
+    assert!(matches!(lost, Standing::AuthorityLost { .. }), "{lost:?}");
+    let mut fresh = Fresh::new();
+    fresh.root = site.root.clone();
+    fresh.database = site.database.clone();
+    let (code, _, err) = fresh.run(io::empty());
+    assert!(code == 1 && err.contains("not admitted") && err.contains("authentication recovery procedures"), "{err}");
+    assert!(!err.contains("initializing a new installation"), "{err}");
+    assert_eq!(standing(&site.root), lost, "never replaced");
 }
 
 #[test]
@@ -792,6 +1132,760 @@ fn an_unjoined_read_thread_keeps_the_installation_owned() {
     assert!(report.unreleasable() && !report.eligible && lifecycle::release().is_none() && contended(&site.root), "{report:?}");
     drop(lifecycle::discard().expect("the retained installation"));
     wait_for("exclusion ended with the root", || !contended(&site.root));
+}
+
+/// Empties the root however a test ends, as the process's exit would.
+struct DiscardRoot;
+
+impl Drop for DiscardRoot {
+    fn drop(&mut self) {
+        drop(lifecycle::discard());
+    }
+}
+
+/// One composition over `site` whose session completes the handshake, waits
+/// until authentication is installed, then ends: its status and diagnostics.
+fn served_session(site: &Site) -> (u8, String) {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(&hello()).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| site.run(reader));
+        wait_for("authentication installed", || lifecycle::serve(|_, _| ()).is_some());
+        drop(writer);
+        let (code, _, err) = first.join().unwrap();
+        (code, err)
+    })
+}
+
+/// The installation stays owned by the root, which can never release it;
+/// then the root is emptied as the process's exit would empty it.
+fn retained_until_exit(root: &Path) {
+    assert!(contended(root), "the installation stays owned");
+    let report = lifecycle::retire(Instant::now() + Duration::from_secs(1)).unwrap();
+    assert!(report.unreleasable() && !report.eligible && lifecycle::release().is_none(), "{report:?}");
+    drop(lifecycle::discard().expect("the retained installation"));
+    wait_for("exclusion ended with the root", || !contended(root));
+}
+
+/// C1-R1-O1 in the composition: the write owner's store failing to close at
+/// its end leaves the application database's closure unconfirmed, so
+/// retirement is incomplete (C1-R1-O2: status 3, not the ordinary failure
+/// status), no release is reported, and the installation stays owned until
+/// the process exits.
+#[test]
+fn a_write_owner_whose_store_fails_to_close_keeps_the_installation_owned() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    hook::arm_handover(|store| store.obstruct_close());
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    eprintln!("CONNECTED write owner close failure:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("job engine settled"), "{err}");
+    assert!(err.contains("native database close not confirmed: write owner close failed, read service closed"), "{err}");
+    assert!(err.contains("connected retirement is incomplete") && err.contains("application database closure not confirmed"), "{err}");
+    assert!(err.contains("authentication was ready") && !err.contains("installation released"), "{err}");
+    retained_until_exit(&site.root);
+}
+
+/// C1-R1-O2: a read thread that was joined but whose connection failed to
+/// close leaves closure unconfirmed exactly as a thread never joined does:
+/// the installation stays owned, no release is reported, and the status is
+/// incomplete retirement (3), not the ordinary failure status (1).
+#[test]
+fn a_joined_read_thread_whose_close_fails_is_incomplete_retirement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let served = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&served);
+    hook::arm_retirement(move |reads| {
+        let done = Arc::clone(&flag);
+        let read: crate::reads::Read = Box::new(move |store| {
+            store.obstruct_close();
+            done.store(true, Ordering::SeqCst);
+            Ok(serde_json::Value::Null)
+        });
+        reads.submit("read_unavailable", read).unwrap();
+        wait_for("the read served", || flag.load(Ordering::SeqCst));
+    });
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    eprintln!("CONNECTED joined read close failure:\n{err}");
+    assert!(served.load(Ordering::SeqCst));
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("native database close not confirmed: write owner closed, read service close failed"), "{err}");
+    assert!(err.contains("connected retirement is incomplete") && err.contains("application database closure not confirmed"), "{err}");
+    assert!(!err.contains("did not settle by its deadline") && !err.contains("installation released"), "{err}");
+    retained_until_exit(&site.root);
+}
+
+/// R11-02-R1 N3: a launch that fails once its child exists (here, its exit
+/// cannot be watched) keeps the child in custody, kills its group, and
+/// confirms that the group ended, within the one retirement standing the
+/// failed startup records, before ownership is released and the release
+/// confirmed. The child is never dropped unconfirmed, and nothing waits
+/// without a deadline.
+#[test]
+fn a_launch_failing_after_its_child_exists_ends_the_group_before_release() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let marker = site.path("started");
+    hook::arm_unwatched();
+    let began = Instant::now();
+    let script = format!("#!/bin/sh\ntouch {}\nsleep 60 &\nsleep 60\n", marker.display());
+    let (code, err) = site.run_frontend(&script);
+    let took = began.elapsed();
+    let standing = super::standing().expect("the failed startup recorded the process's one standing");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot launch the frontend: cannot watch the frontend") && err.contains("it was killed"), "{err}");
+    assert!(err.contains("frontend exited: signal 9") && err.contains("installation released"), "{err}");
+    assert!(!err.contains("retirement incomplete") && !err.contains("frontend launched under installation ownership"), "{err}");
+    assert!(took <= jobs::RETIREMENT_BUDGET + Duration::from_secs(1) && Instant::now() < standing.deadline + Duration::from_secs(1), "{took:?}");
+    assert!(!contended(&site.root) && lifecycle::engine().is_none());
+    eprintln!("CONNECTED failed launch ended in {took:?} (child started: {})", marker.exists());
+}
+
+/// One composition over `site` whose session completes the handshake, waits
+/// until authentication is installed, then fails as an ordinary runtime
+/// failure (a truncated frame, status 1): its status and diagnostics.
+fn failed_session(site: &Site) -> (u8, String) {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(&hello()).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| site.run(reader));
+        wait_for("authentication installed", || lifecycle::serve(|_, _| ()).is_some());
+        // Two of a frame header's four bytes, then the input's end.
+        writer.write_all(&[0, 0]).unwrap();
+        drop(writer);
+        let (code, _, err) = first.join().unwrap();
+        (code, err)
+    })
+}
+
+/// The process identifier a frontend script wrote to `pidfile`, once written.
+fn leader(pidfile: &Path) -> libc::pid_t {
+    wait_for("the frontend recorded its identifier", || std::fs::read_to_string(pidfile).is_ok_and(|text| text.ends_with('\n')));
+    std::fs::read_to_string(pidfile).unwrap().trim().parse().unwrap()
+}
+
+/// Whether `pid` has exited and is not yet reaped.
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
+}
+
+/// How many processes, zombies included, belong to process group `group`.
+fn members(group: libc::pid_t) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path().join("stat")).ok())
+        .filter(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(2)?.parse::<libc::pid_t>().ok())
+                == Some(group)
+        })
+        .count()
+}
+
+/// Whether no process of group `group` remains.
+fn group_gone(group: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only tests whether the group has a member.
+    unsafe { libc::kill(-group, 0) != 0 && *libc::__errno_location() == libc::ESRCH }
+}
+
+/// A standing whose deadline has already passed.
+fn expired() -> crate::jobs::Retirement {
+    let now = Instant::now();
+    crate::jobs::Retirement::new(now.checked_sub(Duration::from_secs(2)).unwrap(), now.checked_sub(Duration::from_secs(1)).unwrap())
+}
+
+/// A frontend alone in its group that records its identifier in `pidfile`.
+fn recording(pidfile: &Path) -> String {
+    format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", pidfile.display())
+}
+
+/// A-D01 control: an ordinary runtime failure whose governed retirement is
+/// confirmed keeps the ordinary failure status (1), is settled and releases.
+#[test]
+fn an_ordinary_failure_with_confirmed_governed_retirement_exits_1() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let (code, err) = failed_session(&site);
+    eprintln!("CONNECTED ordinary failure, confirmed retirement:\n{err}");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("protocol session failed: truncated_message") && err.contains("native database closed"), "{err}");
+    assert!(err.contains("installation released") && !err.contains("retirement incomplete") && !err.contains("takes precedence"), "{err}");
+    assert!(!contended(&site.root) && lifecycle::engine().is_none());
+}
+
+/// A-D01 (A-R1-F01): an ordinary runtime failure (status 1) whose
+/// application database closure is then left unconfirmed is incomplete
+/// governed retirement: status 3, the earlier failure's diagnostics kept,
+/// and the installation owned until the process exits.
+#[test]
+fn an_ordinary_failure_with_an_unconfirmed_database_closure_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    hook::arm_handover(|store| store.obstruct_close());
+    let _discard = DiscardRoot;
+    let (code, err) = failed_session(&site);
+    eprintln!("CONNECTED ordinary failure, unconfirmed closure:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("protocol session failed: truncated_message"), "the earlier failure is kept: {err}");
+    assert!(err.contains("native database close not confirmed: write owner close failed"), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(err.contains("connected retirement is incomplete") && !err.contains("installation released"), "{err}");
+    retained_until_exit(&site.root);
+}
+
+/// A-D01 (A-R1-F01): a frontend that ends abnormally (status 1) and leaves
+/// a holder of the locked description outside its group: the release cannot
+/// be confirmed, so the status is incomplete retirement (3), the abnormal
+/// exit still reported.
+#[test]
+fn an_abnormal_frontend_exit_whose_release_cannot_be_confirmed_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let marker = site.path("escaped");
+    let script = format!("#!/bin/sh\nsetsid sh -c 'touch {}; sleep 4' &\nwhile [ ! -e {} ]; do sleep 0.01; done\nkill -9 $$\n", marker.display(), marker.display());
+    let (code, err) = site.run_frontend(&script);
+    eprintln!("CONNECTED abnormal exit, surviving holder:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("frontend exited: signal 9") && err.contains("the frontend ended unexpectedly"), "the earlier failure is kept: {err}");
+    assert!(err.contains("installation release not confirmed: its ownership is still held by a holder this process cannot identify"), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(contended(&site.root), "the surviving holder keeps exclusion");
+    wait_for("the surviving holder exits", || !contended(&site.root));
+}
+
+/// R11-02-R1 N3 control: a launch that fails after its script has started
+/// descendants in its group keeps the whole group in custody, kills it,
+/// confirms its end in time, then releases with the launch failure's
+/// status (1).
+#[test]
+fn a_failed_launch_whose_script_started_descendants_ends_its_whole_group_and_releases() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let pidfile = site.path("leader");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (path, count) = (pidfile.clone(), Arc::clone(&seen));
+    hook::arm_unwatched();
+    hook::arm_at(&hook::BEFORE_UNWATCH, move || {
+        let group = leader(&path);
+        count.store(members(group), Ordering::SeqCst);
+    });
+    let script = format!("#!/bin/sh\nsleep 60 &\nsleep 60 &\necho $$ > {}\nsleep 60\n", pidfile.display());
+    let (code, err) = site.run_frontend(&script);
+    eprintln!("CONNECTED failed launch with descendants:\n{err}");
+    let group = leader(&pidfile);
+    assert!(seen.load(Ordering::SeqCst) >= 3, "the script and its descendants ran in its group before the failure: {}", seen.load(Ordering::SeqCst));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot launch the frontend: cannot watch the frontend") && err.contains("frontend exited: signal 9"), "{err}");
+    assert!(err.contains("installation released") && !err.contains("retirement incomplete"), "{err}");
+    assert!(group_gone(group), "no member of the frontend's group remains");
+    assert_eq!(super::custody(), (false, false));
+    assert!(!contended(&site.root) && lifecycle::engine().is_none());
+}
+
+/// A-D01 (A-R1-F01) in the failed launch's cleanup: its group ends in time,
+/// but a holder it started outside its group keeps the release unconfirmed:
+/// incomplete retirement (3), not the launch failure's status (1).
+#[test]
+fn a_failed_launch_whose_release_cannot_be_confirmed_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let (marker, pidfile) = (site.path("escaped"), site.path("leader"));
+    let path = pidfile.clone();
+    hook::arm_unwatched();
+    hook::arm_at(&hook::BEFORE_UNWATCH, move || {
+        leader(&path);
+    });
+    let script = format!(
+        "#!/bin/sh\nsetsid sh -c 'touch {}; sleep 4' &\nwhile [ ! -e {} ]; do sleep 0.01; done\necho $$ > {}\nsleep 60\n",
+        marker.display(),
+        marker.display(),
+        pidfile.display()
+    );
+    let (code, err) = site.run_frontend(&script);
+    eprintln!("CONNECTED failed launch, surviving holder:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("cannot launch the frontend: cannot watch the frontend"), "the earlier failure is kept: {err}");
+    assert!(err.contains("frontend exited: signal 9") && !err.contains("only after the retirement's deadline"), "its group ended in time: {err}");
+    assert!(err.contains("installation release not confirmed: its ownership is still held by a holder this process cannot identify"), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(group_gone(leader(&pidfile)) && super::custody() == (false, false), "{err}");
+    assert!(contended(&site.root), "the surviving holder keeps exclusion");
+    wait_for("the surviving holder exits", || !contended(&site.root));
+}
+
+/// Runs a composition whose launch fails, as its exit cannot be watched,
+/// once its frontend (alone in its group) has started, under `standing`
+/// recorded just before the launch. The first observation of the failed
+/// launch's cleanup is held until the killed leader has exited and the
+/// standing's deadline has passed, as a cleanup thread delayed across the
+/// deadline is. Returns the status, the diagnostics, and whether the cleanup
+/// began before the deadline.
+fn failed_launch_observed_late(site: &Site, standing: crate::jobs::Retirement) -> (u8, String, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pidfile = site.path("leader");
+    let began_in_time = Arc::new(AtomicBool::new(false));
+    let (path, flag) = (pidfile.clone(), Arc::clone(&began_in_time));
+    hook::arm_at(&hook::BEFORE_LAUNCH, move || {
+        super::record(standing);
+    });
+    hook::arm_unwatched();
+    let unwatch = pidfile.clone();
+    hook::arm_at(&hook::BEFORE_UNWATCH, move || {
+        leader(&unwatch);
+    });
+    hook::arm_at(&hook::BEFORE_CLEANUP_OBSERVATION, move || {
+        let deadline = super::standing().unwrap().deadline;
+        flag.store(Instant::now() < deadline, Ordering::SeqCst);
+        let pid = leader(&path);
+        wait_for("the killed leader exited", || exited_unreaped(pid));
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let (code, err) = site.run_frontend(&recording(&pidfile));
+    (code, err, began_in_time.load(Ordering::SeqCst))
+}
+
+/// The diagnostics and standing of a failed launch whose group was confirmed
+/// ended only after the deadline: an eventual end, never a timely one; the
+/// installation stays owned until the process exits with incomplete
+/// retirement (3), the launch failure still reported; the one standing is
+/// the recorded one.
+fn assert_ended_late(site: &Site, standing: crate::jobs::Retirement, code: u8, err: &str) {
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("cannot launch the frontend: cannot watch the frontend"), "the earlier failure is kept: {err}");
+    assert!(err.contains("frontend exited: signal 9"), "{err}");
+    assert!(err.contains("the frontend's process group was confirmed ended only after the retirement's deadline: it ended eventually, not in time"), "{err}");
+    assert!(err.contains("the frontend's end was not confirmed by the retirement's deadline; the installation stays owned until this process exits"), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(!err.contains("installation released"), "{err}");
+    assert!(same(super::standing().unwrap(), standing), "no second deadline");
+    // The group ended, so it left custody; the installation did not.
+    assert_eq!(super::custody(), (false, true));
+    assert!(contended(&site.root), "the installation stays owned");
+    reset_stop();
+    wait_for("exclusion ended with the process", || !contended(&site.root));
+}
+
+/// RET-01 (A-R1-F02): a failed launch whose cleanup begins under a standing
+/// that has already expired cannot end in time, however soon its group is
+/// then confirmed ended.
+#[test]
+fn a_failed_launch_under_an_already_expired_standing_exits_incomplete_once_its_group_ends() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let standing = expired();
+    let (code, err, began_in_time) = failed_launch_observed_late(&site, standing);
+    eprintln!("CONNECTED failed launch, already expired standing:\n{err}");
+    assert!(!began_in_time);
+    assert_ended_late(&site, standing, code, &err);
+}
+
+/// RET-01 (A-R1-F02): a failed launch whose cleanup begins within its
+/// standing but confirms its group's end only after the deadline (the
+/// cleanup delayed across it) reports an eventual end, never a timely one.
+#[test]
+fn a_failed_launch_whose_group_end_is_confirmed_after_the_deadline_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let now = Instant::now();
+    let standing = crate::jobs::Retirement::new(now, now + Duration::from_secs(3));
+    let (code, err, began_in_time) = failed_launch_observed_late(&site, standing);
+    eprintln!("CONNECTED failed launch, end confirmed late:\n{err}");
+    assert!(began_in_time, "the cleanup began within the standing");
+    assert_ended_late(&site, standing, code, &err);
+}
+
+/// RET-01: a failed launch whose group is never confirmed ended (as with a
+/// member that cannot be ended) stays in custody with the installation
+/// owned until the process exits: incomplete retirement (3).
+#[test]
+fn a_failed_launch_whose_group_end_cannot_be_confirmed_stays_in_custody() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let standing = expired();
+    hook::arm_at(&hook::BEFORE_LAUNCH, move || {
+        super::record(standing);
+    });
+    hook::arm_unwatched();
+    hook::arm_unended();
+    let (code, err) = site.run_frontend(&recording(&site.path("leader")));
+    eprintln!("CONNECTED failed launch, end unconfirmed:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("cannot launch the frontend: cannot watch the frontend"), "{err}");
+    assert!(err.contains("the frontend's process group had not ended by the retirement's deadline; it stays in custody"), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(!err.contains("installation released") && !err.contains("frontend exited"), "{err}");
+    assert_eq!(super::custody(), (true, true), "the frontend and the installation stay in custody");
+    assert!(contended(&site.root));
+    reset_stop();
+    wait_for("exclusion ended with the process", || !contended(&site.root));
+}
+
+/// RET-01 (A-R1-F02) in ordinary settlement: a retirement whose settlement
+/// is confirmed only by a poll made after the deadline (the composition
+/// delayed across it) is reported as eventual, releases nothing, and exits
+/// with incomplete retirement (3), never success.
+#[test]
+fn a_settlement_confirmed_only_after_the_deadline_exits_incomplete_and_releases_nothing() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    hook::arm_settlement(|timing| {
+        while Instant::now() < timing.deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    eprintln!("CONNECTED settlement confirmed late:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("job engine settled") && err.contains("native database closed") && err.contains("authentication was ready"), "{err}");
+    assert!(err.contains("connected retirement settled only after its deadline, eventually and not in time"), "{err}");
+    assert!(!err.contains("installation released") && !err.contains("takes precedence"), "{err}");
+    assert!(contended(&site.root), "the installation stays owned");
+    drop(lifecycle::discard().expect("the installation kept by the root"));
+    wait_for("exclusion ended with the root", || !contended(&site.root));
+}
+
+/// Holds the calling thread until `deadline` has passed, as work delayed
+/// across it would be.
+fn past(deadline: Instant) {
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What a release hook saw: the standing it was given, whether it ran before
+/// that standing's deadline, and whether this process still retained the
+/// installation and its root was contended when it ran.
+type Crossing = Arc<Mutex<Option<(crate::jobs::Retirement, bool, (bool, bool))>>>;
+
+/// A release hook that records what it saw, then, if `delay`, holds the
+/// composition until the standing's deadline has passed.
+fn crossing(root: &Path, delay: bool) -> (Crossing, impl FnOnce(crate::jobs::Retirement) + Send + 'static) {
+    let seen: Crossing = Arc::default();
+    let (record, root) = (Arc::clone(&seen), root.to_owned());
+    let work = move |timing: crate::jobs::Retirement| {
+        let in_time = Instant::now() < timing.deadline;
+        let held = (super::custody().1, contended(&root));
+        if delay {
+            past(timing.deadline);
+        }
+        *record.lock().unwrap() = Some((timing, in_time, held));
+    };
+    (seen, work)
+}
+
+fn crossed(seen: &Crossing) -> (crate::jobs::Retirement, bool, (bool, bool)) {
+    seen.lock().unwrap().take().expect("the release hook ran")
+}
+
+const KEPT_LATE: &str = "the retirement's deadline passed before this process relinquished the installation; it is kept, not released late, and stays owned until this process exits; retirement incomplete";
+const CONFIRMED_LATE: &str = "this process relinquished the installation, but a fresh acquisition confirmed it free only after the retirement's deadline: it became available eventually, not in time; retirement incomplete";
+
+/// A-C1-R1-F01 (RET-01) in ordinary settlement: settlement is observed
+/// eligible in time and the release branch entered, but the composition is
+/// delayed across the deadline before it relinquishes the installation. The
+/// installation is kept, not released late: still owned by this process
+/// until it exits, and the status is incomplete retirement (3), not success.
+#[test]
+fn a_timely_settlement_whose_release_boundary_is_reached_late_keeps_the_installation_owned() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let (seen, work) = crossing(&site.root, true);
+    hook::arm_relinquishment(work);
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    eprintln!("CONNECTED release boundary reached late:\n{err}");
+    let (timing, in_time, held) = crossed(&seen);
+    assert!(in_time, "settlement was observed eligible before the deadline");
+    assert_eq!(held, (false, true), "this process still held the installation at its release boundary");
+    assert!(same(timing, super::standing().unwrap()), "the one recorded standing governs the release");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("job engine settled") && err.contains("native database closed") && err.contains("authentication was ready"), "{err}");
+    assert!(!err.contains("settled only after its deadline") && !err.contains("did not settle"), "settlement itself was timely: {err}");
+    assert!(err.contains(KEPT_LATE), "{err}");
+    assert!(!err.contains("installation released") && !err.contains(CONFIRMED_LATE) && !err.contains("takes precedence"), "{err}");
+    assert_eq!(super::custody(), (false, true), "the installation is retained by this process");
+    assert!(contended(&site.root), "the installation stays owned");
+    assert!(lifecycle::engine().is_none());
+    reset_stop();
+    wait_for("exclusion ended with the process", || !contended(&site.root));
+}
+
+/// A-C1-R1-F01 (RET-01): the installation is relinquished in time, but the
+/// fresh acquisition confirming its release completes only after the
+/// deadline. That shows the installation eventually available, never a
+/// timely retirement: status 3, reported as a late confirmation, and never
+/// as ownership this process still holds.
+#[test]
+fn a_release_confirmed_only_after_the_deadline_exits_incomplete_without_claiming_ownership() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let (seen, work) = crossing(&site.root, true);
+    hook::arm_confirmation(work);
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    eprintln!("CONNECTED release confirmed late:\n{err}");
+    let (timing, in_time, held) = crossed(&seen);
+    assert!(in_time, "the installation was relinquished before the deadline");
+    assert_eq!(held, (false, false), "relinquished: neither retained nor held by anyone");
+    assert!(same(timing, super::standing().unwrap()), "the one recorded standing governs the confirmation");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("native database closed") && err.contains("authentication was ready"), "{err}");
+    assert!(err.contains(CONFIRMED_LATE), "{err}");
+    assert!(!err.contains("installation released") && !err.contains("stays owned") && !err.contains(KEPT_LATE), "{err}");
+    assert!(!err.contains("takes precedence"), "{err}");
+    assert_eq!(super::custody(), (false, false), "nothing is retained: ownership was relinquished");
+    assert!(!contended(&site.root) && lifecycle::engine().is_none(), "the installation is available");
+}
+
+/// A-D01 with A-C1-R1-F01: an ordinary runtime failure (status 1) whose
+/// release is confirmed only after the deadline is incomplete retirement:
+/// status 3 takes precedence, and the original failure's diagnostics stay.
+#[test]
+fn an_ordinary_failure_whose_release_is_confirmed_late_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let (seen, work) = crossing(&site.root, true);
+    hook::arm_confirmation(work);
+    let _discard = DiscardRoot;
+    let (code, err) = failed_session(&site);
+    eprintln!("CONNECTED ordinary failure, release confirmed late:\n{err}");
+    let (timing, in_time, held) = crossed(&seen);
+    assert!(in_time && held == (false, false), "relinquished in time");
+    assert!(same(timing, super::standing().unwrap()));
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("protocol session failed: truncated_message"), "the earlier failure is kept: {err}");
+    assert!(err.contains(CONFIRMED_LATE), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(!err.contains("installation released") && !err.contains(KEPT_LATE), "{err}");
+    assert_eq!(super::custody(), (false, false));
+    assert!(!contended(&site.root));
+}
+
+/// A-C1-R1-F01 in the failed launch's cleanup: its frontend's group is
+/// confirmed ended in time within the standing recorded before the launch,
+/// but the release boundary, or the confirming acquisition, is reached only
+/// after that standing's deadline. The same standing governs: status 3 over
+/// the launch failure's 1, its diagnostics kept; an installation reached
+/// late is kept owned, one relinquished in time but confirmed late is not
+/// claimed as owned.
+#[test]
+fn a_failed_launch_ended_in_time_whose_release_crosses_the_deadline_exits_incomplete() {
+    let _turn = turn();
+    for at in ["release boundary", "confirmation"] {
+        reset_stop();
+        let site = Site::over(Harness::new(true));
+        let pidfile = site.path("leader");
+        let now = Instant::now();
+        let standing = crate::jobs::Retirement::new(now, now + Duration::from_secs(5));
+        hook::arm_at(&hook::BEFORE_LAUNCH, move || {
+            super::record(standing);
+        });
+        hook::arm_unwatched();
+        let unwatch = pidfile.clone();
+        hook::arm_at(&hook::BEFORE_UNWATCH, move || {
+            leader(&unwatch);
+        });
+        let (seen, work) = crossing(&site.root, true);
+        if at == "release boundary" {
+            hook::arm_relinquishment(work);
+        } else {
+            hook::arm_confirmation(work);
+        }
+        let (code, err) = site.run_frontend(&recording(&pidfile));
+        eprintln!("CONNECTED failed launch, {at} reached late:\n{err}");
+        let (timing, in_time, held) = crossed(&seen);
+        assert!(in_time, "{at}: the cleanup ended the frontend in time");
+        assert!(same(timing, standing) && same(super::standing().unwrap(), standing), "{at}: the one recorded standing governs");
+        assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{at}: {err}");
+        assert!(err.contains("cannot launch the frontend: cannot watch the frontend"), "{at}: the earlier failure is kept: {err}");
+        assert!(err.contains("frontend exited: signal 9") && !err.contains("it ended eventually, not in time"), "{at}: its group ended in time: {err}");
+        assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{at}: {err}");
+        assert!(!err.contains("installation released"), "{at}: {err}");
+        assert!(group_gone(leader(&pidfile)), "{at}: no member of the frontend's group remains");
+        if at == "release boundary" {
+            assert_eq!(held, (false, true), "{err}");
+            assert!(err.contains(KEPT_LATE) && !err.contains(CONFIRMED_LATE), "{err}");
+            assert_eq!(super::custody(), (false, true), "the installation is retained by this process");
+            assert!(contended(&site.root), "the installation stays owned");
+            reset_stop();
+            wait_for("exclusion ended with the process", || !contended(&site.root));
+        } else {
+            assert_eq!(held, (false, false), "{err}");
+            assert!(err.contains(CONFIRMED_LATE) && !err.contains(KEPT_LATE) && !err.contains("stays owned"), "{err}");
+            assert_eq!(super::custody(), (false, false), "nothing is retained: ownership was relinquished");
+            assert!(!contended(&site.root));
+        }
+    }
+}
+
+/// A-C1-R1-F01 in the interrupted startup: a stop whose standing has already
+/// expired is found before the frontend is launched. The store closes under
+/// confirmation, but that cannot erase the expiry: the installation is kept,
+/// not released late, and the status is incomplete retirement (3), never the
+/// ordinary startup failure's (1).
+#[test]
+fn a_startup_refused_before_the_launch_under_an_expired_standing_exits_incomplete() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let standing = expired();
+    hook::arm(move || {
+        super::record(standing);
+    });
+    let pidfile = site.path("leader");
+    let (code, err) = site.run_frontend(&recording(&pidfile));
+    eprintln!("CONNECTED startup refused under an expired standing:\n{err}");
+    assert_eq!(code, crate::INCOMPLETE_RETIREMENT, "{err}");
+    assert!(err.contains("stopped before the frontend was launched") && err.contains("native database closed"), "{err}");
+    assert!(err.contains(KEPT_LATE), "{err}");
+    assert!(err.contains("incomplete retirement takes precedence over the earlier failure (status 1)"), "{err}");
+    assert!(!err.contains("frontend launched") && !err.contains("installation released") && !pidfile.exists(), "{err}");
+    assert!(same(super::standing().unwrap(), standing), "no second deadline");
+    assert_eq!(super::custody(), (false, true), "the installation is retained by this process");
+    assert!(contended(&site.root), "the installation stays owned");
+    reset_stop();
+    wait_for("exclusion ended with the process", || !contended(&site.root));
+}
+
+/// A-D01 controls through the corrected release: a retirement released and
+/// confirmed within its standing exits 0, and an ordinary runtime failure
+/// whose governed retirement is so confirmed exits 1. Both release
+/// boundaries ran in time.
+#[test]
+fn a_release_confirmed_within_the_standing_keeps_the_success_or_ordinary_failure_status() {
+    let _turn = turn();
+    for (name, expected) in [("served", 0), ("failed", 1)] {
+        reset_stop();
+        let site = Site::over(Harness::new(true));
+        let (boundary, work) = crossing(&site.root, false);
+        hook::arm_relinquishment(work);
+        let (confirmation, work) = crossing(&site.root, false);
+        hook::arm_confirmation(work);
+        let _discard = DiscardRoot;
+        let (code, err) = if name == "served" { served_session(&site) } else { failed_session(&site) };
+        eprintln!("CONNECTED {name}, release confirmed in time:\n{err}");
+        let ((at_boundary, in_time, held), (at_confirmation, confirmed_in_time, released)) = (crossed(&boundary), crossed(&confirmation));
+        assert!(in_time && held == (false, true) && confirmed_in_time && released == (false, false), "{name}");
+        assert!(same(at_boundary, at_confirmation) && same(at_boundary, super::standing().unwrap()), "{name}");
+        assert_eq!(code, expected, "{name}: {err}");
+        assert!(err.contains("installation released") && !err.contains("retirement incomplete") && !err.contains("takes precedence"), "{name}: {err}");
+        assert_eq!(super::custody(), (false, false), "{name}");
+        assert!(!contended(&site.root) && lifecycle::engine().is_none(), "{name}");
+    }
+}
+
+/// A-D01 control in the interrupted startup: a stop whose standing is still
+/// in force, found before the frontend is launched, is the ordinary startup
+/// failure (1), released and confirmed within that standing.
+#[test]
+fn a_startup_refused_before_the_launch_within_its_standing_exits_1_and_releases() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    hook::arm(|| {
+        let now = Instant::now();
+        super::record(crate::jobs::Retirement::new(now, now + jobs::RETIREMENT_BUDGET));
+    });
+    let pidfile = site.path("leader");
+    let (code, err) = site.run_frontend(&recording(&pidfile));
+    eprintln!("CONNECTED startup refused within its standing:\n{err}");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("stopped before the frontend was launched") && err.contains("native database closed"), "{err}");
+    assert!(err.contains("installation released") && !err.contains("retirement incomplete") && !err.contains("takes precedence"), "{err}");
+    assert!(!err.contains("frontend launched") && !pidfile.exists(), "{err}");
+    assert_eq!(super::custody(), (false, false));
+    assert!(!contended(&site.root) && lifecycle::engine().is_none());
+}
+
+/// NAA-WP7-C-D11 within connected lifecycle ownership: the application
+/// database's logical identity is preserved exactly through the deployment's
+/// startup (the native initializer over the repository's migrations, the
+/// reserved workspace binding), service, retirement and a restart. Startup
+/// never enrolls a missing identity (D11.3: only the confirmed replacement
+/// preflight does) and never replaces or normalizes a malformed one.
+#[test]
+fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls() {
+    use crate::persistence::identity::{self, DatabaseIdentity, IDENTITY_KEY, Standing as IdentityStanding};
+    use crate::persistence::initialize::{self, Creation, Installation as Candidate};
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let stored = |database: &Path| -> (Result<IdentityStanding, identity::Invalid>, Option<String>) {
+        let conn = rusqlite::Connection::open(database).unwrap();
+        let standing = identity::read(&conn).unwrap();
+        let text = conn
+            .query_row("SELECT value FROM app_meta WHERE key = ?1", [IDENTITY_KEY], |row| row.get::<_, String>(0))
+            .ok();
+        (standing, text)
+    };
+    let established = DatabaseIdentity::generate().unwrap();
+    let cases: [(&str, Option<String>); 3] = [
+        ("established", Some(established.hex().as_str().to_owned())),
+        ("absent", None),
+        ("malformed", Some("not-an-identity".to_owned())),
+    ];
+    for (name, value) in cases {
+        let database = site.path(&format!("{name}.db"));
+        // A reserved workspace binds to one database.
+        let projects = site.scratch.subdir(&format!("projects-{name}"));
+        initialize::initialize(&database, &migrations, Creation::Authorized, Candidate::Authorized).unwrap();
+        if let Some(value) = &value {
+            let conn = rusqlite::Connection::open(&database).unwrap();
+            conn.execute("INSERT INTO app_meta (key, value) VALUES (?1, ?2)", [IDENTITY_KEY, value.as_str()]).unwrap();
+        }
+        let before = stored(&database);
+        let runs = if name == "established" { 2 } else { 1 };
+        for run in 0..runs {
+            // Each run is a new process in a deployment; here, one process
+            // clears the stop state an earlier composition recorded.
+            reset_stop();
+            let (reader, mut writer) = io::pipe().unwrap();
+            writer.write_all(&hello()).unwrap();
+            let (code, err) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let configuration = Configuration {
+                        installation: &site.root,
+                        database: &database,
+                        generation: Generation::Initialized(&migrations),
+                        projects: &projects,
+                        managed: Vec::new(),
+                        codec: (&site.codec, &site.codec),
+                        settings: Settings::default(),
+                        prepared: None,
+                    };
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    let mut input = reader;
+                    let client = Client::Ends(Ends { input: &mut input, out: &mut out, stdio: false });
+                    let code = serve(configuration, program(), client, &mut err);
+                    (code, String::from_utf8_lossy(&err).into_owned())
+                });
+                // A composition that refuses startup ends by itself and says why.
+                wait_for("authentication installed or startup ended", || {
+                    first.is_finished() || lifecycle::serve(|_, _| ()).is_some()
+                });
+                drop(writer);
+                first.join().unwrap()
+            });
+            assert_eq!(code, 0, "{name} run {run}: {err}");
+            assert!(err.contains("native database closed") && err.contains("installation released"), "{name} run {run}: {err}");
+            assert!(!contended(&site.root), "{name} run {run}");
+            assert_eq!(stored(&database), before, "{name} run {run}: the identity is unchanged");
+        }
+        let expected = match name {
+            "established" => (Ok(IdentityStanding::Established(established)), value),
+            "absent" => (Ok(IdentityStanding::Absent), None),
+            _ => (Err(identity::Invalid), value),
+        };
+        assert_eq!(stored(&database), expected, "{name}");
+    }
 }
 
 /// Prepares the installation of the Rust-led deployment qualification

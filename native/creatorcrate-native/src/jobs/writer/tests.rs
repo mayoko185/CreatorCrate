@@ -1406,6 +1406,67 @@ fn invalid_authority_hands_back_at_once_and_closes_physical_issue() {
     assert_eq!(f.engine.resources().in_use(Resource::DatabaseRequests), Need::default());
 }
 
+/// C1-R1-O1: a handed-over store that cannot be made prompt is closed and
+/// the owner opens one of its own; that close's failure is reported, never
+/// discarded, so the owner is not reported closed cleanly although its own
+/// store later serves and closes without failure.
+#[test]
+fn a_refused_handover_whose_close_fails_is_never_reported_closed() {
+    let scratch = Scratch::new();
+    let path = database(&scratch, "app.db", Some(EFFECTS_SQL));
+    let mut startup = Store::open_expecting(&path, GENERATION).unwrap();
+    startup.refuse_prompt(rusqlite::ffi::SQLITE_IOERR);
+    startup.obstruct_close();
+    let engine = Engine::new(limits(1)).unwrap();
+    engine.start_writer_with(startup).unwrap();
+    let (reports, received) = mpsc::channel();
+    engine.submit(1, "a", Recording::work(1, &reports).into_work()).unwrap();
+    assert_eq!(received.recv_timeout(WAIT).unwrap().outcome, "committed", "a store of its own serves");
+    assert!(recorded(&path, 1));
+    let retired = engine.join();
+    assert!(retired.settled() && retired.writer_joined && retired.abandoned.is_empty(), "{retired:?}");
+    assert!(!engine.writer_closed(), "the handed-over store's failed close is reported");
+}
+
+/// C1-R1-O1: the store an attempt finds under an invalid authority is closed
+/// and never opened again; that close's failure is reported, never
+/// discarded, so the owner, which holds no store at its end, is not reported
+/// closed cleanly.
+#[test]
+fn a_store_closed_for_an_invalid_authority_reports_its_failed_close() {
+    let scratch = Scratch::new();
+    let path = database(&scratch, "app.db", Some(EFFECTS_SQL));
+    let startup = Store::open_expecting(&path, GENERATION).unwrap();
+    startup.obstruct_close();
+    let engine = Engine::new(limits(1)).unwrap();
+    engine.start_writer_with(startup).unwrap();
+    let (kept_tx, kept) = mpsc::channel();
+    let corruption: Inject = Box::new(|_| Some(injected(rusqlite::ffi::SQLITE_CORRUPT)));
+    engine.submit(1, "p1", Keeping::work(1, true, corruption, &kept_tx)).unwrap();
+    assert_eq!(kept.recv_timeout(WAIT).unwrap().outcome, "failed: corruption");
+    let retired = engine.join();
+    assert!(retired.settled() && retired.writer_joined && retired.abandoned.is_empty(), "{retired:?}");
+    assert!(!engine.writer_closed(), "the invalid authority's store's failed close is reported");
+}
+
+/// The same paths with a store whose close succeeds: closure is confirmed.
+#[test]
+fn a_refused_handover_and_an_invalid_authority_close_cleanly_when_their_close_succeeds() {
+    let scratch = Scratch::new();
+    let path = database(&scratch, "app.db", Some(EFFECTS_SQL));
+    let mut startup = Store::open_expecting(&path, GENERATION).unwrap();
+    startup.refuse_prompt(rusqlite::ffi::SQLITE_IOERR);
+    let engine = Engine::new(limits(1)).unwrap();
+    engine.start_writer_with(startup).unwrap();
+    let (kept_tx, kept) = mpsc::channel();
+    let corruption: Inject = Box::new(|_| Some(injected(rusqlite::ffi::SQLITE_CORRUPT)));
+    engine.submit(1, "p1", Keeping::work(1, true, corruption, &kept_tx)).unwrap();
+    assert_eq!(kept.recv_timeout(WAIT).unwrap().outcome, "failed: corruption");
+    let retired = engine.join();
+    assert!(retired.settled() && retired.writer_joined, "{retired:?}");
+    assert!(engine.writer_closed());
+}
+
 /// A failed attempt's detail is written within its bound into the storage
 /// of the request's previous fault, so a request held again and again needs
 /// no new storage for it; its class and uncertainty never depend on the

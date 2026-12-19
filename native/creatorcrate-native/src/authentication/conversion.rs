@@ -17,8 +17,9 @@
 //!
 //! - **Before B1** nothing durable changes: the handoff, a probe, the legacy
 //!   files sized ([`legacy::Sized`]) and the conversion reservation made
-//!   from those sizes before anything is read, then the files examined in
-//!   full, the converted authority's allocation checked against the
+//!   from those sizes before anything is materialized (in the exclusive
+//!   conversion after a bounded pre-examination, [`scan`]), then the files
+//!   examined in full, the converted authority's allocation checked against the
 //!   deployment's ([`suitability`]), the session source opened, and the
 //!   retirement placement and primitives qualified on the root's own mount
 //!   with qualification objects that are removed again
@@ -57,7 +58,10 @@
 //! **Resources (NAA-WP4-D06, R5).** One reservation of
 //! [`reservation_bytes`] in the CredentialComputations dimension, idle before
 //! the authority exists, held for the whole attempt and made before any
-//! legacy representation is read. The SQLite allowances in it are the
+//! legacy representation is materialized. In the operator's exclusive
+//! conversion a smaller reservation of the same formula ([`scan_bytes`])
+//! first holds the bounded pre-examination ([`scan`], A-D02), which reads the
+//! files through one fixed buffer only. The SQLite allowances in both are the
 //! provisional measured connection allowance; nothing here is a universal
 //! ceiling.
 //!
@@ -67,13 +71,14 @@
 //! only through [`Installation::convert_exclusively`]: the ledger is then the
 //! converted authority's own approved allocation, established by the
 //! accounted legacy examination ([`Installation::examine_exclusively`],
-//! NAA-R11-02-DEP-02). Ordinary startup never converts; it only rolls a
-//! conversion interrupted after its exchange forward
+//! NAA-R11-02-DEP-02, MS-DEP04-R3, A-D02). Ordinary startup never converts;
+//! it only rolls a conversion interrupted after its exchange forward
 //! ([`Installation::recover_conversion`]).
 
 mod legacy;
 mod probe;
 pub(super) mod retirement;
+mod scan;
 mod sessions;
 mod timestamp;
 
@@ -353,6 +358,17 @@ pub(crate) fn reservation_bytes(enablement: u64, credential: u64, authority: u64
     connections.checked_add(inputs)?.checked_add(authority.checked_mul(5)?)?.checked_add(FIXED_BYTES)
 }
 
+/// The bounded pre-examination's reservation ([`scan`]): the approved
+/// formula over what its one buffer holds of each file at once (at most
+/// [`scan::CHUNK`] bytes of E and of K), with A bounded from that as from K.
+/// It never exceeds [`reservation_bytes`] of the same files and always fits
+/// the allocation of an authority they bound; `None` beyond counting.
+pub(crate) fn scan_bytes(enablement: u64, credential: u64) -> Option<u64> {
+    let chunk = scan::CHUNK as u64;
+    let credential = credential.min(chunk);
+    reservation_bytes(enablement.min(chunk), credential, authority_bound(credential)?)
+}
+
 /// A bound of A from K alone, before anything is read: the authority's
 /// variable text (the operator's name and the encoded credential) lies
 /// within the credential file.
@@ -403,14 +419,24 @@ pub(crate) enum Disposition {
     RolledForward,
 }
 
-/// The allocations of the accounted legacy examination (MS-DEP02-R1, R2):
-/// conversion allocations, distinct from the operational ledger's capacities
-/// and from the deployment's complete memory requirement.
+/// The allocations of the accounted legacy examination (MS-DEP02-R1, R2,
+/// A-D02): conversion allocations, distinct from the operational ledger's
+/// capacities and from the deployment's complete memory requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Accounting {
-    /// The approved allocation of an authority bounded by the sized files,
-    /// in which the reservation held the examination.
+    /// The approved allocation of an authority bounded by the sized files
+    /// with no installed computation, in which [`Accounting::scan`] held the
+    /// bounded pre-examination.
     pub(crate) sizing: Allocation,
+    /// The pre-examination's reservation ([`scan_bytes`]).
+    pub(crate) scan: u64,
+    /// The installed computation term the pre-examination established and
+    /// the full examination confirmed; `None` where the pre-examination
+    /// established nothing and the full examination was held without it.
+    pub(crate) installed: Option<u64>,
+    /// The allocation in which the conversion's reservation held the full
+    /// examination: [`Accounting::sizing`] with the installed term.
+    pub(crate) examination: Allocation,
     /// The converted authority's own approved allocation: the conversion's
     /// ledger.
     pub(crate) conversion: Allocation,
@@ -463,6 +489,73 @@ pub(crate) mod stop {
         static EXAMINING: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
         static STATX: Cell<Option<Statx>> = const { Cell::new(None) };
         static FDINFO: std::cell::RefCell<Option<Result<Vec<u8>, rustix::io::Errno>>> = const { std::cell::RefCell::new(None) };
+        static OBSERVED: std::cell::RefCell<Option<Vec<Observed>>> = const { std::cell::RefCell::new(None) };
+        static AT_STEP: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+        static REFUSED_STEP: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// One step of the accounted examination as observed: for each ledger
+    /// live at it, its CredentialComputations capacity and the bytes then
+    /// held there, and the ledger itself for inspection afterwards.
+    pub(crate) struct Observed {
+        pub(crate) step: &'static str,
+        pub(crate) held: Vec<(u64, u64)>,
+        pub(crate) ledgers: Vec<std::sync::Arc<crate::jobs::resources::Ledger>>,
+    }
+
+    /// Records this thread's accounted examination steps until
+    /// [`observed`].
+    pub(crate) fn observe_examination() {
+        OBSERVED.with(|observed| *observed.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn observed() -> Vec<Observed> {
+        OBSERVED.with(|observed| observed.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// Runs `run` once, when the accounted examination reaches `step`.
+    pub(crate) fn at_step(step: &'static str, run: impl FnOnce() + 'static) {
+        AT_STEP.with(|hook| *hook.borrow_mut() = Some((step, Box::new(run))));
+    }
+
+    /// Refuses the accounted examination's next reservation for `step` as
+    /// capacity in use.
+    pub(crate) fn refuse_reservation(step: &'static str) {
+        REFUSED_STEP.with(|refused| refused.set(Some(step)));
+    }
+
+    pub(super) fn reservation_refused(step: &'static str) -> bool {
+        let refused = REFUSED_STEP.with(Cell::get) == Some(step);
+        if refused {
+            REFUSED_STEP.with(|refused| refused.set(None));
+        }
+        refused
+    }
+
+    pub(super) fn step(step: &'static str, ledgers: &[&std::sync::Arc<crate::jobs::resources::Ledger>]) {
+        use crate::jobs::resources::Resource;
+        OBSERVED.with(|observed| {
+            if let Some(observed) = observed.borrow_mut().as_mut() {
+                observed.push(Observed {
+                    step,
+                    held: ledgers
+                        .iter()
+                        .map(|ledger| {
+                            let resource = Resource::CredentialComputations;
+                            (ledger.capacities().get(resource).total.bytes, ledger.in_use(resource).bytes)
+                        })
+                        .collect(),
+                    ledgers: ledgers.iter().map(|ledger| std::sync::Arc::clone(ledger)).collect(),
+                });
+            }
+        });
+        let run = AT_STEP.with(|hook| {
+            let mut hook = hook.borrow_mut();
+            if hook.as_ref().is_some_and(|(at, _)| *at == step) { hook.take() } else { None }
+        });
+        if let Some((_, run)) = run {
+            run();
+        }
     }
 
     /// A substituted `statx` capability (controlled substitution, not a
@@ -644,6 +737,38 @@ fn reserve(ledger: &Arc<Ledger>, bytes: u64) -> Result<Reservation, ConversionEr
             ConversionError::InUse(exhausted.resource)
         }
     })
+}
+
+/// [`reserve`] for one step of the accounted examination; a test may refuse
+/// it as capacity in use.
+fn reserve_for(step: &'static str, ledger: &Arc<Ledger>, bytes: u64) -> Result<Reservation, ConversionError> {
+    #[cfg(test)]
+    if stop::reservation_refused(step) {
+        return Err(ConversionError::InUse(Resource::CredentialComputations));
+    }
+    #[cfg(not(test))]
+    let _ = step;
+    reserve(ledger, bytes)
+}
+
+/// What the pre-examination established must be what the full examination
+/// found: the same bytes of both files, the same enablement and the same
+/// installed computation term, which the examination's allocation carried.
+fn confirm_established(established: &scan::Established, examined: &legacy::Examined, facts: &InstallationFacts) -> Result<(), ConversionError> {
+    let changed = |object| Err(ConversionError::Source(SourceDefect::Changed(object)));
+    if established.enablement != examined.enablement.sha256 {
+        return changed(SourceObject::Enablement);
+    }
+    if established.credential != examined.credential.map(|file| file.sha256) {
+        return changed(SourceObject::Credential);
+    }
+    if established.enabled != examined.authority.enabled {
+        return changed(SourceObject::Enablement);
+    }
+    if established.installed != facts.installed {
+        return changed(SourceObject::Credential);
+    }
+    Ok(())
 }
 
 /// The converted authority's own allocation under the approved contract
@@ -887,43 +1012,93 @@ impl Installation {
     }
 
     /// The accounted legacy examination (NAA-R11-02-DEP-02 Option B,
-    /// MS-DEP02-R1): nothing is read before a reservation holds it, and each
-    /// reservation is made in a ledger carrying the approved allocation of
-    /// what is already known, never a fixture or new capacity.
+    /// MS-DEP02-R1, MS-DEP04-R3, refined by A-D02): nothing is read before a
+    /// reservation holds it, and each reservation is made in a ledger
+    /// carrying the approved allocation of what is already known, never a
+    /// fixture or new capacity. Every step runs under the installation's
+    /// continuous ownership, after the probe.
     ///
-    /// 1. The legacy files are opened and sized, unread. The conversion's
-    ///    WP4-D06 reservation (`2·C_sql + 4·(E + K) + 5·A + 65,536`, A bounded
-    ///    by K) is held in the approved allocation of an authority of that
-    ///    bound with no installed computation, while both files are read,
-    ///    parsed and validated, their sensitive values materialized.
-    /// 2. From the validated authority, the converted authority's own
+    /// 1. The legacy files are opened and sized, unread. The bounded
+    ///    pre-examination's reservation ([`scan_bytes`]) is held in the
+    ///    approved allocation of an authority bounded by the sizes with no
+    ///    installed computation, while both files are read once through one
+    ///    buffer and validated as the full examination validates them
+    ///    ([`scan`]), establishing whether authentication is enabled and the
+    ///    installed credential's computation term, nothing of either file
+    ///    materialized beyond that buffer.
+    /// 2. That allocation with the established installed term (none where
+    ///    nothing was established) holds the conversion's WP4-D06 reservation
+    ///    (`2·C_sql + 4·(E + K) + 5·A + 65,536`, A bounded by K), taken there
+    ///    before the pre-examination's is released, while both files are
+    ///    read, parsed and validated in full, their sensitive values
+    ///    materialized. What was established must be what the full
+    ///    examination finds (the same bytes and the same term), or the
+    ///    conversion stops as changed.
+    /// 3. From the validated authority, the converted authority's own
     ///    approved allocation ([`Allocation::selected`], one computation
     ///    without a deployment aggregate, C4-D05) becomes the conversion's
-    ///    ledger, and the same reservation is taken there before the first is
-    ///    released. Its computation term only grows with the installed
-    ///    credential, so a reservation that fit the first fits it.
+    ///    ledger, and the same reservation is taken there before the second
+    ///    is released. Its computation term is the second's when the term was
+    ///    established, and otherwise only larger, so a reservation that fit
+    ///    the second fits it.
     ///
-    /// The conversion then consumes exactly this examined authority (its
-    /// sources re-verified by object and content before retirement), with
-    /// this reservation, against this ledger, whose `suitability` check is
-    /// the accepted one, unchanged.
+    /// Where the term was established, a reservation that the allocation
+    /// carrying it cannot hold is the installation's own shortfall
+    /// (limitation A), refused before the full examination with that
+    /// allocation's capacity; where nothing was established the examination
+    /// is held, and refused, as before the refinement. The conversion then
+    /// consumes exactly this examined authority (its sources
+    /// re-verified by object and content before retirement), with this
+    /// reservation, against this ledger, whose `suitability` check is the
+    /// accepted one, unchanged.
     fn examine_exclusively(&self, sources: &Sources<'_>, envelope: Envelope) -> Result<(Examination, Arc<Ledger>, Accounting), ConversionError> {
         probe::refuse_foreign_holders(&self.probe_custody, sources.application_database)?;
         let (sized, sizing) = self.sized()?;
         let resource = Resource::CredentialComputations;
-        let sizing = sizing.ok_or(ConversionError::Unsupported { resource, required: u64::MAX, available: 0 })?;
-        let known = InstallationFacts { sizes: Sizes { authority: sizing.authority_bound, ..Sizes::default() }, installed: 0 };
-        let first = Allocation::calculate(known, 1).map_err(uncountable_allocation)?;
-        let first_ledger = Arc::new(Ledger::new(first.apply(Capacities::new([])), || {}));
-        let held = reserve(&first_ledger, sizing.reserved)?;
-        let examined = legacy::examine(sized)?;
+        let uncounted = ConversionError::Unsupported { resource, required: u64::MAX, available: 0 };
+        let sizing = sizing.ok_or_else(|| uncounted.clone())?;
+        let scan_reserved = scan_bytes(sizing.enablement, sizing.credential).ok_or(uncounted)?;
+        let bounded = Sizes { authority: sizing.authority_bound, ..Sizes::default() };
+        let ledger_of = |allocation: &Allocation| Arc::new(Ledger::new(allocation.apply(Capacities::new([])), || {}));
 
+        let first = Allocation::calculate(InstallationFacts { sizes: bounded, installed: 0 }, 1).map_err(uncountable_allocation)?;
+        let first_ledger = ledger_of(&first);
+        let scanning = reserve_for("scan", &first_ledger, scan_reserved)?;
+        #[cfg(test)]
+        stop::step("scan", &[&first_ledger]);
+        let established = scan::scan(&sized)?;
+
+        let installed = established.map_or(0, |established| established.installed);
+        let examination = Allocation::calculate(InstallationFacts { sizes: bounded, installed }, 1).map_err(uncountable_allocation)?;
+        let examination_ledger = ledger_of(&examination);
+        let held = reserve_for("examination", &examination_ledger, sizing.reserved)?;
+        #[cfg(test)]
+        stop::step("examination-received", &[&first_ledger, &examination_ledger]);
+        drop(scanning);
+        #[cfg(test)]
+        stop::step("examination", &[&first_ledger, &examination_ledger]);
+        let examined = legacy::examine(sized)?;
         let facts = converted_facts(&examined.authority, authority_octets(&examined.authority));
+        if let Some(established) = &established {
+            confirm_established(established, &examined, &facts)?;
+        }
+
         let conversion = Allocation::selected(facts, envelope, None).map_err(uncountable_allocation)?;
-        let ledger = Arc::new(Ledger::new(conversion.apply(Capacities::new([])), || {}));
-        let reservation = reserve(&ledger, sizing.reserved)?;
+        let ledger = ledger_of(&conversion);
+        let reservation = reserve_for("conversion", &ledger, sizing.reserved)?;
+        #[cfg(test)]
+        stop::step("conversion-received", &[&examination_ledger, &ledger]);
         drop(held);
-        Ok((Examination { examined, sizing, reservation }, ledger, Accounting { sizing: first, conversion }))
+        #[cfg(test)]
+        stop::step("conversion", &[&examination_ledger, &ledger]);
+        let accounting = Accounting {
+            sizing: first,
+            scan: scan_reserved,
+            installed: established.map(|established| established.installed),
+            examination,
+            conversion,
+        };
+        Ok((Examination { examined, sizing, reservation }, ledger, accounting))
     }
 
     /// Converts from the examined authority `examination` holds, under its

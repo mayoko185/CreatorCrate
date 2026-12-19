@@ -120,12 +120,23 @@ impl InstallationFacts {
     /// materialized.
     pub(crate) fn examined(sizes: Sizes, credential: Credential<'_>) -> InstallationFacts {
         let installed = match credential {
-            Credential::Stored(encoded) if computation::derivable(encoded) => {
-                computation::verification_bound(BODY_UNITS, BODY_UNITS as u64, encoded)
-            }
-            Credential::Stored(_) | Credential::Disabled | Credential::Writer => 0,
+            Credential::Stored(encoded) => installed_need(super::credentials::inspect(encoded), encoded.len()),
+            Credential::Disabled | Credential::Writer => 0,
         };
         InstallationFacts { sizes, installed }
+    }
+}
+
+/// The installed term of an enabled authority whose stored credential of
+/// `encoded_len` UTF-8 bytes [`super::credentials::inspect`] finds
+/// `inspected`: the complete child need of verifying it for a body-maximal
+/// password, zero where no computation verifies it.
+pub(crate) fn installed_need(inspected: super::credentials::Inspected, encoded_len: usize) -> u64 {
+    match inspected {
+        super::credentials::Inspected::Usable { .. } => {
+            computation::verification_bound_inspected(BODY_UNITS, BODY_UNITS as u64, inspected, encoded_len)
+        }
+        _ => 0,
     }
 }
 

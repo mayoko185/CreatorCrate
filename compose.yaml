@@ -4,15 +4,20 @@ services:
     container_name: creatorcrate
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      # The published host port is CREATORCRATE_PORT (default 3000), set in
+      # .env. Inside the container the application and its healthcheck
+      # always use port 3000.
+      - "${CREATORCRATE_PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
       TZ: UTC
       APP_NAME: CreatorCrate
-      APP_DATA_ROOT: /data/app
+      # APP_DATA_ROOT is a directory on the application volume, never the
+      # volume's root: a migration publishes a complete new root beside it.
+      APP_DATA_ROOT: /data/application/app
       PROJECTS_ROOT: /data/projects
-      DATABASE_PATH: /data/app/creatorcrate.db
+      DATABASE_PATH: /data/application/app/creatorcrate.db
       # Optional release notifications, forwarded from .env when set.
       RELEASE_NOTIFICATIONS_BASE_URL: ${RELEASE_NOTIFICATIONS_BASE_URL:-}
       RELEASE_NOTIFICATIONS_SMTP_HOST: ${RELEASE_NOTIFICATIONS_SMTP_HOST:-}
@@ -29,11 +34,25 @@ services:
       RELEASE_NOTIFICATIONS_WEBHOOK_URL: ${RELEASE_NOTIFICATIONS_WEBHOOK_URL:-}
       RELEASE_NOTIFICATIONS_WEBHOOK_TOKEN: ${RELEASE_NOTIFICATIONS_WEBHOOK_TOKEN:-}
     volumes:
-      - ./data/app:/data/app
-      - ./data/projects:/data/projects
+      - application:/data/application
+      # Project storage (PROJECTS_ROOT): the host folder CREATORCRATE_PROJECTS_PATH
+      # (default ./data/projects), for example a local folder or a mounted SMB share.
+      - ${CREATORCRATE_PROJECTS_PATH:-./data/projects}:/data/projects
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      # The image's default user is root (for the worker's storage preparation
+      # only), so the check first becomes the creatorcrate runtime user.
+      test: ["CMD", "node", "-e", "if(process.getuid()===0){process.setgroups(['creatorcrate']);process.setgid('creatorcrate');process.setuid('creatorcrate')}fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  # Internal application data (database, authentication authority, backups,
+  # previews, assets). The first `docker compose up` creates it; it survives
+  # stop, restart, `down`, container recreation and image updates. Never run
+  # `docker compose down --volumes` (`-v`): that deletes it, and with it the
+  # installation. On a new, empty volume the first start initializes a new
+  # installation by itself (docs/native/DEPLOYMENT.md).
+  application:
+    name: creatorcrate-application

@@ -187,8 +187,9 @@
 //! the drain's own interruption included, keeps the store for the owner's
 //! final close instead of closing it to reopen, and an opening scheduled
 //! before the drain ended does not begin after it. A store's close that
-//! fails, at the end or to reopen, is reported ([`Writer::closed_cleanly`]),
-//! never discarded.
+//! fails, at the end, to reopen, after a handed-over store could not be made
+//! prompt, or once the store's authority was found invalid, is reported
+//! ([`Writer::closed_cleanly`]), never discarded.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -882,7 +883,7 @@ impl Writer {
                 match store.make_prompt() {
                     Ok(()) => connection.store = Some(store),
                     Err(error) => {
-                        let _ = store.close();
+                        self.close_reporting(store, "once it could not be made prompt at its handover");
                         let class = error.class();
                         connection.locked = class == Failure::Locked;
                         if !(class.recoverable() || connection.locked) || connection.path.is_none() {
@@ -900,18 +901,26 @@ impl Writer {
                 Step::End => break,
             }
         }
-        if let Some(store) = connection.store
-            && let Err(error) = store.close()
-        {
+        if let Some(store) = connection.store {
+            self.close_reporting(store, "at its end");
+        }
+        self.state().ended = true;
+        self.wake.notify_all();
+    }
+
+    /// Closes `store`, which the owner gives up `when`, reporting a failure
+    /// ([`Writer::closed_cleanly`]): the connection may still be open, so its
+    /// closure is never confirmed. A failed close is never discarded,
+    /// whichever path gives the store up.
+    fn close_reporting(&self, store: Store, when: &str) {
+        if let Err(error) = store.close() {
             // Advisory: a protocol session's stderr is non-blocking and may
             // take nothing (`protocol::wire::Diagnostics`), which must not
             // panic this thread before the close failure is recorded.
             use std::io::Write as _;
-            let _ = writeln!(io::stderr(), "creatorcrate-native-worker: the write owner's store did not close: {error}");
+            let _ = writeln!(io::stderr(), "creatorcrate-native-worker: the write owner's store did not close {when}: {error}");
             self.state().close_failed = true;
         }
-        self.state().ended = true;
-        self.wake.notify_all();
     }
 
     /// Opens the store when it is due: a recoverable failure defers the next
@@ -983,7 +992,7 @@ impl Writer {
     /// authority, and the owner latches.
     fn invalidate(&self, engine: &Weak<Shared>, connection: &mut Connection, class: Failure) {
         if let Some(store) = connection.store.take() {
-            let _ = store.close();
+            self.close_reporting(store, "once its authority was found invalid");
         }
         let refusal = match class {
             Failure::Generation => Refusal::GenerationMismatch,

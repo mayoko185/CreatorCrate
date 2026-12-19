@@ -57,9 +57,11 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 # (no OS randomness of its own: keys, salts and nonces come from getrandom(2)
 # through `secrets::fill_random`); `zeroize` clears its key schedule.
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
-# Already locked (through rustix, errno and cpufeatures); declared directly only for
+# Already locked (through rustix, errno and cpufeatures); declared directly for
 # the credential computation's process launch boundary (NAA-WP3-C1-G3-D01):
-# fork, async-signal-safe descriptor and signal setup, execve, kill and wait4.
+# fork, async-signal-safe descriptor and signal setup, execve, kill and wait4;
+# and for the deployment's privilege reduction (DBF-L4-WP2B-DEP-F03-C1):
+# account lookup, ownership change and identity, group and prctl calls.
 # Defaults off: no feature beyond what the tree already enables.
 libc = { version = "0.2.191", default-features = false }
 

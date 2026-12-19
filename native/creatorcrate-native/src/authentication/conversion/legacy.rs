@@ -1,6 +1,8 @@
 //! The outgoing implementation's authentication files: sized before their
-//! contents are read, examined in full only under the conversion's
-//! reservation, and re-verified by identity and content before retirement.
+//! contents are read, read through one bounded buffer by the exclusive
+//! conversion's pre-examination ([`super::scan`]), examined in full only
+//! under the conversion's reservation, and re-verified by identity and
+//! content before retirement.
 //!
 //! The records are read as the outgoing implementation reads them
 //! (`JSON.parse` of the whole file) and accepted only as it accepts them
@@ -35,6 +37,33 @@ pub(super) struct Opened {
 impl Opened {
     pub(super) fn size(&self) -> u64 {
         u64::try_from(self.stat.st_size).unwrap_or(u64::MAX)
+    }
+
+    /// Reads the file from its start through `buffer`, exactly the size it
+    /// had when opened, handing each part to `each` until it returns
+    /// `false` (`Ok(false)`). Positioned reads leave the file's offset where
+    /// it was, so the full examination still reads it from its start. A file
+    /// that ended early is refused as changed.
+    pub(super) fn stream(&self, which: LegacyFile, buffer: &mut [u8], mut each: impl FnMut(&[u8]) -> bool) -> Result<bool, ConversionError> {
+        use std::os::unix::fs::FileExt as _;
+        let size = self.size();
+        let mut offset = 0u64;
+        while offset < size {
+            let wanted = usize::try_from(size - offset).map_or(buffer.len(), |left| left.min(buffer.len()));
+            let read = match self.file.read_at(&mut buffer[..wanted], offset) {
+                Ok(0) => return Err(ConversionError::Source(SourceDefect::Changed(which.into()))),
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(ConversionError::Source(SourceDefect::Access(which, Errno::from_io_error(&error).unwrap_or(Errno::IO))));
+                }
+            };
+            offset += read as u64;
+            if !each(&buffer[..read]) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

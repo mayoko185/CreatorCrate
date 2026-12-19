@@ -53,8 +53,10 @@ fn a_fresh_conversion_is_examined_within_its_own_allocation_and_preserves_the_au
     assert_eq!(exclusive.converted.sessions, counts_of_historical());
     assert_converted(&fx, &exclusive.converted, &password_hash, &before, &originals);
 
-    // The examination was held first in the allocation of the authority the
-    // sized files bound, then in the converted authority's own approved
+    // The bounded pre-examination was held first in the allocation of the
+    // authority the sized files bound, with no installed computation; the
+    // examination then in that allocation with the installed credential's
+    // term it established, then in the converted authority's own approved
     // allocation (computed here independently), the conversion's ledger.
     let accounting = exclusive.accounting.expect("a fresh conversion is examined");
     let (e, k) = (originals[0].1.1, originals[1].1.1);
@@ -63,8 +65,15 @@ fn a_fresh_conversion_is_examined_within_its_own_allocation_and_preserves_the_au
     assert_eq!(exclusive.converted.sizing, sizing);
     let known = InstallationFacts { sizes: Sizes { authority: bound, ..Sizes::default() }, installed: 0 };
     assert_eq!(accounting.sizing, Allocation::calculate(known, 1).unwrap());
+    assert_eq!(accounting.scan, super::super::scan_bytes(e, k).unwrap());
+    assert!(accounting.scan <= sizing.reserved);
+    let installed = InstallationFacts::examined(Sizes::default(), Credential::Stored(&password_hash)).installed;
+    assert!(installed > 0);
+    assert_eq!(accounting.installed, Some(installed), "established by the pre-examination");
+    assert_eq!(accounting.examination, Allocation::calculate(InstallationFacts { installed, ..known }, 1).unwrap());
     let (_, own) = approved(true, &password_hash, 1);
     assert_eq!(accounting.conversion, own, "the installation-specific conversion allocation");
+    assert_eq!(accounting.examination.computations, own.computations, "the examination already carries the installed term");
     assert!(sizing.reserved <= accounting.sizing.computations.total.bytes);
     assert!(accounting.sizing.computations.total.bytes <= accounting.conversion.computations.total.bytes);
 
@@ -74,11 +83,15 @@ fn a_fresh_conversion_is_examined_within_its_own_allocation_and_preserves_the_au
     drop(installation);
     assert_eq!(completed.established, Allocation::calculate(facts, 1).unwrap());
     eprintln!(
-        "EXCLUSIVE sizing={sizing:?} sizing_allocation={:?} conversion_allocation={:?} established={:?} computations sizing={} conversion={}",
+        "EXCLUSIVE sizing={sizing:?} scan={} installed={:?} sizing_allocation={:?} examination_allocation={:?} conversion_allocation={:?} established={:?} computations sizing={} examination={} conversion={}",
+        accounting.scan,
+        accounting.installed,
         accounting.sizing.total_bytes(),
+        accounting.examination.total_bytes(),
         accounting.conversion.total_bytes(),
         completed.established.total_bytes(),
         accounting.sizing.computations.total.bytes,
+        accounting.examination.computations.total.bytes,
         accounting.conversion.computations.total.bytes,
     );
 }
@@ -92,7 +105,10 @@ fn a_disabled_installation_converts_offline_without_sessions() {
     assert_eq!(completed.exclusive.disposition, Disposition::Converted);
     assert!(!converted.enabled);
     assert_eq!(converted.sessions.imported, 0);
-    assert_eq!(completed.exclusive.accounting.unwrap().conversion, approved(false, "", 1).1);
+    let accounting = completed.exclusive.accounting.unwrap();
+    assert_eq!(accounting.conversion, approved(false, "", 1).1);
+    assert_eq!(accounting.installed, Some(0), "a disabled authority verifies nothing");
+    assert_eq!(accounting.examination.computations, accounting.sizing.computations);
     assert_eq!(fx.standing(), Standing::Established { installation: converted.installation, store: converted.store });
     assert_eq!(fx.application_rows(), before, "application database unchanged");
 }
@@ -199,11 +215,13 @@ fn standings_it_does_not_convert_are_refused_unchanged() {
 
 #[test]
 fn a_demonstrated_shortfall_is_reported_before_intent() {
-    // The legitimate but very large historical credential of
-    // `historical_resource_incompatibility_is_reported_before_intent`: the
-    // conversion's reservation exceeds the approved allocation of what its
-    // sizes establish, so the examination stops with the concrete
-    // requirement before anything is read, and nothing changes.
+    // Limitation A: the legitimate but very large historical credential of
+    // `historical_resource_incompatibility_is_reported_before_intent`, whose
+    // conversion reservation exceeds the installation's own approved
+    // allocation. The bounded pre-examination establishes its installed
+    // computation term, so the examination stops with the concrete
+    // requirement against that allocation (never the initial one) before
+    // either file is materialized, and nothing changes.
     let salt = secrets::base64url(&vec![3u8; 3 * 1024 * 1024]).replace('-', "+").replace('_', "/");
     let password_hash = format!("scrypt$16384$8$1${salt}$ZGVyaXZlZGtleWRlcml2ZWRrZXk=");
     let fx = Fixture::enabled(&password_hash);
@@ -213,13 +231,18 @@ fn a_demonstrated_shortfall_is_reported_before_intent() {
     let e = fs::metadata(fx.root.join(ENABLEMENT)).unwrap().len();
     let bound = authority_bound(k).unwrap();
     let known = InstallationFacts { sizes: Sizes { authority: bound, ..Sizes::default() }, installed: 0 };
-    let available = Allocation::calculate(known, 1).unwrap().computations.total.bytes;
+    let initial = Allocation::calculate(known, 1).unwrap().computations.total.bytes;
+    let (_, own) = approved(true, &password_hash, 1);
+    let available = own.computations.total.bytes;
+    let required = reservation_bytes(e, k, bound).unwrap();
+    assert!(initial < available && available < required, "beyond its own allocation, not only the initial one");
     match fx.convert_offline() {
-        Err(HandoffError::Conversion(ConversionError::Unsupported { resource, required, available: found })) => {
-            assert_eq!((resource, required, found), (Resource::CredentialComputations, reservation_bytes(e, k, bound).unwrap(), available));
+        Err(HandoffError::Conversion(ConversionError::Unsupported { resource, required: found_required, available: found })) => {
+            assert_eq!((resource, found_required, found), (Resource::CredentialComputations, required, available));
         }
         other => panic!("{:?}", other.err()),
     }
     assert_eq!(snapshot(&fx.root), before);
     assert_eq!(fx.standing(), standing, "an outgoing authority awaiting conversion, unchanged");
+    eprintln!("LIMITATION-A E={e} K={k} required={required} own_computations={available} initial_computations={initial}");
 }

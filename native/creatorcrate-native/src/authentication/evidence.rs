@@ -28,6 +28,12 @@
 //! never reported as either outcome, and is settled only once the evidence
 //! and its directory are synchronized again ([`confirm_durable`]), which
 //! every owner does before it relies on evidence.
+//!
+//! A failure that left the name unchanged reports its phase, the operation
+//! that failed with its operating-system error, and whether its temporary
+//! was never created, removed again, or could not be removed. A temporary
+//! that may remain is never reported as removed: without evidence it makes
+//! the installation's standing ambiguous until it is resolved.
 
 use std::cell::Cell;
 use std::fmt;
@@ -543,14 +549,26 @@ pub(super) fn read(root: &OwnedFd) -> Result<Option<(Evidence, FileId)>, AuthErr
 /// Reads the evidence record in `root`, its binding included. `None` when
 /// there is none.
 pub(super) fn read_record(root: &OwnedFd) -> Result<Option<(Record, FileId)>, AuthError> {
-    let Some((file, id)) = layout::open_file(root, EVIDENCE, Object::Evidence)? else {
+    read_traced(root).map_err(|(_, error)| error)
+}
+
+/// [`read_record`], naming the operation each error came from.
+fn read_traced(root: &OwnedFd) -> Result<Option<(Record, FileId)>, (Operation, AuthError)> {
+    let access = |operation| move |errno| (operation, AuthError::Access { object: Object::Evidence, errno });
+    checked(Operation::OpenPredecessor).map_err(access(Operation::OpenPredecessor))?;
+    let opened = layout::open_file_traced(root, EVIDENCE, Object::Evidence).map_err(|(step, error)| match step {
+        layout::Opening::Open => (Operation::OpenPredecessor, error),
+        layout::Opening::Inspect => (Operation::InspectPredecessor, error),
+    })?;
+    let Some((file, id)) = opened else {
         return Ok(None);
     };
-    let bytes = read_limited(file, LIMIT).map_err(|errno| AuthError::Access { object: Object::Evidence, errno })?;
+    let read = Operation::ReadPredecessor;
+    let bytes = checked(read).and_then(|()| read_limited(file, LIMIT)).map_err(access(read))?;
     if bytes.len() > LIMIT {
-        return Err(AuthError::Evidence(Damage::Malformed));
+        return Err((read, AuthError::Evidence(Damage::Malformed)));
     }
-    Record::decode(&bytes).map(|record| Some((record, id))).map_err(AuthError::Evidence)
+    Record::decode(&bytes).map(|record| Some((record, id))).map_err(|damage| (read, AuthError::Evidence(damage)))
 }
 
 /// At most `limit + 1` bytes of `file`, in one buffer reserved for that many
@@ -574,19 +592,143 @@ pub(crate) enum Unpublished {
     PredecessorChanged,
     /// The transition is not one this package authorizes.
     Unauthorized,
-    /// Nothing changed at the evidence name (the error that stopped it).
-    Failed(Errno),
+    /// Nothing changed at the evidence name: `operation` failed with `errno`.
+    Failed { operation: Operation, errno: Errno },
+}
+
+/// Which publication did not succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// The first publication of preparing evidence, which never replaces
+    /// any ([`publish_first`]).
+    First,
+    /// A transition replacing verified evidence ([`replace`], [`bind`],
+    /// [`reconstruct`], [`commit_replacement`], [`complete_replacement`]).
+    Replacement,
+}
+
+/// The filesystem operation whose error left the evidence name unchanged,
+/// so that an operator can tell which access the storage refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    /// Reading the kernel random source that names the temporary.
+    NameTemporary,
+    /// The temporary's exclusive creation in the installation root.
+    CreateTemporary,
+    /// Setting the temporary's required mode.
+    ModeTemporary,
+    WriteTemporary,
+    SyncTemporary,
+    /// Identifying the written temporary.
+    InspectTemporary,
+    /// Opening the present evidence a transition replaces.
+    OpenPredecessor,
+    /// Identifying and checking the opened present evidence.
+    InspectPredecessor,
+    ReadPredecessor,
+    /// The first publication's rename, which never replaces.
+    RenameNoReplace,
+    /// A transition's rename over the verified present evidence.
+    RenameReplace,
+}
+
+/// What became of a failed publication's temporary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cleanup {
+    /// The publication failed before any temporary was created.
+    NoTemporary,
+    /// The temporary was created and has been removed again.
+    Removed,
+    /// The temporary was created and its removal failed with this error: it
+    /// may remain in the installation root, where the next examination finds
+    /// it (it authorizes nothing).
+    NotRemoved(Errno),
 }
 
 /// The outcome of a publication that did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublicationError {
-    /// The evidence name is unchanged. `remnant` reports a temporary that
-    /// could not be removed (it authorizes nothing).
-    NotPublished { reason: Unpublished, remnant: bool },
+    /// The evidence name is unchanged. `reason` is what stopped the
+    /// publication, never a later failure to remove its temporary, which
+    /// `cleanup` reports.
+    NotPublished { phase: Phase, reason: Unpublished, cleanup: Cleanup },
     /// The evidence name may hold either record, or its publication may not
     /// be durable: actual standing must be established before admission.
     Uncertain(Errno),
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Phase::First => "first publication of preparing evidence",
+            Phase::Replacement => "replacement publication",
+        })
+    }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const TEMPORARY: &str = "the evidence temporary .authentication-lifecycle.json.<random>.tmp in the installation root";
+        const PRESENT: &str = "the present evidence authentication-lifecycle.json in the installation root";
+        match self {
+            Operation::NameTemporary => f.write_str("reading the kernel random source (/dev/urandom) to name the evidence temporary"),
+            Operation::CreateTemporary => write!(f, "exclusive creation (openat O_CREAT|O_EXCL) of {TEMPORARY}"),
+            Operation::ModeTemporary => write!(f, "setting mode 0600 (fchmod) on {TEMPORARY}"),
+            Operation::WriteTemporary => write!(f, "writing (write) {TEMPORARY}"),
+            Operation::SyncTemporary => write!(f, "synchronizing (fsync) {TEMPORARY}"),
+            Operation::InspectTemporary => write!(f, "identifying (fstat) {TEMPORARY}"),
+            Operation::OpenPredecessor => write!(f, "opening (openat) {PRESENT}"),
+            Operation::InspectPredecessor => write!(f, "identifying (fstat) {PRESENT}"),
+            Operation::ReadPredecessor => write!(f, "reading (read) {PRESENT}"),
+            Operation::RenameNoReplace => write!(
+                f,
+                "renaming (renameat2 RENAME_NOREPLACE) the evidence temporary to authentication-lifecycle.json in the installation root"
+            ),
+            Operation::RenameReplace => {
+                write!(f, "renaming (renameat) the evidence temporary over {PRESENT}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Unpublished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unpublished::Exists => f.write_str("evidence already exists at authentication-lifecycle.json in the installation root"),
+            Unpublished::PredecessorChanged => f.write_str("the present evidence is not the verified predecessor"),
+            Unpublished::Unauthorized => f.write_str("the transition is not authorized"),
+            Unpublished::Failed { operation, errno } => write!(f, "{operation} failed: {errno}"),
+        }
+    }
+}
+
+impl fmt::Display for Cleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cleanup::NoTemporary => f.write_str("no temporary was created"),
+            Cleanup::Removed => f.write_str("the temporary was removed"),
+            Cleanup::NotRemoved(errno) => {
+                write!(f, "the temporary could not be removed ({errno}) and may remain in the installation root")
+            }
+        }
+    }
+}
+
+/// One bounded line naming the phase, the failed operation and its target,
+/// the operating system's error and the temporary's cleanup: never evidence
+/// contents, identities or secrets.
+impl fmt::Display for PublicationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PublicationError::NotPublished { phase, reason, cleanup } => {
+                write!(f, "{phase} not published, the evidence name is unchanged: {reason}; {cleanup}")
+            }
+            PublicationError::Uncertain(errno) => write!(
+                f,
+                "outcome uncertain ({errno}): the evidence name may hold either record, or it may not be durable, until standing is established again"
+            ),
+        }
+    }
 }
 
 /// The transitions performed here: completion of a provisioning or
@@ -601,49 +743,149 @@ fn authorized(predecessor: &Evidence, successor: &Evidence) -> bool {
     )
 }
 
-/// A written, synchronized temporary sibling, removed again unless it was
-/// renamed into place.
+/// A written, synchronized temporary sibling. A failure after its creation
+/// that left the evidence name unchanged removes it through
+/// [`Temporary::discard`], which reports the removal's outcome; after an
+/// uncertain rename it is left alone, since it may already be the evidence.
 struct Temporary<'a> {
     root: &'a OwnedFd,
     name: String,
     id: Option<FileId>,
-    renamed: bool,
+    /// Renamed into place, or its removal already attempted and reported.
+    settled: bool,
 }
 
 impl<'a> Temporary<'a> {
-    fn write(root: &'a OwnedFd, contents: &[u8]) -> Result<Temporary<'a>, Unpublished> {
+    fn write(root: &'a OwnedFd, contents: &[u8], phase: Phase) -> Result<Temporary<'a>, PublicationError> {
+        let before = |operation| {
+            move |errno| PublicationError::NotPublished {
+                phase,
+                reason: Unpublished::Failed { operation, errno },
+                cleanup: Cleanup::NoTemporary,
+            }
+        };
         let mut suffix = [0; 8];
-        random(&mut suffix).map_err(|_| Unpublished::Failed(Errno::IO))?;
+        checked(Operation::NameTemporary)
+            .and_then(|()| {
+                random(&mut suffix).map_err(|error| match error {
+                    AuthError::Access { errno, .. } => errno,
+                    _ => Errno::IO,
+                })
+            })
+            .map_err(before(Operation::NameTemporary))?;
         let name = format!("{EVIDENCE_TEMPORARY_PREFIX}{}{EVIDENCE_TEMPORARY_SUFFIX}", hex(&suffix));
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(root, name.as_str(), flags, Mode::from_raw_mode(layout::FILE_MODE))
-            .map_err(Unpublished::Failed)?;
+        let fd = checked(Operation::CreateTemporary)
+            .and_then(|()| rustix::fs::openat(root, name.as_str(), flags, Mode::from_raw_mode(layout::FILE_MODE)))
+            .map_err(before(Operation::CreateTemporary))?;
         // From here on the temporary is removed again if anything fails.
-        let mut temporary = Temporary { root, name, id: None, renamed: false };
-        // The creation mode is narrowed by the umask; the required mode is
-        // set exactly.
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(layout::FILE_MODE)).map_err(Unpublished::Failed)?;
-        let mut file = File::from(fd);
-        let io = |error: std::io::Error| Unpublished::Failed(Errno::from_io_error(&error).unwrap_or(Errno::IO));
-        file.write_all(contents).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        temporary.id = Some(FileId::of(&rustix::fs::fstat(&file).map_err(Unpublished::Failed)?));
-        Ok(temporary)
+        let mut temporary = Temporary { root, name, id: None, settled: false };
+        let written = (move || -> Result<FileId, Unpublished> {
+            let failed = |operation| move |errno| Unpublished::Failed { operation, errno };
+            let io = |error: std::io::Error| Errno::from_io_error(&error).unwrap_or(Errno::IO);
+            // The creation mode is narrowed by the umask; the required mode
+            // is set exactly.
+            checked(Operation::ModeTemporary)
+                .and_then(|()| rustix::fs::fchmod(&fd, Mode::from_raw_mode(layout::FILE_MODE)))
+                .map_err(failed(Operation::ModeTemporary))?;
+            let mut file = File::from(fd);
+            checked(Operation::WriteTemporary)
+                .and_then(|()| file.write_all(contents).map_err(io))
+                .map_err(failed(Operation::WriteTemporary))?;
+            checked(Operation::SyncTemporary)
+                .and_then(|()| file.sync_all().map_err(io))
+                .map_err(failed(Operation::SyncTemporary))?;
+            let stat = checked(Operation::InspectTemporary)
+                .and_then(|()| rustix::fs::fstat(&file))
+                .map_err(failed(Operation::InspectTemporary))?;
+            Ok(FileId::of(&stat))
+        })();
+        match written {
+            Ok(id) => {
+                temporary.id = Some(id);
+                Ok(temporary)
+            }
+            Err(reason) => Err(temporary.discard(phase, reason)),
+        }
     }
 
-    /// Removes the temporary; whether one remains.
-    fn discard(mut self) -> bool {
-        self.renamed = true;
-        rustix::fs::unlinkat(self.root, self.name.as_str(), AtFlags::empty()).is_err()
+    /// Removes the temporary after `reason` stopped the publication, and
+    /// reports both: a failed removal never replaces the original reason.
+    fn discard(mut self, phase: Phase, reason: Unpublished) -> PublicationError {
+        self.settled = true;
+        let cleanup = match checked_cleanup().and_then(|()| rustix::fs::unlinkat(self.root, self.name.as_str(), AtFlags::empty())) {
+            Ok(()) => Cleanup::Removed,
+            Err(errno) => Cleanup::NotRemoved(errno),
+        };
+        PublicationError::NotPublished { phase, reason, cleanup }
     }
 }
 
 impl Drop for Temporary<'_> {
+    /// Reached unsettled only by unwinding; nothing is left to report to.
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.settled {
             let _ = rustix::fs::unlinkat(self.root, self.name.as_str(), AtFlags::empty());
         }
     }
+}
+
+/// Test-only failures of the publication's own operations, armed per thread
+/// so parallel tests stay apart. An armed operation fails once with its
+/// error instead of being performed.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    use rustix::io::Errno;
+
+    use super::Operation;
+
+    thread_local! {
+        static OPERATION: Cell<Option<(Operation, Errno)>> = const { Cell::new(None) };
+        /// The next removal of a temporary fails with this error, leaving it.
+        static CLEANUP: Cell<Option<Errno>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn fail(operation: Operation, errno: Errno) {
+        OPERATION.with(|armed| armed.set(Some((operation, errno))));
+    }
+
+    pub(crate) fn fail_cleanup(errno: Errno) {
+        CLEANUP.with(|armed| armed.set(Some(errno)));
+    }
+
+    pub(crate) fn armed() -> bool {
+        OPERATION.with(Cell::get).is_some() || CLEANUP.with(Cell::get).is_some()
+    }
+
+    pub(super) fn hit(operation: Operation) -> Result<(), Errno> {
+        OPERATION.with(|armed| match armed.get() {
+            Some((armed_operation, errno)) if armed_operation == operation => {
+                armed.set(None);
+                Err(errno)
+            }
+            _ => Ok(()),
+        })
+    }
+
+    pub(super) fn cleanup() -> Result<(), Errno> {
+        CLEANUP.with(|armed| armed.take()).map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+use fault::{cleanup as checked_cleanup, hit as checked};
+
+/// Performs nothing: only tests arm publication failures ([`fault`]).
+#[cfg(not(test))]
+fn checked(_: Operation) -> Result<(), Errno> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn checked_cleanup() -> Result<(), Errno> {
+    Ok(())
 }
 
 /// Errors after which a failed rename certainly did not happen.
@@ -666,10 +908,6 @@ pub(super) fn rename_definite(errno: Errno) -> bool {
         Errno::DQUOT,
     ]
     .contains(&errno)
-}
-
-fn not_published(reason: Unpublished, temporary: Temporary<'_>) -> PublicationError {
-    PublicationError::NotPublished { reason, remnant: temporary.discard() }
 }
 
 /// Synchronizes the installation root directory, making the entries renamed
@@ -727,19 +965,22 @@ fn confirm(root: &OwnedFd, record: &Record, id: Option<FileId>) -> Result<(), Pu
 
 /// Publishes `evidence` where there is none, never replacing any.
 pub(super) fn publish_first(root: &OwnedFd, evidence: &Evidence) -> Result<(), PublicationError> {
+    let phase = Phase::First;
     let record = Record { evidence: evidence.clone(), binding: None };
-    let mut temporary = Temporary::write(root, record.encode().as_bytes())
-        .map_err(|reason| PublicationError::NotPublished { reason, remnant: false })?;
-    match rustix::fs::renameat_with(root, temporary.name.as_str(), root, EVIDENCE, RenameFlags::NOREPLACE) {
+    let mut temporary = Temporary::write(root, record.encode().as_bytes(), phase)?;
+    let operation = Operation::RenameNoReplace;
+    let renamed = checked(operation)
+        .and_then(|()| rustix::fs::renameat_with(root, temporary.name.as_str(), root, EVIDENCE, RenameFlags::NOREPLACE));
+    match renamed {
         Ok(()) => {}
-        Err(Errno::EXIST) => return Err(not_published(Unpublished::Exists, temporary)),
-        Err(errno) if rename_definite(errno) => return Err(not_published(Unpublished::Failed(errno), temporary)),
+        Err(Errno::EXIST) => return Err(temporary.discard(phase, Unpublished::Exists)),
+        Err(errno) if rename_definite(errno) => return Err(temporary.discard(phase, Unpublished::Failed { operation, errno })),
         Err(errno) => {
-            temporary.renamed = true;
+            temporary.settled = true;
             return Err(PublicationError::Uncertain(errno));
         }
     }
-    temporary.renamed = true;
+    temporary.settled = true;
     confirm(root, &record, temporary.id)
 }
 
@@ -748,7 +989,7 @@ pub(super) fn publish_first(root: &OwnedFd, evidence: &Evidence) -> Result<(), P
 /// a transition never drops a published binding or downgrades version 2.
 pub(super) fn replace(root: &OwnedFd, predecessor: &Evidence, successor: &Evidence) -> Result<(), PublicationError> {
     if !authorized(predecessor, successor) {
-        return Err(PublicationError::NotPublished { reason: Unpublished::Unauthorized, remnant: false });
+        return Err(refused(Unpublished::Unauthorized));
     }
     transition(root, |present| {
         (present.evidence == *predecessor).then(|| Record { evidence: successor.clone(), binding: present.binding })
@@ -761,7 +1002,7 @@ pub(super) fn replace(root: &OwnedFd, predecessor: &Evidence, successor: &Eviden
 /// binding is never rewritten here.
 pub(super) fn bind(root: &OwnedFd, active: &Evidence, binding: Binding) -> Result<(), PublicationError> {
     if !matches!(active, Evidence::Active { .. }) {
-        return Err(PublicationError::NotPublished { reason: Unpublished::Unauthorized, remnant: false });
+        return Err(refused(Unpublished::Unauthorized));
     }
     let predecessor = Record { evidence: active.clone(), binding: None };
     transition(root, |present| {
@@ -791,7 +1032,7 @@ pub(super) fn reconstruct(
         _ => false,
     };
     if !authorized {
-        return Err(PublicationError::NotPublished { reason: Unpublished::Unauthorized, remnant: false });
+        return Err(refused(Unpublished::Unauthorized));
     }
     let expected = Record { evidence: predecessor.clone(), binding: Some(binding) };
     transition(root, |present| {
@@ -814,7 +1055,7 @@ pub(super) fn commit_replacement(root: &OwnedFd, predecessor: &Record, successor
         _ => false,
     };
     if !authorized {
-        return Err(PublicationError::NotPublished { reason: Unpublished::Unauthorized, remnant: false });
+        return Err(refused(Unpublished::Unauthorized));
     }
     let expected = predecessor.clone();
     transition(root, |present| (*present == expected).then(|| Record { evidence: successor.clone(), binding: None }))
@@ -834,7 +1075,7 @@ pub(super) fn complete_replacement(root: &OwnedFd, predecessor: &Evidence, succe
         _ => false,
     };
     if !authorized {
-        return Err(PublicationError::NotPublished { reason: Unpublished::Unauthorized, remnant: false });
+        return Err(refused(Unpublished::Unauthorized));
     }
     let expected = Record { evidence: predecessor.clone(), binding: None };
     transition(root, |present| {
@@ -842,37 +1083,43 @@ pub(super) fn complete_replacement(root: &OwnedFd, predecessor: &Evidence, succe
     })
 }
 
+/// A transition refused before any temporary was created.
+fn refused(reason: Unpublished) -> PublicationError {
+    PublicationError::NotPublished { phase: Phase::Replacement, reason, cleanup: Cleanup::NoTemporary }
+}
+
 /// Replaces the present record with the one `successor` makes of it, once
 /// it is verified (`None`: it is not the expected predecessor).
 fn transition(root: &OwnedFd, successor: impl FnOnce(&Record) -> Option<Record>) -> Result<(), PublicationError> {
-    let refused = |reason| PublicationError::NotPublished { reason, remnant: false };
-    let (present, successor) = match read_record(root) {
+    let phase = Phase::Replacement;
+    let (present, successor) = match read_traced(root) {
         Ok(Some((found, id))) => match successor(&found) {
             Some(successor) => (id, successor),
             None => return Err(refused(Unpublished::PredecessorChanged)),
         },
-        Ok(None) | Err(AuthError::Evidence(_) | AuthError::Questionable { .. }) => {
+        Ok(None) | Err((_, AuthError::Evidence(_) | AuthError::Questionable { .. })) => {
             return Err(refused(Unpublished::PredecessorChanged));
         }
-        Err(AuthError::Access { errno, .. }) => return Err(refused(Unpublished::Failed(errno))),
-        Err(_) => return Err(refused(Unpublished::Failed(Errno::IO))),
+        Err((operation, AuthError::Access { errno, .. })) => return Err(refused(Unpublished::Failed { operation, errno })),
+        Err((operation, _)) => return Err(refused(Unpublished::Failed { operation, errno: Errno::IO })),
     };
-    let mut temporary = Temporary::write(root, successor.encode().as_bytes()).map_err(refused)?;
+    let mut temporary = Temporary::write(root, successor.encode().as_bytes(), phase)?;
     // Under installation ownership no cooperating writer changes the
     // evidence between this check and the rename.
     match layout::lookup(root, EVIDENCE, Object::Evidence) {
         Ok(Some(stat)) if FileId::of(&stat) == present => {}
-        _ => return Err(not_published(Unpublished::PredecessorChanged, temporary)),
+        _ => return Err(temporary.discard(phase, Unpublished::PredecessorChanged)),
     }
-    match rustix::fs::renameat(root, temporary.name.as_str(), root, EVIDENCE) {
+    let operation = Operation::RenameReplace;
+    match checked(operation).and_then(|()| rustix::fs::renameat(root, temporary.name.as_str(), root, EVIDENCE)) {
         Ok(()) => {}
-        Err(errno) if rename_definite(errno) => return Err(not_published(Unpublished::Failed(errno), temporary)),
+        Err(errno) if rename_definite(errno) => return Err(temporary.discard(phase, Unpublished::Failed { operation, errno })),
         Err(errno) => {
-            temporary.renamed = true;
+            temporary.settled = true;
             return Err(PublicationError::Uncertain(errno));
         }
     }
-    temporary.renamed = true;
+    temporary.settled = true;
     #[cfg(test)]
     if super::tests::fault::take(super::tests::fault::Fault::TransitionUnconfirmed) {
         return Err(PublicationError::Uncertain(Errno::IO));

@@ -441,6 +441,10 @@ pub struct Store {
     /// order (see [`Store::lose_confirmations`]).
     #[cfg(test)]
     lost_confirmations: std::collections::VecDeque<bool>,
+    /// The SQLite result code [`Store::make_prompt`] fails with, if set
+    /// (see [`Store::refuse_prompt`]).
+    #[cfg(test)]
+    refused_prompt: Option<i32>,
 }
 
 impl Store {
@@ -532,6 +536,8 @@ impl Store {
                 observing: None,
                 #[cfg(test)]
                 lost_confirmations: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                refused_prompt: None,
             },
             shape,
         ))
@@ -700,6 +706,13 @@ impl Store {
     /// write owner configures every store it accepts this way, whether it
     /// opened the store itself or was handed one already open.
     pub fn make_prompt(&self) -> Result<(), PersistenceError> {
+        #[cfg(test)]
+        if let Some(code) = self.refused_prompt {
+            return Err(PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("injected prompt refusal".to_owned()),
+            )));
+        }
         self.conn.busy_timeout(Duration::ZERO)?;
         Ok(())
     }
@@ -728,6 +741,13 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn lose_confirmations(&mut self, pattern: &[bool]) {
         self.lost_confirmations = pattern.iter().copied().collect();
+    }
+
+    /// Makes [`Store::make_prompt`] fail with the SQLite result `code`, as a
+    /// handed-over store that cannot be configured does.
+    #[cfg(test)]
+    pub(crate) fn refuse_prompt(&mut self, code: i32) {
+        self.refused_prompt = Some(code);
     }
 
     /// Leaves a prepared statement unfinalized, so the connection's close

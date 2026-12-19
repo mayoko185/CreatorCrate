@@ -412,6 +412,20 @@ DBF-L4-WP2B; deployment environments beyond the formally accepted bounded
 NAA qualification remain unqualified, and the default production startup
 path stays with DBF-L4-WP2B
 ([NAA](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa)).
+*Subsequent standing
+([DBF-L4-WP2B-C](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-c--permanent-production-deployment-and-qualification),
+implemented, uncommitted; independent review DBF-L4-WP2B-C-R1 PASS WITH
+ASSIGNED RECEIVERS; manual verification pending; not accepted):* the Rust-led
+entrypoint is the default production startup path. It is the image's
+command and the Compose service's PID 1, and it acquires ownership in every
+default deployment ([section 3](#3-runtime-startup-and-shutdown-lifecycle)).
+No actual installation has been activated. *Acceptance standing
+([DBF-L4-WP2B-CHECKPOINT-02-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-checkpoint-02-prep--acceptance-finalization-and-checkpoint-preparation)):*
+after the independent consolidated review DBF-L4-WP2B-CLOSE-R1, the user
+formally accepted DEP-F03, Package C and cumulative DBF-L4-WP2B, each PASS
+WITH ASSIGNED RECEIVERS. Complete WP2, full NAA-A01 and cumulative DBF-L4
+are not accepted. The candidate's development checkpoint and its
+publication each need separate authorization.
 
 **Independent authentication storage (NAA-WP2-D01 to NAA-WP2-D05;
 implemented dormant; NAA-WP2-R1 and NAA-WP2-R2 REVISE, corrected by NAA-WP2-C1 and NAA-WP2-C2; accepted through NAA-WP2-C2 by NAA-WP2-R3: PASS WITH ASSIGNED RECEIVERS).**
@@ -1081,7 +1095,28 @@ closure paths that discard close errors (a mandatory permanent Rust
 correction, remaining DBF-L4-WP2B); C1-R1-O2, exit-status alignment of a
 joined-thread closure failure (remaining DBF-L4-WP2B; the documented
 behavior is corrected below). The absence of direct writer-close-failure
-injection is an accepted bounded verification limitation. Every resource
+injection is an accepted bounded verification limitation. *Subsequent
+standing:* R1-N3, C1-R1-O1 and C1-R1-O2 are implemented by DBF-L4-WP2B-A,
+pending its independent review. *Subsequent standing:* that review, A-R1,
+returned REVISE (F01 status precedence, F02 late observation, F03 hosted
+ledger lookup); the user approved A-D01 and A-D02, and DBF-L4-WP2B-A-C1
+corrected the three findings. Its independent corrective review, A-C1-R1,
+returned REVISE: F01 and F03 closed, F02 only partially corrected, and
+A-C1-R1-F01 (the final release and its confirmation could escape the
+retirement deadline) the sole remaining blocker, which DBF-L4-WP2B-A-C2
+corrects (its final independent review A-C2-R1 returned PASS WITH
+ASSIGNED RECEIVERS, and the user then formally accepted Package A; the
+remaining sequence is Package B, A-D02, Package C, then the cumulative
+WP2B review; Package B is implemented, its independent review B-R1 returned
+REVISE, and its correction DBF-L4-WP2B-B-C1 awaits independent corrective
+review); A-D02
+limitation B, the historical credential examination's initial reservation
+accounting, is a mandatory remaining WP2B receiver. *Subsequent standing
+(DBF-L4-WP2B-D02):* B-C1-R1 returned PASS WITH ASSIGNED RECEIVERS and the
+user formally accepted Package B, its receivers B-C1-R1-N01 and N02
+assigned to Package C; A-D02 limitation B is implemented, uncommitted and
+awaiting independent corrective implementation review, and limitation A
+keeps its receivers. Every resource
 and deployment obligation (Q15 musl, A21 executable and image, supported
 storage, Windows-backed `EINVAL`, conditional descriptor and kernel
 facilities, cgroup compatibility, integrated aggregate resources, Docker's
@@ -1112,6 +1147,19 @@ reversing the commitment. Retained-ownership exhaustion ends the host session
 into its governed retirement. The native processing composition is still not
 supplied in production, and Restore is refused under the host. See
 [NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-resume-01--connected-web-authentication).
+Under the host the frontend never migrates the application database
+(DBF-L4-WP2B-A, pending independent review): it attaches only to the
+existing file (`openDatabase(path, { existing: true })`) and confirms that
+every migration of its own directory is recorded
+(`assertMigrationsApplied` in [`db.js`](src/db.js)), refusing to start
+otherwise. The host's native initializer, run under installation ownership
+before the frontend exists, is the composition's only migration authority.
+A direct start keeps `runMigrations`. The ledger is found as the native
+initializer finds it, a table named `schema_migrations` in any case, so a
+ledger the host accepts is never refused for its name's case; recorded
+filenames are compared exactly, and an unreadable ledger is refused
+(DBF-L4-WP2B-A-C1, A-R1-F03; closed by the independent corrective review
+A-C1-R1).
 
 *NAA-WP6-R1 standing and NAA-WP6-C1 authorization (recorded by NAA-WP6-C1
 before its source changes).* The independent review NAA-WP6-R1 returned
@@ -1137,6 +1185,7 @@ independent review pending; WP6 not accepted).* No Rust source changed.
     hosted composition; an empty or unusable value fails closed.
   - A hosted start establishes the channel, handshake, capabilities and
     owner readiness before it opens or migrates the application database.
+    (Since DBF-L4-WP2B-A it only confirms the host's migrations; see above.)
   - A direct start first examines `APP_DATA_ROOT` with `lstat`
     ([`native-installation-guard.js`](src/auth/native-installation-guard.js)).
     Native authority names, interrupted evidence or unexaminable evidence
@@ -1214,7 +1263,7 @@ accepted.
 
 **NAA-WP6-MAN-03-RESUME-01.** The ordinary rendered workflow established a project with bound directory ownership and a matching marker. Its ten category workflows passed in the isolated native L3 composition. Docker forced termination after the shutdown timeout, leaving governed teardown and RET-01 unverified. WP6 remains formally unaccepted. See the [progress ledger](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-man-03-resume-01--real-user-browser-verification).
 
-**NAA-WP6 formal acceptance.** The user formally accepted NAA-WP6: PASS WITH ASSIGNED RECEIVERS. The acceptance preserves FR1, the closure of B1–B6 and O1, O2 compatibility, NAA-RQ1-D01–D05, allocation preservation, the ten rendered category scenarios, ordinary UI project creation, native category management, the original incomplete-fixture failure and all procedural disclosures. The MAN-03 shutdown is an established fixture shutdown procedure defect with its exact signal-forwarding failure unresolved. It establishes neither a permanent Rust lifecycle defect nor an insufficient Docker stop allowance. It is not RET-01 retirement: forced container removal and the absence of package processes and listeners were verified, orderly retirement was not (the matching-loop-backing check did not establish the absence of every residual fixture attachment; NAA-WP7-A-C1 N04). Integrated qualification receives fixture signal forwarding, explicit PID 1 ownership and outer Docker stop-allowance qualification; DBF-L4-WP2B keeps R1-N3, C1-R1-O1 and C1-R1-O2. See the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6--formal-acceptance).
+**NAA-WP6 formal acceptance.** The user formally accepted NAA-WP6: PASS WITH ASSIGNED RECEIVERS. The acceptance preserves FR1, the closure of B1–B6 and O1, O2 compatibility, NAA-RQ1-D01–D05, allocation preservation, the ten rendered category scenarios, ordinary UI project creation, native category management, the original incomplete-fixture failure and all procedural disclosures. The MAN-03 shutdown is an established fixture shutdown procedure defect with its exact signal-forwarding failure unresolved. It establishes neither a permanent Rust lifecycle defect nor an insufficient Docker stop allowance. It is not RET-01 retirement: forced container removal and the absence of package processes and listeners were verified, orderly retirement was not (the matching-loop-backing check did not establish the absence of every residual fixture attachment; NAA-WP7-A-C1 N04). Integrated qualification receives fixture signal forwarding, explicit PID 1 ownership and outer Docker stop-allowance qualification; DBF-L4-WP2B keeps R1-N3, C1-R1-O1 and C1-R1-O2 (implemented by DBF-L4-WP2B-A, pending independent review). See the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6--formal-acceptance).
 
 **NAA-WP7-A.** The recovery export foundation stopped at its decision boundary with no source change. NAA-REC-D01 to D07 approve the architecture, not the exact authenticated encryption and dependency, recovery key handling, export format, pepper-binding evidence, publication or offline invocation. These are returned as NAA-WP7-A-D01 to D06 with recommendations. The authentication store remains the sole operational authority; no export, recovery key or lifecycle-evidence change exists. WP7 and cumulative NAA are not accepted. See the [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-a--permanent-recovery-export-foundation).
 
@@ -1228,7 +1277,7 @@ accepted.
 
 **NAA-WP7-B2 · Healthy-authority emergency reset (NAA-WP7-B2-D01 to D06 approved by the user with supervisory refinements; implemented by NAA-WP7-B2-RESUME-01; after the independent review NAA-WP7-B2-R1, formally accepted by the user: PASS WITH ASSIGNED RECEIVERS (recorded by NAA-WP7-C), dormant, uncommitted, not activated; `native/creatorcrate-native/src/authentication/reset.rs`).** The native worker's offline `--examine-authentication-reset <APP_DATA_ROOT>` and `--reset-authentication-credentials <APP_DATA_ROOT> --acknowledge-session-invalidation <reference> --confirm-credential-reset <reference>` replace an inaccessible or forgotten operator password in an otherwise healthy, enabled native authority, without reconstruction, a second authentication architecture or a Node-side utility. Authorization is the installation owner's operating-system identity, exclusive M1 ownership, validated healthy enabled authority, a controlling terminal and two explicit confirmations of a nonsecret reference bound to the trusted lifecycle evidence, identities, generation and operator; examination and pre-confirmation validation are strictly read-only. One transaction through the existing authority write sets the new hash (derived in the accepted computation child from a password read by the WP7-B terminal entry), a fresh session-signing secret and generation + 1 and deletes every session; authentication stays enabled and the username, identities, pepper, lifecycle evidence and recovery exports are unchanged. An uncertain commitment is reconciled once by checked reopening (applied, not applied or unresolved), never replayed. **Superseded:** NAA-REC-02's healthy-reset outcome of durable disablement and L4-DEC-MAINTENANCE clause (10) for the native reset; the outgoing `auth:reset` is unchanged pending retirement. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-b2-d01-to-d06); [procedure](docs/native/DEPLOYMENT.md); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-b2-resume-01--healthy-authority-emergency-reset).
 
-**NAA-WP7-C · Irrecoverable-pepper safe loss (Option B of NAA-REC-D07; NAA-WP7-C-D01 to D10 approved by the user with supervisory refinements C-R01 to C-R05; implemented by NAA-WP7-C-RESUME-01 and corrected by NAA-WP7-C-C1 and NAA-WP7-C-C2; formally accepted by the user through C2: PASS WITH ASSIGNED RECEIVERS; dormant, uncommitted, not activated, not deployment-qualified; `native/creatorcrate-native/src/authentication/pepper_loss.rs` and `pepper_loss/record.rs`, `native/creatorcrate-native/src/persistence/pepper_loss.rs`).** The native worker's offline `--examine-pepper-loss <APP_DATA_ROOT>` (non-mutating: read-only authentication assessment, authoritative application examination — directory-relative no-follow object checks, refusal of any rollback journal, unsupported journal object or pending write-ahead log, the owner's foreign-holder probe, file-identity continuity into every connection, `immutable` reads only of a settled database — aggregate nonsecret accounting, a nonsecret confirmation reference binding the examined state and the exact closure population) and `--replace-lost-pepper <APP_DATA_ROOT> --mode <enabled|disabled> --declare-pepper-irrecoverable <reference> --acknowledge-ownership-loss <reference> --confirm-pepper-replacement <reference> [--confirm-disabled-authentication <reference>] [--operator-username <name>] [--close-unexecuted-creation-operations <reference>]` replace damaged authority (`AuthorityLost`, corrupt, inconsistent, mismatched pepper or store, retired store, under trusted version-1 or version-2 evidence) whose original pepper the operator declares irrecoverable. Authorization is the installation owner's operating-system identity, exclusive M1 ownership, three separate confirmations, an explicit mode (disabled separately confirmed) and terminal credential entry for enabled mode. The forward-only transition: the complete operator intent (`pepper-loss.json`: mode, operator, closure selection and population with its pending and previously closed counts, creation generation, application database identity, observed condition, former binding or its absence) durable in the attempt namespace first (prepared, it authorizes nothing); then commitment as a new version-2 `replacing` lifecycle standing (the point of no return), non-replacing retirement of the whole former `authentication/` into `authentication-retired/<S'>/`, the separate D09 retirement-completion record `reconstruction.json`, optional separately confirmed closure in one writer session ending checked and settled, a fresh `getrandom(2)` pepper and store, checked closure, then version-2 `active` with the new binding (the only transition that changes it). The installation identity, application database, creation generation, native operations and historical records are kept; former owner keys, tickets, recovery tickets, fingerprints and disabled-mode ownership become unverifiable and are never reissued or manufactured. Accepted unresolved creation operations are preserved by default; the optional closure writes `accepted → closed` with the reserved `CLOSED_AFTER_PEPPER_LOSS` through the native writer, only for current-generation rows of the database-model types (both proofs established from the repository's execution model), in pages of at most 500 advanced by an operation-id keyset cursor between one complete verification of the durably bound population digest before the sweep and one after (two traversals per sweep), reconciling interruption exactly and accounting earlier replacements' closures apart from the current attempt's, and only before activation. Interruption resumes explicitly and forward only, requiring the exact committed intent and refusing any change of mode, operator, closure selection, creation generation, database identity or population; ordinary startup refuses meanwhile. Former recovery exports are refused as `pepper-declared-lost` on trusted identification; a new verified export is required before the explicit restart. No new capacity, schema, dependency or endpoint. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [approved decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-approved); [procedure](docs/native/DEPLOYMENT.md); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-resume-01--irrecoverable-pepper-safe-loss-implementation). *Independent review NAA-WP7-C-R1: REVISE* ([R1 record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-r1)): B1 (the operator intent was not durable at the commitment), B2 (application database inspection and custody preconditions incomplete) and B3 (closure rescanned the whole ledger per page) upheld; N1 to N4 assigned. Corrected within the approved contract by [NAA-WP7-C-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c1--irrecoverable-loss-corrective-implementation) (implemented and verified, stopped for independent corrective review). *Corrective closeout NAA-WP7-C-C1-R1: REVISE solely for S07* ([record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-c1-r1)): binding the application database durably by device and inode refuses a committed attempt after an ordinary remount; the approved NAA-WP7-C-D11 (Option C) replaces that binding with a permanent random 128-bit logical database identity (`app_meta` `application_database_identity`), keeps device and inode as runtime continuity within one invocation, enrolls an unidentified database only inside the confirmed replacement preflight, and assigns the identity's lifecycle rules to DBF-L4 Backup, Restore and adoption ownership; implemented by [NAA-WP7-C-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c2--permanent-application-database-identity) (the native `persistence::identity` representation; enrollment by the native application writer only inside a confirmed replacement preflight, never by examination, startup or the Node.js application; `pepper-loss.json` binds the logical identity; resumption after an actual ext4 remount with changed device numbers verified, a database with another logical identity refused; exact copies and restored snapshots carry the same identity and are not distinguished), B1 to B3, N1 to N4 and S07 are independently closed. *Formal acceptance (recorded by NAA-QUAL-01):* after the independent final closeout NAA-WP7-C-C2-R1, the user formally accepted cumulative NAA-WP7-C: **PASS WITH ASSIGNED RECEIVERS**, which completes the WP7 implementation (WP7-A, WP7-B, WP7-B2 and WP7-C each formally accepted) and the planned permanent NAA implementation milestones; cumulative NAA acceptance (NAA-A01) is pending. C2-R1's accepted nonblocking limitation (a narrow checkpoint-on-close window while the closure writer is opened, reachable only through concurrent external modification or an I/O fault) is described in the [native contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa). The irrecoverable-loss commands stay dormant and unactivated; integrated deployment qualification (Q15, A21, production image and Compose, supported storage, resources, PID 1 and retirement) is recorded under [NAA-QUAL-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01--integrated-native-authentication-qualification) and its continuation [NAA-QUAL-01-RESUME-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01-resume-01--production-qualification). *Application-data storage (NAA-QUAL-D02, approved; not yet implemented):* QUAL-01 found that Docker Desktop's Windows-backed bind storage refuses the no-replace rename NAA uses to publish lifecycle evidence. The approved permanent contract makes Docker-managed named volumes the default storage for application data (both SQLite databases, installation metadata, lifecycle evidence and other internal state). Other storage remains permitted where its filesystem capabilities are established, and the deployment stays host-OS independent with SMB and host-directory project storage unchanged. The deployment configuration and a verified migration of existing installations belong to DBF-L4-WP2B; the current `compose.yaml` still bind-mounts `./data/app`. *Production qualification (NAA-QUAL-01-RESUME-01; independently reviewed by NAA-QUAL-01-R1, PASS WITH ASSIGNED RECEIVERS; formally accepted within its verified scope by [NAA-QUAL-CLOSEOUT-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-closeout-01--formal-bounded-qualification-acceptance-and-supervisory-return)):* the Dockerfile's static musl executable (`ddad6bb0829616cc6491ea5108eafffc9160f804f671eb16560bf06fce0cb732`) and runtime image packaging are qualified, as are Q15 and, by explicit invocation of the Rust entrypoint on named volumes, the Rust-led lifecycle (PID 1, exclusion, governed retirement on stop and interrupt, recovery after SIGKILL), authentication and pseudo-terminal parity, cryptographic recovery export verification, SMB project storage in one reference topology and resource observations in one tested cgroup envelope. This is bounded qualification acceptance, not production deployment acceptance. The image's default command is still `node src/server.js`, so default Rust startup, Compose `up`, `docker compose run` with a Docker-allocated terminal, the named-volume default and the verified existing-installation migration remain mandatory DBF-L4-WP2B gates, and cumulative NAA acceptance (NAA-A01) is pending. The planned permanent NAA implementation is complete; DBF-L4-WP2B is the next substantive implementation milestone, subject to master supervision.
+**NAA-WP7-C · Irrecoverable-pepper safe loss (Option B of NAA-REC-D07; NAA-WP7-C-D01 to D10 approved by the user with supervisory refinements C-R01 to C-R05; implemented by NAA-WP7-C-RESUME-01 and corrected by NAA-WP7-C-C1 and NAA-WP7-C-C2; formally accepted by the user through C2: PASS WITH ASSIGNED RECEIVERS; dormant, uncommitted, not activated, not deployment-qualified; `native/creatorcrate-native/src/authentication/pepper_loss.rs` and `pepper_loss/record.rs`, `native/creatorcrate-native/src/persistence/pepper_loss.rs`).** The native worker's offline `--examine-pepper-loss <APP_DATA_ROOT>` (non-mutating: read-only authentication assessment, authoritative application examination — directory-relative no-follow object checks, refusal of any rollback journal, unsupported journal object or pending write-ahead log, the owner's foreign-holder probe, file-identity continuity into every connection, `immutable` reads only of a settled database — aggregate nonsecret accounting, a nonsecret confirmation reference binding the examined state and the exact closure population) and `--replace-lost-pepper <APP_DATA_ROOT> --mode <enabled|disabled> --declare-pepper-irrecoverable <reference> --acknowledge-ownership-loss <reference> --confirm-pepper-replacement <reference> [--confirm-disabled-authentication <reference>] [--operator-username <name>] [--close-unexecuted-creation-operations <reference>]` replace damaged authority (`AuthorityLost`, corrupt, inconsistent, mismatched pepper or store, retired store, under trusted version-1 or version-2 evidence) whose original pepper the operator declares irrecoverable. Authorization is the installation owner's operating-system identity, exclusive M1 ownership, three separate confirmations, an explicit mode (disabled separately confirmed) and terminal credential entry for enabled mode. The forward-only transition: the complete operator intent (`pepper-loss.json`: mode, operator, closure selection and population with its pending and previously closed counts, creation generation, application database identity, observed condition, former binding or its absence) durable in the attempt namespace first (prepared, it authorizes nothing); then commitment as a new version-2 `replacing` lifecycle standing (the point of no return), non-replacing retirement of the whole former `authentication/` into `authentication-retired/<S'>/`, the separate D09 retirement-completion record `reconstruction.json`, optional separately confirmed closure in one writer session ending checked and settled, a fresh `getrandom(2)` pepper and store, checked closure, then version-2 `active` with the new binding (the only transition that changes it). The installation identity, application database, creation generation, native operations and historical records are kept; former owner keys, tickets, recovery tickets, fingerprints and disabled-mode ownership become unverifiable and are never reissued or manufactured. Accepted unresolved creation operations are preserved by default; the optional closure writes `accepted → closed` with the reserved `CLOSED_AFTER_PEPPER_LOSS` through the native writer, only for current-generation rows of the database-model types (both proofs established from the repository's execution model), in pages of at most 500 advanced by an operation-id keyset cursor between one complete verification of the durably bound population digest before the sweep and one after (two traversals per sweep), reconciling interruption exactly and accounting earlier replacements' closures apart from the current attempt's, and only before activation. Interruption resumes explicitly and forward only, requiring the exact committed intent and refusing any change of mode, operator, closure selection, creation generation, database identity or population; ordinary startup refuses meanwhile. Former recovery exports are refused as `pepper-declared-lost` on trusted identification; a new verified export is required before the explicit restart. No new capacity, schema, dependency or endpoint. [Contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa); [approved decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-approved); [procedure](docs/native/DEPLOYMENT.md); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-resume-01--irrecoverable-pepper-safe-loss-implementation). *Independent review NAA-WP7-C-R1: REVISE* ([R1 record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-r1)): B1 (the operator intent was not durable at the commitment), B2 (application database inspection and custody preconditions incomplete) and B3 (closure rescanned the whole ledger per page) upheld; N1 to N4 assigned. Corrected within the approved contract by [NAA-WP7-C-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c1--irrecoverable-loss-corrective-implementation) (implemented and verified, stopped for independent corrective review). *Corrective closeout NAA-WP7-C-C1-R1: REVISE solely for S07* ([record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-c1-r1)): binding the application database durably by device and inode refuses a committed attempt after an ordinary remount; the approved NAA-WP7-C-D11 (Option C) replaces that binding with a permanent random 128-bit logical database identity (`app_meta` `application_database_identity`), keeps device and inode as runtime continuity within one invocation, enrolls an unidentified database only inside the confirmed replacement preflight, and assigns the identity's lifecycle rules to DBF-L4 Backup, Restore and adoption ownership; implemented by [NAA-WP7-C-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c-c2--permanent-application-database-identity) (the native `persistence::identity` representation; enrollment by the native application writer only inside a confirmed replacement preflight, never by examination, startup or the Node.js application; `pepper-loss.json` binds the logical identity; resumption after an actual ext4 remount with changed device numbers verified, a database with another logical identity refused; exact copies and restored snapshots carry the same identity and are not distinguished), B1 to B3, N1 to N4 and S07 are independently closed. *Formal acceptance (recorded by NAA-QUAL-01):* after the independent final closeout NAA-WP7-C-C2-R1, the user formally accepted cumulative NAA-WP7-C: **PASS WITH ASSIGNED RECEIVERS**, which completes the WP7 implementation (WP7-A, WP7-B, WP7-B2 and WP7-C each formally accepted) and the planned permanent NAA implementation milestones; cumulative NAA acceptance (NAA-A01) is pending. C2-R1's accepted nonblocking limitation (a narrow checkpoint-on-close window while the closure writer is opened, reachable only through concurrent external modification or an I/O fault) is described in the [native contract](docs/native/NATIVE-ARCHITECTURE.md#native-authentication-and-authorization-naa). The irrecoverable-loss commands stay dormant and unactivated; integrated deployment qualification (Q15, A21, production image and Compose, supported storage, resources, PID 1 and retirement) is recorded under [NAA-QUAL-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01--integrated-native-authentication-qualification) and its continuation [NAA-QUAL-01-RESUME-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-01-resume-01--production-qualification). *Application-data storage (NAA-QUAL-D02, approved; not yet implemented):* QUAL-01 found that Docker Desktop's Windows-backed bind storage refuses the no-replace rename NAA uses to publish lifecycle evidence. The approved permanent contract makes Docker-managed named volumes the default storage for application data (both SQLite databases, installation metadata, lifecycle evidence and other internal state). Other storage remains permitted where its filesystem capabilities are established, and the deployment stays host-OS independent with SMB and host-directory project storage unchanged. The deployment configuration and a verified migration of existing installations belong to DBF-L4-WP2B; the current `compose.yaml` still bind-mounts `./data/app`. *Production qualification (NAA-QUAL-01-RESUME-01; independently reviewed by NAA-QUAL-01-R1, PASS WITH ASSIGNED RECEIVERS; formally accepted within its verified scope by [NAA-QUAL-CLOSEOUT-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-qual-closeout-01--formal-bounded-qualification-acceptance-and-supervisory-return)):* the Dockerfile's static musl executable (`ddad6bb0829616cc6491ea5108eafffc9160f804f671eb16560bf06fce0cb732`) and runtime image packaging are qualified, as are Q15 and, by explicit invocation of the Rust entrypoint on named volumes, the Rust-led lifecycle (PID 1, exclusion, governed retirement on stop and interrupt, recovery after SIGKILL), authentication and pseudo-terminal parity, cryptographic recovery export verification, SMB project storage in one reference topology and resource observations in one tested cgroup envelope. This is bounded qualification acceptance, not production deployment acceptance. The image's default command is still `node src/server.js`, so default Rust startup, Compose `up`, `docker compose run` with a Docker-allocated terminal, the named-volume default and the verified existing-installation migration remain mandatory DBF-L4-WP2B gates, and cumulative NAA acceptance (NAA-A01) is pending. The planned permanent NAA implementation is complete; DBF-L4-WP2B is the next substantive implementation milestone, subject to master supervision. *Subsequent standing:* the local development checkpoint `90682ba2` before WP2B was independently verified and accepted by the user; WP2B Package A, remaining connected lifecycle ownership ([DBF-L4-WP2B-A](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-a--remaining-connected-lifecycle-ownership)), is implemented and awaiting independent review; Packages B and C, complete WP2B and full NAA-A01 remain outstanding. *Subsequent standing ([DBF-L4-WP2B-C](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-c--permanent-production-deployment-and-qualification)):* Packages A and B and A-D02 (D02-R1 PASS WITH ASSIGNED RECEIVERS; D02-C1 withdrawn) are formally accepted, and the cutover policy MS-CUT-R1 to R4 is approved. Package C is implemented, uncommitted and awaiting independent review: the image's command is the Rust entrypoint, `compose.yaml` uses the external named volume `creatorcrate-application` instead of the `./data/app` bind, and default Rust startup, Compose `up`, `docker compose run` with a Docker-allocated terminal and the existing-installation migration are qualified on disposable installations. Complete WP2B, WP2 and full NAA-A01 remain outstanding; nothing is activated.
 
 *Assessment that preceded approval (NAA-WP7-C, stopped at its decision boundary with no source change).* The approved Option B contract (NAA-REC-D07) governs: irrecoverability is an explicit operator declaration, never inferred from missing or wrong recovery material or temporary failure; no automatic replacement pepper, silent reconstruction or disablement; records and evidence preserved; no manufactured ownership, ticket reissue or automatic deletion; no-effect closure only with authoritative evidence of no effect and impossible later execution. The assessment establishes that creation-operation rows carry no pepper identity (after a replacement, former and later rows of one generation are indistinguishable), that every production creation adapter is the `database` execution model (an `accepted` row had no business effect), and that the creation generation binds native durable operations (so it is not rotated for pepper loss). The recommended procedure (separate offline commands, a new `replacing` lifecycle standing and loss record, explicitly confirmed closure with a reserved outcome code, aggregate operator-only accounting) awaited decision. *Subsequent standing:* NAA-WP7-C-D01 to D10 were approved by the user with supervisory refinements C-R01 to C-R05 ([approved record](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-approved)) and are implemented by NAA-WP7-C-RESUME-01. [Decisions](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#naa-wp7-c-d01-to-d10); [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp7-c--irrecoverable-pepper-safe-loss-handling).
 
@@ -1341,7 +1390,20 @@ surviving frontend descendants until they end.
 6. The frontend, launched last before the execution root; then
    `lifecycle::start`, the write owner and read service, and the session.
    Typed authentication answers `authentication_unavailable` until
-   `lifecycle::ready`; a failed opening begins the governed stop.
+   `lifecycle::ready`; a failed opening begins the governed stop. A launch
+   that fails once its child exists (its exit cannot be watched) keeps the
+   child in custody, killed with its group; the installation is released
+   only once the group is confirmed ended within the one retirement
+   standing that failed startup records, and the release is then confirmed
+   by a fresh acquisition (DBF-L4-WP2B-A, R11-02-R1 N3). A group confirmed
+   ended only after that standing's deadline (one already expired, or a
+   cleanup delayed across it) leaves custody but keeps the installation
+   owned until exit, and a group never confirmed ended stays in custody:
+   both are incomplete retirement, status 3 (DBF-L4-WP2B-A-C1, A-D01). A
+   group confirmed ended in time does not make the release timely: the
+   same standing governs the release and its confirmation, as below, and
+   so does a startup refused before the frontend's launch under a recorded
+   standing (DBF-L4-WP2B-A-C2; Package A formally accepted after A-C2-R1).
 
 **Retirement and release (MS-R11-02-R5).** A termination signal (received
 by one thread; the rest block it), a failed opening, the frontend closing
@@ -1352,13 +1414,43 @@ be reaped by the deadline. The installation is released through
 `lifecycle::release` only after checked settlement and the frontend group's
 confirmed end, and release is confirmed by a fresh acquisition: a surviving
 holder outside the group keeps the installation owned and the retirement is
-reported incomplete. Status 0 is a normal retirement; 1 a failure, including
-authentication that never became ready, an unrequested abnormal frontend
-exit and a SQLite closure failure of a joined thread; 3 an incomplete
-retirement, including a read thread that was never joined and a missed
-retirement deadline. Wherever the application database's closure stays
-unconfirmed, under status 1 or 3, the installation stays owned until the
-process exits (aligning those statuses is remaining DBF-L4-WP2B, C1-R1-O2).
+reported incomplete. The exit status follows A-D01: 0 is a successful
+governed retirement; 1 an ordinary startup or runtime failure (a startup
+refusal, authentication that never became ready, an unrequested abnormal
+frontend exit, a failed protocol session) whose governed retirement was
+confirmed; 3 an incomplete governed retirement, whatever earlier failure
+preceded it: any unconfirmed closure of the application database (a read
+thread that was never joined, or a joined read thread or the write owner
+whose connection failed to close), an installation retained by a failed
+startup, a missed retirement deadline and an unconfirmed release. The
+earlier failure's diagnostics are kept, and the precedence is reported
+(`incomplete retirement takes precedence over the earlier failure`). What
+an observation confirms (settlement, a frontend group's end) counts only
+when confirmed before the one deadline: confirmed later, it is reported as
+eventual, releases nothing, and the retirement is incomplete. The
+installation then stays owned until the process exits. The same deadline
+governs the release itself on every path that ends a recorded standing
+(ordinary settlement, a failed launch's cleanup, a startup refused or
+failing before the root under a stop): it is read again at the release
+boundary, after whatever ran since the observation, and an installation
+reached at or after it is kept owned until exit, never released late; it
+is read again once the confirming fresh acquisition is complete, and a
+release confirmed only at or after it is reported as eventual
+availability of an installation this process has already relinquished,
+never as retained ownership: status 3 either way. A startup failure with
+no standing recorded stays the ordinary failure. The write owner
+reports every failed close, at its end, to reopen, after a refused handover
+and under an invalid authority. (DBF-L4-WP2B-A aligned the closure
+statuses, C1-R1-O2, and corrected the write owner's secondary close paths,
+C1-R1-O1; before it, a joined thread's closure failure ended with status 1.
+Its independent review A-R1 returned REVISE; DBF-L4-WP2B-A-C1 applied
+A-D01 and the post-observation deadline checks: before it, an earlier
+failure's status 1 was kept for an incomplete retirement, and a late
+observation could still release. Its review A-C1-R1 returned REVISE:
+the release after a timely observation, and its confirmation, still did
+not consult the deadline, so delayed work could end in status 0 or 1;
+DBF-L4-WP2B-A-C2 enforces the deadline at both; Package A is formally
+accepted after A-C2-R1.)
 Nothing restarts.
 
 **First initialization (NAA-R11-02-DEP-03 Option A, MS-DEP03-R1 and R2).**
@@ -1381,7 +1473,65 @@ evidence published. Ordinary startup then needs no confirmation. An
 interruption leaves `InterruptedPreparation(Provisioning)`: startup refuses
 it, and the same command completes it under the same identities, removing
 only the attempt's positively identified store. No environment flag or
-absence-based fallback exists.
+absence-based fallback exists. *Amended by
+[DBF-L4-WP2B-C-C1](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-c-c1)
+(approved policy amendment, MS-INIT-R1 to R5; implemented, uncommitted,
+awaiting independent review):* the command is kept for administrative use
+and is never needed for an ordinary installation. Ordinary startup
+(`connected.rs`, `connected/setup.rs`) runs the same
+`initialization::examine` and `initialize`. Where the installation examines
+as genuinely new (an absent `APP_DATA_ROOT` beside no migration remnant, or
+an empty one), it offers setup on the frontend's port (`PORT`): a minimal
+setup page, `/health` 503 `setup-required`, no frontend. Absence is still
+never authority: the operator confirms in a browser with a one-time setup
+code that the process prints to its own log, held only in memory, accepted
+once and never stored or configured, so every start needs a new
+confirmation. On confirmation an absent root is created empty, owned, and
+initialized under that ownership. Startup also completes
+`InterruptedPreparation(Provisioning)` with no new confirmation, because
+the preparing evidence already consumed that authority. Installations that
+are not new are refused unchanged and never offered setup, each with its
+way forward: an application database or other content without authority,
+another installation's projects, a migration in progress, unmounted
+storage, outgoing, damaged, lost or ambiguous authority. *Further amended by
+[DBF-L4-WP2B-C-C2](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-c-c2)
+(user-approved; implemented, uncommitted, awaiting independent review),
+superseding the setup page, one-time setup code and browser confirmation
+above and the conflicting portion of MS-INIT-R2:* ordinary startup
+(`connected.rs`) initializes a fresh installation directly, with no
+operator step. Where `initialization::examine` finds no evidence of a
+previous installation (for an absent `APP_DATA_ROOT`: an existing parent,
+no migration remnant and `examine_outside`), it runs the accepted
+`initialize` at once (an absent root is first created `0750`, made durable
+and owned, then examined again under that ownership) and continues into
+ordinary serving; the first page is the main dashboard, with
+authentication disabled. Evidence of a previous installation (content in
+the root without authority, managed content in the projects root, a
+migration remnant, unmounted storage, outgoing, damaged, lost or ambiguous
+authority) is refused unchanged as above. Existing artwork is no such
+evidence. A complete loss of every such evidence cannot be told from a new
+installation and is initialized as one (accepted by the user). The setup
+responder `connected/setup.rs` is removed. *Subsequent standing:* the
+independent review DBF-L4-WP2B-C-C2-R1 returned PASS WITH ASSIGNED
+RECEIVERS; formal Package C acceptance is held while
+[DEP-F03](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-dep-f03)
+(a remote fresh initialization refused with `PermissionDenied` at lifecycle
+evidence publication) stays unresolved. A failed evidence publication
+reports its phase (first or replacement), the failed filesystem operation
+and its target, the operating-system error, and whether its temporary was
+never created, removed, or not removed, never reporting a temporary that
+may remain as removed (DBF-L4-WP2B-DEP-F03-DIAG-01, implemented,
+uncommitted, awaiting independent corrective review; it does not resolve
+DEP-F03). *Further standing (DIAG-01 formally accepted;
+[DBF-L4-WP2B-DEP-F03-C1](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-dep-f03-c1),
+implemented, uncommitted, awaiting independent corrective review):* before
+this initialization, a container started as root first runs the server's
+bounded storage preparation and privilege reduction (see the Rust-led
+deployment below), so an empty root-owned `0755` directory mounted at
+`APP_DATA_ROOT` is initialized as the runtime account. *Acceptance standing
+([decision](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-dep-f03-acceptance)):*
+the user's production-host deployment verified this, and the user formally
+accepted DEP-F03 and Package C, each PASS WITH ASSIGNED RECEIVERS.
 
 **Offline conversion of an existing installation (NAA-R11-02-DEP-04 Option
 A, MS-DEP04-R1 to R4).** An existing installation's outgoing authority is
@@ -1398,7 +1548,14 @@ persistence or frontend composed, the command consumes the standing
 (`Installation::convert_exclusively`): an outgoing authority is examined
 within the allocation of what its sizes establish, then converted by the
 accepted B1 to B4 against the converted authority's own approved allocation
-(the DEP-02 Option B examination, `examine_exclusively`); a conversion
+(the DEP-02 Option B examination, `examine_exclusively`; refined by A-D02,
+implemented by DBF-L4-WP2B-D02 and awaiting independent corrective
+implementation review: a bounded pre-examination, under a smaller
+reservation of the same formula and through one fixed buffer, first
+establishes the installed credential's computation term, so the full
+examination is held in an allocation carrying it and a valid historical
+credential is refused only when its demand exceeds the installation's own
+allocation, limitation A, which keeps its receivers); a conversion
 interrupted before its exchange is repeated as the same attempt, one
 interrupted after it only rolls forward, and an established installation is
 refused for good. It reports the conversion's allocations and the
@@ -1421,6 +1578,73 @@ and cumulative NAA-A01 remain pending). See
 [NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-r11-02-resume-03--exclusive-offline-legacy-conversion)
 and the
 [C1 record](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-r11-02-c1--focused-connected-lifecycle-correction).
+
+**Existing-installation migration to the approved application-data storage
+(NAA-QUAL-D02; DBF-L4-WP2B-B, implemented; its independent review B-R1
+returned REVISE, corrected by DBF-L4-WP2B-B-C1, whose final independent
+corrective review B-C1-R1 returned PASS WITH ASSIGNED RECEIVERS; formally
+accepted by the user; uncommitted; not activated).** An existing
+installation's application data moves to
+capability-qualified storage (by default a Docker named volume) only by
+the operator's explicit offline command `creatorcrate-native-worker
+--migrate-installation <existing APP_DATA_ROOT> <new APP_DATA_ROOT>
+--outgoing-terminated --restart-prevented --exclusive-access`
+(`migration.rs`), configured like every installation command with the new
+root as `APP_DATA_ROOT`. The unit moved is the complete installation root:
+the application database and its log, the authentication storage and
+lifecycle evidence, the retirement namespace and its records, an
+unconverted installation's outgoing authentication files, Backup, preview
+and asset storage and every other entry (only the database's shared-memory
+index is left behind); projects and recovery exports are not moved. The
+source is owned (M1) throughout, must be established or awaiting
+conversion (every other standing is refused unchanged), and must stay
+unchanged from its inventory to the end of the copy, with the
+database-holder probe before and after. Its application database is never
+opened through SQLite (its files are copied as bytes), its authentication
+standing is inspected through SQLite strictly read-only, and its tree is
+never written, renamed or deleted. The destination must not exist: the
+copy is staged in an owned, recorded work directory `.<name>.migration`
+beside it, after the storage is qualified there (network storage refused
+by type; space and inodes, including the log consolidation's growth,
+`RENAME_NOREPLACE`, `RENAME_EXCHANGE` and directory synchronization
+established), verified byte for byte against the source and examined as
+startup examines it (same standing and identities, authority opened with
+its pepper binding, database integrity, its logical identity read, its log
+consolidated, closure checked). A durable, nonsecret publication
+commitment `.<name>.migration-publication.json` is then recorded beside
+the work directory, binding the source, destination and database location
+to the expected standing, identities, logical database identity and the
+content of the copied source and of the final examined staging; only then
+is the staging published in one `renameat2(RENAME_NOREPLACE)`, so no
+partial destination is ever visible under the destination's name. A
+published destination is recognized only through that commitment, under
+its own ownership held through cleanup: committed standing, no log or
+journal beside the database, no foreign holder, every byte the committed
+content and, after an interruption, the source still the committed input,
+before anything opens it through SQLite; the commitment is removed last.
+An existing destination without the commitment is never adopted, and
+nothing is written beside it. Failures before publication discard the
+staging and this attempt's commitment; the same command resumes after an
+interruption. Both installations' custody is settled checked and reported
+beside the outcome (exit 0 only when both settle). Every identity,
+credential, session and record travels unchanged inside the copied
+contents and nothing is generated, enrolled, converted or repaired; the
+original remains a complete, startable copy with the same identities,
+never to be started beside the destination. The permanent post-migration
+cutover, original-installation authority and rollback policy is not yet
+decided and must be resolved before Package C production cutover and
+actual activation. The default arrangement mounts the named volume at the
+new root's parent; its Compose integration and production qualification
+belong to WP2B Package C, as do two mandatory corrections before production
+activation: the report's next guidance must follow the actual outcome
+(B-C1-R1-N01), and the operator guidance must describe the two exceptional
+exit-3 cases that may already have removed the commitment, where a retry
+may correctly refuse `destination-exists` (B-C1-R1-N02). See the
+[acceptance record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-d02--package-b-acceptance-and-historical-credential-examination-refinement),
+the
+[Package B record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-b--application-data-storage-and-existing-installation-migration),
+the [B-C1 record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-b-c1--migration-recovery-and-custody-corrections)
+and the [operator procedure](docs/native/DEPLOYMENT.md#migrating-an-existing-installations-application-data).
 
 **Migration scope (approved, SC-01 and SC-02).** The objective is the
 finished Rust backend, not a perfected intermediate hybrid backend.
@@ -1547,6 +1771,110 @@ Top-level layout:
 ---
 
 ## 3. Runtime startup and shutdown lifecycle
+
+*Acceptance standing
+([DBF-L4-WP2B-CHECKPOINT-02-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-checkpoint-02-prep--acceptance-finalization-and-checkpoint-preparation)):*
+the default Docker deployment described below is accepted as part of
+DBF-L4-WP2B Package C, and DEP-F03 and cumulative DBF-L4-WP2B are accepted
+with it, each PASS WITH ASSIGNED RECEIVERS after the independent
+consolidated review DBF-L4-WP2B-CLOSE-R1. The standing notes below keep
+their history. The actual host reboot stays with master supervision,
+unexecuted, and the remaining remote authentication verification is
+assigned to NAA-A01. The Auto Rename and Convert defects
+([MS-WP2B-F01](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01),
+[MS-WP2B-F02](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f02))
+stay open.
+
+**Default Docker deployment (DBF-L4-WP2B-C; implemented, uncommitted;
+independent review DBF-L4-WP2B-C-R1 PASS WITH ASSIGNED RECEIVERS; manual
+verification pending; not accepted; not activated).** The container's PID 1 is the
+Rust application server, `creatorcrate-native-worker --serve` (the
+[Dockerfile](Dockerfile)'s command). It owns the installation
+(`APP_DATA_ROOT`), its authentication and authorization authority, and the
+application database's lifecycle. It refuses, unchanged, an installation that
+is absent, uninitialized, awaiting conversion or damaged, and never creates,
+initializes, converts or migrates one: those are explicit operator commands
+(`docker compose run`). It then launches `node src/server.js` as its hosted
+web frontend child, in its own process group, with the installation's locked
+description and the protocol channel inherited
+(`CREATORCRATE_NATIVE_CHANNEL_FD`). On `SIGTERM`, `SIGINT` or `SIGHUP` it
+retires the frontend and the database within one bounded deadline and
+releases the installation. [`compose.yaml`](compose.yaml) keeps application
+data on the external named volume `creatorcrate-application` at the parent of
+`APP_DATA_ROOT=/data/application/app` and bind-mounts `./data/projects`.
+Operator procedures: [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#default-compose-deployment).
+*Subsequent standing
+([DBF-L4-WP2B-C-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-c-c1--permanent-fresh-installation-and-deployment-corrections),
+implemented, uncommitted, awaiting independent review; supersedes the
+volume, port and "never initializes" statements above):* Compose creates the
+named volume `creatorcrate-application` on the first `docker compose up`;
+it is no longer external, so `docker compose down --volumes` would delete
+it. The published host port is `CREATORCRATE_PORT` (default 3000; the
+container's own port and healthcheck stay 3000), and project storage is
+`CREATORCRATE_PROJECTS_PATH` (default `./data/projects`). A new installation
+is set up through ordinary startup: before the frontend exists, the Rust
+process answers the frontend's port with a setup page until the operator
+confirms with the one-time code from the container log. *Further standing
+([DBF-L4-WP2B-C-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2b-c-c2--direct-automatic-fresh-initialization),
+implemented, uncommitted, awaiting independent review):* that setup is
+removed; the Rust process initializes a fresh installation directly
+([Governing contracts](#governing-contracts), first initialization) and
+continues into ordinary serving, so the first page is the main dashboard. Conversion and migration
+stay explicit operator commands. *Subsequent standing
+([DEP-F03](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-dep-f03),
+unresolved):* the runtime account is the non-root `creatorcrate` user, as it
+always was. Only an empty named volume takes the image's prepared
+`/data/application` ownership; a directly bind-mounted host directory keeps
+its own ownership and permissions. A remote deployment over such a bind
+mount fails its first initialization with `PermissionDenied`; the cause is
+unconfirmed. C-C2-R1 returned PASS WITH ASSIGNED RECEIVERS and Package C
+acceptance is held. *Further standing
+([DBF-L4-WP2B-DEP-F03-C1](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#dbf-l4-wp2b-dep-f03-c1),
+approved by the user; implemented, uncommitted, awaiting independent
+corrective review; DEP-F03 open until verified on the affected host):* the
+failure is confirmed as exclusive creation in a UID 0, GID 0, mode `0755`
+host directory. The image now starts the server as root for one narrowly
+bounded startup phase owned by the Rust server (`elevation.rs`):
+  - It runs before any thread, database, job engine or child process exists.
+  - It gives an empty `APP_DATA_ROOT` the runtime account cannot use to that
+    account, mode `0750`. Nothing else changes: not its contents, never
+    recursively, never project storage.
+  - The root is reached without following symbolic links and must not
+    overlap `PROJECTS_ROOT`. It is held under the installation ownership
+    lock, which ordinary startup then binds
+    (`Installation::establish_owned`) instead of acquiring its own, so
+    exclusion is continuous.
+  - The process then irrevocably reduces itself to `creatorcrate`: real,
+    effective, saved and filesystem identities, the supplementary groups,
+    no capabilities and no new privileges, with inherited descriptors
+    closed. The result is verified from `/proc/self/status`.
+  - The reduced process keeps the non-root supplementary groups it was
+    started with (Compose `group_add`, `docker run --group-add`) and its own
+    groups, never group 0 or a group the image gives `root`: the groups the
+    same container started as `creatorcrate` holds, on which host-directory
+    or SMB project storage may depend. Preparation judges usability with the
+    same groups. (The independent review DEP-F03-C1-R1 returned REVISE:
+    F01, C1's reduction to its own group only, dropped those added groups.
+    DBF-L4-WP2B-DEP-F03-C1-C1 corrects it; uncommitted; independently
+    reviewed, DEP-F03-C1-C1-R1 PASS WITH ASSIGNED RECEIVERS, and
+    technically accepted by the user together with C1. The user's
+    production-host deployment prepared its bind-mounted application root
+    this way and served. After a container restart there it found that
+    root already usable, changed nothing and reduced privileges again;
+    DBF-L4-WP2B-C-FUNC-03 records it.)
+  - A failure of either step exits 1 before anything starts.
+  - An absent, already usable or non-empty root is never changed.
+
+Installation operator commands started as root are reduced the same way.
+The Node.js frontend, the codec processes and the credential computation
+inherit the reduced identity. (On the production-host deployment the user's
+interactive credential reset showed a root-started operator command reducing
+itself and then reading the password from the Docker-allocated terminal
+without echo; user-reported, recorded by DBF-L4-WP2B-CLOSE-01.)
+
+The sequence below is the frontend's own startup, as the host launches it, or
+when `src/server.js` is started directly for an installation without native
+authority.
 
 [`src/server.js`](src/server.js) is the process entry point and the only
 place that reads the environment, touches `process.exit`, or owns timers and
@@ -6753,6 +7081,16 @@ Recovery-required keeps the hold. Confirmed changes use the state-preserving
 Project Assets installation contract in §16; refresh failure never repeats Apply.
 Native forms retain the server-rendered Preview and redirect flow.
 
+**Known defect (FUNC03-F01; open).** The signed snapshot includes each row's
+size, modification time and source generation. When a category file was
+changed outside CreatorCrate and not yet rescanned, the Project Assets page's
+and the confirmation dialog's own image requests reconcile that row at request
+time after Preview signed it, so Apply refuses an unchanged review as no longer
+current; a second review applies. It is not corrected in Node.js: the
+permanent native Auto Rename and file-action migration receives it
+([MS-WP2B-F01](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01)) and
+must keep genuine stale-plan protection.
+
 ### Stage, publish, roll back
 
 **Status: current legacy Node.js processing.** This subsection describes how
@@ -6781,6 +7119,16 @@ cleanup rather than deleting an unproven path. Generated artifacts carry a
 operation rather than as unrelated operator content — that check is what
 allows a re-run to replace its own prior output while refusing to clobber a
 file it does not own.
+
+**Known defect (FUNC03-F02; open).** On a representative SMB share, Convert's
+publication of its own staged PNG or JPEG output is refused with proof
+`source-changed` and rolled back (WebP outputs published). Watermark's
+publication passes `pinnedOwnedSource` for its staged output and Convert's does
+not, but that difference is not established as the complete cause. It is not
+corrected in Node.js: the permanent native Convert and remaining processing
+migration receives it
+([MS-WP2B-F02](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f02)),
+investigating it before any correction.
 
 ### Recovery over compensation
 
