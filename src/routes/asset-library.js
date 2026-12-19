@@ -7,6 +7,7 @@ import {
   parseAssetLibraryQuery,
 } from './asset-library-query.js';
 import { NSFW_TAG_NAME } from '../services/nsfw-filter-settings-service.js';
+import { retainAdmittedWork } from '../services/admitted-request-work.js';
 import {
   AssetCategoryValidationError,
   parseEnabledField,
@@ -702,7 +703,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
       });
       return;
     }
-    void renderAssetLibraryPage(req, res, {
+    retainAdmittedWork(req, renderAssetLibraryPage(req, res, {
       appName,
       workflowQueryService,
       status: 409,
@@ -712,7 +713,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
       rawQuery: readAssetViewerReturnQuery(req),
       allowSavedDefaultsRedirect: false,
       next,
-    }).catch(next);
+    }).catch(next));
   }
 
   // WP9a read-only authority: the current saved-state metadata for
@@ -783,7 +784,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
         return true;
       },
       onValidationError: ({ submittedValues, errors }) => {
-        void renderAssetLibraryPage(req, res, {
+        retainAdmittedWork(req, renderAssetLibraryPage(req, res, {
           appName,
           workflowQueryService,
           projectOptionPresentation,
@@ -794,7 +795,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
           rawQuery: readAssetViewerReturnQuery(req),
           allowSavedDefaultsRedirect: false,
           next,
-        }).catch(next);
+        }).catch(next));
       },
       // WP9a: the JSON acknowledgement carries the post-commit authority so
       // the client can update saved status without a second request.
@@ -907,7 +908,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
         return;
       }
 
-      void renderAssetLibraryPage(req, res, {
+      retainAdmittedWork(req, renderAssetLibraryPage(req, res, {
         appName,
         workflowQueryService,
         status: 422,
@@ -915,7 +916,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
         rawQuery: readAssetViewerReturnQuery(req),
         allowSavedDefaultsRedirect: false,
         next,
-      }).catch(next);
+      }).catch(next));
       return;
     }
 

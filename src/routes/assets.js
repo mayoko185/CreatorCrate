@@ -9,6 +9,7 @@ import { assetTagReviewToken } from '../services/asset-tag-service.js';
 import { PRIMARY_IMAGE_ERROR_CODES } from '../services/project-primary-image-service.js';
 import { BOOK_PRIMARY_IMAGE_ERROR_CODES } from '../services/book-primary-image-service.js';
 import { AUTO_RENAME_ERROR_CODES } from '../services/auto-rename-service.js';
+import { retainAdmittedWork } from '../services/admitted-request-work.js';
 import {
   AssetCategoryValidationError,
   parseEnabledField,
@@ -427,7 +428,7 @@ export function createAssetsRouter({
       res.status(422).json({ status: 'error', errors });
       return;
     }
-    renderProjectAssetsPage(req, res, {
+    retainAdmittedWork(req, renderProjectAssetsPage(req, res, {
       appName,
       projectService,
       workflowQueryService,
@@ -438,7 +439,7 @@ export function createAssetsRouter({
       projectAssetsDefaultsErrors: errors,
       rawQuery: readProjectAssetsReturnQuery(req, id),
       allowSavedDefaultsRedirect: false,
-    }).catch(next);
+    }).catch(next));
   }
 
   // WP3 scope activation: persists only which saved scope is active. Every
@@ -543,7 +544,7 @@ export function createAssetsRouter({
         });
       },
       onValidationError: ({ submittedValues, errors, submission }) => {
-        renderProjectAssetsPage(req, res, {
+        retainAdmittedWork(req, renderProjectAssetsPage(req, res, {
           appName,
           projectService,
           workflowQueryService,
@@ -556,7 +557,7 @@ export function createAssetsRouter({
           projectAssetsDefaultsSelectedScope: submission?.scope || (req.body?.scope === 'project' ? 'project' : 'global'),
           rawQuery: readProjectAssetsReturnQuery(req, id),
           allowSavedDefaultsRedirect: false,
-        }).catch(next);
+        }).catch(next));
       },
       onSuccess: () => {
         res.redirect(buildProjectAssetsDefaultsSuccessUrl(req, id, effectiveValues));
@@ -582,7 +583,7 @@ export function createAssetsRouter({
         res.status(422).json({ status: 'error', errors });
         return;
       }
-      renderProjectAssetsPage(req, res, {
+      retainAdmittedWork(req, renderProjectAssetsPage(req, res, {
         appName,
         projectService,
         workflowQueryService,
@@ -593,7 +594,7 @@ export function createAssetsRouter({
         projectAssetsDefaultsErrors: errors,
         rawQuery: readProjectAssetsReturnQuery(req, id),
         allowSavedDefaultsRedirect: false,
-      }).catch(next);
+      }).catch(next));
       return;
     }
 

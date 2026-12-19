@@ -29,7 +29,7 @@ function isPromiseLike(value) {
  * @param {Console} [deps.logger]
  * @param {object|null} [deps.applicationLogger]
  * @param {() => Date|number|string} [deps.now]
- * @returns {{ start(): boolean, stop(): boolean, runCycle(): Promise<object> }}
+ * @returns {{ start(): boolean, stop(): boolean, runCycle(): Promise<object>, waitForIdle(): Promise<void> }}
  */
 export function createAutomaticProjectScanScheduler({
   intervalMinutes,
@@ -62,7 +62,10 @@ export function createAutomaticProjectScanScheduler({
   }
 
   let timerHandle = null;
-  let cycleRunning = false;
+  // Settles when the cycle in progress ends. Stopping the timer issues no new
+  // cycle but does not end this one, which may still be reading sources or
+  // writing the database; retirement awaits it through waitForIdle().
+  let cycleInProgress = null;
   let stopped = false;
 
   function logPartialProjectScan(projectId, error) {
@@ -131,12 +134,13 @@ export function createAutomaticProjectScanScheduler({
       return { skipped: true, reason: 'stopped' };
     }
 
-    if (cycleRunning) {
+    if (cycleInProgress !== null) {
       logger.log('[CreatorCrate] Automatic project scan skipped; a previous cycle is still running.');
       return { skipped: true, reason: 'overlap' };
     }
 
-    cycleRunning = true;
+    let endCycle;
+    cycleInProgress = new Promise((resolve) => { endCycle = resolve; });
     const summary = { scanned: 0, failed: 0 };
 
     try {
@@ -204,7 +208,8 @@ export function createAutomaticProjectScanScheduler({
       logger.error(`[CreatorCrate] Automatic project scan cycle failed: ${formatError(error)}`);
       return summary;
     } finally {
-      cycleRunning = false;
+      cycleInProgress = null;
+      endCycle();
     }
   }
 
@@ -242,5 +247,10 @@ export function createAutomaticProjectScanScheduler({
     return true;
   }
 
-  return { start, stop, runCycle };
+  /** Resolves once no issued cycle is in progress. */
+  function waitForIdle() {
+    return cycleInProgress ?? Promise.resolve();
+  }
+
+  return { start, stop, runCycle, waitForIdle };
 }

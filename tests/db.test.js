@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import {
-  openDatabase, runMigrations, assertMigrationsApplied, closeDatabase, DatabaseError,
+  openDatabase, runMigrations, assertMigrationsApplied, closeDatabase, DatabaseError, registerSqlFunctions,
 } from '../src/db.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -792,5 +793,115 @@ describe('hosted migration confirmation', () => {
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(DatabaseError);
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/migration ledger cannot be read/);
     expect(schemaOf(db)).toEqual(schema);
+  });
+});
+
+// The hosted frontend attaches only the database the native host initialized
+// (A06): the host's generation is confirmed on the file actually opened.
+describe('hosted database attachment identity', () => {
+  let tmpDir;
+  const opened = [];
+
+  const generationOf = (connection) => connection
+    .prepare("SELECT value FROM app_meta WHERE key = 'creation_operation_generation'")
+    .pluck()
+    .get();
+  const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const attach = (file, generation) => {
+    const connection = openDatabase(file, { existing: true, generation });
+    opened.push(connection);
+    return connection;
+  };
+
+  // A fully migrated database with its own creation generation, established
+  // the way an independent installation would be, then closed.
+  function establish(name, { journal = 'wal' } = {}) {
+    const file = path.join(tmpDir, name);
+    const connection = new Database(file);
+    connection.pragma(`journal_mode = ${journal}`);
+    registerSqlFunctions(connection);
+    runMigrations(connection, MIGRATIONS_DIR);
+    const generation = generationOf(connection);
+    connection.close();
+    return { file, generation };
+  }
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-hosted-identity-'));
+  });
+
+  afterEach(() => {
+    for (const connection of opened.splice(0)) closeDatabase(connection);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('attaches the initialized database whose generation the host verified', () => {
+    const initialized = establish('app.db');
+    expect(initialized.generation).toMatch(/^[0-9a-f]{32}$/);
+    const db = attach(initialized.file, initialized.generation);
+    expect(generationOf(db)).toBe(initialized.generation);
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).not.toThrow();
+  });
+
+  it('refuses a missing database without creating one', () => {
+    const initialized = establish('app.db');
+    const missing = path.join(tmpDir, 'missing.db');
+    expect(() => attach(missing, initialized.generation)).toThrow(DatabaseError);
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
+  it('refuses a fully migrated substituted database unchanged and closes it', () => {
+    const initialized = establish('app.db');
+    // Substituted in rollback-journal mode, so any configuration of the
+    // refused connection (journal_mode = WAL) would change its header.
+    const substitute = establish('substitute.db', { journal: 'delete' });
+    expect(substitute.generation).not.toBe(initialized.generation);
+    const before = digest(substitute.file);
+
+    expect(() => attach(substitute.file, initialized.generation)).toThrow(DatabaseError);
+    expect(() => attach(substitute.file, initialized.generation)).toThrow(/not the database the native host initialized/);
+
+    expect(digest(substitute.file)).toBe(before);
+    expect(fs.readdirSync(tmpDir).sort()).toEqual(['app.db', 'substitute.db']);
+    // The refused connection is closed: the file can be moved away (Windows
+    // refuses to rename a file SQLite still holds open).
+    fs.renameSync(substitute.file, path.join(tmpDir, 'moved.db'));
+    const reopened = new Database(path.join(tmpDir, 'moved.db'), { readonly: true });
+    try {
+      expect(reopened.pragma('journal_mode', { simple: true })).toBe('delete');
+      expect(generationOf(reopened)).toBe(substitute.generation);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('refuses a database whose generation differs from the host one and keeps migration checks', () => {
+    const initialized = establish('app.db');
+    const other = initialized.generation.replace(/^./, (c) => (c === '0' ? '1' : '0'));
+    expect(() => attach(initialized.file, other)).toThrow(/creation generation differs/);
+
+    const db = attach(initialized.file, initialized.generation);
+    const [first] = db.prepare('SELECT filename FROM schema_migrations ORDER BY filename').pluck().all();
+    db.prepare('DELETE FROM schema_migrations WHERE filename = ?').run(first);
+    expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(new RegExp(`${first}.*never migrates`));
+  });
+
+  it('refuses a database without a creation generation and changes nothing', () => {
+    const initialized = establish('app.db');
+    const bare = path.join(tmpDir, 'bare.db');
+    new Database(bare).close();
+    const before = digest(bare);
+    expect(() => attach(bare, initialized.generation)).toThrow(/no readable creation generation/);
+    expect(digest(bare)).toBe(before);
+  });
+
+  it('refuses an absent or malformed host generation before opening anything', () => {
+    const initialized = establish('app.db');
+    for (const generation of ['', undefined, initialized.generation.toUpperCase(), `${initialized.generation}0`]) {
+      expect(() => attach(path.join(tmpDir, 'never.db'), generation ?? '')).toThrow(/no usable application database generation/);
+    }
+    expect(fs.existsSync(path.join(tmpDir, 'never.db'))).toBe(false);
   });
 });

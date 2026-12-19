@@ -56,20 +56,62 @@ export function registerSqlFunctions(db) {
   return db;
 }
 
+// The creation generation migration 049 establishes once per database. It is
+// not the permanent logical identity (`application_database_identity`), which
+// only the native owner enrolls and reads.
+const CREATION_GENERATION_SQL = "SELECT value FROM app_meta WHERE key = 'creation_operation_generation'";
+const CANONICAL_GENERATION = /^[0-9a-f]{32}$/;
+
+/**
+ * Confirms, reading only, that the database open on `db` is the one whose
+ * creation generation is `generation`.
+ */
+function assertDatabaseGeneration(db, generation) {
+  let recorded;
+  try {
+    recorded = db.prepare(CREATION_GENERATION_SQL).pluck().get();
+  } catch (err) {
+    throw new DatabaseError('The application database has no readable creation generation; it is not the database the native host initialized.', { cause: err });
+  }
+  if (recorded !== generation) {
+    throw new DatabaseError('The application database is not the database the native host initialized: its creation generation differs.');
+  }
+}
+
 /**
  * Opens the application database. With `existing`, as a frontend launched by
  * the native host opens it, only an existing file is attached: the host's
  * initializer has already established it, and a missing file is never
  * created here.
+ *
+ * With `generation` (the hosted frontend's attachment), the database actually
+ * opened must be the one the host initialized and verified: its recorded
+ * creation generation must equal the host's. It is read on this connection
+ * before anything is configured on it, so a missing, substituted or foreign
+ * database is refused and closed without being changed, and this connection
+ * is the one the frontend keeps. Nothing here creates, repairs or replaces a
+ * generation. An exact copy, a restored snapshot or a coordinated external
+ * replacement carries the same generation and is not told apart (D11.6).
  */
-export function openDatabase(databasePath, { existing = false } = {}) {
+export function openDatabase(databasePath, { existing = false, generation = null } = {}) {
+  if (generation !== null && (typeof generation !== 'string' || !CANONICAL_GENERATION.test(generation))) {
+    throw new DatabaseError('The native host supplied no usable application database generation.');
+  }
+  let db;
   try {
-    const db = new Database(databasePath, { fileMustExist: existing });
+    db = new Database(databasePath, { fileMustExist: existing });
+  } catch (err) {
+    throw new DatabaseError(`Failed to open database at "${databasePath}".`, { cause: err });
+  }
+  try {
+    if (generation !== null) assertDatabaseGeneration(db, generation);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     registerSqlFunctions(db);
     return db;
   } catch (err) {
+    try { db.close(); } catch { /* the refusal below is the outcome */ }
+    if (err instanceof DatabaseError) throw err;
     throw new DatabaseError(`Failed to open database at "${databasePath}".`, { cause: err });
   }
 }

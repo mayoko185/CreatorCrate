@@ -9,6 +9,7 @@ import { createApplicationLogger } from './services/application-logger.js';
 import { createReleaseNotificationRuntime } from './services/release-notification-runtime.js';
 import { createComicRuntime } from './services/comic-runtime.js';
 import { createNativeSecurityTransitions } from './auth/native-security-transitions.js';
+import { createAdmittedRequestWork, trackAdmittedHandlers } from './services/admitted-request-work.js';
 
 /**
  * Phase 11.2 live-restore fix — the mutable application context that owns
@@ -130,12 +131,18 @@ export function createApplicationContext(
     applicationLogger,
   }) : null;
 
+  // Every request of every graph this context publishes is admitted here, so
+  // retirement can close admission once and await the work already admitted,
+  // whichever graph serves it.
+  const admittedWork = createAdmittedRequestWork();
+
   function buildApp(db, opts, applicationLogRepository = opts.applicationLogRepository) {
     const app = appFactory(
       { appName, db, projectsRoot, previewRoot },
       {
         ...opts,
         ...(nativeSecurityTransitions ? { nativeSecurityTransitions } : {}),
+        applicationUnavailable: () => blocked,
         autoRenameSigningKey,
         projectOperationCoordinator,
         processingJobService,
@@ -152,7 +159,7 @@ export function createApplicationContext(
         onAuthConfigReplaced: replaceAuthConfig,
       }
     );
-    return app;
+    return trackAdmittedHandlers(app);
   }
 
   const initialApp = buildApp(initialDb, activeAppOpts);
@@ -419,7 +426,29 @@ export function createApplicationContext(
     get blocked() {
       return blocked;
     },
+    /**
+     * The retirement fence: every later request is refused, while work
+     * admitted before it continues and is awaited by waitForAdmittedWork().
+     */
+    closeAdmission() {
+      admittedWork.close();
+    },
+    /** Resolves once every admitted request's work has settled. */
+    waitForAdmittedWork() {
+      return admittedWork.waitForIdle();
+    },
+    /** Admitted requests and handler promises not yet settled. */
+    get admittedWorkOutstanding() {
+      return admittedWork.outstanding;
+    },
     handleRequest(req, res) {
+      if (!admittedWork.admit(req, res)) {
+        res.writeHead(503, {
+          'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close',
+        });
+        res.end('CreatorCrate is stopping.\n');
+        return;
+      }
       if (blocked !== null && !/^\/health(?:[/?]|$)/.test(req.url ?? '')) {
         res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end('CreatorCrate saved an authentication change it could not apply while running. '

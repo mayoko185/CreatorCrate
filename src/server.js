@@ -127,6 +127,11 @@ export async function runInitialWatermarkScan(appContext, logger = console, appl
 }
 
 // The process tracker, not HTTP connection lifetime, owns upload resource safety.
+// Admission closes first; the database is retired only after the work admitted
+// before then, which outlives HTTP delivery, and the scheduler's issued cycle
+// have settled. Nothing here bounds those waits: under the native host the
+// enclosing retirement deadline (RET-01) does, and a frontend still waiting at
+// its drain is killed, never reported as settled.
 export function createShutdownHandler({
   appContext, server, viteServer, automaticProjectScanScheduler, releaseNotificationScheduler = null,
   applicationLogger, retireDatabase = closeDatabase, exit = (code) => process.exit(code),
@@ -135,6 +140,7 @@ export function createShutdownHandler({
   return async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    appContext.closeAdmission?.();
     managedUploadTracker.beginShutdown();
     // Comic preparation stops accepting work now; queued and running preparations are
     // cancelled. Awaited below, after HTTP has drained (in-flight reads hold cache leases).
@@ -158,6 +164,8 @@ export function createShutdownHandler({
       await viteServer?.close();
     } finally {
       await new Promise((resolve) => server.close(resolve));
+      await appContext.waitForAdmittedWork?.();
+      await automaticProjectScanScheduler.waitForIdle?.();
       await managedUploadTracker.waitForIdle();
       await appContext.processingJobService.waitForIdle();
       await appContext.generatedImageRebuildService?.waitForIdle();
@@ -213,6 +221,11 @@ async function finishComicClose(comicClosing, applicationLogger) {
 // authentication owner to become ready (the host launches it before its
 // owner's opening completes; RET-01 governs the host, not this wait).
 const HOST_AUTHENTICATION_READY_MS = 60_000;
+
+// Set by the native host at launch (`connected::GENERATION_VARIABLE`): the
+// creation generation of the database its initializer established and its
+// own store verified.
+const NATIVE_GENERATION_VARIABLE = 'CREATORCRATE_NATIVE_GENERATION';
 
 /**
  * Connects this frontend to its native host and reads the native
@@ -362,11 +375,20 @@ export async function main({ createNativeComposition = null } = {}) {
     }
   }
 
+  // Hosted, only the database the host initialized is attached: the generation
+  // the host launched this frontend with is confirmed on the opened file.
   let db;
   try {
-    db = openDatabase(config.databasePath, { existing: Boolean(hosted) });
+    db = openDatabase(
+      config.databasePath,
+      hosted ? { existing: true, generation: process.env[NATIVE_GENERATION_VARIABLE] ?? '' } : {},
+    );
   } catch (err) {
     await endHostSession();
+    if (hosted && err instanceof DatabaseError) {
+      console.error(`Database error: ${err.message}${err.cause instanceof Error ? ` (${err.cause.message})` : ''}`);
+      process.exit(1);
+    }
     throw err;
   }
 

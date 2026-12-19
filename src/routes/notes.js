@@ -8,6 +8,7 @@ import { sendAuthenticationUnavailable } from '../middleware/native-auth.js';
 import { NativeAuthorityUnavailableError } from '../auth/native-authority.js';
 import { BookPrimaryImageError } from '../services/book-primary-image-service.js';
 import { BookExportError } from '../services/book-export-service.js';
+import { retainAdmittedWork } from '../services/admitted-request-work.js';
 import { BookImportError, parseBookImportArchive } from '../services/book-import-service.js';
 import { BookImportMultipartError } from '../services/book-import-multipart.js';
 import { ManagedImageError } from '../services/managed-image-service.js';
@@ -1200,7 +1201,7 @@ export function createNotesRouter({
         },
         onValidationError: ({ submittedValues, errors }) => {
           const previewValues = rawBookPagePreviewValues(req.body);
-          void renderBookDetail(req, res, {
+          retainAdmittedWork(req, renderBookDetail(req, res, {
             appName,
             bookService,
             bookPrimaryImageService,
@@ -1214,7 +1215,7 @@ export function createNotesRouter({
           }).catch((renderError) => {
             if (renderError instanceof BookNotFoundError) return next(createNotFound());
             return next(renderError);
-          });
+          }));
         },
         onSuccess: () => {
           if (bookDefaultsAutosave) {

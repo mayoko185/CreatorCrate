@@ -425,7 +425,18 @@ after the independent consolidated review DBF-L4-WP2B-CLOSE-R1, the user
 formally accepted DEP-F03, Package C and cumulative DBF-L4-WP2B, each PASS
 WITH ASSIGNED RECEIVERS. Complete WP2, full NAA-A01 and cumulative DBF-L4
 are not accepted. The candidate's development checkpoint and its
-publication each need separate authorization.
+publication each need separate authorization. *Subsequent standing
+([DBF-L4-WP2-CLOSE-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2-close-c1--remaining-full-wp2-lifecycle-corrections)):*
+the checkpoint is committed and published as `88f57432` (with the pre-WP2B
+checkpoint `90682ba2`). The WP2 closing corrections that follow it are an
+uncommitted candidate pending independent review; complete WP2 is still not
+accepted. *Subsequent standing
+([DBF-L4-WP2-CHECKPOINT-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2-checkpoint-prep--full-wp2-acceptance-finalization-and-checkpoint-preparation)):*
+after the independent review DBF-L4-WP2-CLOSE-C1-R1, the user formally
+accepted DBF-L4-WP2-CLOSE-C1 and full DBF-L4-WP2, each PASS WITH ASSIGNED
+RECEIVERS. The full-WP2 development checkpoint is prepared, not committed;
+its commit and publication each need separate authorization. Full NAA-A01,
+WP3, WP4 and cumulative DBF-L4 are not accepted, and nothing is activated.
 
 **Independent authentication storage (NAA-WP2-D01 to NAA-WP2-D05;
 implemented dormant; NAA-WP2-R1 and NAA-WP2-R2 REVISE, corrected by NAA-WP2-C1 and NAA-WP2-C2; accepted through NAA-WP2-C2 by NAA-WP2-R3: PASS WITH ASSIGNED RECEIVERS).**
@@ -1161,6 +1172,27 @@ filenames are compared exactly, and an unreadable ledger is refused
 (DBF-L4-WP2B-A-C1, A-R1-F03; closed by the independent corrective review
 A-C1-R1).
 
+*Attachment identity and readiness (DBF-L4-WP2-CLOSE-C1, implemented,
+uncommitted, pending independent review; subsequently formally accepted with
+full WP2, PASS WITH ASSIGNED RECEIVERS, by
+[DBF-L4-WP2-CHECKPOINT-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2-checkpoint-prep--full-wp2-acceptance-finalization-and-checkpoint-preparation)).* The host launches the frontend with
+the creation generation of the database its initializer established and its
+own store verified (`CREATORCRATE_NATIVE_GENERATION`). The frontend opens the
+existing file and, on that connection and before configuring anything on it,
+reads `app_meta.creation_operation_generation`; a missing file, a file without
+a readable generation, a different generation or an absent or malformed host
+value is refused as a `DatabaseError` (status 1, a frontend failure the host
+reports), the refused connection closed and the file unchanged. The frontend
+keeps that connection, never reopening by path. It reads only: it never
+creates, enrolls, repairs or rotates a generation, and it does not consult the
+permanent logical identity (`application_database_identity`), which only the
+native owner enrolls. Exact copies, restored snapshots and coordinated
+external replacements carry the same generation and are not told apart
+(NAA-WP7-C-D11.6). The `/health` route reports the context's refusal standing:
+after an adoption failure blocks the context, `/health` answers 503
+`{ status: 'unavailable' }` however responsive SQLite is, and it terminates
+before session resolution as it does during maintenance.
+
 *NAA-WP6-R1 standing and NAA-WP6-C1 authorization (recorded by NAA-WP6-C1
 before its source changes).* The independent review NAA-WP6-R1 returned
 **REVISE**: B1 standalone Page double render; B2 direct-startup bypass of
@@ -1783,7 +1815,12 @@ unexecuted, and the remaining remote authentication verification is
 assigned to NAA-A01. The Auto Rename and Convert defects
 ([MS-WP2B-F01](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01),
 [MS-WP2B-F02](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f02))
-stay open.
+stay open. The frontend's attachment identity, readiness and admitted-work
+shutdown corrections (DBF-L4-WP2-CLOSE-C1) are pending independent review.
+*Subsequent standing
+([DBF-L4-WP2-CHECKPOINT-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2-checkpoint-prep--full-wp2-acceptance-finalization-and-checkpoint-preparation)):*
+those corrections and full WP2 are formally accepted, PASS WITH ASSIGNED
+RECEIVERS; no operator procedure changes.
 
 **Default Docker deployment (DBF-L4-WP2B-C; implemented, uncommitted;
 independent review DBF-L4-WP2B-C-R1 PASS WITH ASSIGNED RECEIVERS; manual
@@ -1912,11 +1949,35 @@ signals. Its `main()` runs a fixed, fail-fast sequence:
 9. **Create the HTTP server, attach Vite in development, start the scheduler,
    and listen.**
 
-Shutdown is idempotent and signal-driven (`SIGTERM`, `SIGINT`): stop the
-scan scheduler, close the Vite server, close the HTTP server, then close
+Shutdown is idempotent and signal-driven (`SIGTERM`, `SIGINT`): close the
+context's request admission, stop the scan scheduler, close the Vite server,
+close the HTTP server, await the work admitted before the fence and the
+scheduler's issued cycle, drain the other service owners, then close
 **whichever database connection is currently active** — `appContext.db`,
 not the handle opened at startup, because a live restore may have replaced
 it (see §4).
+
+*Admitted request work (DBF-L4-WP2-CLOSE-C1, pending independent review;
+subsequently formally accepted with full WP2, PASS WITH ASSIGNED RECEIVERS;
+maintenance receivers C1-R1-N01 to N03 in
+[DBF-L4-WP2-CHECKPOINT-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp2-checkpoint-prep--full-wp2-acceptance-finalization-and-checkpoint-preparation)).*
+HTTP delivery and application work have separate lifetimes. The application
+context admits every request
+([`admitted-request-work.js`](src/services/admitted-request-work.js)) and
+holds it until its response has closed **and** every promise its handlers
+returned has settled; Express 4 ignores those promises, so the context wraps
+each middleware, route and error handler of every graph it publishes
+(preserving error-handler arity), and route code retains the few detached
+continuations its handlers do not return (`retainAdmittedWork`). A client
+disconnect therefore ends delivery, never the work: a primary-image selection
+awaiting its Krita inspection still commits, or fails, before the database is
+retired. Once shutdown closes admission, every new request answers 503 with
+`Connection: close`; admitted work continues and is neither cancelled nor
+reported settled. The scan scheduler's `waitForIdle()` covers the one cycle it
+may have issued, which `stop()` does not end. None of these waits is bounded in
+Node: under the native host the retirement deadline (RET-01) governs them, and
+a frontend still waiting at the drain is killed by the host, never reported as
+settled.
 
 `main()` runs only when the module is the process entry point. Everything
 above it in the file is exported and independently testable — that is why
@@ -2077,7 +2138,8 @@ widespread, and a design that assumes they do not exist will be wrong:
   `db` into the health, projects, asset-library, assets, releases, and
   settings routers. Most of them only forward it onward, but three execute
   database work directly: [`health.js`](src/routes/health.js) runs
-  `db.prepare('SELECT 1').get()` as its liveness probe, and
+  `db.prepare('SELECT 1').get()` as its liveness probe (readiness also
+  requires the context's refusal standing to be clear), and
   [`settings.js`](src/routes/settings.js) and the shared
   [`page-defaults.js`](src/routes/page-defaults.js) handler wrap a batch of
   service calls in `db.transaction(...)` (see §8).

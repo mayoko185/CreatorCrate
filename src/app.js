@@ -322,13 +322,18 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     immutable: true,
   }));
 
-  const healthRouter = createHealthRouter({ db, maintenanceState });
+  // The application context's refusal standing (app-context.js `blocked`).
+  const applicationUnavailable = typeof opts.applicationUnavailable === 'function'
+    ? opts.applicationUnavailable
+    : () => null;
+  const healthRouter = createHealthRouter({ db, maintenanceState, unavailable: applicationUnavailable });
   // During maintenance, health reporting must terminate on its existing route
-  // before session resolution can touch the retiring database. Outside
-  // maintenance it continues through the unchanged authentication chain and
+  // before session resolution can touch the retiring database; so must an
+  // application refusing requests, whose graph is not the authoritative one.
+  // Otherwise it continues through the unchanged authentication chain and
   // reaches the ordinary mount below.
   app.use('/health', (req, res, next) => {
-    if (!maintenanceState.active) return next();
+    if (!maintenanceState.active && applicationUnavailable() === null) return next();
     return healthRouter(req, res, next);
   });
 

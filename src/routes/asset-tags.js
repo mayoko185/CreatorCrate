@@ -399,7 +399,7 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
   router.get('/:projectId/assets/:assetId/tags', (req, res, next) => {
     const data = loadOr404(req, next);
     if (!data) return;
-    renderAssetTagsPageOrNext(req, res, next, data, { appName }).catch(next);
+    return renderAssetTagsPageOrNext(req, res, next, data, { appName }).catch(next);
   });
 
   router.post('/:projectId/assets/:assetId/tags', (req, res, next) => {
