@@ -27,23 +27,56 @@
 //! database held when it ran: it is never authority for a later decision.
 //!
 //! **Retirement.** Once retired, nothing more is accepted, reads not yet
-//! started end unserved, and each thread finishes the read it is serving,
-//! closes its connection and ends. [`Reads::join_by`] waits for that until
+//! started end unserved, and each thread finishes the read it is serving (a
+//! Backup read stops at its next observation of the retirement), closes its
+//! connection and ends. [`Reads::join_by`] waits for that until
 //! the retirement's deadline at the latest and reports whether every thread
 //! ended; [`Reads::closed_cleanly`] holds only once every thread ended and
 //! every connection any of them closed, during the session or at its end,
 //! closed without failure, so a failed or unverified close is never
 //! reported as a clean one (WP3A-R1 F5).
 //!
+//! **Suspension (managed Restore).** A managed Restore that replaces the
+//! application database suspends the service ([`Reads::suspend`]): from then
+//! on nothing is accepted (refused as [`Refused::Replacing`]), reads not yet
+//! started end unserved, and each thread finishes its read, closes its
+//! connection and ends, exactly as at retirement. Once every thread has ended
+//! with its connections closed cleanly ([`Reads::suspension_settled_by`]), the
+//! service is restarted for the installed (or recovered) database's
+//! generation with a fresh set of threads ([`Reads::resume`]), which keep
+//! refusing new reads as [`Refused::Replacing`] until the Restore's client
+//! has settled its adoption ([`Reads::admit`]). The session's
+//! retirement is final: a retired service is never resumed.
+//!
 //! **Result size.** A completed result is delivered inside a version-3
 //! `read` reply, so the bytes reserved for it ([`READ_RESULT_BYTES`]) leave
 //! that reply's envelope room within the protocol frame, and a failure's
 //! message is bounded ([`MAX_ERROR_BYTES`]) so every answer is deliverable.
+//!
+//! **Backup reads.** A Backup read ([`BackupRead`], `crate::backup::READS`)
+//! inspects only the managed Backup files, so it is given no connection and
+//! no read transaction of the application database: it never opens or holds
+//! a live reader, and a validation never pins the live database's WAL
+//! checkpointing. It may take as long as one Backup's integrity check, so
+//! it is bounded within the service's own capacity rather than given any of
+//! its own: at most [`BACKUP_READ_THREADS`] are served at once, fewer than
+//! the read threads, and at most [`BACKUP_READS`] are held at once, fewer
+//! than the read capacity, each counted from its acceptance until its entry
+//! is gone (released, expired or discarded), so a completed result awaiting
+//! release counts as much as one queued or served. A read thread serves the
+//! oldest queued read it may serve, so an ordinary read never waits behind a
+//! Backup read that may not be served yet, and Backup reads are served
+//! oldest first among themselves. Its retirement is observed while it runs
+//! ([`Serving::retirement`]): a Backup read interrupts its integrity check
+//! or its listing once the service retires, and is answered as unserved,
+//! never as an invalid Backup. Backup reads hold no capacity ordinary reads
+//! cannot use while none is held.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,10 +85,20 @@ use serde_json::Value;
 
 use crate::jobs::resources::{READ_RESULT_BYTES, READS};
 use crate::jobs::{Class, Ledger, Need, Reservation, Resource};
-use crate::persistence::Store;
+use crate::persistence::{StopSignal, Store};
 
 /// Read threads of one session. A provisional implementation value (RS-01).
 pub const READ_THREADS: usize = 2;
+/// Backup reads served at once: every read thread but one, so an ordinary
+/// read always has a thread no Backup read can take.
+pub const BACKUP_READ_THREADS: usize = READ_THREADS - 1;
+/// Backup reads held at once, from acceptance until their entry is gone: the
+/// share of the read capacity that [`BACKUP_READ_THREADS`] is of the read
+/// threads, so ordinary reads always keep the rest. Derived from the
+/// provisional values above (RS-01), not a capacity of its own.
+pub const BACKUP_READS: usize = READS * BACKUP_READ_THREADS / READ_THREADS;
+const _: () = assert!(BACKUP_READ_THREADS >= 1 && BACKUP_READ_THREADS < READ_THREADS);
+const _: () = assert!(BACKUP_READS >= 1 && BACKUP_READS < READS);
 /// How long a completed result is kept unreleased. Provisional (RS-01).
 pub const READ_RETENTION: Duration = Duration::from_secs(60);
 /// The longest message of a failed read, before JSON escaping; a failure
@@ -68,6 +111,35 @@ pub type Answer = Result<Value, (&'static str, String)>;
 /// One read: given the read thread's connection, inside one read
 /// transaction.
 pub type Read = Box<dyn FnOnce(&Store) -> Answer + Send>;
+/// One Backup read: given no database connection, only what it observes of
+/// the service ([`Serving`]).
+pub type BackupRead = Box<dyn FnOnce(&Serving<'_>) -> Answer + Send>;
+
+/// What a Backup read is given while a read thread serves it.
+pub struct Serving<'a> {
+    shared: &'a Shared,
+}
+
+impl Serving<'_> {
+    /// The service's retirement, to observe while the read runs: set once,
+    /// by [`Reads::retire`], never through this handle.
+    pub fn retirement(&self) -> StopSignal {
+        StopSignal::new(Arc::clone(&self.shared.retiring))
+    }
+
+    /// Reports that a connection the read opened did not close, so the
+    /// service is never reported closed cleanly after it.
+    pub fn close_failed(&self) {
+        let _ = writeln!(io::stderr(), "creatorcrate-native-worker: a Backup read's connection did not close");
+        self.shared.lock().close_failed = true;
+    }
+}
+
+/// What an accepted read runs.
+enum Work {
+    Database(Read),
+    Backup(BackupRead),
+}
 
 /// Why a read was not accepted. Nothing was reserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +147,8 @@ pub enum Refused {
     /// The session holds as many reads as it has capacity for.
     Capacity,
     Retired,
+    /// The application database is being replaced (a managed Restore).
+    Replacing,
 }
 
 /// What a read is known to be, borrowed from the service while its lock is
@@ -105,8 +179,8 @@ pub struct Unknown {
 }
 
 enum State {
-    /// With the code a failure of the database itself is answered with.
-    Queued(Read, &'static str),
+    /// With the code a failure of the read itself is answered with.
+    Queued(Work, &'static str),
     Running,
     Done(Answer, Instant),
 }
@@ -116,6 +190,9 @@ struct Entry {
     /// Released by its client while its thread still serves it: unknown to
     /// clients, and removed, with its reservation, once served.
     released: bool,
+    /// A Backup read, counted against [`BACKUP_READS`] for as long as the
+    /// entry exists.
+    backup: bool,
     /// Released with the entry.
     _reservation: Reservation,
 }
@@ -126,7 +203,18 @@ struct Inner {
     entries: HashMap<u64, Entry>,
     /// Reads being served now.
     serving: usize,
+    /// Backup reads being served now, at most [`BACKUP_READ_THREADS`].
+    serving_backups: usize,
     retired: bool,
+    /// Suspended for a managed Restore: threads end as at retirement, but
+    /// the service may be resumed.
+    suspended: bool,
+    /// Excluded by a managed Restore from the moment it excludes new work
+    /// until it settles (or its refusal before any service closed): the
+    /// threads serve what they accepted, but nothing new is accepted.
+    excluding: bool,
+    /// The generation every read confirms; replaced only by a resumption.
+    generation: String,
     /// Read threads that have not ended.
     live: usize,
     /// Set if any read connection's close failed.
@@ -135,9 +223,11 @@ struct Inner {
 
 struct Shared {
     database: PathBuf,
-    generation: String,
     ledger: Arc<Ledger>,
     retention: Duration,
+    /// Set, under the lock, with `Inner::retired`: what a Backup read
+    /// observes while it runs, without the lock.
+    retiring: Arc<AtomicBool>,
     inner: Mutex<Inner>,
     /// Signalled when a read is queued or the service retires.
     work: Condvar,
@@ -165,15 +255,19 @@ impl Reads {
     ) -> io::Result<Reads> {
         let shared = Arc::new(Shared {
             database: database.to_owned(),
-            generation: generation.to_owned(),
             ledger,
             retention,
+            retiring: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(Inner {
                 next: 1,
                 queue: VecDeque::with_capacity(READS),
                 entries: HashMap::with_capacity(READS),
                 serving: 0,
+                serving_backups: 0,
                 retired: false,
+                suspended: false,
+                excluding: false,
+                generation: generation.to_owned(),
                 live: 0,
                 close_failed: false,
             }),
@@ -184,6 +278,13 @@ impl Reads {
             shared,
             threads: Mutex::new(Vec::with_capacity(READ_THREADS)),
         };
+        reads.spawn()?;
+        Ok(reads)
+    }
+
+    /// Starts the service's read threads.
+    fn spawn(&self) -> io::Result<()> {
+        let reads = self;
         for index in 0..READ_THREADS {
             let shared = Arc::clone(&reads.shared);
             reads.shared.lock().live += 1;
@@ -210,7 +311,7 @@ impl Reads {
                 }
             }
         }
-        Ok(reads)
+        Ok(())
     }
 
     fn handles(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
@@ -220,9 +321,29 @@ impl Reads {
     /// Accepts `read`, answered with `unavailable` and the reason if the
     /// database cannot be read, and returns its number.
     pub fn submit(&self, unavailable: &'static str, read: Read) -> Result<u64, Refused> {
+        self.accept(unavailable, Work::Database(read))
+    }
+
+    /// Accepts the Backup read `read`, answered with `unavailable` and the
+    /// reason if it fails unexpectedly, and returns its number. Refused for
+    /// capacity also while the session holds [`BACKUP_READS`] Backup reads.
+    pub fn submit_backup(&self, unavailable: &'static str, read: BackupRead) -> Result<u64, Refused> {
+        self.accept(unavailable, Work::Backup(read))
+    }
+
+    fn accept(&self, unavailable: &'static str, work: Work) -> Result<u64, Refused> {
         let mut inner = self.shared.lock_pruned();
         if inner.retired {
             return Err(Refused::Retired);
+        }
+        if inner.suspended || inner.excluding {
+            return Err(Refused::Replacing);
+        }
+        let backup = matches!(work, Work::Backup(_));
+        // Every Backup entry still held counts, a completed result awaiting
+        // its release as much as a queued or served one.
+        if backup && inner.entries.values().filter(|entry| entry.backup).count() >= BACKUP_READS {
+            return Err(Refused::Capacity);
         }
         let reservation = self
             .shared
@@ -234,8 +355,9 @@ impl Reads {
         inner.entries.insert(
             id,
             Entry {
-                state: State::Queued(read, unavailable),
+                state: State::Queued(work, unavailable),
                 released: false,
+                backup,
                 _reservation: reservation,
             },
         );
@@ -296,13 +418,15 @@ impl Reads {
         Ok(())
     }
 
-    /// Accepts nothing more and ends every read not yet started.
+    /// Accepts nothing more, ends every read not yet started and asks the
+    /// Backup reads being served to stop.
     pub fn retire(&self) {
         let mut inner = self.shared.lock();
         if inner.retired {
             return;
         }
         inner.retired = true;
+        self.shared.retiring.store(true, Ordering::Release);
         let queued: Vec<u64> = inner.queue.drain(..).collect();
         let now = Instant::now();
         for id in queued {
@@ -319,6 +443,91 @@ impl Reads {
         drop(inner);
         self.shared.work.notify_all();
         self.shared.done.notify_all();
+    }
+
+    /// Suspends the service for a managed Restore: nothing more is accepted,
+    /// reads not yet started end unserved, Backup reads being served are
+    /// asked to stop, and every thread ends once its read is done, closing
+    /// its connection. Never waits.
+    pub fn suspend(&self) {
+        let mut inner = self.shared.lock();
+        if inner.retired || inner.suspended {
+            return;
+        }
+        inner.suspended = true;
+        self.shared.retiring.store(true, Ordering::Release);
+        let queued: Vec<u64> = inner.queue.drain(..).collect();
+        let now = Instant::now();
+        for id in queued {
+            if let Some(entry) = inner.entries.get_mut(&id) {
+                entry.state = State::Done(
+                    Err(("read_unavailable", "the application database is being replaced".to_owned())),
+                    now,
+                );
+            }
+        }
+        drop(inner);
+        self.shared.work.notify_all();
+        self.shared.done.notify_all();
+    }
+
+    /// `None` while a suspended thread has not ended by `deadline`, waiting
+    /// until then at the latest; once every one has, joins them and returns
+    /// whether every connection closed without failure.
+    pub fn suspension_settled_by(&self, deadline: Instant) -> Option<bool> {
+        let mut inner = self.shared.lock();
+        while inner.live > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            inner = self.shared.done.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        if !inner.suspended {
+            return Some(false);
+        }
+        let clean = !inner.close_failed;
+        drop(inner);
+        for handle in std::mem::take(&mut *self.handles()) {
+            if handle.join().is_err() {
+                let _ = writeln!(io::stderr(), "creatorcrate-native-worker: a read thread terminated abnormally");
+                std::process::abort();
+            }
+        }
+        Some(clean)
+    }
+
+    /// Refuses new reads for a managed Restore that excludes new work,
+    /// without ending any thread ([`Reads::admit`] ends it).
+    pub fn exclude(&self) {
+        self.shared.lock().excluding = true;
+    }
+
+    /// Accepts reads again once a managed Restore's client has settled its
+    /// adoption, or its installation was refused before any service closed.
+    pub fn admit(&self) {
+        self.shared.lock().excluding = false;
+    }
+
+    /// Resumes a suspended service for `generation` with fresh threads,
+    /// once every suspended thread ended with its connections closed
+    /// cleanly, still refusing new reads until [`Reads::admit`]. Refused
+    /// once retired.
+    pub fn resume(&self, generation: &str) -> io::Result<()> {
+        {
+            let mut inner = self.shared.lock();
+            if inner.retired {
+                return Err(io::Error::other("the read service has retired"));
+            }
+            if !inner.suspended || inner.live > 0 || inner.close_failed {
+                return Err(io::Error::other("the read service's suspension has not settled cleanly"));
+            }
+            inner.suspended = false;
+            inner.excluding = true;
+            generation.clone_into(&mut inner.generation);
+            self.shared.retiring.store(false, Ordering::Release);
+        }
+        self.spawn()
     }
 
     /// Retires the service and waits for every read thread to finish its
@@ -378,7 +587,14 @@ impl Reads {
     /// is never reported as a clean one.
     pub fn closed_cleanly(&self) -> bool {
         let inner = self.shared.lock();
-        inner.retired && inner.live == 0 && !inner.close_failed
+        (inner.retired || inner.suspended) && inner.live == 0 && !inner.close_failed
+    }
+
+    /// Reads being served now, and how many of them are Backup reads.
+    #[cfg(test)]
+    pub fn serving(&self) -> (usize, usize) {
+        let inner = self.shared.lock();
+        (inner.serving, inner.serving_backups)
     }
 
     /// Waits up to `timeout` until no read is queued or being served.
@@ -447,23 +663,40 @@ impl Shared {
     }
 }
 
-/// One read thread: serves the oldest queued read until the service retires.
+impl Inner {
+    /// Takes the oldest queued read this thread may serve now: a Backup read
+    /// only while fewer than [`BACKUP_READ_THREADS`] are served. Reads it may
+    /// not serve yet keep their place.
+    fn take(&mut self) -> Option<(u64, Work, &'static str, bool)> {
+        loop {
+            let backups_full = self.serving_backups >= BACKUP_READ_THREADS;
+            let position = self
+                .queue
+                .iter()
+                .position(|id| !backups_full || self.entries.get(id).is_none_or(|entry| !entry.backup))?;
+            let id = self.queue.remove(position).expect("found above");
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            match std::mem::replace(&mut entry.state, State::Running) {
+                State::Queued(work, unavailable) => return Some((id, work, unavailable, entry.backup)),
+                other => entry.state = other,
+            }
+        }
+    }
+}
+
+/// One read thread: serves the oldest queued read it may serve until the
+/// service retires.
 fn serve(shared: &Shared) {
     let mut store: Option<Store> = None;
     loop {
         let mut inner = shared.lock();
-        let (id, read, unavailable) = loop {
-            if let Some(id) = inner.queue.pop_front() {
-                let Some(entry) = inner.entries.get_mut(&id) else {
-                    continue;
-                };
-                match std::mem::replace(&mut entry.state, State::Running) {
-                    State::Queued(read, unavailable) => break (id, read, unavailable),
-                    other => entry.state = other,
-                }
-                continue;
+        let (id, work, unavailable, backup) = loop {
+            if let Some(taken) = inner.take() {
+                break taken;
             }
-            if inner.retired {
+            if inner.retired || inner.suspended {
                 drop(inner);
                 close(shared, &mut store);
                 let mut inner = shared.lock();
@@ -478,11 +711,13 @@ fn serve(shared: &Shared) {
                 .unwrap_or_else(PoisonError::into_inner);
         };
         inner.serving += 1;
+        inner.serving_backups += usize::from(backup);
         drop(inner);
-        let answer = run(shared, &mut store, read, unavailable)
+        let answer = run(shared, &mut store, work, unavailable)
             .map_err(|(code, message)| (code, bounded(message)));
         let mut inner = shared.lock();
         inner.serving -= 1;
+        inner.serving_backups -= usize::from(backup);
         // The answer of a read released meanwhile is discarded with it.
         let discarded = match inner.entries.get(&id).map(|entry| entry.released) {
             Some(true) => inner.entries.remove(&id),
@@ -497,14 +732,30 @@ fn serve(shared: &Shared) {
         drop(inner);
         drop(discarded);
         shared.done.notify_all();
+        // A Backup read queued behind this one may be served now, by any
+        // thread.
+        if backup {
+            shared.work.notify_all();
+        }
     }
 }
 
-fn run(shared: &Shared, store: &mut Option<Store>, read: Read, unavailable: &'static str) -> Answer {
+fn run(shared: &Shared, store: &mut Option<Store>, work: Work, unavailable: &'static str) -> Answer {
+    let read = match work {
+        Work::Database(read) => read,
+        Work::Backup(read) => {
+            // No connection of the application database is opened or used.
+            return match panic::catch_unwind(AssertUnwindSafe(|| read(&Serving { shared }))) {
+                Ok(answer) => within(answer, unavailable),
+                Err(_payload) => Err((unavailable, "the read failed unexpectedly".to_owned())),
+            };
+        }
+    };
     let unreadable = |detail: String| (unavailable, format!("the database cannot be read: {detail}"));
     if store.is_none() {
+        let generation = shared.lock().generation.clone();
         *store = Some(
-            Store::open_reader(&shared.database, &shared.generation)
+            Store::open_reader(&shared.database, &generation)
                 .map_err(|error| unreadable(error.to_string()))?,
         );
     }
@@ -520,7 +771,11 @@ fn run(shared: &Shared, store: &mut Option<Store>, read: Read, unavailable: &'st
             return Err((unavailable, "the read failed unexpectedly".to_owned()));
         }
     };
-    // The result must fit what its acceptance reserved.
+    within(answer, unavailable)
+}
+
+/// `answer` if its result fits what its acceptance reserved.
+fn within(answer: Answer, unavailable: &'static str) -> Answer {
     match answer {
         Ok(value) if serialized_within(&value) => Ok(value),
         Ok(_) => Err((unavailable, "the read's result exceeds its reserved size".to_owned())),

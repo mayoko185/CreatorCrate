@@ -167,6 +167,14 @@ mod tests {
         let boxed = size_of::<TicketRequest>() as u64 + ALLOCATION_OVERHEAD;
         assert_eq!(SIGNING_BYTES, OPERATION_BYTES + security::SECURITY_BYTES + PEPPER_BYTES + WORKING_BYTES);
         assert_eq!(reserved, declared + boxed + ANSWER_BYTES + SIGNING_BYTES);
+        // The approved figures (NAA-WP5-C-C3 as amended by L4-WP3-D06): the
+        // operation and security records each widened by the ledger's twelfth
+        // dimension; the request and answer unchanged.
+        assert_eq!(
+            (OPERATION_BYTES, security::SECURITY_BYTES, PEPPER_BYTES, WORKING_BYTES, SIGNING_BYTES),
+            (1_456, 384, 96, 1_312, 3_248)
+        );
+        assert_eq!((reserved - SIGNING_BYTES, reserved), (900, 4_148));
         println!(
             "WP5C-C3-SIGNING declared {declared} boxed {boxed} answer {ANSWER_BYTES} operation {OPERATION_BYTES} security {} pepper {PEPPER_BYTES} working {WORKING_BYTES} signing {SIGNING_BYTES} reserved {reserved}",
             security::SECURITY_BYTES

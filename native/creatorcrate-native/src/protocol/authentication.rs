@@ -1841,7 +1841,7 @@ impl<'a> Message<'a> {
                     .and_then(owners::parse_decimal)
                     .ok_or_else(|| malformed("a result's authorization names its \"target_result_session\" as a canonical decimal string"))?,
             },
-            Action::RecoveryView | Action::RecoveryObligations => Target::None,
+            Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupValidate => Target::None,
             Action::RecoveryResult if matches!(self.target_job, Member::Absent) => Target::None,
             Action::RecoveryResult => Target::Job(job()?),
             Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume => {

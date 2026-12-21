@@ -185,6 +185,18 @@
 //! `watermark_create` and the qualification workloads) is acceptable only
 //! where the composition's actual submit mappings keep it apart from them.
 //!
+//! **Staged validation eligibility (L4-WP3-D03).** A Backup creation's
+//! staged integrity check is one long synchronous step. Before it, the
+//! creation waits as a continuation for one unit of
+//! `Resource::StagedValidations` ([`Wait::Reserve`], ordinary class), whose
+//! capacity is every execution slot but one ([`staged_validations`]), and
+//! gives the unit back as soon as the check has ended. A waiting validation
+//! therefore holds no worker or slot, is served oldest first among
+//! validations like any capacity waiter, and is resumed in AP-05 order once
+//! granted; validations together never occupy every slot, while no slot is
+//! dedicated to any kind of work. Snapshot copying and every other phase need
+//! no unit.
+//!
 //! A gated continuation job is selected only with its complete
 //! specification claim (`Resource::Specifications`): one unit and, for the
 //! largest specification the limits admit, the incoming buffer and
@@ -463,18 +475,35 @@ impl Limits {
     }
 }
 
+/// Staged Backup validations that may run at once on an engine of
+/// `execution_threads` slots (L4-WP3-D03, MS-D03-R1): every slot but one, so
+/// concurrent validations always leave a slot to other eligible work. With a
+/// single slot, which no supported composition configures (only test
+/// engines do), the one slot stays eligible to a validation as to any other
+/// work, so no validation is ever permanently ineligible (MS-D03-R4). With
+/// none, nothing is dispatched at all.
+pub fn staged_validations(execution_threads: usize) -> usize {
+    match execution_threads {
+        0 => 0,
+        1 => 1,
+        slots => slots - 1,
+    }
+}
+
 /// The approved production result slots (D3-DEC07).
 pub const PRODUCTION_RESULT_SLOTS: usize = 256;
 
-/// The approved fixed metadata allowance of one result slot (D3-DEC10):
-/// everything a result's owner holds beside its payload, whose variable
-/// storage its transferred `Structures` and `Outcomes` coverage accounts
-/// for. Quantitative qualification is RS-01's.
-pub const RESULT_SLOT_METADATA_BYTES: u64 = 16_384;
+/// The approved fixed metadata allowance of one result slot (D3-DEC10 as
+/// amended by L4-WP3-D05): everything a result's owner holds beside its
+/// payload, whose variable storage its transferred `Structures` and
+/// `Outcomes` coverage accounts for. Quantitative qualification is RS-01's.
+pub const RESULT_SLOT_METADATA_BYTES: u64 = 17_107;
 
 /// The approved aggregate metadata allowance of the production result slots
-/// (D3-DEC10): 4 MiB.
-pub const RESULT_SLOTS_METADATA_BYTES: u64 = 4 << 20;
+/// (D3-DEC10 as amended by L4-WP3-D05): every production slot at its own
+/// allowance and the job table's once-per-engine share
+/// ([`RESULT_ENGINE_BYTES`]) at once.
+pub const RESULT_SLOTS_METADATA_BYTES: u64 = 4_390_602;
 
 /// What one allocation of `bytes` occupies in the allocation model of
 /// `crate::specification`, usable in a constant.
@@ -559,7 +588,12 @@ const _: () = assert!(RESULT_OWNER_BYTES <= RESULT_SLOT_METADATA_BYTES);
 const _: () = assert!(
     RESULT_OWNER_BYTES * PRODUCTION_RESULT_SLOTS as u64 + RESULT_ENGINE_BYTES <= RESULT_SLOTS_METADATA_BYTES
 );
-const _: () = assert!(RESULT_SLOT_METADATA_BYTES * PRODUCTION_RESULT_SLOTS as u64 == RESULT_SLOTS_METADATA_BYTES);
+// The two allowances agree: the aggregate holds every production slot at its
+// full per-slot allowance beside the once-per-engine share, so neither can
+// be met only by borrowing from the other (L4-WP3-D05, MS-D05-R1).
+const _: () = assert!(
+    RESULT_SLOT_METADATA_BYTES * PRODUCTION_RESULT_SLOTS as u64 + RESULT_ENGINE_BYTES <= RESULT_SLOTS_METADATA_BYTES
+);
 
 /// One to four codec slots from the available parallelism, the policy of
 /// `getDefaultProcessingConcurrency` (src/services/processing-concurrency-service.js).
@@ -1968,6 +2002,25 @@ pub enum AdmissionError {
     Duplicate,
     CapacityReached,
     Closed,
+    /// A managed Restore excludes new work ([`Exclusion`]).
+    Excluded,
+}
+
+/// A managed Restore's exclusion of new work (`crate::restore`). It is held
+/// in the job table, so it is established, together with its conflict
+/// predicate, and observed by every admission under the same lock: no job
+/// can be admitted between the Restore confirming that it is alone and
+/// excluding everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exclusion {
+    None,
+    /// The application database is being replaced, or its replacement could
+    /// not be confirmed: nothing is admitted.
+    Replacing,
+    /// The replacement (or the recovered original) is served but its client
+    /// has not settled its adoption: only jobs of this kind are admitted,
+    /// and each refuses at its start anything but that settlement.
+    Adopting(&'static str),
 }
 
 /// The job ID was never issued in this session, or its terminal record is
@@ -2468,6 +2521,7 @@ struct Table {
     /// unaffected by terminal records expiring.
     last_submission: Option<u64>,
     admission: Admission,
+    exclusion: Exclusion,
     /// Distinguishes this engine's gate tokens from those of any other
     /// worker session, whose job IDs start at 1 as well, so a proceed meant
     /// for another session's job is refused. Not a security mechanism.
@@ -4630,6 +4684,31 @@ impl Execution<'_> {
         self.stop.load(Ordering::Acquire)
     }
 
+    /// The executing job's ID.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether `needs` could ever be reserved for `class` beside what the
+    /// job holds of `class` and keeps while it waits, `beside`
+    /// ([`Ledger::satisfiable_beside`]). Nothing is reserved.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn satisfiable_beside(
+        &self,
+        class: Class,
+        needs: &[(Resource, Need)],
+        beside: &[(Resource, Need)],
+    ) -> Result<(), resources::Exhausted> {
+        self.shared.resources.satisfiable_beside(class, needs, beside)
+    }
+
+    /// The job's stop, to observe inside a step that cannot reach a step
+    /// boundary soon, such as a SQLite statement's progress handler; never
+    /// set through it.
+    pub fn stop_signal(&self) -> crate::persistence::StopSignal {
+        crate::persistence::StopSignal::new(Arc::clone(&self.stop))
+    }
+
     /// Takes the specification a gated job received at its gate; `None` for
     /// a job admitted without a gate, and after it was taken.
     #[cfg_attr(
@@ -5785,6 +5864,10 @@ pub(crate) fn capacities(limits: &Limits) -> Capacities {
         member_bytes,
         limits.codec_slots,
         limits.specification_bytes,
+    )
+    .with(
+        Resource::StagedValidations,
+        resources::Capacity::counted(staged_validations(limits.execution_threads), 0),
     );
     #[cfg(target_os = "linux")]
     {
@@ -5872,6 +5955,7 @@ impl Engine {
                 next_id: 1,
                 last_submission: None,
                 admission: Admission::Open,
+                exclusion: Exclusion::None,
                 nonce: RandomState::new().hash_one(std::process::id()),
                 retired: false,
                 retirement: None,
@@ -6009,6 +6093,11 @@ impl Engine {
         let (mut table, _) = self.shared.lock_pruned();
         if table.admission != Admission::Open {
             return Err(AdmissionError::Closed);
+        }
+        match table.exclusion {
+            Exclusion::None => {}
+            Exclusion::Adopting(kind) if work.kind() == kind => {}
+            Exclusion::Adopting(_) | Exclusion::Replacing => return Err(AdmissionError::Excluded),
         }
         if table.last_submission.is_some_and(|last| submission <= last) {
             return Err(AdmissionError::Duplicate);
@@ -6762,6 +6851,13 @@ impl Engine {
         self.shared.lock_pruned().0.summary(&self.shared.resources)
     }
 
+    /// Execution slots occupied now: running bodies and steps, neither
+    /// parked nor waiting between continuation steps.
+    #[cfg(test)]
+    pub(crate) fn slots_in_use(&self) -> usize {
+        self.shared.lock().slots_in_use()
+    }
+
     /// The worker session's identity: the nonce its owned results carry
     /// ([`ResultId::session`]), which a correlated session reports at its
     /// handshake. Fixed for the engine's lifetime.
@@ -7088,6 +7184,90 @@ impl Engine {
         drop(table);
         *slot = Some(writer);
         Ok(())
+    }
+
+    /// Excludes every new admission for a managed Restore's replacement
+    /// (`crate::restore`), if job `id` is the only job of the session that
+    /// is queued or running; terminal records, retained results among them,
+    /// are no conflict. The predicate and the exclusion are decided in one
+    /// acquisition of the table lock that every admission takes, so either a
+    /// competing submission was admitted first and this returns `false`, or
+    /// the exclusion holds and the submission is refused. Refused also once
+    /// the session is retiring.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exclude_alone(&self, id: u64) -> bool {
+        let mut table = self.shared.lock();
+        let alone = table.queue.iter().all(|queued| *queued == id)
+            && table.jobs.iter().all(|(job, record)| *job == id || !matches!(record.state, JobState::Queued | JobState::Running));
+        if !alone || table.retirement.is_some() || table.exclusion != Exclusion::None {
+            return false;
+        }
+        table.exclusion = Exclusion::Replacing;
+        true
+    }
+
+    /// Excludes every new admission for good: a Restore whose outcome could
+    /// not be confirmed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exclude(&self) {
+        self.shared.lock().exclusion = Exclusion::Replacing;
+    }
+
+    /// Narrows a Restore's exclusion to its adoption: only jobs of `kind`
+    /// are admitted until [`Engine::end_exclusion`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exclude_but(&self, kind: &'static str) {
+        self.shared.lock().exclusion = Exclusion::Adopting(kind);
+    }
+
+    /// Ends a Restore's exclusion: its replacement was refused before
+    /// anything closed, or its client settled its adoption.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn end_exclusion(&self) {
+        self.shared.lock().exclusion = Exclusion::None;
+    }
+
+    /// The exclusion in force.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn exclusion(&self) -> Exclusion {
+        self.shared.lock().exclusion
+    }
+
+    /// Tells the write owner, if any, that nothing more comes: it ends as
+    /// soon as it holds nothing, closing its store. Only a managed Restore
+    /// does this outside retirement, once it is the session's only job.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_writer(&self) {
+        if let Some(writer) = self.shared.writer() {
+            writer.close();
+        }
+    }
+
+    /// `None` while the write owner closed by [`Engine::close_writer`] has
+    /// not ended by `deadline`, waiting until then at the latest without
+    /// holding its slot; once it has, its thread is joined, its slot emptied
+    /// for [`Engine::reopen_writer`], and whether it closed its store cleanly
+    /// with nothing abandoned. `Some(true)` with no write owner.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn writer_close_settled_by(&self, deadline: Instant) -> Option<bool> {
+        let Some(writer) = self.shared.writer() else { return Some(true) };
+        if !writer.join_by(deadline) {
+            return None;
+        }
+        let clean = writer.closed_cleanly() && writer.abandoned().is_empty();
+        let mut slot = self.shared.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if clean && slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &writer)) {
+            *slot = None;
+        }
+        Some(clean)
+    }
+
+    /// Starts a write owner on `store` after [`Engine::writer_close_settled_by`]
+    /// confirmed the previous one closed: a managed Restore's adopted (or
+    /// recovered) database. Refused once the session is retiring.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reopen_writer(&self, store: Store) -> Result<(), (io::Error, Option<Store>)> {
+        self.start_writer_returning(store)
     }
 
     /// Retires the session, once its client can no longer report anything,
@@ -8897,6 +9077,20 @@ mod tests {
         }
     }
 
+    /// L4-WP3-D03: staged validations derive from the configured execution
+    /// slots, every slot but one, never zero where anything is dispatched.
+    #[test]
+    fn staged_validations_derive_from_the_execution_slots() {
+        for (slots, validations) in [(0, 0), (1, 1), (2, 1), (3, 2), (4, 3), (16, 15)] {
+            assert_eq!(staged_validations(slots), validations, "{slots} slots");
+            let engine = Engine::new(Limits { execution_threads: slots, ..Limits::QUALIFICATION }).unwrap();
+            assert_eq!(engine.resources().capacities().get(Resource::StagedValidations), resources::Capacity::counted(validations, 0));
+            assert!(engine.join().settled());
+        }
+        assert_eq!(super::capacities(&Limits::production()).get(Resource::StagedValidations).total.count, 3);
+        assert_eq!(super::capacities(&Limits::QUALIFICATION).get(Resource::StagedValidations).total.count, 1);
+    }
+
     /// NAA-WP3-C4-D05: the container's own CPU quota and memory decide
     /// whether one or two credential computations run at once.
     #[test]
@@ -9851,11 +10045,12 @@ mod tests {
         assert!(engine.join().settled());
     }
 
-    /// D3-DEC10 metadata: the fixed metadata of one result slot, every part
-    /// of it source-derived from the actual types (with the table's resize,
-    /// old and new tables at once, and the texts made at admission, heap
-    /// included), fits the approved 16 384-byte allowance, and 256 of them
-    /// with the table's once-per-engine share the approved 4 MiB;
+    /// D3-DEC10 metadata (amended by L4-WP3-D05): the fixed metadata of one
+    /// result slot, every part of it source-derived from the actual types
+    /// (with the table's resize, old and new tables at once, and the texts
+    /// made at admission, heap included), fits the approved 17 107-byte
+    /// allowance, and 256 of them with the table's once-per-engine share the
+    /// approved 4 390 602 bytes;
     /// the texts made at admission are exactly the compact failure bound,
     /// and a sealed failure leaves the record and the result exactly those
     /// texts, whatever storage the failure arrived in. Reported for the
@@ -9866,9 +10061,11 @@ mod tests {
         assert_eq!(PRODUCTION_RESULT_SLOTS, 256);
         assert_eq!(Limits::production().result_slots, 256);
         assert_eq!(Limits::QUALIFICATION.result_slots, 0);
-        assert_eq!((RESULT_SLOT_METADATA_BYTES, RESULT_SLOTS_METADATA_BYTES), (16_384, 4_194_304));
+        assert_eq!((RESULT_SLOT_METADATA_BYTES, RESULT_SLOTS_METADATA_BYTES), (17_107, 4_390_602));
+        assert_eq!(RESULT_SLOTS_METADATA_BYTES - RESULT_SLOT_METADATA_BYTES * PRODUCTION_RESULT_SLOTS as u64, 11_210);
         let aggregate = RESULT_OWNER_BYTES * PRODUCTION_RESULT_SLOTS as u64 + RESULT_ENGINE_BYTES;
         assert!(aggregate <= RESULT_SLOTS_METADATA_BYTES);
+        assert!(RESULT_SLOT_METADATA_BYTES * PRODUCTION_RESULT_SLOTS as u64 + RESULT_ENGINE_BYTES <= RESULT_SLOTS_METADATA_BYTES);
         let engine = Engine::with_capacities(limits(1, 4), Arc::new(Instant::now), owned_capacities(4, 1)).unwrap();
         let long = "x".repeat(4 * MAX_FAILURE_BYTES);
         let failing = engine
@@ -9907,17 +10104,86 @@ mod tests {
         drop(reader);
         assert_eq!(engine.release_result(failing, result, Released::Acknowledged), Ok(Released::Acknowledged));
         assert_eq!(engine.result_slots_taken(), 0);
+        let word = std::mem::size_of::<usize>();
+        let terms = [
+            ("table share", (TABLE_BUCKET_BYTES * 48).div_ceil(7)),
+            ("project", allocated(MAX_PROJECT_BYTES)),
+            ("stop flag", allocated(padded(std::mem::size_of::<AtomicBool>() + 2 * word, std::mem::align_of::<usize>()))),
+            ("gate token", allocated(32)),
+            ("record failure text", allocated(MAX_FAILURE_BYTES)),
+            ("last step failure text", allocated(MAX_FAILURE_BYTES)),
+            ("result cell", allocated(2 * word + std::mem::size_of::<ResultCell>())),
+            ("sealed failure text", allocated(MAX_FAILURE_BYTES)),
+            ("reader", allocated(std::mem::size_of::<ResultReader>())),
+        ];
+        assert_eq!(terms.iter().map(|(_, bytes)| bytes).sum::<u64>(), RESULT_OWNER_BYTES);
+        let engine_terms = [
+            ("two control groups and overheads", 2 * (16 + crate::specification::ALLOCATION_OVERHEAD)),
+            ("smallest tables' excess", (TABLE_BUCKET_BYTES * 36).div_ceil(7)),
+        ];
+        assert_eq!(engine_terms.iter().map(|(_, bytes)| bytes).sum::<u64>(), RESULT_ENGINE_BYTES);
         println!(
             "result slot metadata {RESULT_OWNER_BYTES} <= {RESULT_SLOT_METADATA_BYTES}; 256 slots and engine share \
              {RESULT_ENGINE_BYTES}: {aggregate} <= {RESULT_SLOTS_METADATA_BYTES}; record entry {} job {} cell {} \
-             reader {} owned {}",
+             reader {} owned {}; bucket {TABLE_BUCKET_BYTES}; reservation {} with {} ledger dimensions; per slot \
+             {terms:?}; once per engine {engine_terms:?}",
             std::mem::size_of::<(u64, Job)>(),
             std::mem::size_of::<Job>(),
             std::mem::size_of::<ResultCell>(),
             std::mem::size_of::<ResultReader>(),
             std::mem::size_of::<Option<Owned>>(),
+            std::mem::size_of::<resources::Reservation>(),
+            Resource::ALL.len(),
         );
         assert!(engine.join().settled());
+    }
+
+    /// L4-WP3-D06: the consequential figures of the ledger's twelfth
+    /// dimension, measured as this build lays them out (the test layout,
+    /// which differs from the worker's where a type has test-only fields).
+    /// The production formulas stay derived from the representations; this
+    /// only pins the approved results of those derivations for review.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_consequential_accounting_figures_are_the_approved_ones() {
+        use crate::generated::{cleanup, registration, result};
+        use std::mem::size_of;
+        let overhead = crate::specification::ALLOCATION_OVERHEAD;
+        let allocated = |bytes: usize| bytes as u64 + overhead;
+        let freed = allocated(size_of::<cleanup::Cleanup>()) + allocated(size_of::<registration::Register>());
+        let shared = (size_of::<Job>(), size_of::<Blocked>(), size_of::<Execution<'_>>());
+        let generated = (
+            cleanup::SUCCESSOR_BYTES,
+            registration::FURTHER_ROUND_BYTES,
+            registration::RECOVERED_STRUCTURE_BYTES,
+            result::NORMAL_RESULT_BYTES,
+            freed,
+            result::INTERRUPTED_FIXED_BYTES,
+        );
+        let reports = (
+            size_of::<crate::reports::ReportShare>(),
+            size_of::<crate::reports::CompletedReport>(),
+            crate::reports::REPORT_FIXED_BYTES,
+        );
+        let backup = crate::backup::Backing::structure_bytes(std::path::Path::new(""));
+        let management = crate::category::management::FIXED_BYTES;
+        println!(
+            "D06 figures (test layout): job {} blocked {} execution {}; successor {} further round {} recovered entry {} \
+             normal result {} freed register and cleanup {} interrupted fixed {}; report share {} completed report {} \
+             report fixed {}; backup structure (empty directory) {backup}; category management fixed {management}",
+            shared.0, shared.1, shared.2, generated.0, generated.1, generated.2, generated.3, generated.4, generated.5,
+            reports.0, reports.1, reports.2,
+        );
+        assert_eq!(shared, (2_152, 576, 320));
+        assert_eq!(generated, (478_260, 487_752, 968_612, 568, 3_624, 79_124));
+        assert_eq!(reports, (360, 600, 1_354));
+        assert_eq!(management, 8_309, "beside the request");
+        // A Backup job's claim: six paths of 312 bytes each beside the
+        // directory's length, and the fixed part, which in the worker lacks
+        // the test control's two fields of `Backing` (16 bytes): 69,267.
+        assert_eq!(backup - 6 * 312 - 16, 69_267);
+        // The generated coverage the derivations rest on still holds.
+        assert!(result::NORMAL_RESULT_BYTES <= freed && result::INTERRUPTED_FIXED_BYTES <= cleanup::SUCCESSOR_BYTES);
     }
 
     /// EA-15, D3-DEC15: a result-bearing job's report ownership is reserved

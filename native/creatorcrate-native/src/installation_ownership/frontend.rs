@@ -294,6 +294,11 @@ unsafe fn exec_child(
 }
 
 impl Frontend {
+    /// The leader's process ID, which is also its process group's.
+    pub(crate) fn group(&self) -> libc::pid_t {
+        self.pid
+    }
+
     /// Readable once the leader has exited (reaped or not); fails when the
     /// leader's pidfd could not be opened at launch.
     pub(crate) fn exited(&self) -> io::Result<BorrowedFd<'_>> {

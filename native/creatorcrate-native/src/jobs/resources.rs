@@ -92,9 +92,16 @@ pub enum Resource {
     /// terminal settlement, so settling accepted work never needs fresh
     /// admission. No approved capacity: zero outside fixtures.
     AuthenticationSettlement,
+    /// Expensive staged Backup validations (L4-WP3-D03): one unit per
+    /// creation whose staged snapshot's integrity check may run, held from
+    /// just before that check until it has ended. Its capacity derives from
+    /// the configured execution slots (`crate::jobs::staged_validations`),
+    /// so concurrent validations never take every slot; it reserves no slot,
+    /// and other work may still use all of them.
+    StagedValidations,
 }
 
-const RESOURCES: usize = 11;
+const RESOURCES: usize = 12;
 
 impl Resource {
     pub const ALL: [Resource; RESOURCES] = [
@@ -109,6 +116,7 @@ impl Resource {
         Resource::Authentication,
         Resource::CredentialComputations,
         Resource::AuthenticationSettlement,
+        Resource::StagedValidations,
     ];
 
     pub(crate) fn index(self) -> usize {
@@ -124,6 +132,7 @@ impl Resource {
             Resource::Authentication => 8,
             Resource::CredentialComputations => 9,
             Resource::AuthenticationSettlement => 10,
+            Resource::StagedValidations => 11,
         }
     }
 
@@ -140,6 +149,7 @@ impl Resource {
             Resource::Authentication => "authentication",
             Resource::CredentialComputations => "credential_computations",
             Resource::AuthenticationSettlement => "authentication_settlement",
+            Resource::StagedValidations => "staged_validations",
         }
     }
 }
@@ -290,6 +300,8 @@ impl Capacities {
     ///   chain's representation (`crate::jobs::capacities`).
     /// - Reports: [`REPORT_BYTES`], approved (EA-15), not provisional; no
     ///   count and no protected share.
+    /// - Staged validations: none here; the engine derives them from its
+    ///   execution slots (`crate::jobs::capacities`).
     /// - Authentication, credential computations and authentication
     ///   settlement: none. No numerical allocation is approved
     ///   (NAA-WP3-C1-R04), so nothing is admitted to them outside fixtures.
@@ -562,6 +574,38 @@ impl Ledger {
         *accounts = trial;
         drop(accounts);
         Ok(Reservation { ledger: Some(Arc::clone(self)), class: held, held: wanted })
+    }
+
+    /// Whether every need of `needs` could ever be reserved for `class`
+    /// beside `beside`, which its holder already holds of `class` and keeps
+    /// while it waits: refused as never satisfiable exactly where
+    /// [`Ledger::reserve_beside`] (with nothing to keep) would refuse so,
+    /// reserving and locking nothing. A holder that waits for an increment
+    /// judges it this way first, because a wait is judged by its increment
+    /// alone and would otherwise last for capacity only its own holding
+    /// keeps from it. `beside` only classifies; it is not charged.
+    #[cfg_attr(not(any(test, target_os = "linux")), expect(dead_code, reason = "only the Linux Restore waits beside its holding"))]
+    pub(crate) fn satisfiable_beside(
+        &self,
+        class: Class,
+        needs: &[(Resource, Need)],
+        beside: &[(Resource, Need)],
+    ) -> Result<(), Exhausted> {
+        let wanted = wanted(needs);
+        let coexisting = self::wanted(beside);
+        for resource in Resource::ALL {
+            let index = resource.index();
+            if wanted[index].is_zero() {
+                continue;
+            }
+            // A class limit never depends on what is reserved.
+            let (limit, _) = limit(class, self.capacities.get(resource), Account::default());
+            // Need::plus saturates, so a sum too large to count never fits.
+            if !coexisting[index].plus(wanted[index]).fits(limit) {
+                return Err(Exhausted { resource, never: true });
+            }
+        }
+        Ok(())
     }
 
     /// Whether every need of `needs` could be reserved for `class` now,
@@ -907,6 +951,17 @@ mod tests {
         // A demand too large to count is never satisfiable.
         let huge = [(Resource::Outcomes, Need::new(0, u64::MAX))];
         assert!(ledger.reserve_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 1))], &[], &huge).unwrap_err().never);
+        // The judgement alone, reserving nothing, agrees with each never
+        // above and admits what only occupancy refuses.
+        let in_use = ledger.in_use(Resource::Outcomes);
+        let never = Err(Exhausted { resource: Resource::Outcomes, never: true });
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 300))], &beside), Ok(()));
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 301))], &beside), never);
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 301))], &[]), Ok(()), "it fits on its own");
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &units, &beside), never);
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &[(Resource::Outcomes, Need::new(0, 1))], &huge), never);
+        assert_eq!(ledger.satisfiable_beside(Class::Ordinary, &[(Resource::Continuations, Need::count(1))], &huge), Ok(()), "only what is wanted");
+        assert_eq!(ledger.in_use(Resource::Outcomes), in_use);
         drop((standing, own, grown));
         assert_eq!(ledger.in_use(Resource::Outcomes), Need::default());
     }
@@ -1208,5 +1263,35 @@ mod tests {
         let b = ledger.reserve(Class::Ordinary, &[(Resource::Outcomes, Need::count(3))]).unwrap();
         drop((a, b));
         assert_eq!(ledger.in_use(Resource::Reports), Need::default());
+    }
+
+    /// The ledger's representation with its twelve dimensions (L4-WP3-D05
+    /// and D06: 16 bytes more per reservation and 32 more per account and
+    /// capacity), and the production capacities it holds, which the count-only
+    /// `StagedValidations` dimension leaves exactly as approved.
+    #[test]
+    fn the_ledger_has_twelve_dimensions_and_the_production_capacities_are_unchanged() {
+        use std::mem::size_of;
+        let layout = (RESOURCES, size_of::<Need>(), size_of::<Reservation>(), size_of::<Capacities>(), size_of::<[Account; RESOURCES]>());
+        eprintln!("D06 ledger: dimensions {} need {} reservation {} capacities {} accounts {}", layout.0, layout.1, layout.2, layout.3, layout.4);
+        assert_eq!(layout, (12, 16, 208, 384, 384));
+        let production = crate::jobs::capacities(&crate::jobs::Limits::production());
+        let approved = [
+            (Resource::Outcomes, 391_200_000),
+            (Resource::Reads, 523_264),
+            (Resource::Specifications, 2_415_919_104),
+            (Resource::Structures, 449_476_868),
+            (Resource::Reports, 268_435_456),
+        ];
+        for resource in Resource::ALL {
+            let capacity = production.get(resource);
+            eprintln!("D06 production {}: {:?}", resource.name(), capacity);
+            let bytes = approved.iter().find(|(r, _)| *r == resource).map_or(0, |(_, bytes)| *bytes);
+            assert_eq!(capacity.total.bytes, bytes, "{resource:?}");
+        }
+        let total: u64 = Resource::ALL.iter().map(|&r| production.get(r).total.bytes).sum();
+        let protected: u64 = Resource::ALL.iter().map(|&r| production.get(r).protected.bytes).sum();
+        assert_eq!((total, protected), (3_525_554_692, 2_409_896_320));
+        assert_eq!(production.get(Resource::StagedValidations).total.count, crate::jobs::staged_validations(4));
     }
 }

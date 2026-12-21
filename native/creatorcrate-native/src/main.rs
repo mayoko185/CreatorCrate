@@ -10,6 +10,8 @@ mod allocations;
 #[cfg(target_os = "linux")]
 mod archive;
 #[cfg(target_os = "linux")]
+mod backup;
+#[cfg(target_os = "linux")]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "a fresh conversion and the web adoption of authentication have no composition yet")
@@ -57,6 +59,8 @@ mod reads;
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod restore;
 #[cfg(target_os = "linux")]
 mod reports;
 #[cfg(target_os = "linux")]
@@ -320,6 +324,18 @@ fn large_file_bytes(size: &OsString) -> Option<u64> {
     size.to_str()?.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+/// The managed Backups kept after each Backup (`BACKUP_RETENTION_COUNT`), as
+/// the web frontend accepts it: a canonical non-negative decimal integer
+/// (`0` or no leading zero) within JavaScript's safe integers; zero keeps
+/// all.
+#[cfg(target_os = "linux")]
+fn backup_retention(count: &OsString) -> Option<u64> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let count = count.to_str()?;
+    let canonical = count == "0" || (count.bytes().all(|b| b.is_ascii_digit()) && !count.starts_with('0') && !count.is_empty());
+    count.parse::<u64>().ok().filter(|n| canonical && *n <= MAX_SAFE_INTEGER)
+}
+
 /// The session lifetime of [`CONNECTED_FLAG`]: whole hours within the
 /// range `SESSION_TTL_HOURS` accepts.
 #[cfg(target_os = "linux")]
@@ -358,6 +374,11 @@ fn deployment(
         let _ = writeln!(err, "{NAME}: SESSION_TTL_HOURS must be a whole number of hours from 1 to 720");
         return 2;
     };
+    let retention = configured("BACKUP_RETENTION_COUNT").unwrap_or_else(|| OsString::from("10"));
+    let Some(backup_retention) = backup_retention(&retention) else {
+        let _ = writeln!(err, "{NAME}: BACKUP_RETENTION_COUNT must be a non-negative integer (0 disables automatic pruning)");
+        return 2;
+    };
     if ![node, script, adapter, migrations].iter().all(|path| path.is_absolute()) {
         let _ = write!(err, "{}", usage());
         return 2;
@@ -394,6 +415,7 @@ fn deployment(
         managed,
         codec: (node, adapter),
         settings,
+        backup_retention,
         prepared,
     };
     let frontend = connected::FrontendProgram { node, script };
@@ -2432,7 +2454,7 @@ fn serve_production(
             return Ok(1);
         }
     };
-    let composition = match reserved_workspace(&mut store, database, projects_root) {
+    let composition = match reserved_workspace(&mut store, database, projects_root, None) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -2471,19 +2493,26 @@ fn serve_production(
 }
 
 /// The production recovery composition over the reserved native workspace of
-/// `projects_root`, bound to the database of `store` on first use.
+/// `projects_root`, bound to the database of `store` on first use, granting
+/// the managed Backup authority and the Restore authority over it where the
+/// deployment has them.
 #[cfg(target_os = "linux")]
 fn reserved_workspace(
     store: &mut persistence::Store,
     database: &Path,
     projects_root: &Path,
+    backups: Option<(backup::Managed, std::sync::Arc<restore::Authority>)>,
 ) -> io::Result<std::sync::Arc<recovery::job::Composition>> {
     let composition = recovery::job::Composition::open_production(store, database, projects_root)?;
     // Recovery after a restart or registration retry disposes of what a
     // job's own cleanup pass would have.
-    Ok(std::sync::Arc::new(composition.with_dispositions(|record, item| {
+    let composition = composition.with_dispositions(|record, item| {
         generated::disposition(record, item).or_else(|| category::disposition(record, item))
-    })))
+    });
+    Ok(std::sync::Arc::new(match backups {
+        Some((backups, restoration)) => composition.with_backups(backups).with_restoration(restoration),
+        None => composition,
+    }))
 }
 
 /// Closes the session's store. The process exits only after this returns, so
@@ -3074,6 +3103,10 @@ mod tests {
             ("SESSION_TTL_HOURS", Some("0")),
             ("SESSION_TTL_HOURS", Some("+24")),
             ("SESSION_TTL_HOURS", Some("721")),
+            ("BACKUP_RETENTION_COUNT", Some("-1")),
+            ("BACKUP_RETENTION_COUNT", Some("05")),
+            ("BACKUP_RETENTION_COUNT", Some("1.5")),
+            ("BACKUP_RETENTION_COUNT", Some("9007199254740992")),
         ] {
             let variable = |name: &str| {
                 if name == changed {
@@ -3088,6 +3121,18 @@ mod tests {
         let relative = ["/node", "script", "/adapter", "/migrations"].map(Path::new);
         let variable = |name: &str| complete.iter().find(|(known, _)| *known == name).map(|(_, value)| OsString::from(value));
         assert_eq!(deployment(relative, &variable, &mut Vec::new()), 2);
+    }
+
+    /// `BACKUP_RETENTION_COUNT` is read as the web frontend reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_retention_is_a_canonical_non_negative_safe_integer() {
+        for (text, expected) in [("0", Some(0)), ("10", Some(10)), ("9007199254740991", Some(9_007_199_254_740_991))] {
+            assert_eq!(backup_retention(&OsString::from(text)), expected, "{text}");
+        }
+        for text in ["", "00", "07", "+1", "-1", " 1", "1e3", "9007199254740992"] {
+            assert_eq!(backup_retention(&OsString::from(text)), None, "{text}");
+        }
     }
 
     #[cfg(target_os = "linux")]

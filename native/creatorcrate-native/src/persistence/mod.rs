@@ -60,7 +60,7 @@ use records::{ItemRecord, OperationId, OperationRecord, Write};
 
 /// The `app_meta` key of the existing database generation, rotated only when
 /// a managed Restore adopts another database.
-const GENERATION_KEY: &str = "creation_operation_generation";
+pub(crate) const GENERATION_KEY: &str = "creation_operation_generation";
 /// The `app_meta` key of the token that binds this database to the reserved
 /// native workspace, which holds the same token in its ownership marker. It
 /// is independent of the generation, so it survives a generation rotation
@@ -68,7 +68,7 @@ const GENERATION_KEY: &str = "creation_operation_generation";
 /// logical database identity ([`identity::IDENTITY_KEY`]), enrolled by the
 /// confirmed pepper replacement alone.
 pub const WORKSPACE_TOKEN_KEY: &str = "native_workspace_ownership_token";
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum PersistenceError {
@@ -340,7 +340,7 @@ const NO_DRAIN: u64 = u64::MAX;
 /// How many SQLite virtual machine instructions run between two checks of
 /// the progress handler ([`Store::attempt_interruptible`]): an internal
 /// observation granularity, not a limit or a deadline.
-const STATEMENT_CHECK_OPS: c_int = 1000;
+pub(crate) const STATEMENT_CHECK_OPS: c_int = 1000;
 
 impl Default for Interruption {
     fn default() -> Interruption {
@@ -427,6 +427,40 @@ pub(crate) fn interrupted() -> PersistenceError {
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
         None,
     ))
+}
+
+/// A stop that its owner sets elsewhere (a read service's retirement, a
+/// job's stop), observed by a connection that is not the write owner's and
+/// writes nothing, such as a Backup file's: SQLite's progress handler
+/// installed on that connection ([`StopSignal::observe`]) stops a statement
+/// while it executes, every [`STATEMENT_CHECK_OPS`] instructions, once the
+/// stop is set, and the statement then fails with SQLite's own interruption
+/// ([`is_interruption`]). It is never set through this handle, so it grants
+/// no authority of its own, and as with [`Interruption`] nothing it does
+/// stops operating-system or storage I/O already under way.
+#[derive(Clone, Debug)]
+pub struct StopSignal(Arc<AtomicBool>);
+
+impl StopSignal {
+    pub fn new(stop: Arc<AtomicBool>) -> StopSignal {
+        StopSignal(stop)
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Installs the progress handler on `conn`; it lives and ends with it.
+    pub fn observe(&self, conn: &mut Connection) -> rusqlite::Result<()> {
+        let stop = Arc::clone(&self.0);
+        conn.progress_handler(STATEMENT_CHECK_OPS, Some(move || stop.load(Ordering::Acquire)))
+    }
+}
+
+/// Whether `error` is SQLite's own interruption of a statement, as opposed
+/// to anything the statement found in its database.
+pub fn is_interruption(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(failure, _) if failure.code == rusqlite::ErrorCode::OperationInterrupted)
 }
 
 /// The worker's single connection to the application database.

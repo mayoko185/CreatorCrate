@@ -157,6 +157,10 @@ fn actions_are_a_closed_set_with_fixed_purposes() {
     assert_eq!(issuing, ["creation_issue", "creation_prepare", "creation_recover", "creation_resume"]);
     assert_eq!(Action::CreationPrepare.purpose(), Purpose::Write);
     assert_eq!(Action::CreationResume.purpose(), Purpose::Read);
+    // The managed Backup listing and validation only read; creating or
+    // deleting a Backup is a CSRF-protected job.
+    assert_eq!(Action::BackupList.purpose(), Purpose::Read);
+    assert_eq!(Action::BackupValidate.purpose(), Purpose::Read);
 }
 
 /// Acceptance before revocation: the transition waits for the acceptance

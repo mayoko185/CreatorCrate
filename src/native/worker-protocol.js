@@ -27,7 +27,8 @@
 
 //
 // Protocol 3 answers every exchange promptly. A records-only request that
-// reads the database (`recovery_view`, `recovery_obligations`) is accepted
+// reads the database or the managed Backups (`recovery_view`,
+// `recovery_obligations`, `backup_list`, `backup_validate`) is accepted
 // with a `read` reply (`read_id`, `state: 'pending'`); `read_query` then
 // reports the read `pending`, `completed` with its `result` (the reply the
 // request names) or `failed` with its `error` (`{ code, message }`), and
@@ -115,6 +116,8 @@ const JOB_REQUESTS = new Map([
   ['engine_shutdown', 'engine'],
   ['recovery_view', 'read'],
   ['recovery_obligations', 'read'],
+  ['backup_list', 'read'],
+  ['backup_validate', 'read'],
   ['recovery_result', 'recovery_result'],
   ['read_query', 'read'],
   ['read_release', 'read'],
@@ -129,12 +132,24 @@ const JOB_REQUESTS = new Map([
 // The requests that need the recovery capability.
 export const RECOVERY_REQUESTS = Object.freeze([
   'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_release',
+  'backup_list', 'backup_validate',
 ]);
 // The records-only requests answered by a read, and the reply type its result has.
 export const READ_REQUESTS = Object.freeze(new Map([
   ['recovery_view', 'recovery_view'],
   ['recovery_obligations', 'recovery_obligations'],
+  // The managed Backup listing and validation (DBF-L4-WP3), served where the
+  // worker's composition manages Backups.
+  ['backup_list', 'backup_list'],
+  ['backup_validate', 'backup_validate'],
 ]));
+const BACKUP_STATES = new Set(['valid', 'invalid', 'absent']);
+
+// One managed Backup's listing metadata, as a page or a validity carries it.
+function isBackupEntry(entry) {
+  return isPlainObject(entry) && typeof entry.filename === 'string' && entry.filename !== ''
+    && typeof entry.created_at === 'string' && Number.isSafeInteger(entry.modified_ms) && isCount(entry.size_bytes);
+}
 const READ_STATES = new Set(['pending', 'completed', 'failed', 'released']);
 const WRITE_STATES = new Set(['accepted', 'deferred']);
 
@@ -1024,6 +1039,36 @@ function engineReplyProblem(message, requestType) {
 // is checked; the worker alone decides what the records hold.
 function recoveryReplyProblem(message, request) {
   const isNext = (value) => value === null || isCount(value);
+  if (message.type === 'backup_list') {
+    const { entries, total, newer, older, next, previous } = message;
+    const limit = request.limit;
+    const isKey = (key) => isPlainObject(key) && typeof key.name === 'string' && Number.isSafeInteger(key.modified_ms);
+    // The page lies within the counts, and only the side away from its
+    // cursor may leave entries out of a full page.
+    if (!Array.isArray(entries) || ![total, newer, older].every(isCount) || entries.length > limit
+      || newer + older + entries.length !== total
+      || !entries.every(isBackupEntry)
+      || !(next === null || isKey(next)) || !(previous === null || isKey(previous))
+      || (next !== null) !== (older > 0 && entries.length > 0)
+      || (previous !== null) !== (newer > 0 && entries.length > 0)
+      || (next !== null && next.name !== entries.at(-1).filename)
+      || (previous !== null && previous.name !== entries[0].filename)
+      || ((request.before ? newer : older) > 0 && entries.length !== limit)) {
+      return ['malformed_message', 'Backup listing page is not consistent'];
+    }
+    return null;
+  }
+  if (message.type === 'backup_validate') {
+    const { filename, state, errors, entry } = message;
+    if (filename !== request.filename) return ['correlation_mismatch', 'Backup validity names another Backup'];
+    if (!BACKUP_STATES.has(state) || !Array.isArray(errors) || !errors.every((error) => typeof error === 'string')
+      || (state === 'invalid') !== (errors.length > 0)
+      || !(entry === null || (isBackupEntry(entry) && entry.filename === filename))
+      || (state === 'absent' && entry !== null)) {
+      return ['malformed_message', 'Backup validity is not a validity'];
+    }
+    return null;
+  }
   if (message.type === 'recovery_view') {
     const { page } = message;
     if (!isPlainObject(page) || typeof page.processing_restricted !== 'boolean'

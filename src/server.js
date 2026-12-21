@@ -432,8 +432,11 @@ export async function main({ createNativeComposition = null } = {}) {
 
   // Built once and reused across every restore: backupService holds no
   // reference to a `db` connection (callers pass one to createBackup/
-  // restoreBackup per call), so there is nothing to rebuild here.
-  const backupService = createBackupService({
+  // restoreBackup per call), so there is nothing to rebuild here. Under the
+  // native host the worker owns the managed Backups (DBF-L4-WP3) and the
+  // application builds its client of that owner; the outgoing service is
+  // never constructed there, so nothing can fall back to it.
+  const backupService = hosted ? null : createBackupService({
     appDataRoot: config.appDataRoot,
     databasePath: config.databasePath,
     migrationsDir,

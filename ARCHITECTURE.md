@@ -437,6 +437,68 @@ accepted DBF-L4-WP2-CLOSE-C1 and full DBF-L4-WP2, each PASS WITH ASSIGNED
 RECEIVERS. The full-WP2 development checkpoint is prepared, not committed;
 its commit and publication each need separate authorization. Full NAA-A01,
 WP3, WP4 and cumulative DBF-L4 are not accepted, and nothing is activated.
+*Subsequent standing
+([DBF-L4-WP3-WP1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1--permanent-native-application-database-backup)):*
+the full-WP2 checkpoint was committed and published as `ab13b535` (over
+`88f57432`; local and actual remote HEAD equal, verified by
+DBF-L4-WP2-CHECKPOINT-COMMIT and DBF-L4-WP2-CHECKPOINT-PUSH). Master
+supervision concurred with L4-WP3-D01, which is fully approved: WP3 preserves
+the existing Settings Backup functionality and configured-storage access to
+Backup files and adds no browser download. Complete NAA-A01 acceptance is not
+an immediate prerequisite for WP3; its final sequencing stays with master
+supervision. WP3 was then authorized and implemented as an uncommitted
+candidate pending independent review (see "Native Backup owner" in §15).
+*Subsequent standing
+([DBF-L4-WP3-WP1-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c1--native-backup-validation-and-retirement-corrections)):*
+the independent review DBF-L4-WP3-WP1-R1 returned REVISE for the technical
+implementation and for full WP3 readiness (three HIGH findings: read capacity
+exhaustion, an unnecessary live database read transaction, uninterruptible
+validation during retirement). Their corrections are implemented in the same
+uncommitted, unaccepted candidate, pending independent corrective review; WP3
+is not accepted. *Subsequent standing
+([DBF-L4-WP3-WP1-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c2--staged-validation-concurrency-and-bounded-backup-listing)):*
+the user and master supervision approved L4-WP3-D02 (C1's Backup read
+subdivisions, provisional under RS-01), L4-WP3-D03 (staged validations must
+not occupy every engine execution slot) and L4-WP3-D04 (bounded Settings
+Backup pagination and overview aggregation). D04 is implemented in the same
+candidate; D03 stopped at a decision boundary (the engine's existing capacity
+eligibility cannot take a new dimension within the approved D3-DEC10 result
+slot allowance) and is not implemented. Consolidated independent corrective
+review is pending; WP3 is not accepted. *Subsequent standing
+([DBF-L4-WP3-WP1-C3](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c3--staged-validation-integration-and-metadata-accounting)):*
+the user and master supervision approved L4-WP3-D05 Option A (the
+`StagedValidations` ledger dimension with the D3-DEC10 allowances amended to
+17,107 bytes per slot and 4,390,602 bytes aggregate). C3 integrated and
+qualified D03 with every accounting assertion active, then found that the
+same dimension widens the authentication operation record that the approved
+NAA-WP3-F1 allocation contract counts as O = 1,376 bytes to 1,456 bytes. It
+stopped at that decision boundary (C3-D05-B01): the integrated D03 is
+preserved in evidence and withheld from the candidate, which is unchanged
+from C2. WP3 is not accepted. *Subsequent standing
+([DBF-L4-WP3-WP1-C4](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c4--consolidated-staged-validation-and-accounting-integration)):*
+the user and master supervision accepted D06-P0 and approved consolidated
+L4-WP3-D06 with MS-D06-R5 to R7: O = 1,456 bytes and the consequential
+accounting amendments, within unchanged enclosing allowances. C4 restored
+the integrated D03 into the candidate and qualified it, with both remaining
+staged-validation failure paths, on its final executable with every
+accounting assertion active, so concurrent staged validations no longer take
+every execution slot. Consolidated independent corrective review is pending;
+WP3 is not accepted. *Subsequent standing
+([DBF-L4-WP3-BROWSER-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-browser-01--focused-rendered-native-backup-qualification)):*
+the consolidated independent corrective review DBF-L4-WP3-WP1-C4-R1,
+accepted by dedicated supervision, found the cumulative technical
+implementation PASS WITH ASSIGNED RECEIVERS and rendered-browser readiness
+PASS with zero blocking implementation defects; full WP3 acceptance remains
+outstanding for the mandatory rendered qualification. WP3 is not accepted.
+That rendered qualification (B02, B03, B04, B05, D04) then passed on the
+reviewed worker with no product defect observed; the architecture is
+unchanged and WP3 acceptance awaits supervisory disposition. *Subsequent
+standing
+([DBF-L4-WP4-WP1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1--permanent-native-application-database-restore-and-adoption)):*
+the user formally accepted DBF-L4-WP3: **ACCEPTED WITH ASSIGNED RECEIVERS**
+(C4-R1 and BROWSER-01 each PASS WITH ASSIGNED RECEIVERS, zero blocking
+implementation defects; B06 assigned to WP4). The cumulative candidate stays
+uncommitted; nothing is activated.
 
 **Independent authentication storage (NAA-WP2-D01 to NAA-WP2-D05;
 implemented dormant; NAA-WP2-R1 and NAA-WP2-R2 REVISE, corrected by NAA-WP2-C1 and NAA-WP2-C2; accepted through NAA-WP2-C2 by NAA-WP2-R3: PASS WITH ASSIGNED RECEIVERS).**
@@ -1156,7 +1218,9 @@ maintenance first, then the owner's own commitment, then adoption. A failed or
 unestablished adoption blocks new requests until an explicit restart, never
 reversing the commitment. Retained-ownership exhaustion ends the host session
 into its governed retirement. The native processing composition is still not
-supplied in production, and Restore is refused under the host. See
+supplied in production. Restore under the host is the native Restore of
+DBF-L4-WP4 (section 15; formally accepted with assigned receivers,
+uncommitted and not activated). See
 [NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-resume-01--connected-web-authentication).
 Under the host the frontend never migrates the application database
 (DBF-L4-WP2B-A, pending independent review): it attaches only to the
@@ -8043,6 +8107,372 @@ no-longer-trustworthy sessions) and then calls `replaceDatabase`. It does
 this **in both the success and the failure path**, because a `BackupError`
 carrying `.db` means the old handle is already closed and every route would
 otherwise be left holding it.
+
+### Native Backup owner (connected composition)
+
+*DBF-L4-WP3-WP1: implemented as an uncommitted candidate, pending independent
+review; not accepted ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1--permanent-native-application-database-backup)).
+Subsequent standing: DBF-L4-WP3-WP1-R1 REVISE; corrected by DBF-L4-WP3-WP1-C1
+in the same uncommitted candidate, pending independent corrective review; not
+accepted ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c1--native-backup-validation-and-retirement-corrections)).
+DBF-L4-WP3-WP1-C2 implements L4-WP3-D04 in the same candidate and returns
+L4-WP3-D03 to supervision at a decision boundary; pending consolidated
+independent corrective review; not accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c2--staged-validation-concurrency-and-bounded-backup-listing)).
+DBF-L4-WP3-WP1-C3 integrates and qualifies D03 under L4-WP3-D05 but withholds
+it from the candidate at decision boundary C3-D05-B01 (the approved
+NAA-WP3-F1 authentication term O); not accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c3--staged-validation-integration-and-metadata-accounting)).
+L4-WP3-D06 resolves that boundary and DBF-L4-WP3-WP1-C4 integrates D03 into
+the candidate; pending consolidated independent corrective review; not
+accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c4--consolidated-staged-validation-and-accounting-integration)).*
+Under the native host the Rust worker permanently owns managed Backup creation,
+validation, listing, deletion, retention and publication (L4-WP3-D01); the
+outgoing `backup-service.js` above is never constructed there and serves only
+the non-hosted composition. There is no fallback between them. Settings keeps
+its routes, confirmation pages, CSRF, notices and activity logging and talks to
+the owner through [`backup-client.js`](src/native/backup-client.js):
+
+- **Creation and deletion** are one phased native job kind
+  (`database_backup`, fixed grant `database-backup`), submitted and authorized
+  under the request's own session and CSRF evidence. Phased, it takes no
+  project grant and no project coordination, so it neither waits for nor holds
+  up project work.
+- **Listing and validation** are two records-only reads of the worker's read
+  service (`backup_list` in complete keyset pages of at most 100, and
+  `backup_validate` one Backup at a time), request-bound reads without CSRF,
+  as the `GET` pages that show them. A listing that cannot be read is shown as
+  unavailable, never as "no backups".
+- **Bounded Settings listing (L4-WP3-D04, DBF-L4-WP3-WP1-C2).** Nothing is
+  listed or validated as a whole inventory, in Rust or Node.js. A
+  `backup_list` page lies before or after a keyset cursor (modification time,
+  numeric suffix, name) and carries the counts of the Backups newer and older
+  than it, so every Backup stays reachable and an emptied page still tells
+  what exists; the worker's scan holds at most one entry more than the page.
+  The Settings table shows one page of at most 20 Backups
+  (`BACKUP_TABLE_PAGE_SIZE`), validated one read each, with newer/older
+  navigation carried in the URL (`after`/`before` and the cursor's
+  modification time), no server-side cursor history or cache. A selected
+  Backup's confirmation finds it by its own `backup_validate` read, which
+  carries the Backup's listing metadata (null for anything a listing never
+  presents). The overview's counts are aggregated page by page, one
+  validation read at a time, holding only the current page and the counts; a
+  page or validation that cannot be served makes them unavailable, never
+  partial. Navigation is not snapshot-stable: a Backup created or removed
+  between requests is reflected by the next page's counts.
+- **Backup reads within the read service** (DBF-L4-WP3-WP1-C1). They are a
+  distinct read kind (`Reads::submit_backup`): given no connection or read
+  transaction of the application database, so a validation never pins its WAL;
+  at most one served at once (`BACKUP_READ_THREADS`, every read thread but
+  one) and at most four held at once (`BACKUP_READS`, the same share of the
+  read capacity of eight), counted from acceptance until the entry is gone; a
+  read thread takes the oldest queued read it may serve. Ordinary reads keep
+  the rest and may use everything while no Backup read is held. The frontend's
+  delivery channel mirrors the share (four Backup reads in flight of eight,
+  32 waiting places of 64). Unexpected failures answer `backup_unavailable`.
+  No thread, pool or capacity is added.
+- **Snapshot.** The worker's own source connection holds one read transaction
+  across a bounded-step SQLite online Backup into private staging, so the
+  snapshot is one committed state (committed WAL content included) and
+  writers, readers and other Backups continue. The staged copy is converted to
+  a single `DELETE`-journal file, validated as above, checked to carry the
+  source's creation generation and logical identity unchanged, synchronized
+  and published by a no-replace rename to the managed timestamp name or its
+  first free numeric suffix. Nothing is ever overwritten; nothing unvalidated
+  is published; an unconfirmed rename is reported uncertain.
+- **Outcomes.** Post-publication cleanup and retention failures are warnings of
+  a published Backup, never its failure; a job whose outcome was lost is
+  reported unconfirmed. The live database is recognized by device and inode,
+  so a database inside the Backup directory is never listed, opened as a
+  Backup, pruned or deleted.
+- **Lifecycle.** Every connection belongs to its job or read; a stop or the
+  engine's retirement ends a creation at its next step, closing both
+  connections and discarding its staging. Retention reads
+  `BACKUP_RETENTION_COUNT` in the host with the frontend's rule.
+  *DBF-L4-WP3-WP1-C1:* a validation observes an existing stop through
+  SQLite's progress handler (the D1-INT Option A mechanism, reused): the read
+  service's retirement for a validity read, the job's stop for a staged
+  snapshot. It is then interrupted inside its integrity check, its connection
+  closed, and it is reported neither valid nor invalid: the read is answered
+  unserved, the creation ends stopped and unpublished. A listing observes the
+  retirement between its scan steps and answers nothing partial. The one
+  retirement deadline and the unconfirmed-retirement fencing are unchanged;
+  I/O already under way is not interrupted.
+- **Staged validation concurrency (L4-WP3-D03 under L4-WP3-D05 and D06;
+  implemented by DBF-L4-WP3-WP1-C4 in the uncommitted candidate; technical
+  implementation PASS WITH ASSIGNED RECEIVERS by the consolidated independent
+  corrective review DBF-L4-WP3-WP1-C4-R1; WP3 not accepted).** A creation's copied
+  snapshot waits, holding no execution slot, for one unit of the engine's
+  `StagedValidations` ledger dimension (`Wait::Reserve`, ordinary class), a
+  count-only dimension whose capacity is the configured execution slots
+  less one (one for a single slot, none for none), so concurrent staged
+  integrity checks never take every slot and other eligible work keeps one;
+  waiting validations are granted in the ledger's ordinary fair order. The
+  grant resumes the staged check and the carried generation and identity
+  comparison, and the unit is given back as soon as they end, before any
+  outcome handling; a stop before the check returns it at once; an
+  unschedulable grant discards the snapshot and fails the `validation`
+  stage. The twelfth dimension widens every reservation by 16 bytes, which
+  L4-WP3-D05 (result-slot metadata 17,107 bytes per slot, 4,390,602 in all)
+  and L4-WP3-D06 (the authentication operation record O = 1,456 bytes and
+  the consequential fixed claims, within unchanged enclosing capacities)
+  account for. Single-slot engines exist only in qualification fixtures.
+
+The authentication store is a separate file and is never part of a Backup.
+Restore under the native host was refused (`restore_unavailable`) until WP4;
+the native Restore below replaces that refusal.
+*Standing
+([DBF-L4-WP4-WP1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1--permanent-native-application-database-restore-and-adoption)):*
+WP4 implementation has commenced and is stopped before any dependent source
+change at the supervisory decision referral
+[L4-WP4-D01](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#l4-wp4-d01): the
+logical identity (`application_database_identity`) a restored or recovered
+application database holds is not defined by any approved decision (D11.6
+assigns its definition to the Restore and adoption owners). The refusal, the
+outgoing Node.js Restore (non-hosted composition only) and every architecture
+statement above are unchanged. *Subsequent standing
+([DBF-L4-WP4-WP1-I1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1-i1--permanent-native-restore-and-adoption-implementation)):*
+L4-WP4-D01 is approved as Option A (Options B to D rejected) with
+MS-WP4-D01-R1 to R8: a restored database carries the selected Backup's
+logical identity unchanged (absent stays absent, malformed is refused in
+private preparation) and every successful Restore establishes a fresh
+creation generation. Permanent native Restore is implemented in the
+uncommitted candidate, replacing the hosted refusal; independent review
+DBF-L4-WP4-WP1-I1-R1 returned REVISE (eleven findings), and the corrective
+assignment
+([DBF-L4-WP4-WP1-I1-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1-i1-c1--consolidated-permanent-native-restore-corrections))
+corrected the mechanism below without changing D01 Option A. The user and master
+supervision subsequently granted formal approval for
+[L4-WP4-D02](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#l4-wp4-d02) (with
+MS-WP4-D02-R1 through R5) and
+[L4-WP4-D03](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#l4-wp4-d03) (with
+MS-WP4-D03-R1 through R4) after C1 implemented the proposed mechanisms;
+implementation compliance with those approved requirements remains subject to
+independent corrective review (DBF-L4-WP4-WP1-I1-C1-R1). WP3 remains formally
+accepted (ACCEPTED WITH ASSIGNED RECEIVERS) and WP4 remains unaccepted.
+*Subsequent standing
+([DBF-L4-WP4-WP1-I1-C2](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1-i1-c2--preparation-replay-safety-and-stored-value-accounting)):*
+that review returned REVISE with two remaining findings, corrected by
+DBF-L4-WP4-WP1-I1-C2: a discard without a token removed whatever reversible
+preparation was held, not a specific one (C1-R1-F01), and preparation
+extracted and parsed stored values without byte-level coverage (C1-R1-F02).
+The other C1 corrections are independently closed. The C2 corrections
+(preparation-specific observation and discard; byte-level stored-value
+coverage, below) await independent corrective review.
+*Subsequent standing
+([DBF-L4-WP4-WP1-I1-C3](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1-i1-c3--bounded-restore-resource-corrections)):*
+the focused review DBF-L4-WP4-WP1-I1-C2-R1 returned REVISE. C1-R1-F01
+(preparation-specific recovery and D02 replay safety) is closed. The
+stored-value coverage below was not complete, and three findings remain for
+DBF-L4-WP4-WP1-I1-C3: a supplemental settings reservation that could wait
+for capacity its own preparation held (C2-R1-F01), and unbounded extraction
+of the staged logical identity (C2-R1-F02) and of the live database's
+generation and workspace token (C2-R1-F03).
+*Subsequent standing
+([DBF-L4-WP4-WP1-I1-C4](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp4-wp1-i1-c4--native-restore-preparation-ownership-correction)):*
+the focused review DBF-L4-WP4-WP1-I1-C3-R1 returned REVISE. C2-R1-F01 to F03
+are closed. One finding remains for DBF-L4-WP4-WP1-I1-C4: native preparation
+ownership was established only when a preparation finished, so concurrent
+preparations could hold their `Structures` while waiting for resources held
+by one another (C3-R1-F01, HIGH). Two such cycles are reachable under the
+production limits, despite their three `StagedValidations` units. The Node
+frontend's one-Restore-at-a-time guard only masked this. C4 claims exclusive
+in-progress ownership natively (below), qualified under the production limits;
+it is uncommitted. The focused review DBF-L4-WP4-WP1-I1-C4-R1 closed C3-R1-F01
+(technical implementation PASS WITH ASSIGNED RECEIVERS, rendered-browser
+readiness PASS, no confirmed permanent product defect remaining); full WP4
+acceptance awaits the rendered-browser qualification DBF-L4-WP4-BROWSER-01,
+and WP4 is unaccepted. That qualification passed B06 to B11 and B13 in the
+rendered browser with no confirmed product defect; B12's historical
+unresolved presentation was not executed (BLOCKED), so WP4 stays unaccepted
+pending supervisory disposition; the architecture is unchanged. The
+completion DBF-L4-WP4-BROWSER-01-C1 then executed B12's scenario J (a restored
+Backup's interrupted native operation preserved and presented as historical)
+and B06's processing-job conflict. Both passed, so B06 to B13 have passed
+cumulatively with no confirmed product defect, and WP4 remains unaccepted
+pending formal disposition. *Subsequent standing
+([DBF-L4-CLOSE-01](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-close-01--cumulative-database-lifecycle-closeout)):*
+the user formally accepted DBF-L4-WP4: **ACCEPTED WITH ASSIGNED RECEIVERS**.
+The architecture is unchanged. Two receivers are assigned. First, the
+permanent connected composition composes no native recovery: B12's historical
+Recovery Details presentation was verified after a restart into the native
+qualification composition with the preserved L3 frontend build, so continuous
+adoption and presentation in the permanent composition stay with subsequent
+native recovery integration qualification. Second, every applicable Settings
+page request repeats the full integrity validation of each listed Backup
+(L4-WP3-D04), which is slow for large, uncached Backups; its improvement is
+assigned to the approved post-L4 roadmap reassessment. Cumulative DBF-L4 is
+not accepted. *Subsequent standing
+([DBF-L4-CLOSE-01-D1](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-close-01-d1--approved-cumulative-acceptance-sequencing-amendments)):*
+the user approved the master supervisory decisions MD-1 and MD-2 and
+authorized the independent cumulative review A24. Cumulative DBF-L4 stays
+unaccepted until that review and formal user acceptance. The architecture is
+unchanged. The remaining resource qualification (priority C and integrated
+resource qualification) and the production-image and SMB qualification
+(priority H) stay mandatory and outstanding. Full native authentication
+acceptance (NAA-A01) stays mandatory before final production activation.
+*Subsequent standing
+([DBF-L4-CHECKPOINT-01-PREP](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-checkpoint-01-prep--accepted-cumulative-l4-checkpoint-preparation)):*
+the independent cumulative review A24 (DBF-L4-A24-R1) returned PASS WITH
+ASSIGNED RECEIVERS, and the user formally accepted bounded cumulative DBF-L4
+with assigned receivers. The architecture is unchanged. This is development
+acceptance only: nothing is committed, deployed or activated. The development
+checkpoint DBF-L4-CHECKPOINT-01 is prepared and awaits its final independent
+review and separately authorized commit and publication. Every qualification
+named above stays mandatory and outstanding at its receiver, including the
+production-image qualification of WP3 and WP4 (priority H). Under
+L4-WP4-D02 (MS-WP4-D02-R1 through R5), `restore_discard` operates within the
+existing `database_backup` job mechanism with native ownership checks,
+authorized tokenless recovery, serialized atomicity and replay protection,
+protection of installing/installed/recovered/uncertain material, and
+preparation-specific binding (unconditional discard of whatever preparation
+currently exists is not authorized). Under L4-WP4-D03 (MS-WP4-D03-R1 through
+R4), the effective configured application timezone is supplied as an
+application configuration input while Rust retains permanent authority over
+notification transformations; the system-tzdata versus Node/ICU compatibility
+limitation is preserved, and the remaining timezone frontend coupling is
+recorded for the approved post-L4 roadmap reassessment so future standalone
+CreatorCrate Core operation can obtain equivalent configuration without
+CreatorCrate Web installed or running:
+
+- **Native ownership.** `native/creatorcrate-native/src/restore.rs` owns
+  Restore and adoption as operations of the existing `database_backup` job
+  (`restore_prepare`, `restore_install`, `restore_settle`,
+  `restore_discard` and the recovery observation `restore_observe`), under
+  its grant and each request's own authorization and CSRF evidence. Preparation is private (a no-follow descriptor of the
+  selected Backup copied into an owner-only Restore directory beside the
+  database, validated, its identity examined, migrated by the native
+  initializer, the four Restore transactions and a fresh creation generation
+  applied, bound to the reserved workspace and verified) while the
+  application keeps serving. The stage is published only as a standalone
+  database: a complete, non-busy checkpoint, the rollback journal
+  (`DELETE`) mode verified, the connection closed and no sidecar left; a
+  sidecar is never removed. Release-notification schedule fingerprints use
+  the time zone name the frontend's own runtime resolves, sent with the
+  preparation request; the native side keeps the transformation and resolves
+  local dates as ECMAScript's `Date` does.
+- **Preparation ownership.** The Restore authority holds at most one
+  reversible preparation, under an unguessable token, its record's memory
+  reserved from the existing `Structures` resource until the preparation is
+  discarded or settled. Another preparation is refused `preparation_held`.
+  `restore_observe` reports what the authority holds and, for a reversible
+  preparation, its recovery reference: a one-way derivation of that
+  preparation's token, never the token. The reference identifies the
+  preparation without authorizing its installation. `restore_discard` names
+  exactly one preparation, by its token or by an observed reference, and
+  removes it only if, under the authority's one lock (which every
+  preparation, installation, discard and adoption transition takes), that
+  preparation is still held idle and reversible. It never touches another
+  preparation, a preparation being installed, an adopted replacement or
+  recovered original, or uncertain material. A discard naming the last
+  concluded preparation is answered as that preparation ended, so a retried
+  or delayed discard keeps its original target and never removes a later
+  preparation. An installation refused before any replacement discards its
+  own preparation. A concluded token answers its outcome again and never
+  authorizes an installation. Nothing beyond the last conclusion is
+  retained, and there is no expiry timer. *Correction
+  (DBF-L4-WP4-WP1-I1-C3-R1):* this ownership covered only a finished
+  preparation. A preparation in progress claimed nothing, so several could
+  reserve `Structures` and wait on one another (C3-R1-F01). DBF-L4-WP4-WP1-I1-C4
+  corrects it (implemented, uncommitted; C3-R1-F01 closed by the focused
+  review DBF-L4-WP4-WP1-I1-C4-R1).
+  - *Ownership in progress.* A preparation claims the authority when its job
+    begins, under the same lock and before it reserves or waits for
+    anything. A competing preparation is refused `busy` on its next turn,
+    having reserved nothing and created no stage, so at most one preparation
+    holds `Structures` or waits for supplemental resources. The claim becomes
+    the held preparation when it is prepared. On every other end (refusal,
+    failure, stop, retirement or the job dropped) the job removes its stage
+    and releases its reservations, then releases its own claim, never a
+    later one. An observation reports a preparation in progress as
+    `preparing`, with no reference, and nothing discards it.
+- **Stored-value coverage.** Preparation reads stored values only within
+  reserved coverage. The release-notification settings document's stored
+  length is measured from the record alone, and its working demand reserved
+  from `Structures` before it is read and normalized in place by the
+  zero-DOM specification parser. A document the ledger cannot cover fails
+  the preparation for its capacity. Notification and workspace record
+  values are classified, or compared exactly by SQLite, without being
+  extracted. SQLite loads a compared value only for a candidate of the same
+  storage class and length, and only once no native operation record of
+  either database exceeds the bytes the native schema admits. A longer
+  record refuses the comparison (`SQLITE_TOOBIG`). *Correction
+  (DBF-L4-WP4-WP1-I1-C2-R1):* this coverage was not complete. The staged
+  logical identity and the live generation and workspace token were still
+  selected whole, and the settings coverage was judged only on its own, not
+  beside what the preparation already held (C2-R1-F01 to F03, corrected by
+  DBF-L4-WP4-WP1-I1-C3, pending independent review).
+  - *Waiting beside its holding.* Before it waits for its settings
+    coverage, a preparation judges the combined demand: everything it holds
+    together with that coverage, against the configured ordinary capacity
+    (`Ledger::satisfiable_beside`, the ledger's own never-satisfiable rule,
+    reserving nothing). The engine judges a wait by its increment alone, so
+    a combined demand that can never fit ends the preparation with the
+    existing capacity failure instead of waiting for capacity it holds
+    itself. Contention still waits.
+  - *Metadata within its representation.* `app_meta` values the Restore
+    relies on are loaded only within their representations' bytes, their
+    storage class and stored length (`typeof`, `octet_length`) known first.
+    The identity authority's reader reads at most 64 octets, and then only
+    the 32-digit canonical form counts as an identity. The live generation
+    and workspace token are read within 32 and 64 bytes. Any other value is
+    told apart from absence: an unusable live token refuses the workspace
+    ownership at preparation and installation, and an unusable live
+    generation fails the preparation.
+- **Exclusion.** Installation establishes, in one step under the engine's
+  admission lock, that the Restore is the session's only job and that the
+  application database is being replaced: a competing submission is either
+  admitted first, and the installation refused as a conflict, or refused
+  `database_unavailable`. Reads are refused from then on, and reads already
+  accepted are awaited by the read service's suspension. The exclusion holds
+  through adoption, admitting only the matching `database_backup` settlement
+  until the adopted generation is settled, and stays in place after an
+  outcome that cannot be confirmed. No Backup runs while a Restore is being
+  replaced or adopted.
+- **Closure and retirement.** The read service's suspension and the write
+  owner's closure are awaited in bounded slices, never by spinning, until the
+  earlier of the Restore's RET-01 budget and the host's coordinated
+  retirement deadline. Host retirement observed before any database file is
+  moved refuses the installation (`retiring`) and discards its preparation;
+  a closure still unconfirmed at the bound is unavailable, with nothing
+  moved; retirement after the replacement keeps the material and the
+  exclusion for connected startup to refuse. Only confirmed absence of a
+  `/proc` descriptor (`ENOENT`, `ESRCH`) counts as closure; any other
+  examination failure refuses the installation.
+- **Replacement and settlement.** Installation retains the original and its
+  sidecars, renames the verified stage in, verifies it in the write-ahead log
+  mode and restarts both services on the new generation. A verification
+  failure returns and reopens the original (recovered); anything that cannot
+  be confirmed leaves the composition excluded. Settlement names the token
+  and the adopted generation, and a settlement of any other generation is
+  refused. Only settlement removes the Restore's material, ends the exclusion
+  and admits reads. Connected startup refuses unsettled material, and
+  material it cannot examine, before any database is opened.
+- **Connected frontend.** Settings drives the operations from the existing
+  confirmation POST, one Restore at a time:
+  1. Preparation. A preparation found held, or one whose reply is lost, is
+     observed and discarded by the recovery reference observed for it, never
+     by whatever happens to be held; then a held one is followed by one more
+     preparation. A discard whose reply is lost is asked again for the same
+     target.
+  2. Maintenance and the closure of the graph's own connection. A Restore
+     that cannot enter maintenance discards its own preparation by its token.
+  3. Installation.
+  4. Attachment of exactly the generation the worker reports (never created;
+     generation and migrations confirmed, as at startup) with the in-process
+     graph rebuild.
+  5. Settlement of that generation, asked again when a reply is lost.
+  6. After an installed or recovered adoption has settled, best-effort
+     revocation of every session through the authentication owner's global
+     invalidation.
+  7. Release of maintenance.
+
+  A refused installation reattaches the original. A stopped installation, or
+  one never performed, reattaches the original and discards the preparation.
+  A failed attachment, an unsettled adoption or an unknown or unavailable
+  outcome blocks the application context (`503`) and keeps maintenance. The
+  authentication database is never part of a Restore.
 
 ---
 

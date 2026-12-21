@@ -303,6 +303,17 @@ export function createNativeAuthority({
     },
 
     /**
+     * Revokes every session (the owner's global invalidation):
+     * `{ invalidated: true }`, or `{ invalidated: false, uncertain: true }`.
+     */
+    async invalidateSessions() {
+      const result = finished(await run('invalidate', () => client.invalidate()), 'invalidate');
+      if (result.outcome === 'invalidated') return { invalidated: true };
+      if (result.outcome === 'uncertain') return { invalidated: false, uncertain: true };
+      throw failedOutcome(result, 'invalidate');
+    },
+
+    /**
      * Resolves the request's own authority for `action` on `target` and calls
      * `use(authority)` while it is held (the members its one protected request
      * carries). Denied: `{ denied: code }` and `use` is not called.

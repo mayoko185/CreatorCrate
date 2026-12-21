@@ -215,9 +215,14 @@ pub(crate) enum Action {
     /// (a `GET` page with `resumeOperation`): as the outgoing page, no CSRF,
     /// and only an accepted operation's verification ticket.
     CreationResume,
+    /// A page of the managed Backup listing (Settings `GET` pages): an
+    /// application read, as the outgoing `GET`, so no CSRF.
+    BackupList,
+    /// One managed Backup's validity, for the same pages: a read.
+    BackupValidate,
 }
 
-const ACTIONS: [(Action, &str); 15] = [
+const ACTIONS: [(Action, &str); 17] = [
     (Action::JobSubmit, "job_submit"),
     (Action::JobCancel, "job_cancel"),
     (Action::JobProceed, "job_proceed"),
@@ -233,6 +238,8 @@ const ACTIONS: [(Action, &str); 15] = [
     (Action::CreationPrepare, "creation_prepare"),
     (Action::CreationRecover, "creation_recover"),
     (Action::CreationResume, "creation_resume"),
+    (Action::BackupList, "backup_list"),
+    (Action::BackupValidate, "backup_validate"),
 ];
 
 impl Action {

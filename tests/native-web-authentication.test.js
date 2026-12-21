@@ -142,6 +142,14 @@ describe('native authority', () => {
     expect(outcomes).toEqual(['committed', 'refused', 'uncertain', 'committed', 'not_applied']);
     expect(credentialProblems({ username_invalid: true, password: ['too_short', 'mismatch'] })).toHaveLength(3);
   });
+
+  it('revokes every session through the owner\'s global invalidation, reporting an unconfirmed one', async () => {
+    const answers = [{ outcome: 'invalidated' }, { outcome: 'uncertain' }, { outcome: 'failed', error: { code: 'service_failed' } }];
+    const authority = createNativeAuthority({ connection: null, client: client({ invalidate: async () => answers.shift() }) });
+    expect(await authority.invalidateSessions()).toEqual({ invalidated: true });
+    expect(await authority.invalidateSessions()).toEqual({ invalidated: false, uncertain: true });
+    await expect(authority.invalidateSessions()).rejects.toBeInstanceOf(NativeAuthorityUnavailableError);
+  });
 });
 
 describe('native security transitions', () => {

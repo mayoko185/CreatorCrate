@@ -81,6 +81,7 @@ impl Site {
             managed: Vec::new(),
             codec: (&self.codec, &self.codec),
             settings: Settings::default(),
+            backup_retention: 10,
             prepared: None,
         }
     }
@@ -372,6 +373,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
             managed: Vec::new(),
             codec: (&site.codec, &site.codec),
             settings: Settings::default(),
+            backup_retention: 10,
             prepared: None,
         };
         let code = serve(served, program(), client, &mut err);
@@ -409,6 +411,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
                 managed: Vec::new(),
                 codec: (&site.codec, &site.codec),
                 settings: Settings::default(),
+                backup_retention: 10,
                 prepared: None,
             };
             let code = serve(configuration, program(), client, &mut err);
@@ -466,6 +469,7 @@ impl Fresh {
             managed: Vec::new(),
             codec: (&self.codec, &self.codec),
             settings: Settings::default(),
+            backup_retention: 10,
             prepared,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1220,6 +1224,44 @@ fn a_joined_read_thread_whose_close_fails_is_incomplete_retirement() {
     retained_until_exit(&site.root);
 }
 
+/// DBF-L4-WP3-WP1-R1 F03 in the composition: a Backup validation inside its
+/// integrity check when retirement begins observes the read service's
+/// retirement and is interrupted; its connection closes, every read thread
+/// is joined, the application database's closure is confirmed and the
+/// installation released within the one retirement deadline.
+#[test]
+fn a_backup_validation_at_retirement_is_interrupted_and_the_installation_released() {
+    use std::sync::atomic::Ordering;
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let name = "creatorcrate-2026-01-05T000000Z.sqlite";
+    let backups = site.root.join(crate::backup::DIRECTORY);
+    crate::backup::held::large_backup(&backups, name);
+    let (hold, held, _release) = crate::backup::held::Hold::new(&backups, 3);
+    let stopped = Arc::clone(&hold.stopped);
+    hold.arm();
+    let managed = Arc::new(crate::backup::Managed::new(&site.root, &site.database, 0));
+    let retiring = Arc::new(Mutex::new(None));
+    let began = Arc::clone(&retiring);
+    hook::arm_retirement(move |reads| {
+        let request = json!({ "filename": name });
+        let read = crate::backup::read(managed, "backup_validate", request.as_object().unwrap()).unwrap();
+        reads.submit_backup(crate::backup::READ_FAILED, read).unwrap();
+        held.recv_timeout(Duration::from_secs(30)).expect("the validation held inside its integrity check");
+        *began.lock().unwrap() = Some(Instant::now());
+    });
+    let _discard = DiscardRoot;
+    let (code, err) = served_session(&site);
+    let took = retiring.lock().unwrap().expect("the hook ran").elapsed();
+    eprintln!("CONNECTED Backup validation at retirement: settled {took:?} after the hold\n{err}");
+    assert!(stopped.load(Ordering::SeqCst), "the integrity check observed the retirement");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("native database closed") && err.contains("installation released"), "{err}");
+    assert!(!err.contains("read service still running") && !err.contains("retirement incomplete"), "{err}");
+    assert!(took <= jobs::RETIREMENT_BUDGET, "within the one deadline: {took:?}");
+    assert!(!contended(&site.root));
+}
+
 /// R11-02-R1 N3: a launch that fails once its child exists (here, its exit
 /// cannot be watched) keeps the child in custody, kills its group, and
 /// confirms that the group ended, within the one retirement standing the
@@ -1859,6 +1901,7 @@ fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls
                         managed: Vec::new(),
                         codec: (&site.codec, &site.codec),
                         settings: Settings::default(),
+                        backup_retention: 10,
                         prepared: None,
                     };
                     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1916,4 +1959,57 @@ fn deployment_site() {
     println!("DEPLOYMENT_SITE {described}");
     // The fixture's disposable storage, not this test, removes it.
     std::mem::forget(harness);
+}
+
+/// An unsettled Restore's retained original beside the application database
+/// refuses startup under the installation's ownership, which is then
+/// released; nothing is opened, selected, repaired or removed. An unused
+/// stage of an earlier process is only reported.
+#[test]
+fn unsettled_restore_material_refuses_startup_unchanged() {
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let parent = site.database.parent().unwrap();
+    let residue = parent.join(format!("{}0001", crate::restore::DIRECTORY_PREFIX));
+    std::fs::create_dir(&residue).unwrap();
+    std::fs::write(residue.join("stage.sqlite"), b"stage").unwrap();
+    let material = parent.join(format!("{}0002", crate::restore::DIRECTORY_PREFIX));
+    std::fs::create_dir(&material).unwrap();
+    std::fs::write(material.join("original.sqlite"), b"original").unwrap();
+    let before = std::fs::read(&site.database).unwrap();
+    let (code, out, err) = site.run(io::empty());
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("an unused Restore stage") && err.contains("an interrupted or unsettled database Restore") && out.is_empty(), "{err}");
+    assert_eq!(std::fs::read(material.join("original.sqlite")).unwrap(), b"original");
+    assert_eq!(std::fs::read(residue.join("stage.sqlite")).unwrap(), b"stage");
+    assert_eq!(std::fs::read(&site.database).unwrap(), before);
+    assert!(!site.bound() && !contended(&site.root) && lifecycle::engine().is_none());
+}
+
+/// A Restore directory whose contents cannot be examined may hold an
+/// unsettled Restore's original: startup refuses it, never taking it for
+/// residue, and leaves it and the database unchanged.
+#[test]
+fn unexaminable_restore_material_refuses_startup_unchanged() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: permissions do not bind the superuser");
+        return;
+    }
+    let _turn = turn();
+    let site = Site::over(Harness::new(true));
+    let parent = site.database.parent().unwrap();
+    let material = parent.join(format!("{}0003", crate::restore::DIRECTORY_PREFIX));
+    std::fs::create_dir(&material).unwrap();
+    std::fs::write(material.join("original.sqlite"), b"original").unwrap();
+    std::fs::set_permissions(&material, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let before = std::fs::read(&site.database).unwrap();
+    let (code, out, err) = site.run(io::empty());
+    std::fs::set_permissions(&material, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot be examined for Restore material") && !err.contains("an unused Restore stage") && out.is_empty(), "{err}");
+    assert_eq!(std::fs::read(material.join("original.sqlite")).unwrap(), b"original");
+    assert_eq!(std::fs::read(&site.database).unwrap(), before);
+    assert!(!site.bound() && !contended(&site.root) && lifecycle::engine().is_none());
 }

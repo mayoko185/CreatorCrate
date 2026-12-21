@@ -190,12 +190,21 @@ type Disposals = Box<dyn Fn(&OperationRecord, &ItemRecord) -> Option<DisposalMod
 /// authority of its business dispositions.
 pub struct Composition {
     database: PathBuf,
-    generation: String,
+    /// The generation the composition serves; a managed Restore replaces it
+    /// when it installs a database (`crate::restore`).
+    generation: std::sync::RwLock<String>,
     projects: ContainedRoot,
     native: Dir,
     native_location: PathBuf,
     root_label: String,
     dispositions: Disposals,
+    /// The managed application database Backup authority over this
+    /// composition's database (`crate::backup`), where the composition grants
+    /// one: only the connected deployment does.
+    backups: Option<Arc<crate::backup::Managed>>,
+    /// The Restore authority over this composition's database
+    /// (`crate::restore`), granted with the managed Backups.
+    restoration: Option<Arc<crate::restore::Authority>>,
 }
 
 /// No business disposition: every retained original stays for an explicit
@@ -248,12 +257,14 @@ impl Composition {
         }
         Ok(Composition {
             database: database.to_owned(),
-            generation: generation.to_owned(),
+            generation: std::sync::RwLock::new(generation.to_owned()),
             projects: ContainedRoot::open_ambient(&projects)?,
             native: Dir::open_ambient_dir(&native, ambient_authority())?,
             native_location: native,
             root_label: root_label.to_owned(),
             dispositions: no_dispositions(),
+            backups: None,
+            restoration: None,
         })
     }
 
@@ -277,13 +288,64 @@ impl Composition {
         let native = bound_workspace(store, &projects_dir)?;
         Ok(Composition {
             database: database.to_owned(),
-            generation: store.generation().to_owned(),
+            generation: std::sync::RwLock::new(store.generation().to_owned()),
             projects: ContainedRoot::from_dir(projects_dir),
             native,
             native_location: projects.join(RESERVED_WORKSPACE),
             root_label: PRODUCTION_ROOT_LABEL.to_owned(),
             dispositions: no_dispositions(),
+            backups: None,
+            restoration: None,
         })
+    }
+
+    /// Grants the composition's jobs the managed Backup authority `managed`
+    /// over its database (`crate::backup`).
+    pub fn with_backups(mut self, managed: crate::backup::Managed) -> Composition {
+        self.backups = Some(Arc::new(managed));
+        self
+    }
+
+    /// The managed Backup authority, if the composition grants one.
+    pub(crate) fn backups(&self) -> Option<&Arc<crate::backup::Managed>> {
+        self.backups.as_ref()
+    }
+
+    /// Grants the composition's Backup jobs the Restore authority
+    /// `restoration` over its database (`crate::restore`).
+    pub(crate) fn with_restoration(mut self, restoration: Arc<crate::restore::Authority>) -> Composition {
+        self.restoration = Some(restoration);
+        self
+    }
+
+    /// The Restore authority, if the composition grants one.
+    pub(crate) fn restoration(&self) -> Option<&Arc<crate::restore::Authority>> {
+        self.restoration.as_ref()
+    }
+
+    /// Serves `generation` from now on: only a managed Restore's verified
+    /// installation, or its recovery of the original, sets it.
+    pub(crate) fn set_generation(&self, generation: &str) {
+        generation.clone_into(&mut self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+
+    /// The reserved workspace, through the composition's own handle.
+    pub(crate) fn workspace(&self) -> &Dir {
+        &self.native
+    }
+
+    /// The token the reserved workspace's ownership marker holds, if it is
+    /// an intact marker.
+    pub(crate) fn workspace_marker(&self) -> io::Result<Option<String>> {
+        Ok(match read_marker(&self.native)? {
+            Marker::Token(token) => Some(token),
+            Marker::Missing | Marker::Invalid(_) => None,
+        })
+    }
+
+    /// The application database the composition was opened for.
+    pub(crate) fn database(&self) -> &Path {
+        &self.database
     }
 
     /// Gives the composition the disposal authority of its business
@@ -354,9 +416,10 @@ impl Composition {
             .map_err(|e| format!("the managed Watermark cannot be opened: {e}"))
     }
 
-    /// The database generation the composition was opened for.
-    pub(crate) fn generation(&self) -> &str {
-        &self.generation
+    /// The database generation the composition serves: the one it was opened
+    /// for, or the one a managed Restore adopted since (`set_generation`).
+    pub(crate) fn generation(&self) -> String {
+        self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The label of the projects root every project scope is granted under
@@ -373,7 +436,7 @@ impl Composition {
 
     /// A connection of the job's own, for the session's generation.
     pub(crate) fn store(&self) -> Result<Store, String> {
-        Store::open_expecting(&self.database, &self.generation)
+        Store::open_expecting(&self.database, &self.generation())
             .map_err(|e| format!("the native database cannot be opened: {e}"))
     }
 
@@ -1063,7 +1126,7 @@ pub fn work(composition: &Arc<Composition>, request: Request) -> Work {
         Action::Acknowledge { id } => Work::Continuation(Box::new(Acknowledgement {
             project: project.id,
             root_label: composition.root_label.clone(),
-            generation: composition.generation.clone(),
+            generation: composition.generation(),
             id,
             _authority: None,
         })),

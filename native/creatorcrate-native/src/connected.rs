@@ -166,6 +166,10 @@ pub(crate) struct Configuration<'a> {
     /// The Node.js executable and the codec adapter script.
     pub(crate) codec: (&'a Path, &'a Path),
     pub(crate) settings: Settings,
+    /// The managed Backups kept after each published Backup
+    /// (`BACKUP_RETENTION_COUNT`; zero keeps all), applied by the managed
+    /// Backup authority the composition grants (`crate::backup`).
+    pub(crate) backup_retention: u64,
     /// The installation root's ownership, held since the deployment's storage
     /// preparation prepared the root (`elevation`): startup binds it instead
     /// of acquiring its own, so exclusion is continuous from preparation on.
@@ -379,8 +383,17 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     client: Client<'_, R, W>,
     err: &mut (impl Write + Send),
 ) -> u8 {
-    let Configuration { installation: root, database, generation, projects, managed, codec: (node, adapter), settings, prepared } =
-        configuration;
+    let Configuration {
+        installation: root,
+        database,
+        generation,
+        projects,
+        managed,
+        codec: (node, adapter),
+        settings,
+        backup_retention,
+        prepared,
+    } = configuration;
     let mut configured = vec![
         ManagedPath { role: ManagedRole::ApplicationDatabase, path: database.to_owned() },
         ManagedPath { role: ManagedRole::Projects, path: projects.to_owned() },
@@ -447,6 +460,25 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     let limits = jobs::Limits::production();
     let capacities = allocation.apply(jobs::capacities(&limits));
 
+    // An unsettled managed Restore's retained original or set-aside
+    // candidate is never opened, selected, repaired or removed here: the
+    // installation's state is the operator's to resolve (`crate::restore`).
+    match crate::restore::examine_material(database) {
+        Ok((unsettled, residue)) => {
+            for directory in residue {
+                let _ = writeln!(err, "{NAME}: an unused Restore stage of an earlier process is left untouched in {}", directory.display());
+            }
+            if let Some(material) = unsettled.first() {
+                let _ = writeln!(err, "{NAME}: {}", crate::restore::material_refusal(material));
+                return abandon(root, installation, err);
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{NAME}: the application database's directory cannot be examined for Restore material: {e}");
+            return abandon(root, installation, err);
+        }
+    }
+
     let generation = match generation {
         Generation::Expected(generation) => generation.to_owned(),
         Generation::Initialized(migrations) => {
@@ -474,7 +506,9 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
             return abandon(root, installation, err);
         }
     };
-    let composition = match crate::reserved_workspace(&mut store, database, projects) {
+    let backups = crate::backup::Managed::new(root, database, backup_retention);
+    let restoration = Arc::new(crate::restore::Authority::new(database, establishing.migrations));
+    let composition = match crate::reserved_workspace(&mut store, database, projects, Some((backups, Arc::clone(&restoration)))) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -508,6 +542,9 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         }
     };
     let covered = matches!(channel, Channel::Frontend { .. });
+    if let Some(group) = governed().frontend.as_ref().map(Frontend::group) {
+        restoration.attach_frontend(group);
+    }
     #[cfg(test)]
     hook::run(&hook::BEFORE_ROOT);
 
@@ -551,7 +588,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     #[cfg(test)]
     hook::before_handover(&store);
     let reads = match crate::own_database(&engine, database, &generation, store, err) {
-        Ok(reads) => reads,
+        Ok(reads) => Arc::new(reads),
         Err(closed) => {
             drop(channel);
             let (timing, _) = begin(proposed(Some(&engine)));
@@ -559,6 +596,8 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
             return retire(engine, None, closed, timing, 1, Ending { root, covered, requested: true }, err);
         }
     };
+    restoration.attach_engine(&engine);
+    restoration.attach_reads(Arc::clone(&reads));
     observe_readiness(covered, err);
 
     let jobs = protocol::Jobs {
@@ -908,7 +947,7 @@ fn observe_readiness(covered: bool, err: &mut impl Write) {
 /// services existed closed under confirmation.
 fn retire(
     engine: Arc<jobs::Engine>,
-    reads: Option<crate::reads::Reads>,
+    reads: Option<Arc<crate::reads::Reads>>,
     closed: bool,
     timing: Retirement,
     code: u8,
@@ -919,7 +958,7 @@ fn retire(
     if let Some(reads) = &reads {
         hook::before_retirement(reads);
     }
-    let retired = crate::retire_services(&engine, reads.as_ref(), code, err);
+    let retired = crate::retire_services(&engine, reads.as_deref(), code, err);
     // Only what was verified above confirms closure. Dropping the read
     // service never does: a thread it could not join keeps its connection.
     let confirmed = closed && retired.closed;

@@ -85,6 +85,8 @@ import { createCreationOperationRepository } from './data/creation-operation-rep
 import { createCreationOperationService, createNativeRequestCreationService } from './services/creation-operation-service.js';
 import { createNativeCreationOperations } from './services/native-creation-operations.js';
 import { nativeJobChannel } from './native/job-delivery.js';
+import { createNativeBackupService } from './native/backup-client.js';
+import { openDatabase, assertMigrationsApplied, closeDatabase } from './db.js';
 import { requestAuthorizer, runWithRequestAuthority } from './native/request-authority.js';
 import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
 import { createCreationOperationsRouter } from './routes/creation-operations.js';
@@ -1109,10 +1111,31 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // live connection's own file path (better-sqlite3 exposes it as `db.name`)
   // so callers that already have an open `db` never need to repeat the path.
   // migrationsDir defaults to the application's real migrations directory.
+  // In the connected composition the native worker owns the managed Backups
+  // (DBF-L4-WP3); its client is the only Backup service there.
   const migrationsDir = opts.migrationsDir || path.join(__dirname, '..', 'migrations');
   const backupService =
-    opts.backupService ||
-    createBackupService({ appDataRoot, databasePath, migrationsDir, retentionCount: opts.backupRetentionCount });
+    opts.backupService
+    || (opts.nativeConnection
+      ? createNativeBackupService({ connection: opts.nativeConnection })
+      : createBackupService({ appDataRoot, databasePath, migrationsDir, retentionCount: opts.backupRetentionCount }));
+  // Under the native host a Restore closes this graph's connection before the
+  // worker replaces the database, and attaches only the database of the
+  // generation the worker then reports serving, as startup attaches it
+  // (server.js): never created, generation confirmed, migrations confirmed.
+  const hostedDatabase = opts.hostedDatabase || (opts.nativeConnection ? {
+    close: closeDatabase,
+    open(generation) {
+      const opened = openDatabase(databasePath, { existing: true, generation });
+      try {
+        assertMigrationsApplied(opened, migrationsDir);
+        return opened;
+      } catch (err) {
+        closeDatabase(opened);
+        throw err;
+      }
+    },
+  } : null);
 
   // Phase 12.1: single-operator authentication foundation. Deliberately
   // opt-in via `authConfig` — omitting it (as every pre-Phase-12.1 test and
@@ -1202,7 +1225,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     authService,
   });
   const nativeSecurity = nativeAuthority
-    ? { enabled: nativeAuthEnabled, transitions: opts.nativeSecurityTransitions, unavailable: sendAuthenticationUnavailable }
+    ? {
+      enabled: nativeAuthEnabled,
+      transitions: opts.nativeSecurityTransitions,
+      unavailable: sendAuthenticationUnavailable,
+      invalidateSessions: () => nativeAuthority.invalidateSessions(),
+    }
     : null;
 
   // Native-helper redemption uses its short-lived capability instead of browser cookies/CSRF.
@@ -1510,6 +1538,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     applicationLogDefaultPageSize: APPLICATION_LOG_DEFAULT_PAGE_SIZE,
     applicationLogger,
     nativeSecurity,
+    hostedDatabase,
+    blockApplication: opts.blockApplication,
+    ...(opts.invalidateRestoredSessions ? { invalidateRestoredSessions: opts.invalidateRestoredSessions } : {}),
   }));
 
   app.use((_req, _res, next) => {

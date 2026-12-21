@@ -33,7 +33,9 @@
 //! `recovery_view`, `recovery_obligations` and `recovery_result` requests
 //! (`crate::recovery::job`); without the grant they are `unsupported_job` and
 //! `unsupported_message`. A job reply carries the bounded summary of a
-//! terminal recovery job's retained outcome as `result`.
+//! terminal recovery job's retained outcome as `result`. Where the
+//! composition manages Backups, the same grant adds the records-only
+//! `backup_list` and `backup_validate` reads (`crate::backup::READS`).
 //!
 //! **Prompt exchanges (AR-02).** Every exchange is answered promptly: this
 //! thread never reads or writes the database. A request whose answer needs a
@@ -516,6 +518,8 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::category::summary(result))
                     .or_else(|| crate::category::management::summary(result))
                     .or_else(|| crate::category::creation::summary(result))
+                    .or_else(|| crate::backup::summary(result))
+                    .or_else(|| crate::restore::summary(result))
                     .or_else(|| crate::issuance::summary(result))
                 {
                     envelope["result"] = summary;
@@ -914,6 +918,10 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///   `crate::category::creation::grant` of its target; its specification is
 ///   a `crate::category::creation::Request` (an enabled Add, or an
 ///   enablement whose directory exists or is created).
+/// - `database_backup`: likewise, under the grant
+///   `crate::backup::GRANT`, only where the composition grants the managed
+///   Backup authority; its specification is a `crate::backup::Request`
+///   (a creation or a deletion; listing and validation are reads).
 ///
 /// Every `input` is a relative path beneath the composition's input root.
 /// Only syntax is checked here; inputs are opened in the execution lane.
@@ -1052,6 +1060,31 @@ fn submitted_work(
             .and_then(Value::as_str)
             .ok_or_else(|| malformed("a job requires a string \"project\""))?;
         let work = Work::Continuation(Box::new(crate::category::creation::Creating::new(
+            Arc::clone(recovery.composition),
+            grant.to_owned(),
+        )));
+        return Ok((grant.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::backup::KIND {
+        // Its operation arrives at the gate, so only the production
+        // composition has it, and only where it grants the managed Backup
+        // authority (the connected deployment). Phased: it takes no project
+        // grant and excludes nothing.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        if recovery.composition.backups().is_none() {
+            return unsupported();
+        }
+        let grant = job
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("a job requires a string \"project\""))?;
+        if grant != crate::backup::GRANT {
+            return Err(malformed("a database Backup job is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::backup::Backing::new(
             Arc::clone(recovery.composition),
             grant.to_owned(),
         )));
@@ -1518,6 +1551,13 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                 Err(AdmissionError::Closed) => Err(fail((
                     "admission_closed",
                     "the job engine is no longer admitting jobs".into(),
+                ))),
+                // A managed Restore excludes new work, inside the engine's
+                // own admission (`crate::restore`); accepted work, results
+                // and releases are unaffected.
+                Err(AdmissionError::Excluded) => Err(fail((
+                    "database_unavailable",
+                    "the application database is being replaced or adopted; no job is accepted until its Restore settles".into(),
                 ))),
             }
         }
@@ -2275,11 +2315,20 @@ fn recovery_result(
     recovery.result_at(number("job_id"), offset, id)
 }
 
+/// A records-only read to accept: one of the database, or a Backup read,
+/// which is given no database connection and is answered with its own
+/// failure code (`backup::READ_FAILED`) if it fails unexpectedly.
+#[cfg(target_os = "linux")]
+enum Accepted {
+    Database(reads::Read),
+    Backup(reads::BackupRead),
+}
+
 /// Accepts a records-only read for the read service; in a correlated
 /// session its delivery ownership is reserved first and its token returned
 /// with the acceptance.
 #[cfg(target_os = "linux")]
-fn accept_read(reads: &Reads, read: reads::Read, id: u64, session: &Session) -> Result<Reply, Failure> {
+fn accept_read(reads: &Reads, read: Accepted, id: u64, session: &Session) -> Result<Reply, Failure> {
     let failed = |(code, message): (&'static str, String)| Failure {
         code,
         message,
@@ -2300,7 +2349,11 @@ fn accept_read(reads: &Reads, read: reads::Read, id: u64, session: &Session) -> 
             .ok_or_else(capacity)?,
         ),
     };
-    match reads.submit(recovery::READ_FAILED, read) {
+    let submitted = match read {
+        Accepted::Database(read) => reads.submit(recovery::READ_FAILED, read),
+        Accepted::Backup(read) => reads.submit_backup(crate::backup::READ_FAILED, read),
+    };
+    match submitted {
         Ok(read_id) => {
             let mut reply = read_reply(id, read_id, "pending");
             if let (Some(owners), Some(token)) = (session.owners, token) {
@@ -2318,6 +2371,10 @@ fn accept_read(reads: &Reads, read: reads::Read, id: u64, session: &Session) -> 
                 reads::Refused::Retired => failed((
                     "read_unavailable",
                     "the worker session is ending; no read is accepted".to_owned(),
+                )),
+                reads::Refused::Replacing => failed((
+                    "read_unavailable",
+                    "the application database is being replaced; try again once it is adopted".to_owned(),
                 )),
             })
         }
@@ -2339,7 +2396,7 @@ const ISSUANCE_MEMBERS: [&str; 9] =
 
 /// The requests whose validation reads members whole, as object trees: the
 /// members each reads whole, and those whose presence alone it reads.
-const WHOLE: [(&str, &[&str], &[&str]); 7] = [
+const WHOLE: [(&str, &[&str], &[&str]); 9] = [
     // Creation-ticket issuance (NAA-WP5-C-C2).
     ("creation_issue", &ISSUANCE_MEMBERS, &[]),
     ("creation_prepare", &ISSUANCE_MEMBERS, &[]),
@@ -2354,6 +2411,9 @@ const WHOLE: [(&str, &[&str], &[&str]); 7] = [
         &["type", "id", "scope", "operation_id", "decision", "offset", "authority", "authority_owner"],
         &[],
     ),
+    // The managed Backup reads (DBF-L4-WP3).
+    ("backup_list", &["type", "id", "limit", "after", "before", "authority", "authority_owner"], &[]),
+    ("backup_validate", &["type", "id", "filename", "authority", "authority_owner"], &[]),
 ];
 
 /// An ordinary request, accepting every shape each request kind has always
@@ -2490,7 +2550,7 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         return job_request(kind, object, request_id()?, session, admission);
     }
     #[cfg(target_os = "linux")]
-    if recovery::REQUESTS.contains(&kind) || READ_REQUESTS.contains(&kind) {
+    if recovery::REQUESTS.contains(&kind) || READ_REQUESTS.contains(&kind) || crate::backup::READS.contains(&kind) {
         let (Some(jobs), true) = (jobs, session.granted.recovery) else {
             return Err(required(RECOVERY_CAPABILITY));
         };
@@ -2506,6 +2566,16 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         if READ_REQUESTS.contains(&kind) {
             return read_request(kind, object, id, composition.reads, session);
         }
+        if crate::backup::READS.contains(&kind) {
+            let Some(managed) = composition.composition.backups() else {
+                return Err(failed(("unsupported_message", format!("\"{kind}\" requires a composition that manages Backups"))));
+            };
+            let Some(tree) = object.tree() else {
+                return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+            };
+            let read = crate::backup::read(Arc::clone(managed), kind, tree).map_err(failed)?;
+            return accept_read(composition.reads, Accepted::Backup(read), id, session);
+        }
         let recovery_session = recovery::Session {
             composition: composition.composition,
             engine: jobs.engine,
@@ -2520,7 +2590,7 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         };
         return match recovery_session.respond(kind, tree, id).map_err(failed)? {
             recovery::Answer::Now(reply) => Ok(Reply::Tree(reply)),
-            recovery::Answer::Read(read) => accept_read(composition.reads, read, id, session),
+            recovery::Answer::Read(read) => accept_read(composition.reads, Accepted::Database(read), id, session),
         };
     }
     match kind {
@@ -2615,7 +2685,7 @@ fn presented_binding(action: Action, object: &dyn Fields) -> Result<Binding, Str
             let result = result_identity(object)?;
             Target::Result { job: job()?, session: result.session }
         }
-        Action::RecoveryView | Action::RecoveryObligations => Target::None,
+        Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupValidate => Target::None,
         Action::RecoveryResult => integer_field(object, "job_id").map_or(Target::None, Target::Job),
         Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume => {
             let name = action.name();
@@ -2730,6 +2800,9 @@ fn creation_issuance(
         }
         Err(AdmissionError::CapacityReached) => Err(fail(("capacity_reached", "the waiting queue is full".into()))),
         Err(AdmissionError::Closed) => Err(fail(("admission_closed", "the job engine is no longer admitting jobs".into()))),
+        Err(AdmissionError::Excluded) => {
+            Err(fail(("database_unavailable", "the application database is being replaced or adopted; no job is accepted until its Restore settles".into())))
+        }
     }
 }
 

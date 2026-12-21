@@ -11,6 +11,10 @@ import { createComicRuntime } from './services/comic-runtime.js';
 import { createNativeSecurityTransitions } from './auth/native-security-transitions.js';
 import { createAdmittedRequestWork, trackAdmittedHandlers } from './services/admitted-request-work.js';
 
+// The block reason a Restore whose adopted database could not be confirmed
+// gives (routes/settings.js); every other reason is an authentication change.
+const RESTORE_BLOCK = 'Restore';
+
 /**
  * Phase 11.2 live-restore fix — the mutable application context that owns
  * the currently active database connection and the Express app built from
@@ -25,9 +29,11 @@ import { createAdmittedRequestWork, trackAdmittedHandlers } from './services/adm
  * closed connection.
  *
  * Connection ownership: this module never closes a database connection the
- * caller has not already finished with. `backup-service` owns closing the
- * previous live connection and opening/verifying the restored one (see
- * `restoreBackup`); this module only ever closes a *new* connection it was
+ * caller has not already finished with. The Restore owner closes the
+ * previous live connection and opens and verifies the restored one
+ * (`backup-service` `restoreBackup`, or under the native host the Settings
+ * Restore of the worker's adopted database); this module only ever closes a
+ * *new* connection it was
  * just handed, and only when building the new app around it throws, so
  * that connection is never leaked. The previous connection is not touched
  * here, successfully or otherwise.
@@ -143,6 +149,7 @@ export function createApplicationContext(
         ...opts,
         ...(nativeSecurityTransitions ? { nativeSecurityTransitions } : {}),
         applicationUnavailable: () => blocked,
+        blockApplication: (reason) => { blocked ??= reason; },
         autoRenameSigningKey,
         projectOperationCoordinator,
         processingJobService,
@@ -451,8 +458,11 @@ export function createApplicationContext(
       }
       if (blocked !== null && !/^\/health(?:[/?]|$)/.test(req.url ?? '')) {
         res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end('CreatorCrate saved an authentication change it could not apply while running. '
-          + 'Restart CreatorCrate to continue. Work already in progress continues.\n');
+        res.end(blocked.startsWith(RESTORE_BLOCK)
+          ? 'CreatorCrate could not confirm the application database after a Restore. '
+            + 'Restart CreatorCrate; if it refuses to start, follow the deployment guide for an unsettled Restore.\n'
+          : 'CreatorCrate saved an authentication change it could not apply while running. '
+            + 'Restart CreatorCrate to continue. Work already in progress continues.\n');
         return;
       }
       current.app(req, res);

@@ -3,6 +3,38 @@
 {% import "partials/icons.njk" as icons %}
 
 {% set page_title = "Settings — Backups" %}
+
+{# Newer and older pages of the Backup table (L4-WP3-D04), as the logs page
+   presents its pages; the range counts every managed Backup. #}
+{% macro backupPagination(backupPage) %}
+  <nav class="logs-pagination backups-pagination" aria-label="Backup pagination">
+    {% if backupPage.previousUrl %}
+      <a class="button button-small button-secondary project-detail-action asset-tooltip"
+         href="{{ backupPage.previousUrl }}" rel="prev" aria-label="Newer backups" data-tooltip="Newer backups">
+        {{ icons.icon('chevron-left') }}
+      </a>
+    {% else %}
+      <span class="button button-small button-secondary project-detail-action" aria-disabled="true">
+        {{ icons.icon('chevron-left') }}<span class="sr-only">Newer backups</span>
+      </span>
+    {% endif %}
+    {% if backupPage.last >= backupPage.first %}
+      <span>Backups {{ backupPage.first }}–{{ backupPage.last }} of {{ backupPage.total }}</span>
+    {% else %}
+      <span>{{ backupPage.total }} backup{% if backupPage.total != 1 %}s{% endif %}</span>
+    {% endif %}
+    {% if backupPage.nextUrl %}
+      <a class="button button-small button-secondary project-detail-action asset-tooltip"
+         href="{{ backupPage.nextUrl }}" rel="next" aria-label="Older backups" data-tooltip="Older backups">
+        {{ icons.icon('chevron-right') }}
+      </a>
+    {% else %}
+      <span class="button button-small button-secondary project-detail-action" aria-disabled="true">
+        {{ icons.icon('chevron-right') }}<span class="sr-only">Older backups</span>
+      </span>
+    {% endif %}
+  </nav>
+{% endmacro %}
 {% block body_class %}settings-page{% endblock %}
 
 {% block content %}
@@ -31,7 +63,11 @@
       <section class="settings-section backups-results-section" aria-labelledby="backups-results-heading">
         <h2 id="backups-results-heading">Existing backups</h2>
         <div class="project-detail-section-body">
-          {% if backups.length > 0 %}
+          {% if backupsUnavailable %}
+            <div class="panel panel--warning backups-unavailable">
+              <p>The backups could not be listed right now. Nothing was changed. Reload this page to try again.</p>
+            </div>
+          {% elif backups.length > 0 %}
             <div class="table-scroll backups-table-scroll" tabindex="0" aria-label="Managed backups">
               <table class="data-table backups-table">
                 <thead>
@@ -69,6 +105,12 @@
                 </tbody>
               </table>
             </div>
+            {% if backupPage %}{{ backupPagination(backupPage) }}{% endif %}
+          {% elif backupPage and backupPage.total > 0 %}
+            <div class="panel panel--info backups-page-empty">
+              <p>No backups are shown on this page because the backups changed since it was opened. {{ backupPage.total }} backup{% if backupPage.total != 1 %}s{% endif %} remain{% if backupPage.total == 1 %}s{% endif %}. <a href="/settings/backups">Show the newest backups</a>.</p>
+            </div>
+            {{ backupPagination(backupPage) }}
           {% else %}
             {% set emptyHeading = "No backups yet" %}
             {% set emptyDescription = "Create a backup to save the current state of the application database." %}

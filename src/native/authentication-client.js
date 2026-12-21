@@ -82,6 +82,8 @@ const CREATION = ['ticket', 'operation_type', 'target_scope', 'display_name', 'd
 const ACTIONS = new Set([
   'job_submit', 'job_cancel', 'job_proceed', 'job_query', 'job_status', 'result_read', 'report_read', 'report_release',
   'recovery_view', 'recovery_obligations', 'recovery_result',
+  // The managed Backup reads (DBF-L4-WP3): application reads, no CSRF.
+  'backup_list', 'backup_validate',
   // Creation-ticket issuance (NAA-WP5-C-C2): original issuance of a
   // state-changing request or of a native form's page, and recovery.
   'creation_issue', 'creation_prepare', 'creation_recover', 'creation_resume',

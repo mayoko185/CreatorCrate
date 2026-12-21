@@ -59,7 +59,8 @@
  * Capacity (CAP-01). Control a delivery or read owns, for work already
  * accepted, is never refused here: it waits for its protected exchange, and
  * what bounds it is what admits that work. Deliveries are capped
- * (`reserve`), and reads in flight are capped at the worker's read capacity.
+ * (`reserve`), and reads in flight are capped at the worker's read capacity,
+ * Backup reads at the worker's Backup read share of it.
  * Every submission reserves one of the session's 256 active delivery owners
  * before it is written, bound to the job its acceptance issues; the owner
  * ends with the job record's release (`job_release`, which passes a borne
@@ -213,6 +214,15 @@ const ACTIVE_OWNERS = 256;
 // so the worker never refuses one for capacity; and reads waiting for a slot.
 const READS_IN_FLIGHT = 8;
 const MAX_READ_WAITERS = 64;
+// Backup reads, which may each take one Backup's integrity check: in flight,
+// the worker's Backup read share (BACKUP_READS in reads.rs), so the worker
+// never refuses one for capacity either; waiting, the same share of the
+// waiting places. Ordinary reads always keep the rest of both, and a slot is
+// handed to the oldest waiter that may take it, so no ordinary read waits
+// behind a Backup read that may not be sent yet.
+const BACKUP_READ_TYPES = new Set(['backup_list', 'backup_validate']);
+const BACKUP_READS_IN_FLIGHT = 4;
+const MAX_BACKUP_READ_WAITERS = 32;
 // Status queries no delivery owns, held at once from their creation until
 // every caller sharing them has consumed the answer, and the callers sharing
 // each of them.
@@ -375,6 +385,9 @@ function createChannel(worker) {
   // Admitted jobs followed by a delivery, by job ID, with their project.
   const following = new Map();
   let readsInFlight = 0;
+  let backupReadsInFlight = 0;
+  let backupReadWaiters = 0;
+  // Waiting reads, oldest first: `{ backup, resolve }`.
   const readWaiters = [];
   // Owner tokens the worker issued to this channel: of admitted jobs (their
   // delivery owner, until released or no longer recorded) and of accepted
@@ -696,24 +709,42 @@ function createChannel(worker) {
     liveQueries.delete(descriptor);
   }
 
-  // A read slot, handed directly to the oldest waiter when released.
-  async function readSlot() {
-    if (readsInFlight < READS_IN_FLIGHT) {
-      readsInFlight += 1;
+  function readSlotFree(backup) {
+    return readsInFlight < READS_IN_FLIGHT && (!backup || backupReadsInFlight < BACKUP_READS_IN_FLIGHT);
+  }
+
+  function takeReadSlot(backup) {
+    readsInFlight += 1;
+    if (backup) backupReadsInFlight += 1;
+  }
+
+  // A read slot, handed directly to the oldest waiter that may take it when
+  // one is released.
+  async function readSlot(backup) {
+    if (readSlotFree(backup)) {
+      takeReadSlot(backup);
       return;
     }
     if (readWaiters.length >= MAX_READ_WAITERS) throw busy();
-    await new Promise((resolve) => { readWaiters.push(resolve); });
+    if (backup && backupReadWaiters >= MAX_BACKUP_READ_WAITERS) throw busy();
+    if (backup) backupReadWaiters += 1;
+    await new Promise((resolve) => { readWaiters.push({ backup, resolve }); });
   }
 
-  function releaseReadSlot() {
-    const next = readWaiters.shift();
-    if (next) next();
-    else readsInFlight -= 1;
+  function releaseReadSlot(backup) {
+    readsInFlight -= 1;
+    if (backup) backupReadsInFlight -= 1;
+    const next = readWaiters.findIndex((waiter) => readSlotFree(waiter.backup));
+    if (next === -1) return;
+    const [waiter] = readWaiters.splice(next, 1);
+    if (waiter.backup) backupReadWaiters -= 1;
+    takeReadSlot(waiter.backup);
+    waiter.resolve();
   }
 
   /**
-   * A records-only read (`recovery_view` or `recovery_obligations`): the
+   * A records-only read (`recovery_view`, `recovery_obligations`,
+   * `backup_list` or `backup_validate`): the
    * worker accepts it at once, its result is asked for until complete, then
    * released. Resolves with what `consume` returns for the result's fields,
    * the result charged until it has finished; a read the worker answered
@@ -722,7 +753,8 @@ function createChannel(worker) {
    * release it leaves only what the worker's retention expires.
    */
   async function read(type, fields, { pollMs = 20, consume = identity } = {}) {
-    await readSlot();
+    const backup = BACKUP_READ_TYPES.has(type);
+    await readSlot(backup);
     try {
       for (let attempt = 0; ; attempt += 1) {
         const readId = await accepted(() => request(type, fields, (reply) => reply.read_id));
@@ -738,7 +770,7 @@ function createChannel(worker) {
         throw new WorkerErrorResponse({ code: outcome.failed.code, message: outcome.failed.message, id: null });
       }
     } finally {
-      releaseReadSlot();
+      releaseReadSlot(backup);
     }
   }
 
@@ -1802,6 +1834,7 @@ function createChannel(worker) {
         subscribers,
         reservations: reservations.size,
         readsInFlight,
+        backupReadsInFlight,
         readWaiters: readWaiters.length,
         peaks: Object.freeze({ ...peaks }),
       });

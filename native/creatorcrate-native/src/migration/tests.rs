@@ -1338,6 +1338,7 @@ fn serve(root: &Path, database: &Path, projects: &Path) -> (u8, String) {
         managed: Vec::new(),
         codec: (&codec, &codec),
         settings: Settings::default(),
+        backup_retention: 10,
         prepared: None,
     };
     let (reader, mut writer) = io::pipe().unwrap();

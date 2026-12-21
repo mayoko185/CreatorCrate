@@ -132,7 +132,12 @@ export function computeDestinationIdentity(channel, config) {
   return sha256Hex(['creatorcrate.release-notification.destination.v1', channel, ...fields]);
 }
 
-function effectiveTimeZone() {
+/**
+ * The zone name every schedule fingerprint carries: the runtime's own. A
+ * native Restore preparation is given it, so the notifications it cancels
+ * are classified under the same name.
+ */
+export function effectiveTimeZone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
 }
 

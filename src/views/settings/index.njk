@@ -14,15 +14,15 @@
     </div>
     <div class="settings-stat">
       <span class="settings-stat-label">Latest backup</span>
-      <span class="settings-stat-value">{% if latestBackup %}{{ latestBackupRelative }}{% else %}None yet{% endif %}</span>
+      <span class="settings-stat-value">{% if backupsUnavailable %}Unavailable{% elif latestBackup %}{{ latestBackupRelative }}{% else %}None yet{% endif %}</span>
     </div>
     <div class="settings-stat">
       <span class="settings-stat-label">Backups retained</span>
-      <span class="settings-stat-value">{{ backupCount }}{% if retentionCount > 0 %} / {{ retentionCount }}{% endif %}</span>
+      <span class="settings-stat-value">{% if backupsUnavailable %}Unavailable{% else %}{{ backupCount }}{% if retentionCount > 0 %} / {{ retentionCount }}{% endif %}{% endif %}</span>
     </div>
-    <div class="settings-stat{% if invalidBackupCount > 0 %} warn{% endif %}">
+    <div class="settings-stat{% if backupsUnavailable or invalidBackupCount > 0 %} warn{% endif %}">
       <span class="settings-stat-label">Backup validation</span>
-      <span class="settings-stat-value">{% if invalidBackupCount > 0 %}{{ invalidBackupCount }} invalid{% else %}All valid{% endif %}</span>
+      <span class="settings-stat-value">{% if backupsUnavailable %}Unavailable{% elif invalidBackupCount > 0 %}{{ invalidBackupCount }} invalid{% else %}All valid{% endif %}</span>
     </div>
   </div>
 

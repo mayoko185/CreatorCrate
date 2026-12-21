@@ -217,6 +217,49 @@ describe('native job channel', () => {
     expect(channel.communication()).toMatchObject({ readOwners: 0 });
   });
 
+  it('keeps Backup reads within their share of the read slots and waiting places, serving ordinary reads past waiting Backup reads', async () => {
+    // Backup reads stay pending until released; ordinary reads complete.
+    let holdBackups = true;
+    let next = 0;
+    const kinds = new Map();
+    const { worker, sent } = connection({
+      answer: (type, fields) => {
+        if (type === 'backup_validate' || type === 'recovery_view') {
+          next += 1;
+          kinds.set(next, type);
+          return { read_id: next, state: 'pending', owner: String(100 + next) };
+        }
+        if (type === 'read_query') {
+          if (holdBackups && kinds.get(fields.read_id) === 'backup_validate') return { read_id: fields.read_id, state: 'pending' };
+          const kind = kinds.get(fields.read_id);
+          const result = kind === 'recovery_view'
+            ? { type: kind, page: PAGE }
+            : { type: kind, filename: 'creatorcrate-2026-01-05T000000Z.sqlite', state: 'valid', errors: [], entry: null };
+          return { read_id: fields.read_id, state: 'completed', result };
+        }
+        return { read_id: fields.read_id, state: 'released' };
+      },
+    });
+    const channel = nativeJobChannel(worker);
+    const validate = () => channel.read('backup_validate', { filename: 'creatorcrate-2026-01-05T000000Z.sqlite' }, { pollMs: 1 });
+    // Four Backup reads are sent; the rest wait, never sent, up to their
+    // share of the waiting places; beyond it they are busy at once.
+    const backups = Array.from({ length: 4 + 32 }, () => validate());
+    for (let i = 0; i < 5; i += 1) await flush();
+    expect(sent.filter((r) => r.type === 'backup_validate')).toHaveLength(4);
+    expect(channel.communication()).toMatchObject({ readsInFlight: 4, backupReadsInFlight: 4, readWaiters: 32 });
+    await expect(validate()).rejects.toMatchObject({ code: 'native_busy' });
+    // Ordinary reads are sent at once past the waiting Backup reads.
+    const ordinary = await Promise.all(Array.from({ length: 4 }, () => channel.read('recovery_view', SCOPE, { pollMs: 1 })));
+    expect(ordinary).toEqual(Array.from({ length: 4 }, () => expect.objectContaining({ page: PAGE })));
+    // Released, the waiting Backup reads are sent four at a time and settle.
+    holdBackups = false;
+    const settled = await Promise.all(backups);
+    expect(settled.every((result) => result.state === 'valid')).toBe(true);
+    expect(sent.filter((r) => r.type === 'backup_validate')).toHaveLength(36);
+    expect(channel.communication()).toMatchObject({ readsInFlight: 0, backupReadsInFlight: 0, readWaiters: 0, readOwners: 0 });
+  });
+
   it('fences admission before anything waits and retires within one budget without waiting for the shutdown exchange', async () => {
     const order = [];
     const { worker } = connection({

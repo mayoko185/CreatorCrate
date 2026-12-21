@@ -50,6 +50,8 @@ export function authorityAction(type, fields = {}, owner = undefined) {
     case 'recovery_view':
     case 'recovery_obligations':
     case 'recovery_result':
+    case 'backup_list':
+    case 'backup_validate':
       return type;
     default:
       return ISSUANCE_REQUESTS.has(type) ? type : null;
@@ -74,6 +76,8 @@ export function authorityTarget(action, fields = {}) {
       return fields.job_id === undefined ? {} : { job: fields.job_id };
     case 'recovery_view':
     case 'recovery_obligations':
+    case 'backup_list':
+    case 'backup_validate':
       return {};
     default:
       return {

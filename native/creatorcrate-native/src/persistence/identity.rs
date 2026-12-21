@@ -122,17 +122,30 @@ pub enum Standing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid;
 
+/// The most octets a canonical identity's 32 ASCII characters are stored in,
+/// in any SQLite text encoding (two each in UTF-16). Only TEXT this short is
+/// ever loaded; [`DatabaseIdentity::parse`] then requires the exact form.
+const STORED_BYTES: i64 = 64;
+
 /// Reads the identity's standing through `conn`, in whatever transaction
-/// or snapshot `conn` is reading. Nothing is copied out of the row but the
-/// identity's 16 bytes.
+/// or snapshot `conn` is reading. The database may be an untrusted copy
+/// (a Restore's private stage), so the value is projected only when its
+/// storage class and stored length (`typeof`, `octet_length`, which SQLite
+/// answers from the record header without loading the value) admit the
+/// canonical form: a longer or non-text value is [`Invalid`] without being
+/// loaded. Nothing is copied out of the row but the identity's 16 bytes.
 pub fn read(conn: &Connection) -> rusqlite::Result<Result<Standing, Invalid>> {
     let found = conn
-        .query_row("SELECT value FROM app_meta WHERE key = ?1", [IDENTITY_KEY], |row| {
-            Ok(match row.get_ref(0)? {
-                rusqlite::types::ValueRef::Text(value) => std::str::from_utf8(value).ok().and_then(DatabaseIdentity::parse),
-                _ => None,
-            })
-        })
+        .query_row(
+            "SELECT CASE WHEN typeof(value) = 'text' AND octet_length(value) <= ?2 THEN value END FROM app_meta WHERE key = ?1",
+            rusqlite::params![IDENTITY_KEY, STORED_BYTES],
+            |row| {
+                Ok(match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(value) => std::str::from_utf8(value).ok().and_then(DatabaseIdentity::parse),
+                    _ => None,
+                })
+            },
+        )
         .optional()?;
     Ok(match found {
         None => Ok(Standing::Absent),
@@ -186,6 +199,36 @@ mod tests {
         ] {
             conn.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)", rusqlite::params![IDENTITY_KEY, value]).unwrap();
             assert_eq!(read(&conn).unwrap(), expected);
+        }
+    }
+
+    /// C2-R1-F02: every value other than the canonical text is invalid,
+    /// never absent, whatever its storage class or length; the canonical
+    /// text is read in either text encoding.
+    #[test]
+    fn every_stored_form_is_classified_by_its_representation() {
+        use rusqlite::types::Value;
+        let a = DatabaseIdentity::generate().unwrap();
+        let canonical = a.hex().as_str().to_owned();
+        for encoding in ["UTF-8", "UTF-16le"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("PRAGMA encoding = '{encoding}'; CREATE TABLE app_meta (key TEXT PRIMARY KEY, value)")).unwrap();
+            assert_eq!(read(&conn).unwrap(), Ok(Standing::Absent), "{encoding}");
+            for (value, expected) in [
+                (Value::Text(canonical.clone()), Ok(Standing::Established(a))),
+                (Value::Null, Err(Invalid)),
+                (Value::Integer(1), Err(Invalid)),
+                (Value::Real(1.5), Err(Invalid)),
+                (Value::Blob(canonical.clone().into_bytes()), Err(Invalid)),
+                (Value::Text(format!("{canonical}0")), Err(Invalid)),
+                (Value::Text(canonical.repeat(2)), Err(Invalid)),
+                (Value::Text(canonical.repeat(3)), Err(Invalid)),
+                (Value::Text("0".repeat(1 << 20)), Err(Invalid)),
+                (Value::Blob(vec![b'0'; 1 << 20]), Err(Invalid)),
+            ] {
+                conn.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)", rusqlite::params![IDENTITY_KEY, value]).unwrap();
+                assert_eq!(read(&conn).unwrap(), expected, "{encoding}");
+            }
         }
     }
 }

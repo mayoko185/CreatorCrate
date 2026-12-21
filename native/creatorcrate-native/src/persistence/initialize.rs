@@ -44,7 +44,7 @@
 
 mod catalogue;
 pub mod functions;
-mod inventory;
+pub(crate) mod inventory;
 pub mod report;
 
 use std::collections::HashSet;

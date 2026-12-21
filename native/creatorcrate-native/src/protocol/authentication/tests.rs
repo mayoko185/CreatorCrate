@@ -137,6 +137,10 @@ fn the_approved_allowance_covers_the_measured_entries() {
     assert_eq!(owners::DESCRIPTORS, 537);
     assert!(size_of::<Slot>() <= SLOT_BYTES);
     assert!(size_of::<Delivery>() as u64 + crate::specification::ALLOCATION_OVERHEAD <= RECIPIENT_BYTES);
+    // L4-WP3-D06: a slot and the table with its two reference counts after
+    // the ledger's twelfth dimension, within their unchanged allowances.
+    let table = size_of::<Table>() + 2 * size_of::<usize>();
+    assert_eq!((size_of::<Slot>(), table, ENTRIES * SLOT_BYTES - table), (544, 8_728, 1_512));
     assert_eq!(super::super::transport::PROTECTED_MEMORY, 3_083_680);
     assert_eq!(super::super::transport::COMMUNICATION_BYTES, 38_130_288);
     // Credential operations take only the credential slots; the others

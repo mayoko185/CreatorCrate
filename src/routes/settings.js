@@ -1,9 +1,12 @@
 import express from 'express';
 import { BackupError } from '../services/backup-service.js';
+import { NativeBackupError } from '../native/backup-client.js';
+import { isManagedBackupFilename } from '../storage/backup-storage.js';
 import { invalidateAllSessionsForDb } from '../services/auth-service.js';
 import { clearSessionCookie, getSessionToken } from '../middleware/auth.js';
 import { NativeAuthorityUnavailableError, credentialProblems } from '../auth/native-authority.js';
 import { formatLocalDate, formatLocalTime, formatRelativeTime } from '../util/date.js';
+import { effectiveTimeZone } from '../services/release-notification-service.js';
 import {
   AssetCategoryValidationError,
   AssetCategoryNotFoundError,
@@ -77,6 +80,13 @@ function createNotFound() {
   return err;
 }
 
+// Native Restore installation refusals that changed nothing and may succeed
+// once other work or the web application's own database access has ended.
+const RESTORE_RETRYABLE_REFUSALS = new Set(['conflict', 'frontend_open', 'frontend_unconfirmed', 'closure_unconfirmed']);
+// Attempts to settle a hosted Restore's adoption whose reply is lost; a
+// repeated settlement is answered as the first one ended.
+const RESTORE_SETTLE_ATTEMPTS = 3;
+
 // Controlled, curated notice text keyed by a fixed code — never the raw
 // exception message, so an internal failure detail can never reach a
 // rendered page (see BackupError's own message-safety contract).
@@ -92,6 +102,18 @@ const NOTICES = {
   backup_created_prune_warning: {
     variant: 'warning',
     text: 'Backup created successfully, but one or more older backups could not be automatically pruned. Check the backup directory permissions.',
+  },
+  backup_created_cleanup_warning: {
+    variant: 'warning',
+    text: 'Backup created successfully, but its final cleanup did not complete. Check the backup directory.',
+  },
+  backup_uncertain: {
+    variant: 'warning',
+    text: 'The backup could not be confirmed. Check the list below before creating another backup.',
+  },
+  delete_uncertain: {
+    variant: 'warning',
+    text: 'The deletion could not be confirmed. Check the list below.',
   },
   authentication_disabled: {
     variant: 'warning',
@@ -125,7 +147,11 @@ const NOTICES = {
   },
   restore_unavailable: {
     variant: 'error',
-    text: 'Restore is not available while CreatorCrate runs under its native host. The database was left unchanged.',
+    text: 'Restore is not available right now. The database was left unchanged.',
+  },
+  restore_cleanup_warning: {
+    variant: 'warning',
+    text: 'Database restored from the selected backup, but the replaced database could not be removed afterwards. CreatorCrate refuses to start until that is resolved; see the deployment guide.',
   },
   category_added: { variant: 'success', text: 'Asset category default added.' },
   category_updated: { variant: 'success', text: 'Asset category default updated.' },
@@ -165,6 +191,89 @@ const NSFW_FILTER_ANCHOR = 'defaults-nsfw-filter';
 
 function resolveNotice(code) {
   return Object.prototype.hasOwnProperty.call(NOTICES, code) ? NOTICES[code] : null;
+}
+
+// The native Backup owner (src/native/backup-client.js) reports what each
+// operation established; the outgoing service either succeeds or throws.
+function backupCreatedNotice(result) {
+  if (result.pruneWarnings && result.pruneWarnings.length > 0) return 'backup_created_prune_warning';
+  if (result.warnings && result.warnings.length > 0) return 'backup_created_cleanup_warning';
+  return 'backup_created';
+}
+
+function backupUncertain(error) {
+  return error instanceof NativeBackupError && error.disposition === 'uncertain';
+}
+
+// The Settings overview's Backup counts. A service that aggregates them
+// page by page (the native owner, L4-WP3-D04) never lists its inventory
+// whole; the outgoing service still lists it. Null when they could not be
+// established, so the overview shows them as unavailable, never as partial.
+async function backupOverview(backupService) {
+  try {
+    if (typeof backupService.summarizeBackups === 'function') return await backupService.summarizeBackups();
+    const backups = await backupService.listBackups();
+    return {
+      count: backups.length,
+      invalidCount: backups.filter((b) => !b.valid).length,
+      latest: backups[0] ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// A Backup table cursor from `?after=<filename>&after_ms=<ms>` (older page)
+// or `?before=<filename>&before_ms=<ms>` (newer page). Anything else,
+// including a malformed or conflicting cursor, is the newest page.
+function backupTableCursor(query) {
+  const key = (name, ms) => {
+    const filename = typeof query?.[name] === 'string' ? query[name] : null;
+    const modifiedMs = typeof query?.[ms] === 'string' && /^-?\d{1,16}$/.test(query[ms]) ? Number(query[ms]) : null;
+    return filename !== null && isManagedBackupFilename(filename) && Number.isSafeInteger(modifiedMs)
+      ? { filename, modifiedMs }
+      : null;
+  };
+  const after = key('after', 'after_ms');
+  const before = key('before', 'before_ms');
+  if (after && !before) return { after };
+  if (before && !after) return { before };
+  return {};
+}
+
+function backupTableUrl(direction, cursor) {
+  if (!cursor) return null;
+  const params = new URLSearchParams({ [direction]: cursor.filename, [`${direction}_ms`]: String(cursor.modifiedMs) });
+  return `/settings/backups?${params}`;
+}
+
+// One page of the Settings Backup table under a paging service (the native
+// owner, L4-WP3-D04), or the outgoing service's complete listing. Null when
+// it could not be read, so the page shows it as unavailable.
+async function backupTable(backupService, query) {
+  try {
+    if (typeof backupService.listBackupPage !== 'function') {
+      return { backups: await backupService.listBackups(), page: null };
+    }
+    const listed = await backupService.listBackupPage(backupTableCursor(query));
+    return {
+      backups: listed.backups,
+      page: {
+        total: listed.total,
+        first: listed.newer + 1,
+        last: listed.total - listed.older,
+        previousUrl: backupTableUrl('before', listed.previous),
+        nextUrl: backupTableUrl('after', listed.next),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function findManagedBackup(backupService, filename) {
+  if (typeof backupService.findBackup === 'function') return backupService.findBackup(filename);
+  return (await backupService.listBackups()).find((entry) => entry.filename === filename) ?? null;
 }
 
 const DEFAULTS_PAGE_SECTIONS = Object.freeze([
@@ -1546,6 +1655,9 @@ export function createSettingsRouter({
   applicationLogger,
   creationOperationOrchestrator = null,
   nativeSecurity = null,
+  hostedDatabase = null,
+  blockApplication = null,
+  invalidateRestoredSessions = () => nativeSecurity?.invalidateSessions?.(),
 } = {}) {
   if (!assetBrowserPreferenceService) {
     throw new Error('createSettingsRouter requires an assetBrowserPreferenceService dependency.');
@@ -1646,16 +1758,16 @@ export function createSettingsRouter({
 
   // GET never mutates — the overview only reads backup listings and
   // deployment-controlled configuration values, never edits them.
-  router.get('/', (req, res) => {
-    const backups = backupService.listBackups();
+  router.get('/', (req, res, next) => backupOverview(backupService).then((overview) => {
     res.render('settings/index.njk', {
       appName,
       authEnabled: nativeSecurity ? nativeSecurity.enabled : Boolean(authService),
       username: res.locals.auth?.username || null,
-      latestBackup: backups[0] || null,
-      latestBackupRelative: backups[0] ? formatRelativeTime(backups[0].createdAt) : null,
-      backupCount: backups.length,
-      invalidBackupCount: backups.filter((b) => !b.valid).length,
+      backupsUnavailable: overview === null,
+      latestBackup: overview?.latest ?? null,
+      latestBackupRelative: overview?.latest ? formatRelativeTime(overview.latest.createdAt) : null,
+      backupCount: overview?.count ?? 0,
+      invalidBackupCount: overview?.invalidCount ?? 0,
       retentionCount: backupRetentionCount,
       autoScanIntervalMinutes,
       automaticScanTiming: buildAutomaticScanTiming(appMetaRepository, autoScanIntervalMinutes, res.locals.clockFormat),
@@ -1669,17 +1781,18 @@ export function createSettingsRouter({
           }
         : null,
     });
-  });
+  }).catch(next));
 
   // GET never mutates — listing only reads the managed backup directory.
-  router.get('/backups', (req, res) => {
-    const backups = backupService.listBackups();
+  router.get('/backups', (req, res, next) => backupTable(backupService, req.query).then((table) => {
     res.render('settings/backups.njk', {
       appName,
-      backups,
+      backups: table?.backups ?? [],
+      backupPage: table?.page ?? null,
+      backupsUnavailable: table === null,
       notice: resolveNotice(req.query.notice),
     });
-  });
+  }).catch(next));
 
   router.get('/logs', (req, res, next) => {
     try {
@@ -2449,33 +2562,200 @@ export function createSettingsRouter({
   router.post('/backups', async (req, res) => {
     try {
       const result = await backupService.createBackup(db);
-      const notice = result.pruneWarnings && result.pruneWarnings.length > 0
-        ? 'backup_created_prune_warning'
-        : 'backup_created';
       logSettingsActivity(applicationLogger, 'backup.created');
-      res.redirect(`/settings/backups?notice=${notice}`);
-    } catch {
-      // Never surface the internal exception text — createBackup already
-      // discards any partial/staging file before rejecting.
-      res.redirect('/settings/backups?notice=backup_failed');
+      res.redirect(`/settings/backups?notice=${backupCreatedNotice(result)}`);
+    } catch (error) {
+      // Never surface the internal exception text. A Backup that was never
+      // published left nothing behind (its staging is discarded first); one
+      // whose publication could not be confirmed is reported as such.
+      res.redirect(`/settings/backups?notice=${backupUncertain(error) ? 'backup_uncertain' : 'backup_failed'}`);
     }
   });
 
   // GET never mutates — this is purely the confirmation view.
-  router.get('/backups/:filename/restore', (req, res, next) => {
-    const backup = backupService.listBackups().find((entry) => entry.filename === req.params.filename);
-    if (!backup) {
-      return next(createNotFound());
+  router.get('/backups/:filename/restore', (req, res, next) => findManagedBackup(backupService, req.params.filename)
+    .then((backup) => {
+      if (!backup) return next(createNotFound());
+      return res.render('settings/restore-confirm.njk', { appName, backup });
+    })
+    .catch(next));
+
+  // Under the native host the worker owns Restore and adoption:
+  // this request drives its preparation, installation, settlement and, when
+  // needed, discard, each one Backup job under the request's own authority,
+  // and adopts what the worker reports. The worker's preparation is private,
+  // so the application keeps serving meanwhile. Only then is maintenance
+  // taken and this graph's connection closed, which the worker confirms
+  // before replacing anything; afterwards a database is attached only for
+  // the generation the worker reports serving, through the same checks as
+  // startup's. The worker admits no other work until this graph has adopted
+  // that database and settled it, so maintenance ends only after the
+  // settlement. An outcome that cannot be confirmed blocks the application
+  // instead of serving a graph without a usable, settled database.
+  //
+  // One hosted Restore runs at a time in this process. A preparation's token
+  // is held only by the request that prepared it, so a reversible
+  // preparation found held when a Restore begins, or after a preparation
+  // whose reply was lost, is one nobody can install: the worker is asked
+  // which preparation it holds and that one is discarded by the recovery
+  // reference it reports, never whatever happens to be held. A discard whose
+  // reply is lost is asked again for the same preparation, never retargeted.
+  let hostedRestoreRunning = false;
+
+  async function restoreHosted(req, res) {
+    const notice = (code) => res.redirect(`/settings/backups?notice=${code}`);
+    if (typeof backupService?.prepareRestore !== 'function' || !hostedDatabase) return notice('restore_unavailable');
+    if (hostedRestoreRunning) return notice('restore_conflict');
+    hostedRestoreRunning = true;
+    try {
+      return await restoreHostedOnce(req, res, notice);
+    } finally {
+      hostedRestoreRunning = false;
     }
-    res.render('settings/restore-confirm.njk', { appName, backup });
-  });
+  }
+
+  async function restoreHostedOnce(req, res, notice) {
+    // Discards the one preparation `target` names ({ token } or
+    // { reference }); a reply that is lost is asked again for that same
+    // preparation, which the worker answers as the first discard ended.
+    const discardTarget = async (target) => {
+      for (let attempt = 0; attempt < RESTORE_SETTLE_ATTEMPTS; attempt += 1) {
+        try {
+          return await backupService.discardRestore(target);
+        } catch { /* asked again, for the same preparation */ }
+      }
+      return null;
+    };
+    // The reversible preparation the worker holds, observed, then discarded
+    // by its recovery reference: a later preparation is never discarded by
+    // this request, whatever arrives late.
+    const discardObserved = async () => {
+      for (let attempt = 0; attempt < RESTORE_SETTLE_ATTEMPTS; attempt += 1) {
+        let observed;
+        try {
+          observed = await backupService.observeRestore();
+        } catch { continue; }
+        if (observed?.outcome !== 'observed' || observed.held !== 'prepared' || typeof observed.reference !== 'string') return null;
+        return discardTarget({ reference: observed.reference });
+      }
+      return null;
+    };
+    const prepare = () => backupService.prepareRestore(req.params.filename, { timeZone: effectiveTimeZone() });
+    let prepared;
+    try {
+      prepared = await prepare();
+      if (prepared.outcome === 'refused' && prepared.refusal === 'preparation_held') {
+        await discardObserved();
+        prepared = await prepare();
+      }
+    } catch (error) {
+      // A preparation never changes the live database; one whose outcome is
+      // unknown may still be held, so the one held is observed and discarded.
+      if (error?.disposition === 'not_performed') return notice('restore_unavailable');
+      await discardObserved();
+      return notice('restore_failed');
+    }
+    if (prepared.outcome !== 'prepared') {
+      if (prepared.refusal === 'busy' || prepared.refusal === 'preparation_held') return notice('restore_conflict');
+      if (prepared.refusal === 'unsupported') return notice('restore_unavailable');
+      return notice('restore_failed');
+    }
+    const { token } = prepared;
+    const discard = () => discardTarget({ token });
+    let owner = null;
+    try {
+      owner = await (beginReplacementAfterRebuild || beginReplacement)();
+      if (processingJobService?.hasActiveJobs?.()) {
+        owner.release();
+        owner = null;
+      }
+    } catch {
+      owner?.release();
+      owner = null;
+    }
+    if (!owner) {
+      await discard();
+      return notice('restore_conflict');
+    }
+    const unconfirmed = (what) => {
+      // Maintenance is kept: no graph with a usable, settled database can
+      // serve, and the worker keeps excluding other work.
+      blockApplication?.(`Restore could not be confirmed: ${what}`);
+      res.status(503).type('text/plain').set('Cache-Control', 'no-store')
+        .send('The Restore could not be confirmed. Restart CreatorCrate; if it refuses to start, follow the deployment guide for an unsettled Restore.\n');
+    };
+    const attach = async (generation) => {
+      let attached;
+      try {
+        attached = hostedDatabase.open(generation);
+      } catch {
+        return false;
+      }
+      try {
+        await replaceDatabase(attached, owner);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // Settles the adoption of `generation`. A reply that is lost is asked
+    // again: the worker answers a repeated settlement as the first one ended.
+    const settle = async (generation) => {
+      for (let attempt = 0; attempt < RESTORE_SETTLE_ATTEMPTS; attempt += 1) {
+        try {
+          return await backupService.settleRestore(token, generation);
+        } catch { /* asked again */ }
+      }
+      return null;
+    };
+    try { hostedDatabase.close(db); } catch { /* the worker confirms the closure itself */ }
+    let installed;
+    try {
+      installed = await backupService.installRestore(token);
+    } catch (error) {
+      if (error?.disposition !== 'not_performed') return unconfirmed('the installation outcome is unknown');
+      // The installation never ran: the database is the one prepared beside.
+      installed = { outcome: 'not_performed', generation: prepared.generation };
+    }
+    if (['installed', 'recovered', 'refused'].includes(installed.outcome)) {
+      // The worker serves the restored database, or the original, for the
+      // generation it reports; this graph adopts it, then settles it.
+      const generation = installed.generation ?? null;
+      const restored = installed.outcome === 'installed';
+      if (generation === null || !(await attach(generation))) {
+        return unconfirmed(restored ? 'the restored database could not be attached' : 'the original database could not be attached');
+      }
+      const settled = await settle(generation);
+      const finished = settled?.outcome === 'settled' || settled?.outcome === 'incomplete'
+        // A refusal before any service closed left nothing to settle.
+        || (installed.outcome === 'refused' && settled?.outcome === 'refused' && settled.refusal === 'not_held');
+      if (!finished) return unconfirmed('the adoption could not be settled');
+      if (installed.outcome !== 'refused') {
+        // Sessions issued before a restored or recovered database was
+        // adopted are revoked, best-effort (NAA-D14); the authentication
+        // database itself is never part of a Restore. The settlement above
+        // ran under this request's own session first.
+        try { await invalidateRestoredSessions(); } catch { /* best-effort */ }
+      }
+      if (restored) logSettingsActivity(applicationLogger, 'backup.restored');
+      owner.release();
+      if (restored) return notice(settled.outcome === 'settled' ? 'restore_success' : 'restore_cleanup_warning');
+      return notice(installed.outcome === 'refused' && RESTORE_RETRYABLE_REFUSALS.has(installed.refusal) ? 'restore_conflict' : 'restore_failed');
+    }
+    if (['stopped', 'not_performed'].includes(installed.outcome)) {
+      // Nothing was retired: the original serves as prepared beside, and the
+      // unused preparation is discarded.
+      const serving = installed.generation ?? prepared.generation ?? null;
+      if (serving === null || !(await attach(serving))) return unconfirmed('the original database could not be attached');
+      await discard();
+      owner.release();
+      return notice('restore_failed');
+    }
+    return unconfirmed('the installation outcome is unknown');
+  }
 
   router.post('/backups/:filename/restore', async (req, res, next) => {
-    // Under the native host the native process holds the application
-    // database open; replacing its file from here would pull it out from
-    // under that holder. Database lifecycle there belongs to the native
-    // authority (DBF), so Restore is refused before anything is touched.
-    if (nativeSecurity) return res.redirect('/settings/backups?notice=restore_unavailable');
+    if (backupService?.native) return restoreHosted(req, res).catch(next);
     if (backupService.hasActiveBackups?.()) {
       return res.redirect('/settings/backups?notice=restore_conflict');
     }
@@ -2539,24 +2819,24 @@ export function createSettingsRouter({
   });
 
   // GET never mutates — this is purely the confirmation view.
-  router.get('/backups/:filename/delete', (req, res, next) => {
-    const backup = backupService.listBackups().find((entry) => entry.filename === req.params.filename);
-    if (!backup) {
-      return next(createNotFound());
-    }
-    res.render('settings/delete-confirm.njk', { appName, backup });
-  });
+  router.get('/backups/:filename/delete', (req, res, next) => findManagedBackup(backupService, req.params.filename)
+    .then((backup) => {
+      if (!backup) return next(createNotFound());
+      return res.render('settings/delete-confirm.njk', { appName, backup });
+    })
+    .catch(next));
 
-  router.post('/backups/:filename/delete', (req, res) => {
+  router.post('/backups/:filename/delete', async (req, res) => {
     try {
       // deleteBackup re-resolves and re-checks the filename itself —
-      // traversal, symlink, staging/rollback, and unmanaged names are all
-      // rejected there, never trusted from the URL alone.
-      backupService.deleteBackup(req.params.filename);
+      // traversal, symlink, staging/rollback and unmanaged names (and, under
+      // the native owner, the live database) are all rejected there, never
+      // trusted from the URL alone.
+      await backupService.deleteBackup(req.params.filename);
       logSettingsActivity(applicationLogger, 'backup.deleted');
       res.redirect('/settings/backups?notice=backup_deleted');
-    } catch {
-      res.redirect('/settings/backups?notice=delete_failed');
+    } catch (error) {
+      res.redirect(`/settings/backups?notice=${backupUncertain(error) ? 'delete_uncertain' : 'delete_failed'}`);
     }
   });
 

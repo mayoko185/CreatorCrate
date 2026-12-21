@@ -23,23 +23,34 @@ fn writer_credential() -> String {
     String::from(Hasher::new(CredentialText::from_str(PASSWORD)).hash().unwrap().as_str())
 }
 
+/// The approved operation record O (L4-WP3-D06, amending NAA-WP3-F1's 1,376
+/// bytes: the ledger's twelfth dimension widens the record's five embedded
+/// reservations by 16 bytes each).
+const O: u64 = 1_456;
+
 /// The approved formula as the governing record states it, independently of
 /// the implementation's terms: Authentication, settlement and one
 /// computation's bytes for A, S_c, G_max and K_max.
 fn approved(a: u64, s_c: u64, g_max: u64, k_max: u64) -> (u64, u64, u64) {
-    let o = 1_376;
+    approved_with(O, a, s_c, g_max, k_max)
+}
+
+/// [`approved`] for an operation record of `o` bytes, so that a figure
+/// established before L4-WP3-D06 (O = 1,376) stays checkable as it was.
+fn approved_with(o: u64, a: u64, s_c: u64, g_max: u64, k_max: u64) -> (u64, u64, u64) {
     let a_c = a + g_max;
     let covered = 4 * a_c + 2 * s_c;
     let standing = 131_072 + 2_359_296 + 5 * a + (64 + o);
-    let p_max = 1_582_500 + covered;
+    let p_max = 14 * 102_380 + 8 * 16_384 + 16_432 + 300 + o + covered;
     let authentication = standing + 5 * g_max + p_max + 9 * (16_384 + covered) + 4 * (covered + 4_096 + o) + 8_192;
     (authentication, 16 * covered + 512, k_max + R)
 }
 
 #[test]
 fn the_contract_constants_are_the_approved_ones() {
-    assert_eq!(OPERATION_BYTES, 1_376, "O");
-    assert_eq!(MAINTENANCE[0].1, Need::new(1, 64 + 1_376), "the standing maintenance Authentication reservation: 1,440 bytes");
+    assert_eq!(OPERATION_BYTES, O, "O");
+    assert_eq!(MAINTENANCE[0].1, Need::new(1, 64 + O), "the standing maintenance Authentication reservation: 1,520 bytes");
+    assert_eq!(MAINTENANCE[0].1.bytes, 1_520);
     assert_eq!(MAINTENANCE[1].1, Need::new(1, 512), "the standing maintenance settlement reservation");
     assert_eq!((CREDENTIAL_UNITS, SHORT_UNITS, PROTECTED_UNITS, MAINTENANCE_UNITS, UNITS, KEPT_SETTLEMENTS), (10, 4, 2, 1, 17, 4));
     assert_eq!((TABLE_BYTES, CONNECTION_BYTES, PROCESS_BYTES), (131_072, 2_359_296, R));
@@ -47,7 +58,12 @@ fn the_contract_constants_are_the_approved_ones() {
     // T beside the owner's (verified with the owner in its tests).
     assert!(super::super::service::AuthenticationAuthority::fixed_bytes(UNITS, UNITS) < TABLE_BYTES);
     // P_max's fixed component: 14 · 102,380 + 8 · 16,384 + 16,432 + 300 + O.
-    assert_eq!(14 * BODY_UNITS as u64 + 8 * 16_384 + 16_432 + 300 + OPERATION_BYTES, 1_582_500);
+    assert_eq!(14 * BODY_UNITS as u64 + 8 * 16_384 + 16_432 + 300 + OPERATION_BYTES, 1_582_580);
+    // The four short-operation allowances' fixed component: 4 · (4,096 + O).
+    assert_eq!(SHORT_UNITS as u64 * (4_096 + OPERATION_BYTES), 22_208);
+    // Each D06 term grows with O alone: one standing maintenance record, the
+    // maximal credential parent's and four short operations', 6 × 80 bytes.
+    assert_eq!(approved_with(O, 342, 320, 2_580, 0).0 - approved_with(1_376, 342, 320, 2_580, 0).0, 480);
     // Transition growth: the writer's credential (a change) and the
     // canonical username, credential and session secret (an enablement),
     // three bytes a character in UTF-16.
@@ -68,20 +84,31 @@ fn the_writer_sized_reference_allocation_is_reproduced_exactly() {
     }
     let one = Allocation::calculate(facts, 1).unwrap();
     let t = one.terms;
-    assert_eq!((t.authority, t.growth, t.cover, t.session, t.operation), (342, 2_580, 2_922, 320, 1_376));
-    assert_eq!((t.standing, t.entitlements, t.maximal, t.ordinary, t.short), (2_493_518, 12_900, 1_594_828, 258_408, 71_200));
+    assert_eq!((t.authority, t.growth, t.cover, t.session, t.operation), (342, 2_580, 2_922, 320, 1_456));
+    assert_eq!((t.standing, t.entitlements, t.maximal, t.ordinary, t.short), (2_493_598, 12_900, 1_594_908, 258_408, 71_520));
     assert_eq!((t.settlement, t.computation, t.per_computation), (12_328, 17_292_249, 21_486_553));
-    assert_eq!(one.authentication, Capacity { total: Need::new(17, 4_439_046), protected: Need::new(2, 8_192) });
+    assert_eq!(one.authentication, Capacity { total: Need::new(17, 4_439_526), protected: Need::new(2, 8_192) });
     assert_eq!(one.settlement, Capacity { total: Need::new(17, 197_760), protected: Need::default() });
     assert_eq!(one.computations, Capacity { total: Need::new(1, 21_486_553), protected: Need::default() });
-    assert_eq!(one.total_bytes(), Some(26_123_359));
+    assert_eq!(one.total_bytes(), Some(26_123_839));
     let two = Allocation::calculate(facts, 2).unwrap();
     assert_eq!((two.authentication, two.settlement, two.headroom), (one.authentication, one.settlement, one.headroom));
     assert_eq!(two.computations.total, Need::new(2, 42_973_106));
-    assert_eq!(two.total_bytes(), Some(47_609_912));
-    assert_eq!(approved(342, 320, 2_580, 17_292_249), (4_439_046, 197_760, 21_486_553));
-    // C4's proposal, before the R5-NBF-01 correction, was 800 bytes lower.
-    assert_eq!(one.authentication.total.bytes - 4_438_246, 800);
+    assert_eq!(two.total_bytes(), Some(47_610_392));
+    assert_eq!(approved(342, 320, 2_580, 17_292_249), (4_439_526, 197_760, 21_486_553));
+    // R5-NBF-01: C4's proposal, before that correction, was 800 bytes lower
+    // than the corrected contract with O = 1,376; L4-WP3-D06 then adds 480.
+    let corrected = approved_with(1_376, 342, 320, 2_580, 17_292_249).0;
+    assert_eq!(corrected - 4_438_246, 800);
+    assert_eq!(one.authentication.total.bytes - corrected, 480);
+    assert_eq!(one.authentication.total.bytes - 4_438_246, 800 + 480);
+    // A short operation's allowance holds a complete ticket signing's
+    // reservation (NAA-WP5-C-C3 as amended by L4-WP3-D06) with room left.
+    let short = t.short / SHORT_UNITS as u64;
+    let tags = crate::authentication::owner::Sizing::ticket(super::super::service::ticket::TicketRequest::declared_bytes("tags"))
+        .held_bytes()
+        .unwrap();
+    assert_eq!((short, tags, short - tags), (17_880, 4_148, 13_732));
 }
 
 /// The exceptional historical credential of the reference example: N =
@@ -109,16 +136,18 @@ fn the_exceptional_historical_reference_allocation_is_reproduced_exactly() {
     assert_eq!(facts.installed, 59_482_874, "K for the installed credential at the body maximum");
     let one = Allocation::calculate(facts, 1).unwrap();
     let t = one.terms;
-    assert_eq!((t.cover, t.session, t.standing, t.maximal), (141_607, 320, 3_186_943, 2_149_568));
-    assert_eq!((t.ordinary, t.short, t.per_computation), (5_251_068, 2_290_160, 63_677_178));
-    assert_eq!(one.authentication.total, Need::new(17, 12_898_831));
+    assert_eq!((t.cover, t.session, t.standing, t.maximal), (141_607, 320, 3_187_023, 2_149_648));
+    assert_eq!((t.ordinary, t.short, t.per_computation), (5_251_068, 2_290_480, 63_677_178));
+    assert_eq!(one.authentication.total, Need::new(17, 12_899_311));
     assert_eq!(one.settlement.total, Need::new(17, 9_073_600));
     assert_eq!(one.computations.total, Need::new(1, 63_677_178));
-    assert_eq!(one.total_bytes(), Some(85_649_609));
+    assert_eq!(one.total_bytes(), Some(85_650_089));
     let two = Allocation::calculate(facts, 2).unwrap();
     assert_eq!(two.computations.total, Need::new(2, 127_354_356));
-    assert_eq!(two.total_bytes(), Some(149_326_787));
-    assert_eq!(approved(139_027, 320, 2_580, 59_482_874), (12_898_831, 9_073_600, 63_677_178));
+    assert_eq!(two.total_bytes(), Some(149_327_267));
+    assert_eq!(approved(139_027, 320, 2_580, 59_482_874), (12_899_311, 9_073_600, 63_677_178));
+    // The reference as approved before L4-WP3-D06 (O = 1,376), 480 bytes less.
+    assert_eq!(approved_with(1_376, 139_027, 320, 2_580, 59_482_874).0, 12_898_831);
     // Installation-specific: the actual encoded length, not a fixed bound.
     let shorter = exceptional_credential(138_900);
     let actual = Allocation::calculate(InstallationFacts::examined(utf8(139_027, 188, 12), Credential::Stored(&shorter)), 1).unwrap();
@@ -147,6 +176,10 @@ fn the_allocation_follows_the_database_encoding() {
     let k = 17_292_249;
     assert_eq!((n.authentication.total.bytes, n.settlement.total.bytes, n.terms.per_computation), approved(456, 400, 2_580, k));
     assert_eq!((w.authentication.total.bytes, w.settlement.total.bytes, w.terms.per_computation), approved(684, 960, 7_740, k));
+    // The encoding fixtures' Authentication (L4-WP3-D06): narrow 4,448,240
+    // and wide 4,792,588 bytes before it, each 480 bytes more with O = 1,456.
+    assert_eq!((n.authentication.total.bytes, w.authentication.total.bytes), (4_448_720, 4_793_068));
+    assert_eq!((approved_with(1_376, 456, 400, 2_580, k).0, approved_with(1_376, 684, 960, 7_740, k).0), (4_448_240, 4_792_588));
     // A stored session row larger than any issuable one governs S_c.
     let long = Allocation::calculate(InstallationFacts::examined(Sizes { session: 1_000, ..wide }, Credential::Writer), 1).unwrap();
     assert_eq!(long.terms.session, 1_500);
