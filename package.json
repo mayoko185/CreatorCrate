@@ -16,6 +16,7 @@
     "test:browser:install": "playwright install chromium",
     "test:watch": "vitest",
     "check": "pnpm test",
+    "check:versions": "node scripts/check-release-versions.js",
     "auth:hash": "node scripts/hash-password.js",
     "auth:reset": "node scripts/auth-reset.js"
   },

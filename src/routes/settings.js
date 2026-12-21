@@ -6,6 +6,7 @@ import { invalidateAllSessionsForDb } from '../services/auth-service.js';
 import { clearSessionCookie, getSessionToken } from '../middleware/auth.js';
 import { NativeAuthorityUnavailableError, credentialProblems } from '../auth/native-authority.js';
 import { formatLocalDate, formatLocalTime, formatRelativeTime } from '../util/date.js';
+import { describeReleaseVersions } from '../release-versions.js';
 import { effectiveTimeZone } from '../services/release-notification-service.js';
 import {
   AssetCategoryValidationError,
@@ -1628,6 +1629,8 @@ function settingsCreationPresentation(successLocation) {
 
 export function createSettingsRouter({
   appName,
+  releaseVersions = null,
+  runningCoreVersion = () => null,
   db,
   assetCategoryService,
   backupService,
@@ -1772,6 +1775,7 @@ export function createSettingsRouter({
       autoScanIntervalMinutes,
       automaticScanTiming: buildAutomaticScanTiming(appMetaRepository, autoScanIntervalMinutes, res.locals.clockFormat),
       paths: { projectsRoot, databasePath, appDataRoot },
+      versions: describeReleaseVersions(releaseVersions, runningCoreVersion()),
       session: authSettings
         ? {
             ttlHours: authSettings.sessionTtlHours,

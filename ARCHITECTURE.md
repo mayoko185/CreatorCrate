@@ -12,6 +12,48 @@ variables, Docker Compose, persistent-storage layout, security posture for
 operators, and day-to-day commands are documented in [README.md](README.md)
 and are deliberately not repeated here.
 
+**Current standing (MR-WP1, 2026-12-21; supersedes the conflicting
+statements of this section, which are kept as history).** The default Docker
+deployment is Rust-led (DBF-L4-WP2B, accepted). CreatorCrate Core, the bundled
+`creatorcrate-native-worker --serve`, is PID 1. It owns installation
+ownership, native authentication and authorization, the application database
+lifecycle (initialization, migrations, generation, connection retirement,
+startup and shutdown) and native Backup and Restore. DBF-L4 is accepted and
+published as `79069f6a`. Core launches CreatorCrate Web, the Node.js
+application this document mostly describes, as its child. The statements
+below that "everything runs in Node.js", that "no native Rust component is
+part of" the production application and that "no database responsibility has
+been migrated" are therefore historical. Web still owns presentation and
+routes. It also still performs most business transactions and direct database
+reads and writes, Scan, asset, directory, project and category actions, Auto
+Rename, Convert, and the synchronous Archive and Watermark bodies. The L1
+execution engine, native category operations (L2, L3), native Archive and
+Watermark registration and the shared filesystem and recovery implementations
+remain dormant. The current standing of every responsibility, the remaining
+sequence and the authoritative outstanding-receiver register are in the
+[roadmap](docs/native/NATIVE-MIGRATION-ROADMAP.md#post-l4-standing-and-remaining-sequence-mr-wp1).
+The product composition and versions are described in
+[§2](#product-composition-and-versions). MR-WP1, which recorded this standing
+and introduced product and component versioning, is formally accepted:
+ACCEPTED WITH ASSIGNED RECEIVERS, after the final independent review MR-WP1-R2
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-wp1-checkpoint-01-prep--formal-acceptance-and-checkpoint-preparation)).
+Its development checkpoint is prepared but not yet committed or published.
+
+Superseded Node backend implementations are retired progressively
+([MR-D13](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)). When a
+responsibility has been permanently transferred to Core and safely integrated,
+its obsolete Node implementation is removed: paths, services, repositories,
+execution branches, configuration, dependencies, tests and transitional
+adapters. Removal comes only after the remaining callers, dependencies,
+supported deployment requirements and historical compatibility
+responsibilities are established. Necessary Web integration, active
+transitional implementations and required historical compatibility stay, and
+a dormant native implementation does not make its Node counterpart obsolete.
+No Node backend code has been removed under this decision yet, so the Node
+implementations this document describes are still present. MR-D13 is
+established governing policy; its first retrospective retirement, Stage 0A,
+follows the publication of the MR-WP1 checkpoint and needs its own assignment.
+
 The approved native Rust migration is documented separately under
 [docs/native/](docs/native/): the target
 [architecture](docs/native/NATIVE-ARCHITECTURE.md), the foundation-first
@@ -1861,8 +1903,69 @@ Top-level layout:
 | [`migrations/`](migrations/) | Forward-only SQL schema migrations |
 | [`tests/`](tests/) | Vitest suites plus a Playwright browser suite |
 | [`helper/windows/`](helper/windows/) | Separate .NET protocol helper for Open Locally and social-preparation activation (see §18) |
-| [`scripts/`](scripts/) | Host-side recovery CLIs |
+| [`scripts/`](scripts/) | Host-side recovery CLIs and the release version consistency check |
 | [`downloads/`](downloads/) | Prebuilt artifact served by the downloads route |
+| [`native/`](native/) | CreatorCrate Core, the Rust application server (`creatorcrate-native-worker`) |
+| [`release-manifest.json`](release-manifest.json) | Product version and the selected Core, Web and Helper versions |
+
+### Product composition and versions
+
+CreatorCrate is one product with three independently versioned components
+([MR-D08](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-d08),
+[MR-D09](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-d09)):
+
+| Component | Role | Version authority |
+| --- | --- | --- |
+| CreatorCrate Core | The permanent Rust application server. In the default deployment it is PID 1 and launches Web as its child; its remaining backend responsibilities transfer under the roadmap | `native/creatorcrate-native/Cargo.toml` |
+| CreatorCrate Web | The Node.js web frontend this document describes. Its permanent role is presentation, browser interaction and browser transport, replaceable without another backend migration | `package.json` |
+| CreatorCrate Helper | The Windows .NET Open Locally and Social helper (§18) | `helper/windows/src/OpenLocally/OpenLocally.csproj` |
+
+The property "exactly one process" above describes Web. In the default
+deployment Core is a separate supervising process, and Web is its only
+child. The Web's in-memory, process-local rules are unchanged.
+
+Versions follow Semantic Versioning. `release-manifest.json` holds the product
+version and names the component versions selected for it. Its component
+entries must equal each component's own declaration and are not separate
+authorities. The development baseline is product 0.1.0 (Core 0.1.0, Web 0.1.0,
+Helper 1.3.1), which is not a qualified production release. It is accepted
+with MR-WP1, and a development Docker image built from it was qualified for
+its version metadata and Settings presentation (MR-WP1-QUAL-01).
+
+- **Consistency.** `scripts/check-release-versions.js` (`pnpm check:versions`)
+  verifies the manifest against Cargo.toml and its Cargo.lock entry,
+  package.json, the Helper project, the installer's `MyAppVersion` and the
+  Dockerfile's default image version. `tests/release-versions.test.js` runs
+  that check and covers the manifest form, the image check and the
+  presentation.
+- **Image metadata.** The runtime image carries `release-manifest.json` and
+  `package.json`. Its build checks the same agreement and labels the image
+  with its product version and supplied source revision
+  ([DEPLOYMENT.md](docs/native/DEPLOYMENT.md#product-and-component-versions)).
+  The supplied revision is the builder's statement, and Docker's automatic
+  BuildKit provenance attestation is not verified source identity either;
+  verified source-to-image provenance remains outstanding.
+- **Settings presentation.** `src/release-versions.js` reads the manifest once
+  when the application graph is built. Settings shows it in a read-only
+  **Version** panel, only to operators already admitted to Settings. The
+  panel keeps apart:
+  - the running Core version, which Core reported in the protocol handshake
+    (`hello`) and which is shown only while that connection is ready, from
+    the selected Core version;
+  - the running Web package version from the selected Web version;
+  - the bundled Helper installer's version from any version installed on a
+    PC.
+
+  An unreadable manifest shows as unavailable and does not stop the
+  application. The health route reports no version.
+- **Separate identities.** Product and component versions never replace the
+  worker protocol version, database migrations, authentication and recovery
+  format versions, the exact source revision or executable, bundle and image
+  identities. Compatibility is still established only by the protocol and
+  capability checks.
+- **When versions change.** A version changes at a meaningful component or
+  product release boundary, not at every commit, and a component's version
+  does not change because another component changed.
 
 ---
 

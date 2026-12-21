@@ -68,6 +68,22 @@
           <div class="kv"><span class="kv-key">hsts_enabled</span><span class="kv-value">{{ session.hstsEnabled }}</span></div>
         {% endif %}
       </div>
+
+      <div class="settings-section settings-overview-section settings-overview-versions">
+        <h3>Version</h3>
+        {% if versions %}
+          <div class="kv"><span class="kv-key">product</span><span class="kv-value">CreatorCrate {{ versions.product }}</span></div>
+          <div class="kv"><span class="kv-key">core_running</span><span class="kv-value">{% if versions.core.running %}{{ versions.core.running }}{% else %}Not connected{% endif %}</span></div>
+          <div class="kv"><span class="kv-key">core_selected</span><span class="kv-value">{{ versions.core.selected }}</span></div>
+          <div class="kv"><span class="kv-key">web</span><span class="kv-value">{{ versions.web.running }}</span></div>
+          {% if versions.web.running != versions.web.selected %}
+            <div class="kv"><span class="kv-key">web_selected</span><span class="kv-value">{{ versions.web.selected }}</span></div>
+          {% endif %}
+          <div class="kv"><span class="kv-key">windows_helper_installer</span><span class="kv-value">{{ versions.helper.selected }} (bundled download; installed copies may differ)</span></div>
+        {% else %}
+          <div class="kv"><span class="kv-key">product</span><span class="kv-value">Unavailable</span></div>
+        {% endif %}
+      </div>
     </div>
   </div>
 {% endblock %}

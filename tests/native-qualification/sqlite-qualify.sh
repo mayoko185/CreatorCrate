@@ -47,7 +47,7 @@ fail() { echo "[FAIL] $*"; status=1; }
 
 echo "== production image (runtime target, including the native-build stage)"
 qual_build_image "$IMAGE" --progress plain --platform linux/amd64 --target runtime -f Dockerfile - > "$OUT/image-build.log" 2>&1 \
-  < <(tar --exclude=native/target --exclude=native/bin -cf - Dockerfile package.json pnpm-lock.yaml pnpm-workspace.yaml \
+  < <(tar --exclude=native/target --exclude=native/bin -cf - Dockerfile package.json pnpm-lock.yaml pnpm-workspace.yaml release-manifest.json \
         vite.config.js client src vendor/7zip-wasm migrations downloads native) \
   || { tail -n 40 "$OUT/image-build.log"; exit 1; }
 if grep -q 'Setting up musl-tools' "$OUT/image-build.log"; then

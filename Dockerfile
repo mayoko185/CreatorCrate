@@ -92,6 +92,14 @@ COPY tests ./tests
 COPY vitest.config.js ./
 COPY vite.config.js ./
 COPY client ./client
+# The release version check and its tests read each component's version
+# declaration; only those files are copied, not the Core or Helper sources.
+COPY release-manifest.json Dockerfile ./
+COPY scripts/check-release-versions.js ./scripts/
+COPY native/Cargo.lock ./native/
+COPY native/creatorcrate-native/Cargo.toml ./native/creatorcrate-native/
+COPY helper/windows/src/OpenLocally/OpenLocally.csproj ./helper/windows/src/OpenLocally/
+COPY helper/windows/installer/CreatorCrate.OpenLocally.iss ./helper/windows/installer/
 RUN pnpm test
 
 FROM base AS runtime
@@ -103,6 +111,9 @@ COPY src ./src
 COPY vendor/7zip-wasm ./vendor/7zip-wasm
 COPY migrations ./migrations
 COPY downloads ./downloads
+# Version metadata read by the image version check below and by Settings:
+# the release manifest and the Web package's own version declaration.
+COPY package.json release-manifest.json ./
 # /app and everything under it stay root-owned and not writable by the runtime
 # user, so the bundled worker cannot be replaced directly or by renaming any
 # containing directory. Runtime writes belong in the mounted APP_DATA_ROOT and
@@ -124,6 +135,20 @@ USER creatorcrate
 # non-root runtime user before declaring the image ready.
 RUN node -e "import('sharp').then(m => { const v = m.default.versions; if (!v.sharp || !v.vips) { process.exit(1); } console.log('sharp ' + v.sharp + ' vips ' + v.vips); })"
 RUN ./native/bin/creatorcrate-native-worker --build-info
+
+# Product version and source revision of this image (OCI annotations),
+# declared late so a changed revision rebuilds no earlier layer. The version
+# must equal release-manifest.json's product version (checked here and by
+# scripts/check-release-versions.js). The revision is recorded only as
+# supplied with --build-arg CREATORCRATE_REVISION=<git commit>; empty means
+# none was supplied, never a verified provenance claim.
+ARG CREATORCRATE_VERSION=0.1.0
+ARG CREATORCRATE_REVISION=
+LABEL org.opencontainers.image.title="CreatorCrate" \
+      org.opencontainers.image.version="${CREATORCRATE_VERSION}" \
+      org.opencontainers.image.revision="${CREATORCRATE_REVISION}"
+# The image version, bundled Core, Web package and release manifest agree.
+RUN node --input-type=module -e "const { verifyImageVersions } = await import('/app/src/release-versions.js'); const v = verifyImageVersions(); console.log('creatorcrate ' + v.product + ' (core ' + v.components.core + ', web ' + v.components.web + ', helper ' + v.components.helper + ', revision ' + (v.revision ?? 'not supplied') + ')');"
 
 # The container starts with root privileges only for the worker's bounded
 # storage preparation (DBF-L4-WP2B-DEP-F03-C1). Before anything else runs, the

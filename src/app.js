@@ -1,5 +1,6 @@
 import { managedUploadTracker, beginReplacementMaintenance } from './services/managed-upload-tracker.js';
 import path from 'node:path';
+import { loadReleaseVersions } from './release-versions.js';
 import { admitBookUpload, isBookMultipartRequest, withBookUploadLifetime, BOOK_CREATE_MULTIPART_PATH, BOOK_EDIT_MULTIPART_PATH } from './middleware/book-upload-lifetime.js';
 import { parseBookCreateMultipart } from './middleware/book-create-multipart.js';
 import { BOOK_IMPORT_MULTIPART_PATH, parseBookImportUpload } from './middleware/book-import-multipart.js';
@@ -1507,8 +1508,34 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     applicationLogger,
   }));
 
+  // Read-only version presentation: an unreadable manifest shows as
+  // unavailable on Settings instead of stopping the application.
+  let releaseVersions = null;
+  try {
+    releaseVersions = opts.releaseVersions === undefined ? loadReleaseVersions() : opts.releaseVersions;
+  } catch (err) {
+    try {
+      applicationLogger.warn({
+        kind: 'diagnostic',
+        subsystem: 'settings',
+        event: 'runtime.release_versions.unavailable',
+        message: 'The release version manifest could not be read.',
+        error: err,
+      });
+    } catch {
+    }
+  }
+
   app.use('/settings', createSettingsRouter({
     appName,
+    releaseVersions,
+    // The version Core reported in its protocol handshake, only while that
+    // connection is ready: a closing, closed or failed connection keeps its
+    // handshake identity, but that Core is no longer the running one.
+    runningCoreVersion: () => {
+      const connection = opts.nativeConnection;
+      return connection?.state === 'ready' ? connection.identity?.version ?? null : null;
+    },
     db,
     assetCategoryService,
     backupService,
