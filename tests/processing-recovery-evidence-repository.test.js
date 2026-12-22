@@ -2,15 +2,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import {
   createProcessingRecoveryEvidenceRepository,
   InvalidProcessingRecoveryEvidenceError,
   PROCESSING_RECOVERY_OPERATIONS,
 } from '../src/data/processing-recovery-evidence-repository.js';
+import { createDatabaseFile } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const SHA = 'ab'.repeat(32);
 // Beyond Number.MAX_SAFE_INTEGER (2^53 - 1): a Number round-trip would corrupt these.
 const BIG_DEV = '18446744073709551557';
@@ -29,7 +28,6 @@ describe('processing recovery evidence repository', () => {
 
   function open() {
     db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
     repo = createProcessingRecoveryEvidenceRepository(db, {
       now: () => new Date(Date.UTC(2026, 8, 30, 12, 0, clock++)),
       generateId: () => `id-${String(ids++).padStart(4, '0')}`,
@@ -72,6 +70,7 @@ describe('processing recovery evidence repository', () => {
     dbPath = path.join(tmpDir, 'test.sqlite');
     clock = 0;
     ids = 1;
+    createDatabaseFile(dbPath);
     open();
     projectA = insertProject('project-a');
     projectB = insertProject('project-b');

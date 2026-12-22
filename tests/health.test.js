@@ -1,31 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createHealthRouter } from '../src/routes/health.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { AUTH_CONFIG } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function createSessionProbe({ throwing = false } = {}) {
-  const getSession = vi.fn(() => {
+  const authentication = installationAuthentication(crypto.randomUUID());
+  const getSession = vi.fn((_request, answer) => {
     if (throwing) throw new Error('session storage is unavailable');
-    return { username: 'admin', csrfSecret: 'b'.repeat(32) };
+    return answer({ token: session.token });
   });
-  return {
-    getSession,
-    authService: {
-      getSession,
-      login: vi.fn(),
-      logout: vi.fn(),
-    },
-  };
+  const session = authentication.issueSession('admin');
+  for (let i = 0; i < 4; i += 1) authentication.answerNext('lookup', getSession);
+  return { getSession, authentication };
 }
 
 describe('HTTP routes', () => {
@@ -36,8 +32,7 @@ describe('HTTP routes', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-http-'));
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     app = createApp({ appName: 'CreatorCrate', db });
   });
 
@@ -65,7 +60,7 @@ describe('HTTP routes', () => {
       const session = createSessionProbe();
       const maintenanceApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authService: session.authService },
+        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
       );
 
       try {
@@ -97,7 +92,7 @@ describe('HTTP routes', () => {
       const session = createSessionProbe({ throwing: true });
       const maintenanceApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authService: session.authService },
+        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
       );
       closeDatabase(db);
       db = null;
@@ -124,7 +119,7 @@ describe('HTTP routes', () => {
       const session = createSessionProbe({ throwing: true });
       const maintenanceApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authService: session.authService },
+        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
       );
 
       try {
@@ -143,7 +138,7 @@ describe('HTTP routes', () => {
       const session = createSessionProbe({ throwing: true });
       const maintenanceApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authService: session.authService },
+        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
       );
 
       try {
@@ -169,7 +164,7 @@ describe('HTTP routes', () => {
       const session = createSessionProbe();
       const normalApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authService: session.authService },
+        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
       );
       const cookie = 'cc_session=normal-probe';
 

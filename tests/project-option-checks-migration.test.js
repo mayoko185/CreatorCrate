@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '033_remove_project_option_checks.sql';
@@ -80,9 +81,8 @@ describe('Project option CHECK removal migration (033)', () => {
   });
 
   it('preserves every built-in value, unrelated fields, children, indexes, and defaults', () => {
-    db = openDatabase(path.join(tmpDir, 'populated.db'));
     const migrations = copyPre033Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'populated.db'), migrations);
 
     const statuses = ['tbd', 'planned', 'in-progress', 'ready', 'completed', 'archived'];
     const projectTypes = ['images', 'comic', 'animation', 'wallpaper', 'images', 'comic'];
@@ -124,7 +124,7 @@ describe('Project option CHECK removal migration (033)', () => {
     const rowsBefore = db.prepare(`SELECT ${PROJECT_COLUMNS.join(', ')} FROM projects ORDER BY id`).all();
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(db.pragma("table_info('projects')").map(({ name }) => name)).toEqual(PROJECT_COLUMNS);
     expect(db.prepare(`SELECT ${PROJECT_COLUMNS.join(', ')} FROM projects ORDER BY id`).all()).toEqual(rowsBefore);
@@ -176,10 +176,9 @@ describe('Project option CHECK removal migration (033)', () => {
   });
 
   it('removes only the fixed option checks and keeps database defaults', () => {
-    db = openDatabase(path.join(tmpDir, 'current.db'));
     const migrations = copyPre033Migrations(tmpDir);
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'current.db'), migrations);
 
     const tableSql = projectTableSql(db);
     expect(tableSql).not.toMatch(/projects_status|status\s+IN\s*\(/i);
@@ -201,15 +200,14 @@ describe('Project option CHECK removal migration (033)', () => {
   });
 
   it('preserves deleted and empty-table AUTOINCREMENT high-water marks', () => {
-    db = openDatabase(path.join(tmpDir, 'sequence.db'));
     const migrations = copyPre033Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'sequence.db'), migrations);
     db.prepare("INSERT INTO projects (id, title, slug) VALUES (99, 'Deleted', 'deleted')").run();
     db.prepare('DELETE FROM projects').run();
     expect(projectSequence(db)).toBe(99);
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(projectSequence(db)).toBe(99);
     expect(db.prepare("INSERT INTO projects (title, slug) VALUES ('Next', 'next')").run().lastInsertRowid)
@@ -218,16 +216,18 @@ describe('Project option CHECK removal migration (033)', () => {
   });
 
   it('rolls back schema, data, sequence, children, and migration record on failure', () => {
-    db = openDatabase(path.join(tmpDir, 'rollback.db'));
     const migrations = copyPre033Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'rollback.db'), migrations);
     db.prepare("INSERT INTO projects (id, title, slug, status, project_type) VALUES (17, 'Original', 'original', 'ready', 'comic')").run();
     db.prepare("INSERT INTO releases (project_id, title) VALUES (17, 'Child')").run();
     const originalSql = projectTableSql(db);
     const originalSequence = projectSequence(db);
     addMigration(migrations, `${fs.readFileSync(path.join(MIGRATIONS_DIR, MIGRATION_FILENAME), 'utf8')}\nSELECT * FROM migration_failure;\n`);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(projectTableSql(db)).toBe(originalSql);
     expect(db.prepare('SELECT id, status, project_type FROM projects').get())
@@ -244,14 +244,13 @@ describe('Project option CHECK removal migration (033)', () => {
   });
 
   it('is recorded once and not reapplied by repeated migration runs', () => {
-    db = openDatabase(path.join(tmpDir, 'repeat.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'repeat.db'));
     const tableSql = projectTableSql(db);
     const appliedAt = db.prepare('SELECT applied_at FROM schema_migrations WHERE filename = ?')
       .pluck()
       .get(MIGRATION_FILENAME);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(projectTableSql(db)).toBe(tableSql);
     expect(db.prepare('SELECT applied_at FROM schema_migrations WHERE filename = ?').pluck().get(MIGRATION_FILENAME))

@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createConfig } from '../src/config.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { defaultReleaseNotificationPreferences } from '../src/services/release-notification-settings-service.js';
@@ -25,8 +24,8 @@ import { createSmtpSender } from '../src/services/release-notification-transport
 import { createNtfySender } from '../src/services/release-notification-transports/ntfy.js';
 import { createGotifySender } from '../src/services/release-notification-transports/gotify.js';
 import { createWebhookSender } from '../src/services/release-notification-transports/webhook.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const CHANNELS = ['email', 'ntfy', 'gotify', 'webhook'];
 const MINUTE = 60 * 1000;
 
@@ -204,8 +203,7 @@ describe('release notification runtime', () => {
   }
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     clock = local(6, 1, 8);
     core = createReleaseNotificationService({ db, now: () => new Date(clock) });
     recentResults = createReleaseNotificationRecentResultService({ appMetaRepository: createAppMetaRepository(db) });
@@ -1374,8 +1372,7 @@ describe('release notification runtime', () => {
       const outcomes = [];
       for (let hops = 0; hops <= 40; hops += 1) {
         closeDatabase(db);
-        db = openDatabase(':memory:');
-        runMigrations(db, MIGRATIONS_DIR);
+        db = openTestDatabase();
         core = createReleaseNotificationService({ db, now: () => new Date(clock) });
         recentResults = createReleaseNotificationRecentResultService({ appMetaRepository: createAppMetaRepository(db) });
         const { trace, timers, scheduler } = buildWaveRuntime({

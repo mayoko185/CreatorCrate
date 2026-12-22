@@ -8,13 +8,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import { RELEASE_CREATE_OPERATION as TYPE, RELEASE_CREATE_SCOPE as SCOPE } from '../src/services/release-creation-operations.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '6'.repeat(64);
 const T0 = 1_800_000_000_000;
 
@@ -108,15 +108,14 @@ describe('ID-06.1 standard Release creation (keyed POST /releases)', () => {
     fs.mkdirSync(appDataRoot);
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
-    db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     control = { dropNext: null };
     app = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
     }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: PEPPER },
+      authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });

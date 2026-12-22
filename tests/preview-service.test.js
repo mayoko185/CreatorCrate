@@ -2,9 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -58,8 +57,7 @@ import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { encodeImageDerivative, buildDerivativePipeline as sharedDerivativePipeline,
   IMAGE_DERIVATIVE_CONFIG as sharedDerivativeConfig } from '../src/services/image-derivative.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 // Frozen pre-extraction algorithm: compare actual encoded bytes and assembled metadata,
 // independently of the shared implementation under test.
@@ -285,8 +283,7 @@ function makeHarness() {
   fs.mkdirSync(previewRoot, { recursive: true });
 
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = openDatabase(dbPath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(dbPath);
 
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);

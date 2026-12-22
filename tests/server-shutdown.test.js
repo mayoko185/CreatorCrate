@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
 
@@ -27,10 +26,10 @@ beforeEach(async () => {
   ({ createShutdownHandler } = await import('../src/server.js'));
   const database = await import('../src/db.js');
   closeDatabase = database.closeDatabase;
-  db = database.openDatabase(':memory:');
-  database.runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+  const { openTestDatabase } = await import('./helpers/database.js');
+  db = openTestDatabase();
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-shutdown-'));
-  const { createApp } = await import('../src/app.js');
+  const { createApp } = await import('./helpers/app.js');
   const { createProcessingJobService } = await import('../src/services/processing-job-service.js');
   const { createProjectOperationCoordinator } = await import('../src/services/project-operation-coordinator.js');
   const projectOperationCoordinator = createProjectOperationCoordinator();

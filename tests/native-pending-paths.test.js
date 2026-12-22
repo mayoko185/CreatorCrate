@@ -4,9 +4,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { randomBytes } from 'node:crypto';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -35,9 +35,8 @@ import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createNativePendingPaths, pathsIntersect, NativePathPendingError } from '../src/native/pending-paths.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
 const ROOT_LABEL = 'project';
 const hex = () => randomBytes(16).toString('hex');
 
@@ -120,9 +119,7 @@ describe('native pending paths through existing callers', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-native-pending-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'app.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    db.exec(fs.readFileSync(CANDIDATE, 'utf8'));
+    db = openTestDatabase(path.join(tmpDir, 'app.db'));
     fence = createNativePendingPaths(db, { rootLabel: ROOT_LABEL });
 
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));

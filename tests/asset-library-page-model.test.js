@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { fileURLToPath } from 'node:url';
-import { runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
 import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
 import { createAssetWorkflowMetadataService } from '../src/services/asset-workflow-metadata-service.js';
@@ -12,8 +11,7 @@ import { createTagRepository } from '../src/data/tag-repository.js';
 import { formatFileSize } from '../src/services/asset-presentation.js';
 import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { createDatabaseFile } from './helpers/database.js';
 
 function insertProject(db, { title, status = 'tbd', projectType = 'images', archivedAt = null }) {
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -109,12 +107,12 @@ describe('workflow query service — asset library page model', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-library-'));
     executedSql = [];
+    createDatabaseFile(path.join(tmpDir, 'test.db'));
     db = new Database(path.join(tmpDir, 'test.db'), {
       verbose: (sql) => executedSql.push(sql),
     });
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
-    runMigrations(db, MIGRATIONS_DIR);
     projectOptionCatalogueService = createTestProjectOptionCatalogueService(db);
     service = createWorkflowQueryService({ db, projectOptionCatalogueService });
   });

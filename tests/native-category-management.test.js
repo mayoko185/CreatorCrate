@@ -8,13 +8,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
 import {
   CreationAdapterContractError,
-  createCreationOperationOrchestrator,
 } from '../src/services/creation-operation-orchestrator.js';
 import {
   createProjectAssetCategoryCreationAdapters,
@@ -27,8 +24,8 @@ import {
 } from '../src/services/project-asset-category-service.js';
 import { AssetCategoryValidationError } from '../src/services/asset-category-validation.js';
 import { ProjectNotFoundError } from '../src/services/project-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function stand(summaries) {
   const calls = [];
@@ -416,12 +413,11 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-native-category-'));
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
     db.prepare("INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES (1, 'P', 'p', 'tbd', 'images', 'p')").run();
     const repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: '5'.repeat(64), repository });
-    orchestrator = createCreationOperationOrchestrator({
+    const service = createCreationServiceDouble({ installation: '5'.repeat(64), repository });
+    orchestrator = createIssuingOrchestrator({
       db, repository, service, adapters: createProjectAssetCategoryCreationAdapters({ projectsRoot: tmpDir, completion: 'native' }),
     });
     owner = orchestrator.resolveOwnerKey({ auth: { enabled: false }, visitorSecret: 'visitor' });

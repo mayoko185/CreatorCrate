@@ -2,11 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // Phase 10.1A: application startup must receive the derived preview root
 // explicitly, and it must be reachable through app.locals for later services
@@ -27,8 +25,7 @@ describe('preview root wiring (Phase 10.1A)', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
   });
 
   afterEach(() => {

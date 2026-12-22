@@ -8,11 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createProjectAssetCategoryCreationIdentityRecorder,
   createProjectAssetCategoryCreationResultReader,
 } from '../src/data/project-asset-category-creation-identity.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '056_add_project_asset_category_creation_operations.sql';
@@ -54,13 +55,12 @@ describe('migration 056 — disabled Project category creation identity', () => 
     expect(files.at(-2)).toBe('059_add_processing_preset_import_batches.sql');
     expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
     expect(files.at(-6)).toBe('055_add_settings_creation_operations.sql');
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-056')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-056')));
     const projectId = insertProject(db, 'Kept');
     db.prepare(`INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)
       VALUES (?, 'Kept', 'kept-slug', 0, 0)`).run(projectId);
     const before = db.prepare('SELECT * FROM project_asset_categories ORDER BY id').all();
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT * FROM project_asset_categories ORDER BY id').all()).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) FROM project_asset_category_creation_operations').pluck().get()).toBe(0);
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY filename DESC LIMIT 5').pluck().all())
@@ -69,8 +69,7 @@ describe('migration 056 — disabled Project category creation identity', () => 
   });
 
   it('constrains, freezes and cascades identity rows; the reader trusts only the pairing in its Project', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const projectId = insertProject(db, 'Host');
     const otherProjectId = insertProject(db, 'Other');
     const insertCategory = db.prepare(`INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)

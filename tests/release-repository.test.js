@@ -2,16 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
 import Database from 'better-sqlite3';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { getLocalTodayIso } from '../src/util/date.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function sampleProject(overrides = {}) {
   const title = overrides.title ?? 'Test Project';
@@ -65,8 +63,7 @@ describe('release repository', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-repo-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     releaseRepo = createReleaseRepository(db);
     projectRepo = createProjectRepository(db);
     assetRepo = createAssetRepository(db);
@@ -3116,8 +3113,7 @@ describe('release repository dashboard projections', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-dashboard-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     releaseRepo = createReleaseRepository(db);
     projectRepo = createProjectRepository(db);
     assetRepo = createAssetRepository(db);
@@ -3571,8 +3567,7 @@ describe('release repository — listReleaseAssetMembership', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-membership-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     releaseRepo = createReleaseRepository(db);
     projectRepo = createProjectRepository(db);
     pathCounter = 0;

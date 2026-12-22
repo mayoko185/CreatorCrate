@@ -7,18 +7,19 @@ import slugify from '@sindresorhus/slugify';
 import sharp from 'sharp';
 import { build } from 'vite';
 import yazl from 'yazl';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetRepository } from '../../src/data/asset-repository.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { createPreviewService } from '../../src/services/preview-service.js';
 import { formatProjectDirName } from '../../src/storage/project-storage.js';
 import { bindTestProjectOwnership } from '../helpers/project-ownership.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // B6: Asset Details opens its own image (only) in the unified viewer, on the
 // real page with isolated SQLite/filesystem data. The viewer is a single-image
@@ -47,12 +48,11 @@ test.beforeAll(async () => {
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   app = createApp(
     { appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(root, 'previews') },
-    { appDataRoot, authState: { csrfPepper } },
+    { appDataRoot, authentication },
   );
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
@@ -729,13 +729,12 @@ test.describe('C2b: Asset Details Read Comic (compiled bundle)', () => {
     const projectRoot = fileURLToPath(new URL('../../', import.meta.url));
     await build({ root: projectRoot, configFile: path.join(projectRoot, 'vite.config.js'),
       build: { outDir: viteDistRoot }, logLevel: 'silent' });
-    const cdb = openDatabase(path.join(croot, 'test.db'));
-    runMigrations(cdb, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(cAppDataRoot);
+    const cdb = openTestDatabase(path.join(croot, 'test.db'));
+    const authentication = installationAuthentication(cAppDataRoot);
     const runtime = createComicRuntime({ appDataRoot: cAppDataRoot, projectsRoot: cProjectsRoot, cacheOptions: { settleMs: 0 } });
     await runtime.start();
     const capp = createApp({ appName: 'CreatorCrate', db: cdb, projectsRoot: cProjectsRoot, previewRoot: cPreviewRoot }, {
-      appDataRoot: cAppDataRoot, authState: { csrfPepper }, comicRuntime: runtime,
+      appDataRoot: cAppDataRoot, authentication, comicRuntime: runtime,
       startGeneratedImageRebuild: false,
       useViteAssets: true, viteDistRoot,
       assetManifest: createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),

@@ -2,22 +2,21 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 test('Edit Book persists committed title and cover changes while the dialog remains open', async ({ page }) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-edit-autosave-'));
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Original title' });
     app.locals.noteService.createNote({ bookId: book.id, title: 'Ordered Page' });
     const coverExpectations = [];
@@ -216,12 +215,11 @@ test('Edit Book retries acknowledged title and cover presentation with GET only'
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-edit-refresh-retry-'));
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Original title' });
     const coverFile = {
       name: 'retry-cover.png',
@@ -308,12 +306,11 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-edit-stale-cover-'));
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Canonical title' });
     const coverExpectations = [];
     const updateBookWithManagedPrimaryImage = app.locals.bookService.updateBookWithManagedPrimaryImage.bind(app.locals.bookService);

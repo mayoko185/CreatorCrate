@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -71,8 +72,7 @@ describe('asset category assignment baseline schema', () => {
 
   describe('applying from scratch', () => {
     it('records the complete migration sequence', () => {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openTestDatabase(dbPath);
 
       const applied = db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
       expect(applied).toEqual([
@@ -103,8 +103,7 @@ describe('asset category assignment baseline schema', () => {
     });
 
     it('creates category_id and nested_path without natural-sort columns', () => {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openTestDatabase(dbPath);
 
       const columns = db.pragma('table_info(assets)').map((c) => c.name).sort();
       expect(columns).toEqual(EXPECTED_ASSET_COLUMNS);
@@ -112,8 +111,7 @@ describe('asset category assignment baseline schema', () => {
     });
 
     it('passes PRAGMA foreign_key_check on a freshly migrated database', () => {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openTestDatabase(dbPath);
       expect(db.pragma('foreign_key_check')).toEqual([]);
     });
   });
@@ -124,8 +122,7 @@ describe('asset category assignment baseline schema', () => {
     let categoryId;
 
     beforeEach(() => {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openTestDatabase(dbPath);
       projectRepo = createProjectRepository(db);
       const project = createProject(projectRepo, 'Category Owner');
       projectId = project.id;
@@ -195,8 +192,7 @@ describe('asset category assignment baseline schema', () => {
   });
 
   it('upgrades pre-011 assets with NULL generated content identity', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, createPre011MigrationsDir(tmpDir));
+    db = openMigratedDatabase(dbPath, createPre011MigrationsDir(tmpDir));
     const projectRepo = createProjectRepository(db);
     const project = createProject(projectRepo, 'Pre-011 Provenance');
     const assetId = Number(db.prepare(`
@@ -204,7 +200,7 @@ describe('asset category assignment baseline schema', () => {
       VALUES (?, 'Final/legacy.png', 'legacy.png')
     `).run(project.id).lastInsertRowid);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare(`
       SELECT generated_by, generated_source_asset_id, generated_source_relative_path,
@@ -227,8 +223,7 @@ describe('asset category assignment baseline schema', () => {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
 
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(dbPath, legacyMigrationsDir);
     const projectRepo = createProjectRepository(db);
     const project = createProject(projectRepo, 'Watermark Provenance Upgrade');
     const watermarkId = Number(db.prepare(`
@@ -245,7 +240,7 @@ describe('asset category assignment baseline schema', () => {
       VALUES (?, 'archive.zip', 'zip', 'watermark', ?, 1, ?)
     `).run(project.id, 'c'.repeat(64), watermarkId).lastInsertRowid);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare(`
       SELECT generated_watermark_id
@@ -264,8 +259,7 @@ describe('asset category assignment baseline schema', () => {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
 
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(dbPath, legacyMigrationsDir);
     const project = createProject(createProjectRepository(db), 'Preserved Watermarks Category');
     const category = db.prepare(`
       INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)
@@ -285,7 +279,7 @@ describe('asset category assignment baseline schema', () => {
     fs.writeFileSync(projectFile, 'project-local');
     fs.writeFileSync(globalFile, 'global');
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare("SELECT * FROM asset_category_defaults WHERE directory_slug = 'watermarks'").get()).toBeUndefined();
     expect(db.prepare('SELECT * FROM project_asset_categories WHERE id = ?').get(category.id)).toMatchObject(category);

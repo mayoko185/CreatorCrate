@@ -15,6 +15,10 @@ const JS_SOURCE_PATH = path.join(PROJECT_ROOT, 'src', 'static', 'creatorcrate.js
 const LOAD_COUNTER_KEY = '__creatorcrate_browser_smoke_load_count__';
 const DEFAULT_SERVER_START_TIMEOUT_MS = 30_000;
 const SERVER_STOP_TIMEOUT_MS = 10_000;
+// Every server here is the actual application: CreatorCrate Core and the web
+// process it launches, through the commands `pnpm start` and `pnpm dev` run.
+const CORE_UNAVAILABLE = process.platform !== 'linux';
+const CORE_UNAVAILABLE_REASON = 'the application runs only under CreatorCrate Core, on Linux';
 const FRONTEND_RESOURCE_TYPES = new Set([
   'script',
   'stylesheet',
@@ -52,6 +56,8 @@ const test = base.extend({
 });
 
 test.describe('CreatorCrate development browser smoke', () => {
+  test.skip(CORE_UNAVAILABLE, CORE_UNAVAILABLE_REASON);
+
   test('loads Vite development assets, executes application JS/CSS, and opens HMR WebSocket', async ({ page, devServer }) => {
     const diagnostics = observeBrowser(page, devServer.baseURL);
     const navigationCount = trackMainFrameNavigations(page);
@@ -80,30 +86,29 @@ test.describe('CreatorCrate development browser smoke', () => {
     assertNoBrowserDiagnostics(diagnostics);
   });
 
-  test('keeps Project scheduling dropdown content in field items at the review width', async ({ page, devServer }) => {
+  test('keeps Project status, type, and tags dropdown content in field items at the review width', async ({ page, devServer }) => {
     const diagnostics = observeBrowser(page, devServer.baseURL);
     await page.setViewportSize({ width: 1280, height: 800 });
     const response = await page.goto(`${devServer.baseURL}/projects/new`, { waitUntil: 'domcontentloaded' });
     expect(response?.status()).toBe(200);
 
-    const row = page.locator('.project-form .scheduling-row');
-    const items = row.locator(':scope > .field.scheduling-field');
-    await expect(items).toHaveCount(4);
-    await expect(items.nth(0).locator('[data-cc-dropdown-mode="single"]')).toHaveCount(1);
-    await expect(items.nth(1).locator('[data-cc-dropdown-mode="multiple"]')).toHaveCount(1);
-    await expect(items.nth(1).locator('.help-text')).toHaveText('Add new tags in Settings › Tags.');
+    const row = page.locator('.project-form .status-row');
+    const items = row.locator(':scope > .field.status-field');
+    await expect(row).toHaveCount(1);
+    await expect(items).toHaveCount(3);
+    await expect(items.nth(0).locator('#project-status-form[data-cc-dropdown-mode="single"]')).toHaveCount(1);
+    await expect(items.nth(1).locator('#project-type-form[data-cc-dropdown-mode="single"]')).toHaveCount(1);
+    await expect(items.nth(2).locator('#project-tags-form[data-cc-dropdown-mode="multiple"]')).toHaveCount(1);
+    await expect(items.nth(2).locator('.help-text')).toHaveText('Add new tags in Settings › Tags.');
+    for (const index of [0, 1, 2]) await expect(items.nth(index).locator('summary')).toBeVisible();
 
     const layout = await page.evaluate(() => {
-      const rowElement = document.querySelector('.project-form .scheduling-row');
+      const rowElement = document.querySelector('.project-form .status-row');
       const directItems = [...(rowElement?.children || [])];
-      const statusItem = directItems.find((item) => item.querySelector('#project-status-form'));
       const tagsItem = directItems.find((item) => item.querySelector('#project-tags-form'));
-      const plannedDateItem = document.querySelector('#plannedDate')?.closest('.field');
-      const publishedDateItem = document.querySelector('#publishedDate')?.closest('.field');
       const tagsHelp = tagsItem?.querySelector('.help-text');
       const tagsFieldset = tagsItem?.querySelector('fieldset');
-      const tops = [statusItem, tagsItem, plannedDateItem, publishedDateItem]
-        .map((item) => item?.getBoundingClientRect().top || 0);
+      const tops = directItems.map((item) => item.getBoundingClientRect().top);
 
       return {
         directTags: directItems.map((item) => item.tagName),
@@ -113,22 +118,22 @@ test.describe('CreatorCrate development browser smoke', () => {
           >= (tagsFieldset?.getBoundingClientRect().bottom || 0),
       };
     });
-    expect(layout.directTags).toEqual(['DIV', 'DIV', 'DIV', 'DIV']);
+    expect(layout.directTags).toEqual(['DIV', 'DIV', 'DIV']);
     expect(layout.sameRow).toBe(true);
     expect(layout.tagsHelpIsRowChild).toBe(false);
     expect(layout.tagsHelpBelowControl).toBe(true);
     assertNoBrowserDiagnostics(diagnostics);
 
+    // An omitted status takes the saved default, so only a status outside the
+    // catalogue is refused.
     await page.locator('#project-form').evaluate((form) => {
-      form.querySelectorAll('input[name="status"]').forEach((input) => {
-        input.checked = false;
-      });
+      form.querySelector('input[name="status"]:checked').value = 'not-a-status';
       form.submit();
     });
     await expect(page.locator('#status-error')).toBeVisible();
 
     const errorPlacement = await page.evaluate(() => {
-      const rowElement = document.querySelector('.project-form .scheduling-row');
+      const rowElement = document.querySelector('.project-form .status-row');
       const statusItem = [...(rowElement?.children || [])]
         .find((item) => item.querySelector('#project-status-form'));
       const error = document.querySelector('#status-error');
@@ -160,8 +165,7 @@ test.describe('CreatorCrate development browser smoke', () => {
     expect(categoryId).toMatch(/^[1-9]\d*$/);
     expect(categorySlug).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 
-    const projectDirectory = (await fs.readdir(devServer.projectsRoot, { withFileTypes: true }))
-      .find((entry) => entry.isDirectory());
+    const projectDirectory = await findProjectDirectory(devServer.projectsRoot);
     expect(projectDirectory).toBeDefined();
     const projectPath = path.join(devServer.projectsRoot, projectDirectory.name);
     const filenames = [
@@ -268,8 +272,7 @@ test.describe('CreatorCrate development browser smoke', () => {
     const categoryCard = page.locator('[data-category-id]').first();
     const categoryId = await categoryCard.getAttribute('data-category-id');
     const categorySlug = (await categoryCard.locator('.category-management-slug code').textContent()).trim();
-    const projectDirectory = (await fs.readdir(devServer.projectsRoot, { withFileTypes: true }))
-      .find((entry) => entry.isDirectory());
+    const projectDirectory = await findProjectDirectory(devServer.projectsRoot);
     const projectPath = path.join(devServer.projectsRoot, projectDirectory.name);
     const filenames = ['alpha.txt', 'bravo.txt', 'charlie.txt'];
     for (const [index, filename] of filenames.entries()) {
@@ -2553,14 +2556,14 @@ test.describe('CreatorCrate development browser smoke', () => {
     try {
       await fs.writeFile(JS_SOURCE_PATH, probeJs);
 
-      await expect.poll(
-        () => readLoadCount(page),
-        { timeout: 30_000 },
-      ).toBeGreaterThan(initialLoadCount);
+      // Observe the reload from outside the page first: a read inside it fails
+      // while the navigation destroys the previous document.
       await expect.poll(
         () => navigationCount(),
-        { timeout: 15_000 },
+        { timeout: 30_000 },
       ).toBeGreaterThan(initialNavigationCount);
+      await page.waitForLoadState('domcontentloaded', { timeout: 15_000 });
+      expect(await readLoadCount(page)).toBeGreaterThan(initialLoadCount);
       await expect(page.locator('h1')).toHaveText('Projects');
       await expect.poll(() => readBodyBackground(page)).toBe('rgb(13, 15, 19)');
 
@@ -2600,6 +2603,8 @@ test.describe('CreatorCrate development browser smoke', () => {
 });
 
 test.describe('CreatorCrate production browser smoke', () => {
+  test.skip(CORE_UNAVAILABLE, CORE_UNAVAILABLE_REASON);
+
   test('contains Notes heading action tooltips at desktop and narrow widths', async ({ page, productionServer }) => {
     const baseURL = productionServer.baseURL;
     const firstBookId = await createBrowserBook(page, baseURL, `Tooltip Book One ${Date.now()}`);
@@ -2776,28 +2781,31 @@ async function startCreatorCrateServer({ nodeEnv }) {
   const appDataRoot = path.join(tempRoot, 'app');
   const projectsRoot = path.join(tempRoot, 'projects');
   const databasePath = path.join(appDataRoot, 'creatorcrate.db');
+  // Core refuses an installation inside its own temporary storage, which would
+  // reach the reserved authentication storage; this root is in the system one.
+  const temporaryRoot = path.join(tempRoot, 'tmp');
   await fs.mkdir(appDataRoot, { recursive: true });
   await fs.mkdir(projectsRoot, { recursive: true });
+  await fs.mkdir(temporaryRoot, { recursive: true });
 
   const port = await findFreePort();
   const baseURL = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, ['src/server.js'], {
+  const child = spawn(process.execPath, ['scripts/start.js', nodeEnv === 'production' ? 'start' : 'dev'], {
     cwd: PROJECT_ROOT,
     env: {
       ...process.env,
-      NODE_ENV: nodeEnv,
       PORT: String(port),
       APP_NAME: 'CreatorCrate Browser Smoke',
       APP_DATA_ROOT: appDataRoot,
       PROJECTS_ROOT: projectsRoot,
       DATABASE_PATH: databasePath,
+      TMPDIR: temporaryRoot,
       AUTO_SCAN_INTERVAL_MINUTES: '',
       COOKIE_SECURE: 'false',
       TRUST_PROXY: 'false',
       HSTS_ENABLED: 'false',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
   });
 
   let stdout = '';
@@ -2874,30 +2882,15 @@ async function findFreePort() {
 async function stopProcess(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
 
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    // The process may have exited between the state check and kill().
+  child.kill('SIGTERM');
+  if (await waitForExit(child, SERVER_STOP_TIMEOUT_MS)) {
+    // Core exits 0 only after its web process ended and the installation was released.
+    if (child.exitCode !== 0) throw new Error(`CreatorCrate stopped with code=${child.exitCode}, signal=${child.signalCode}.`);
+    return;
   }
 
-  if (await waitForExit(child, SERVER_STOP_TIMEOUT_MS)) return;
-
-  if (process.platform === 'win32') {
-    try {
-      await execFileAsync('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
-        windowsHide: true,
-      });
-    } catch {
-      // A concurrently exiting process is already clean enough to ignore.
-    }
-  } else {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // A concurrently exiting process is already clean enough to ignore.
-    }
-  }
-
+  // The web process dies with Core.
+  child.kill('SIGKILL');
   if (!await waitForExit(child, SERVER_STOP_TIMEOUT_MS)) {
     throw new Error(`Could not terminate CreatorCrate server process ${child.pid}.`);
   }
@@ -3190,9 +3183,14 @@ async function applyProjectSortFilter(page) {
   return response;
 }
 
+// Core keeps its own reserved workspace beside the project directories.
+async function findProjectDirectory(projectsRoot) {
+  const entries = await fs.readdir(projectsRoot, { withFileTypes: true });
+  return entries.find((entry) => entry.isDirectory() && !entry.name.startsWith('.creatorcrate-'));
+}
+
 async function createAndScanBrowserPickerAssets(page, baseURL, projectsRoot, projectId) {
-  const projectDirectories = await fs.readdir(projectsRoot, { withFileTypes: true });
-  const projectDirectory = projectDirectories.find((entry) => entry.isDirectory());
+  const projectDirectory = await findProjectDirectory(projectsRoot);
   expect(projectDirectory).toBeDefined();
   const projectPath = path.join(projectsRoot, projectDirectory.name);
   const assetFiles = Array.from({ length: 25 }, (_value, index) => (

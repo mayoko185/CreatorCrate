@@ -9,16 +9,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function extractElement(html, tag, className) {
   return html.match(new RegExp(`<${tag} class="[^"]*${className}[^"]*"[\\s\\S]*?<\\/${tag}>`))?.[0] || '';
@@ -85,12 +83,11 @@ describe('intentional asset-browser parity: releases vs projects', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
 
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     const { agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot);
 

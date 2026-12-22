@@ -2,23 +2,22 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 for (const javaScriptEnabled of [false, true]) {
   test(`New Book without a cover: keyed with JavaScript, refused 428 without (JavaScript=${javaScriptEnabled})`, async ({ browser }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-optional-cover-'));
-    const db = openDatabase(':memory:');
+    const db = openTestDatabase();
     let server, context;
     try {
       const projectsRoot = path.join(root, 'projects');
       const appDataRoot = path.join(root, 'app');
       fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-      runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-      const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-      const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+      const authentication = installationAuthentication(appDataRoot);
+      const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
       server = app.listen(0, '127.0.0.1');
       await new Promise(resolve => server.once('listening', resolve));
       context = await browser.newContext({ javaScriptEnabled });

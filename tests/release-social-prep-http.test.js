@@ -2,20 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { createSocialPrepService } from '../src/services/social-prep-service.js';
 import { createSocialPrepSettingsService } from '../src/services/social-prep-settings-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('release Social Preparation publishing', () => {
   let app;
@@ -35,8 +33,7 @@ describe('release Social Preparation publishing', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
     const appMetaRepository = createAppMetaRepository(db);
     socialPrepSettingsService = createSocialPrepSettingsService({ appMetaRepository });
@@ -61,12 +58,12 @@ describe('release Social Preparation publishing', () => {
       },
     };
 
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
       {
         appDataRoot,
-        authState: { csrfPepper },
+        authentication,
         releaseService,
         socialPrepSettingsService,
         socialPrepRepository,

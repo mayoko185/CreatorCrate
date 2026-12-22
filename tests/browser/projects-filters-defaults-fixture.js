@@ -2,11 +2,11 @@ import { expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 /*
  * WP10b — shared isolated fixture for the Projects Filters & Defaults
@@ -27,12 +27,11 @@ export function createProjectsFixture(label) {
     const appDataRoot = path.join(state.root, 'app');
     fs.mkdirSync(state.projectsRoot);
     fs.mkdirSync(appDataRoot);
-    state.db = openDatabase(path.join(state.root, 'test.db'));
-    runMigrations(state.db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    state.db = openTestDatabase(path.join(state.root, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     state.app = createApp(
       { appName: 'CreatorCrate', db: state.db, projectsRoot: state.projectsRoot, previewRoot: path.join(state.root, 'previews') },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     state.server = state.app.listen(0, '127.0.0.1');
     await new Promise((resolve) => state.server.once('listening', resolve));

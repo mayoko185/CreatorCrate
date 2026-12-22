@@ -104,14 +104,3 @@ export function createNoteDeletionSnapshotRepository(db) {
     },
   };
 }
-
-/**
- * Remove every Undo opportunity from a staged backup restore. Backups carry the
- * snapshots live when they were taken, and the signing secret lives outside the
- * database, so without this a restored file would resurrect old opportunities.
- * The staged file has already been migrated, so backups older than the table
- * arrive here with it present and empty. Never call this on an ordinary open.
- */
-export function invalidateNoteDeletionSnapshotsForRestore(db) {
-  return db.prepare('DELETE FROM note_deletion_snapshots').run().changes;
-}

@@ -1,6 +1,5 @@
 import path from 'node:path';
 import process from 'node:process';
-import { credentialFilePathForRoot } from './auth/credential-provider.js';
 
 const DEFAULTS = {
   NODE_ENV: 'development',
@@ -173,12 +172,6 @@ export function createConfig(rawEnv = process.env) {
   const previewRoot = path.join(appDataRoot, 'previews');
   const managedAssetRoot = path.join(appDataRoot, 'assets');
 
-  // Phase 11.1: backup directory derives from APP_DATA_ROOT/backups.
-  // Not directly configurable — it is a derived, owned directory of the app.
-  // Contains SQLite application-data backups only; PROJECTS_ROOT media files
-  // are never included.
-  const backupDir = path.join(appDataRoot, 'backups');
-
   // Phase 11.3: number of managed backups to retain after each successful
   // backup. Must be a non-negative integer; 0 disables automatic pruning
   // (all managed backups are kept indefinitely) rather than being treated
@@ -206,10 +199,9 @@ export function createConfig(rawEnv = process.env) {
     );
   }
 
-  // ─── Phase 13: authentication settings (identity is managed, not env) ──
-  // Authentication is optional and browser-managed (see src/auth/auth-state.js
-  // and src/auth/auth-transition-service.js) — username, password hash, and
-  // session secret are never read from the environment. Only genuinely
+  // ─── Authentication settings (identity is managed, not env) ──
+  // Authentication is optional and browser-managed, and owned by Core —
+  // credentials and secrets are never read from the environment. Only genuinely
   // deployment-level settings live here, and they apply regardless of
   // whether authentication is currently enabled.
 
@@ -248,8 +240,6 @@ export function createConfig(rawEnv = process.env) {
   }
   const persistDebugLogs = persistDebugLogsRaw === 'true';
 
-  const managedCredentialPath = credentialFilePathForRoot(appDataRoot);
-
   const releaseNotifications = parseReleaseNotificationConfig(rawEnv);
 
   return Object.freeze({
@@ -261,7 +251,6 @@ export function createConfig(rawEnv = process.env) {
     databasePath,
     previewRoot,
     managedAssetRoot,
-    backupDir,
     backupRetentionCount,
     autoScanIntervalMinutes,
     persistDebugLogs,
@@ -271,7 +260,6 @@ export function createConfig(rawEnv = process.env) {
       cookieSecure,
       trustProxy,
       hstsEnabled,
-      managedCredentialPath,
     }),
   });
 }

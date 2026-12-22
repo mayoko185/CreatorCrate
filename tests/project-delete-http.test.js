@@ -2,11 +2,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP11A-2: the existing Project Delete route answers the Edit Project
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -15,7 +15,6 @@ import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 // /projects, error pages) is unchanged. Every reported outcome is checked
 // against the database and the disposable projects folder.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MARKER = '.creatorcrate-owner';
 
 describe('Project Delete — enhanced JSON and native', () => {
@@ -34,8 +33,7 @@ describe('Project Delete — enhanced JSON and native', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     maintenanceState = { active: false };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       authConfig: AUTH_CONFIG, maintenanceState,

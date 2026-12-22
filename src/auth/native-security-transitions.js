@@ -108,7 +108,8 @@ export function createNativeSecurityTransitions({ authority, currentMode, beginR
       }
       const decided = await decide();
       if (decided.outcome === 'committed') return adoptOrBlock(kind === 'enable', owner, kind);
-      if (decided.outcome === 'uncertain') return settleUncertain(kind, owner);
+      // Awaited: `finally` releases the maintenance owner adoption needs.
+      if (decided.outcome === 'uncertain') return await settleUncertain(kind, owner);
       return decided;
     } catch (error) {
       if (error instanceof NativeAuthorityUnavailableError && owner !== null) {
@@ -116,7 +117,7 @@ export function createNativeSecurityTransitions({ authority, currentMode, beginR
         // reached the owner, so nothing changed.
         if (error.code === 'busy') return { outcome: 'busy' };
         // Otherwise the request may have reached the owner.
-        return settleUncertain(kind, owner);
+        return await settleUncertain(kind, owner);
       }
       throw error;
     } finally {

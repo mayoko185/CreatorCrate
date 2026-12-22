@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createNoteRepository } from '../src/data/note-repository.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '050_add_note_creation_operations.sql';
@@ -43,12 +44,11 @@ describe('migration 050 — note creation identity', () => {
   }
 
   it('upgrades a populated database without changing existing Notes, and adds no identity rows', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-050')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-050')));
     seedNotes();
     const before = db.prepare('SELECT * FROM notes ORDER BY id').all();
     const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'notes'").pluck().get();
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT * FROM notes ORDER BY id').all()).toEqual(before);
     expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'notes'").pluck().get()).toBe(sequence);
     expect(db.prepare('SELECT COUNT(*) FROM note_creation_operations').pluck().get()).toBe(0);
@@ -70,8 +70,7 @@ describe('migration 050 — note creation identity', () => {
   });
 
   it('constrains, cascades and freezes identity rows; Undo carries the identity', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const { ids: [first, second] } = seedNotes();
     const repo = createNoteRepository(db);
     repo.recordCreationOperation(first, OP);

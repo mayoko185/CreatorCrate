@@ -6,15 +6,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createCreationOperationRepository,
-  rotateCreationGenerationForRestore,
 } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
+import { rotateRestoredGeneration } from './helpers/native-restore-double.js';
 import {
-  createCreationOperationOrchestrator,
   defineCreationAdapter,
   CreationAdapterContractError,
   CreationRefusal,
@@ -23,8 +20,9 @@ import {
   addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE,
 } from './helpers/creation-fixture-domain.js';
 import crypto from 'node:crypto';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '3'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -42,8 +40,8 @@ describe('creation orchestration (ID-02)', () => {
 
   function build(adapters = [createWidgetAdapter(hooks)]) {
     const repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => clock });
-    return createCreationOperationOrchestrator({
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => clock });
+    return createIssuingOrchestrator({
       db, repository, service, adapters, applicationLogger: { error: (r) => logged.push(r), warn: (r) => logged.push(r) },
     });
   }
@@ -56,8 +54,7 @@ describe('creation orchestration (ID-02)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-orch-'));
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
     installFixtureSchema(db);
     addShelf(db, 1);
     addShelf(db, 2);
@@ -362,7 +359,7 @@ describe('creation orchestration (ID-02)', () => {
   it('a generation rotation between admission and completion fences the write', () => {
     const { ticket, operationId } = issue();
     const admitted = orchestrator.admit({ ticket, ownerKey: ownerA, operationType: WIDGET_TYPE, scope: SCOPE, input: { title: 'Fenced' } });
-    rotateCreationGenerationForRestore(db, { randomBytes: crypto.randomBytes });
+    rotateRestoredGeneration(db);
     expect(orchestrator.complete(admitted.admission)).toMatchObject({ disposition: 'historical', executable: false, state: 'accepted' });
     expect(deliver(ticket, { title: 'Fenced' }).disposition).toBe('historical');
     expect(orchestrator.close({ ticket, ownerKey: ownerA }).disposition).toBe('historical');
@@ -400,11 +397,11 @@ describe('creation orchestration (ID-02)', () => {
 
   it('foundation change: service.now() exposes the injected clock and validates it', () => {
     const repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => clock });
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => clock });
     expect(service.now()).toBe(T0);
     clock = T0 + 5;
     expect(service.now()).toBe(T0 + 5);
-    const broken = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => -1 });
+    const broken = createCreationServiceDouble({ installation: PEPPER, repository, now: () => -1 });
     expect(() => broken.now()).toThrow();
     // purpose:'admit' still refuses an expired ticket; retries of admitted
     // operations go through orchestration, which never uses it.

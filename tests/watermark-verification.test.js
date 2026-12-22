@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -27,6 +27,7 @@ import { createProjectDirectoryOwnershipRepository } from '../src/data/project-d
 import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { stagingWorkspaces } from './helpers/processing-staging.js';
+import { openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -231,8 +232,7 @@ describe('watermark verification', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wm-verify-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     categoryRepository = createAssetCategoryRepository(db);
@@ -1525,8 +1525,7 @@ describe('watermark verification', () => {
     });
 
     it('adds generated_variant column on clean install', () => {
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, MIGRATIONS_DIR);
+      migrationDb = openTestDatabase(migrationDbPath);
       const columns = migrationDb.prepare("SELECT name FROM pragma_table_info('assets')").pluck().all();
       expect(columns).toContain('generated_variant');
     });
@@ -1539,16 +1538,14 @@ describe('watermark verification', () => {
         path.join(legacyDir, '011_add_watermark_asset_provenance.sql'),
       );
 
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, legacyDir);
+      migrationDb = openMigratedDatabase(migrationDbPath, legacyDir);
 
       const appliedBefore = migrationDb.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
       expect(appliedBefore).not.toContain('012_add_watermark_generated_variant.sql');
       expect(migrationDb.prepare("SELECT name FROM pragma_table_info('assets')").pluck().all()).not.toContain('generated_variant');
 
       closeDatabase(migrationDb);
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, MIGRATIONS_DIR);
+      migrationDb = openMigratedDatabase(migrationDbPath);
 
       const appliedAfter = migrationDb.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
       expect(appliedAfter).toContain('012_add_watermark_generated_variant.sql');
@@ -1562,8 +1559,7 @@ describe('watermark verification', () => {
         path.join(legacyDir, '011_add_watermark_asset_provenance.sql'),
       );
 
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, legacyDir);
+      migrationDb = openMigratedDatabase(migrationDbPath, legacyDir);
 
       // Insert a historical row with watermark provenance (no generated_variant column yet)
       const projectId = migrationDb.prepare("INSERT INTO projects (title, slug, status) VALUES ('Hist', 'hist', 'tbd') RETURNING id").get().id;
@@ -1577,8 +1573,7 @@ describe('watermark verification', () => {
       `).run(projectId, projectId, historicalHash);
 
       closeDatabase(migrationDb);
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, MIGRATIONS_DIR);
+      migrationDb = openMigratedDatabase(migrationDbPath);
 
       const row = migrationDb.prepare('SELECT * FROM assets WHERE relative_path = ?').get('Final/hist.png');
       expect(row).toBeTruthy();
@@ -1651,16 +1646,14 @@ describe('watermark verification', () => {
       ]) {
         fs.copyFileSync(path.join(MIGRATIONS_DIR, migration), path.join(legacyDir, migration));
       }
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, legacyDir);
+      migrationDb = openMigratedDatabase(migrationDbPath, legacyDir);
       const projectId = migrationDb.prepare("INSERT INTO projects (title, slug, status) VALUES ('Artifact upgrade', 'artifact-upgrade', 'tbd') RETURNING id").get().id;
       migrationDb.prepare(`
         INSERT INTO assets (project_id, relative_path, filename, extension, mime_type, size_bytes, is_present, last_seen_at)
         VALUES (?, 'Final/existing.png', 'existing.png', 'png', 'image/png', 1, 1, datetime('now'))
       `).run(projectId);
       closeDatabase(migrationDb);
-      migrationDb = openDatabase(migrationDbPath);
-      runMigrations(migrationDb, MIGRATIONS_DIR);
+      migrationDb = openMigratedDatabase(migrationDbPath);
 
       expect(migrationDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'generated_artifacts'").pluck().get())
         .toBe('generated_artifacts');

@@ -143,26 +143,11 @@ describe('createConfig', () => {
     expect(config.previewRoot.length).toBeGreaterThan(0);
   });
 
-  // ─── Backup directory (Phase 11.1) ────────────────────────────────────
-
-  it('derives backupDir as APP_DATA_ROOT/backups by default', () => {
-    const config = createConfig(
-      env({ APP_DATA_ROOT: '/tmp/app', DATABASE_PATH: '/tmp/app/creatorcrate.db' })
-    );
-    expect(config.backupDir).toBe(path.resolve('/tmp/app', 'backups'));
-  });
-
-  it('backupDir is always nested under appDataRoot, not directly configurable', () => {
-    const config = createConfig(
-      env({
-        APP_DATA_ROOT: '/tmp/app',
-        PROJECTS_ROOT: '/tmp/elsewhere',
-        DATABASE_PATH: '/tmp/app/creatorcrate.db',
-      })
-    );
-    expect(config.backupDir).toBe(path.join(config.appDataRoot, 'backups'));
-    expect(config.backupDir).not.toBe(config.projectsRoot);
-    expect(config.backupDir).not.toBe(config.previewRoot);
+  // Core resolves and contains the managed backup directory beneath
+  // APP_DATA_ROOT; it is neither configurable nor carried in the configuration.
+  it('exposes no backup directory setting', () => {
+    const config = createConfig(env({ BACKUP_DIR: '/tmp/elsewhere' }));
+    expect(config).not.toHaveProperty('backupDir');
   });
 
   // ─── Backup retention (Phase 11.3) ────────────────────────────────────
@@ -224,8 +209,7 @@ describe('createConfig', () => {
 
   // ─── Authentication settings (Phase 13: optional, browser-managed) ────
   // Identity (username/password hash) and the session secret are no longer
-  // environment configuration at all — see src/auth/auth-state.js and
-  // src/auth/credential-provider.js. config.auth is settings-only.
+  // configuration at all: Core owns them. config.auth is settings-only.
 
   it('parses auth settings with conservative defaults and no identity fields', () => {
     const config = createConfig(env());
@@ -233,7 +217,7 @@ describe('createConfig', () => {
     expect(config.auth.cookieSecure).toBe(false);
     expect(config.auth.trustProxy).toBe(false);
     expect(config.auth.hstsEnabled).toBe(false);
-    expect(config.auth.managedCredentialPath).toBe(path.join(config.appDataRoot, 'operator-credential.json'));
+    expect(Object.keys(config.auth).sort()).toEqual(['cookieSecure', 'hstsEnabled', 'sessionTtlHours', 'trustProxy']);
     expect(Object.isFrozen(config.auth)).toBe(true);
     expect(config.auth.username).toBeUndefined();
     expect(config.auth.passwordHash).toBeUndefined();

@@ -25,13 +25,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 const STYLESHEET_PATH = fileURLToPath(new URL('../src/static/creatorcrate.css', import.meta.url));
 const SERVED_CSS = fs.readFileSync(STYLESHEET_PATH, 'utf8');
@@ -116,11 +117,10 @@ describe('Phase 10.6A: keyboard and focus-state hardening', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     // The installation secret makes creation operations available, so the
     // fixture Release is created the way every caller creates one (keyed).
-    app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+    app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
 
     const auth = await authenticate(app);
     agent = auth.agent;

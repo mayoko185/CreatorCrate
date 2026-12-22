@@ -6,13 +6,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
+import { closeDatabase } from '../src/db.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { createCreationOperationRepository, readCreationGeneration } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator, CreationAdmissionError } from '../src/services/creation-operation-orchestrator.js';
+import { CreationAdmissionError } from '../src/services/creation-operation-orchestrator.js';
 import { addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '4'.repeat(64);
@@ -29,8 +29,8 @@ describe('creation orchestration across managed restore (ID-02)', () => {
 
   const build = (connection, installationSecret = PEPPER) => {
     const repository = createCreationOperationRepository(connection);
-    const service = createCreationOperationService({ installationSecret, repository, now: () => clock });
-    return createCreationOperationOrchestrator({ db: connection, repository, service, adapters: [createWidgetAdapter()] });
+    const service = createCreationServiceDouble({ installation: installationSecret, repository, now: () => clock });
+    return createIssuingOrchestrator({ db: connection, repository, service, adapters: [createWidgetAdapter()] });
   };
   const ownerOf = (orchestrator) => orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'admin' } });
   const request = (orchestrator, ticket, title) => ({
@@ -38,17 +38,7 @@ describe('creation orchestration across managed restore (ID-02)', () => {
   });
 
   async function restore(filename) {
-    const connection = db;
-    const owner = beginReplacementMaintenance(connection, () => db === connection && connection.open);
-    try {
-      const result = await backupService.restoreBackup(filename, connection, owner);
-      db = result.db;
-    } catch (error) {
-      if (error instanceof BackupError && error.db) db = error.db;
-      throw error;
-    } finally {
-      owner.release();
-    }
+    db = await backupService.restoreInto(filename, db);
   }
 
   beforeEach(() => {
@@ -56,11 +46,10 @@ describe('creation orchestration across managed restore (ID-02)', () => {
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot);
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     installFixtureSchema(db);
     addShelf(db, 1);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
   });
 
   afterEach(() => {

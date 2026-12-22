@@ -2,19 +2,19 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createAssetRepository } from '../../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../../src/data/project-directory-ownership-repository.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
 import { createAutoRenameService } from '../../src/services/auto-rename-service.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // An Auto Rename Apply whose answer is lost, unreadable or delayed, in real
 // Chromium against the real Auto Rename service. Its outcome is settled only by
@@ -43,8 +43,7 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
+  db = openTestDatabase(path.join(root, 'test.db'));
   const autoRenameService = createAutoRenameService({
     projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
     projectRepository: createProjectRepository(db),
@@ -62,9 +61,9 @@ test.beforeAll(async () => {
       },
     },
   });
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const authentication = installationAuthentication(appDataRoot);
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot, autoRenameService,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot, autoRenameService,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });

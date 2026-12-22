@@ -1,11 +1,10 @@
 /**
- * The Settings Backup service of the connected composition (DBF-L4-WP3,
- * L4-WP3-D01): a thin client of the native worker, which permanently owns the
- * managed application database Backups (native/creatorcrate-native/src/backup.rs)
- * and their Restore (src/restore.rs). Nothing here opens, copies,
- * validates, lists, deletes, prunes or restores a Backup, and nothing falls
- * back to the outgoing Node.js implementation (src/services/backup-service.js),
- * which serves only the non-hosted composition.
+ * The Settings Backup service (L4-WP3-D01): a thin client of the native
+ * worker, the only authority over the managed application database Backups
+ * (native/creatorcrate-native/src/backup.rs) and their Restore
+ * (src/restore.rs). Nothing here opens, copies, validates, lists, deletes,
+ * prunes or restores a Backup, and there is no other implementation to fall
+ * back to.
  *
  * Creation and deletion change the managed directory: each is one phased
  * `database_backup` job, submitted and authorized under the calling web
@@ -295,7 +294,6 @@ export function createNativeBackupService({ connection = null, channel: given = 
   }
 
   return Object.freeze({
-    native: true,
     createBackup,
     deleteBackup,
     prepareRestore,

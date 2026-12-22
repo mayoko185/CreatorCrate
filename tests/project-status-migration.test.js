@@ -2,10 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import Database from 'better-sqlite3';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 // The projects.status CHECK as it shipped BEFORE 002_add_completed_status.sql.
 // Used only to reconstruct the pre-migration database for the upgrade test.
@@ -81,8 +80,7 @@ describe('projects status migration (002_add_completed_status)', () => {
   });
 
   it('fresh install applies all migrations and includes completed in the CHECK', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual([
@@ -106,9 +104,9 @@ describe('projects status migration (002_add_completed_status)', () => {
   });
 
   it('upgrades an existing database without losing projects, releases, or assets', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
+    db = new Database(path.join(tmpDir, 'upgrade.db'));
     // Reconstruct a pre-002 database: old projects schema + children, with 001
-    // already recorded as applied so the runner skips it and only applies 002.
+    // already recorded as applied so Core skips it and applies the later ones.
     db.exec(`
       CREATE TABLE schema_migrations (filename TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
       INSERT INTO schema_migrations (filename, applied_at) VALUES ('001_initial.sql', datetime('now'));
@@ -128,7 +126,7 @@ describe('projects status migration (002_add_completed_status)', () => {
     ).toThrow();
 
     // Run pending migrations — 002 updates status and 003 removes priority.
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual([
@@ -157,15 +155,14 @@ describe('projects status migration (002_add_completed_status)', () => {
   });
 
   it('is idempotent across repeated migration runs', () => {
-    db = openDatabase(path.join(tmpDir, 'repeat.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'repeat.db'));
     const checkValuesAfterFirst = projectsStatusCheckValues(db);
     const appliedAfterFirst = db
       .prepare('SELECT filename FROM schema_migrations ORDER BY rowid')
       .pluck()
       .all();
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual(appliedAfterFirst);

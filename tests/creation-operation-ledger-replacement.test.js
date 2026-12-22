@@ -8,16 +8,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
 import {
   addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE,
 } from './helpers/creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '3'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -88,14 +86,13 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-replace-'));
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
     installFixtureSchema(db);
     addShelf(db, 1);
     clock = T0;
     repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => clock });
-    orchestrator = createCreationOperationOrchestrator({ db, repository, service, adapters: [createWidgetAdapter()] });
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => clock });
+    orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: [createWidgetAdapter()] });
     ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'admin' } });
   });
 

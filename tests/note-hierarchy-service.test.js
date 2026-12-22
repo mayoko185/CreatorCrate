@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
@@ -13,8 +12,8 @@ import { createProjectRepository } from '../src/data/project-repository.js';
 import { buildCurrentBookHierarchy, BookHierarchyValidationError } from '../src/services/book-hierarchy.js';
 import { BookContentIntegrityError } from '../src/services/book-service.js';
 import { createNoteService } from '../src/services/note-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const page = (id) => ({ type: 'page', id });
 const chapter = (id, pages = []) => ({ type: 'chapter', id, pages });
 
@@ -28,8 +27,7 @@ describe('Note service aggregate Book hierarchy persistence', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-hierarchy-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repositories = {
       bookRepository: createBookRepository(db),
       bookContentRepository: createBookContentRepository(db),

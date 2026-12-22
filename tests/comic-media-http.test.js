@@ -21,6 +21,7 @@ import sharp from 'sharp';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 
 // Every recover() on Windows reads the cache path's ACLs through Windows PowerShell.
 if (process.platform === 'win32') vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
@@ -46,10 +47,10 @@ vi.mock('../src/storage/asset-file.js', async (importOriginal) => {
   };
 });
 
-const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
-const { createApp } = await import('../src/app.js');
-const { createApplicationContext } = await import('../src/app-context.js');
-const { ensureAuthEnablement } = await import('../src/auth/auth-state.js');
+const { closeDatabase } = await import('../src/db.js');
+const { openTestDatabase } = await import('./helpers/database.js');
+const { createApp } = await import('./helpers/app.js');
+const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
 const { createAssetRepository } = await import('../src/data/asset-repository.js');
 const { formatProjectDirName } = await import('../src/storage/project-storage.js');
@@ -100,16 +101,15 @@ function makeHarness({ runtimeOptions, appOptions = () => ({}) } = {}) {
   const previewRoot = path.join(appDataRoot, 'previews');
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(previewRoot, { recursive: true });
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-  const db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-  runMigrations(db, MIGRATIONS_DIR);
+  const authentication = installationAuthentication(appDataRoot);
+  const db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
   const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 }, ...runtimeOptions });
   const servers = [];
 
   const h = {
-    tmpDir, appDataRoot, projectsRoot, previewRoot, db, runtime, csrfPepper, app: null,
+    tmpDir, appDataRoot, projectsRoot, previewRoot, db, runtime, app: null,
     previewService: null,
     async start() {
       await runtime.start();
@@ -119,7 +119,7 @@ function makeHarness({ runtimeOptions, appOptions = () => ({}) } = {}) {
     },
     buildApp(extra = {}) {
       return createApp({ appName: APP_NAME, db, projectsRoot, previewRoot }, {
-        appDataRoot, authState: { csrfPepper }, comicRuntime: runtime, previewService: h.previewService,
+        appDataRoot, authentication, comicRuntime: runtime, previewService: h.previewService,
         ...appOptions(h), ...extra,
       });
     },
@@ -904,7 +904,6 @@ describe('application integration', () => {
       appOpts: {
         appDataRoot: ctxHarness.appDataRoot, databasePath: path.join(ctxHarness.appDataRoot, 'creatorcrate.db'),
         migrationsDir: MIGRATIONS_DIR, maintenanceState: { active: false }, comicRuntime: ctxHarness.runtime,
-        authState: { csrfPepper: ctxHarness.csrfPepper },
       },
     }, ctxHarness.db);
     const handler = (req, res) => context.handleRequest(req, res);
@@ -914,8 +913,7 @@ describe('application integration', () => {
       await context.projectOwnershipAdoption?.waitForIdle();
       await context.legacyManifestCleanup?.waitForIdle();
     };
-    const replacement = openDatabase(path.join(ctxHarness.tmpDir, 'replacement.db'));
-    runMigrations(replacement, MIGRATIONS_DIR);
+    const replacement = openTestDatabase(path.join(ctxHarness.tmpDir, 'replacement.db'), { ownGeneration: true });
     try {
       const comic = ctxHarness.addAsset('Context', 'book.cbz', archives.cbz, CBZ_MIME);
       const { pages } = await manifestOf(handler, comic.base);
@@ -924,7 +922,7 @@ describe('application integration', () => {
       // Auth reconfiguration rebuilds the graph; the same revision stays valid there.
       const before = context.comicMediaService;
       await idle();
-      context.replaceAuthConfig(null);
+      expect(await enableAuthentication(context)).toEqual({ outcome: 'committed' });
       expect(context.comicMediaService).not.toBe(before);
       expect(context.app.locals.comicRuntime).toBe(ctxHarness.runtime);
       expect((await getPage(handler, pages[1].url)).status).toBe(422);
@@ -963,11 +961,10 @@ describe('application integration', () => {
   });
 
   it('has no comic routes in a rootless application', async () => {
-    const db = openDatabase(':memory:');
+    const db = openTestDatabase();
     try {
-      runMigrations(db, MIGRATIONS_DIR);
       const app = createApp({ appName: APP_NAME, db, projectsRoot: null, previewRoot: null },
-        { appDataRoot: h.appDataRoot, authState: { csrfPepper: h.csrfPepper } });
+        { appDataRoot: h.appDataRoot });
       expect(app.locals.comicMediaService).toBeNull();
       const res = await request(app).get(`/projects/1/assets/1/comic/pages/1?v=${'0'.repeat(32)}`);
       expect(res.status).toBe(404);

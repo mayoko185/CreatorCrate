@@ -10,14 +10,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApplicationContext } from '../src/app-context.js';
+import { createApplicationContext } from './helpers/app.js';
 import { createConfig } from '../src/config.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { closeDatabase } from '../src/db.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { defaultReleaseNotificationPreferences } from '../src/services/release-notification-settings-service.js';
 import { effectiveTimeZone } from '../src/services/release-notification-runtime.js';
 import { extractCsrfToken } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const BASE = '/settings/release-notifications';
@@ -77,10 +79,8 @@ describe('release notifications — application integration', () => {
   let fetchCalls;
   let fetchMode;
 
-  function buildContext({ backupHooks } = {}) {
-    backupService = createBackupService({
-      appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, ...(backupHooks ? { _hooks: backupHooks } : {}),
-    });
+  function buildContext() {
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     appContext = createApplicationContext({
       appName: 'CreatorCrate',
       appOpts: {
@@ -88,8 +88,9 @@ describe('release notifications — application integration', () => {
         databasePath,
         migrationsDir: MIGRATIONS_DIR,
         backupService,
+        hostedDatabase: backupService.hostedDatabase,
         maintenanceState: { active: false },
-        authState: { csrfPepper: ensureAuthEnablement(appDataRoot).csrfPepper },
+        authentication: installationAuthentication(appDataRoot),
         releaseNotifications: createConfig(ENV).releaseNotifications,
       },
     }, db);
@@ -140,8 +141,7 @@ describe('release notifications — application integration', () => {
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
   });
 
   afterEach(() => {
@@ -278,7 +278,7 @@ describe('release notifications — application integration', () => {
     // Backup captures enabled settings and an unsent delivery.
     core().materializeDueOccurrences({ destinations: runtime.resolveDestinations(core().getSettings()) });
     await backupService.createBackup(appContext.db);
-    const [backup] = backupService.listBackups();
+    const [filename] = backupService.filenames();
 
     const token = await csrf();
     const oldDb = appContext.db;
@@ -290,7 +290,7 @@ describe('release notifications — application integration', () => {
     await vi.waitFor(() => expect(fetchCalls).toHaveLength(1));
 
     let restored = false;
-    const restoreRequest = agent.post(`/settings/backups/${backup.filename}/restore`).type('form')
+    const restoreRequest = agent.post(`/settings/backups/${filename}/restore`).type('form')
       .send({ _csrf: token }).then((res) => { restored = true; return res; });
     await flush();
     expect(restored).toBe(false);
@@ -338,13 +338,16 @@ describe('release notifications — application integration', () => {
   });
 
   it('resumes the original runtime with notifications still enabled after a failed restore', async () => {
-    buildContext({ backupHooks: { afterStagedRestorePrepared: () => { throw new Error('staging failed'); } } });
+    buildContext();
     enableNtfy();
+    // The worker could not install the prepared database and serves the original again.
+    const generation = readCreationGeneration(db);
+    backupService.installRestore = async (token) => ({ operation: 'restore_install', outcome: 'recovered', token, generation });
     await backupService.createBackup(appContext.db);
-    const [backup] = backupService.listBackups();
+    const [filename] = backupService.filenames();
     const token = await csrf();
 
-    const res = await agent.post(`/settings/backups/${backup.filename}/restore`).type('form')
+    const res = await agent.post(`/settings/backups/${filename}/restore`).type('form')
       .send({ _csrf: token }).expect(302);
 
     expect(res.headers.location).toBe('/settings/backups?notice=restore_failed');

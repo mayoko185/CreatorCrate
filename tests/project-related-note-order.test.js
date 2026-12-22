@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createNoteRepository, NoteError } from '../src/data/note-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
@@ -16,6 +16,7 @@ import {
   NoteValidationError,
 } from '../src/services/note-service.js';
 import { ProjectNotFoundError } from '../src/services/project-service.js';
+import { createDatabaseFile, migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 // WP7.2: project-specific Related Notes order. Ranks live in
 // project_related_note_order (migration 048), are merged into the existing
@@ -38,13 +39,12 @@ describe('migration 048: project_related_note_order', () => {
 
   function open({ before048 = false } = {}) {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-related-order-migration-'));
-    db = openDatabase(path.join(root, 'test.sqlite'));
     const dir = path.join(root, 'migrations');
     fs.mkdirSync(dir);
     for (const name of fs.readdirSync(MIGRATIONS_DIR)) {
       if (!before048 || name < MIGRATION) fs.copyFileSync(path.join(MIGRATIONS_DIR, name), path.join(dir, name));
     }
-    runMigrations(db, dir);
+    db = openMigratedDatabase(path.join(root, 'test.sqlite'), dir);
   }
 
   function seed() {
@@ -94,8 +94,8 @@ describe('migration 048: project_related_note_order', () => {
     });
     const before = snapshot();
 
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
+    db = migrateDatabase(db);
 
     expect(snapshot()).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE filename = ?').get(MIGRATION).n).toBe(1);
@@ -136,7 +136,6 @@ describe('project-specific Related Notes order', () => {
 
   function build() {
     db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
     noteRepository = createNoteRepository(db);
     chapterRepository = createChapterRepository(db);
     service = createNoteService({
@@ -153,6 +152,7 @@ describe('project-specific Related Notes order', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-related-order-'));
     dbPath = path.join(tmpDir, 'test.db');
+    createDatabaseFile(dbPath);
     build();
     bookId = Number(db.prepare("INSERT INTO books (title, sort_order) VALUES ('Book', 0)").run().lastInsertRowid);
     chapterId = chapterRepository.create({ bookId, title: 'Chapter' }).id;

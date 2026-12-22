@@ -3,9 +3,12 @@
 // the application's own SQLite build.
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { openMigratedDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
@@ -31,8 +34,10 @@ describe('native effect candidate schema', () => {
   it('is not a production migration and applies to the migrated database', () => {
     expect(fs.readdirSync(MIGRATIONS_DIR).some((name) => fs.readFileSync(`${MIGRATIONS_DIR}/${name}`, 'utf8').includes('native_operations'))).toBe(false);
 
-    const db = openDatabase(':memory:');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-native-schema-'));
+    let db;
     try {
+      db = openMigratedDatabase(path.join(root, 'migrated.db'), MIGRATIONS_DIR, { nativeSchema: false });
       const version = db.prepare('SELECT sqlite_version()').pluck().get();
       const parts = version.split('.').map(Number);
       const atLeast = (target) => {
@@ -43,7 +48,6 @@ describe('native effect candidate schema', () => {
       };
       expect(atLeast(WAL_RESET_FIX), `SQLite ${version}`).toBe(true);
 
-      runMigrations(db, MIGRATIONS_DIR);
       expect(nativeTables(db)).toEqual([]);
       expect(readCreationGeneration(db)).toMatch(/^[0-9a-f]{32}$/);
 
@@ -57,6 +61,7 @@ describe('native effect candidate schema', () => {
       }
     } finally {
       closeDatabase(db);
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

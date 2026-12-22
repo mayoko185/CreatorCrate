@@ -1,8 +1,6 @@
 import express from 'express';
-import { BackupError } from '../services/backup-service.js';
 import { NativeBackupError } from '../native/backup-client.js';
 import { isManagedBackupFilename } from '../storage/backup-storage.js';
-import { invalidateAllSessionsForDb } from '../services/auth-service.js';
 import { clearSessionCookie, getSessionToken } from '../middleware/auth.js';
 import { NativeAuthorityUnavailableError, credentialProblems } from '../auth/native-authority.js';
 import { formatLocalDate, formatLocalTime, formatRelativeTime } from '../util/date.js';
@@ -90,7 +88,7 @@ const RESTORE_SETTLE_ATTEMPTS = 3;
 
 // Controlled, curated notice text keyed by a fixed code — never the raw
 // exception message, so an internal failure detail can never reach a
-// rendered page (see BackupError's own message-safety contract).
+// rendered page (see NativeBackupError).
 const NOTICES = {
   backup_created: { variant: 'success', text: 'Backup created successfully.' },
   backup_failed: { variant: 'error', text: 'Backup creation failed. The previous backups are unaffected.' },
@@ -195,7 +193,7 @@ function resolveNotice(code) {
 }
 
 // The native Backup owner (src/native/backup-client.js) reports what each
-// operation established; the outgoing service either succeeds or throws.
+// operation established.
 function backupCreatedNotice(result) {
   if (result.pruneWarnings && result.pruneWarnings.length > 0) return 'backup_created_prune_warning';
   if (result.warnings && result.warnings.length > 0) return 'backup_created_cleanup_warning';
@@ -206,19 +204,12 @@ function backupUncertain(error) {
   return error instanceof NativeBackupError && error.disposition === 'uncertain';
 }
 
-// The Settings overview's Backup counts. A service that aggregates them
-// page by page (the native owner, L4-WP3-D04) never lists its inventory
-// whole; the outgoing service still lists it. Null when they could not be
-// established, so the overview shows them as unavailable, never as partial.
+// The Settings overview's Backup counts, aggregated page by page
+// (L4-WP3-D04). Null when they could not be established, so the overview
+// shows them as unavailable, never as partial.
 async function backupOverview(backupService) {
   try {
-    if (typeof backupService.summarizeBackups === 'function') return await backupService.summarizeBackups();
-    const backups = await backupService.listBackups();
-    return {
-      count: backups.length,
-      invalidCount: backups.filter((b) => !b.valid).length,
-      latest: backups[0] ?? null,
-    };
+    return await backupService.summarizeBackups();
   } catch {
     return null;
   }
@@ -248,14 +239,10 @@ function backupTableUrl(direction, cursor) {
   return `/settings/backups?${params}`;
 }
 
-// One page of the Settings Backup table under a paging service (the native
-// owner, L4-WP3-D04), or the outgoing service's complete listing. Null when
-// it could not be read, so the page shows it as unavailable.
+// One page of the Settings Backup table (L4-WP3-D04). Null when it could not
+// be read, so the page shows it as unavailable.
 async function backupTable(backupService, query) {
   try {
-    if (typeof backupService.listBackupPage !== 'function') {
-      return { backups: await backupService.listBackups(), page: null };
-    }
     const listed = await backupService.listBackupPage(backupTableCursor(query));
     return {
       backups: listed.backups,
@@ -270,11 +257,6 @@ async function backupTable(backupService, query) {
   } catch {
     return null;
   }
-}
-
-async function findManagedBackup(backupService, filename) {
-  if (typeof backupService.findBackup === 'function') return backupService.findBackup(filename);
-  return (await backupService.listBackups()).find((entry) => entry.filename === filename) ?? null;
 }
 
 const DEFAULTS_PAGE_SECTIONS = Object.freeze([
@@ -1250,27 +1232,6 @@ function renderDefaultsPage(req, res, {
   });
 }
 
-/**
- * Phase 11.2 — server-rendered backup management and guarded restore.
- *
- * @param {object} opts
- * @param {string} opts.appName
- * @param {import('better-sqlite3').Database} opts.db - the app's live connection
- * @param {ReturnType<import('../services/backup-service.js').createBackupService>} opts.backupService
- * @param {{active: boolean}} opts.maintenanceState - shared, mutated in place
- * @param {(newDb: import('better-sqlite3').Database) => void} [opts.onDatabaseReplaced]
- *   Called after a restore (success or a rolled-back failure) leaves the
- *   caller with a new live connection. The caller is responsible for
- *   re-pointing every other service/route at it — this module never touches
- *   any connection but the one it was given.
- */
-function transitionFailureNotice(result) {
-  if (result.alreadyEnabled) return 'auth_already_enabled';
-  if (result.alreadyDisabled) return 'auth_already_disabled';
-  if (result.conflict) return 'auth_transition_conflict';
-  return 'auth_transition_failed';
-}
-
 // The notice of a native transition that was refused, or whose own outcome
 // is unresolved while the standing still reads the previous mode.
 function nativeTransitionNotice(result) {
@@ -1308,7 +1269,6 @@ const BLOCKING_TRANSITION_OUTCOMES = new Set(['adoption_failed', 'observed_adopt
 
 /**
  * Settings > Security over the native authentication owner: the
- * same pages, fields, notices and redirects as the outgoing workflows; the
  * owner validates, verifies and commits every change
  * (auth/native-security-transitions.js).
  */
@@ -1627,6 +1587,21 @@ function settingsCreationPresentation(successLocation) {
   };
 }
 
+/**
+ * Phase 11.2 — server-rendered backup management and guarded restore.
+ *
+ * @param {object} opts
+ * @param {string} opts.appName
+ * @param {import('better-sqlite3').Database} opts.db - the app's live connection
+ * @param {ReturnType<import('../native/backup-client.js').createNativeBackupService> | null} opts.backupService
+ *   the native worker's client
+ * @param {{active: boolean}} opts.maintenanceState - shared, mutated in place
+ * @param {(newDb: import('better-sqlite3').Database) => void} [opts.onDatabaseReplaced]
+ *   Called after a restore (success or a rolled-back failure) leaves the
+ *   caller with a new live connection. The caller is responsible for
+ *   re-pointing every other service/route at it — this module never touches
+ *   any connection but the one it was given.
+ */
 export function createSettingsRouter({
   appName,
   releaseVersions = null,
@@ -1639,10 +1614,8 @@ export function createSettingsRouter({
   generatedImageRebuildService,
   beginReplacement,
   beginReplacementAfterRebuild,
-  authService,
   cookieOptions,
   onDatabaseReplaced,
-  authTransitionService,
   projectsRoot,
   databasePath,
   appDataRoot,
@@ -1657,11 +1630,14 @@ export function createSettingsRouter({
   applicationLogDefaultPageSize,
   applicationLogger,
   creationOperationOrchestrator = null,
-  nativeSecurity = null,
+  nativeSecurity,
   hostedDatabase = null,
   blockApplication = null,
-  invalidateRestoredSessions = () => nativeSecurity?.invalidateSessions?.(),
+  invalidateRestoredSessions = () => nativeSecurity.invalidateSessions(),
 } = {}) {
+  if (!nativeSecurity) {
+    throw new Error('createSettingsRouter requires a nativeSecurity dependency.');
+  }
   if (!assetBrowserPreferenceService) {
     throw new Error('createSettingsRouter requires an assetBrowserPreferenceService dependency.');
   }
@@ -1764,7 +1740,7 @@ export function createSettingsRouter({
   router.get('/', (req, res, next) => backupOverview(backupService).then((overview) => {
     res.render('settings/index.njk', {
       appName,
-      authEnabled: nativeSecurity ? nativeSecurity.enabled : Boolean(authService),
+      authEnabled: nativeSecurity.enabled,
       username: res.locals.auth?.username || null,
       backupsUnavailable: overview === null,
       latestBackup: overview?.latest ?? null,
@@ -2454,118 +2430,11 @@ export function createSettingsRouter({
     }
   });
 
-  if (nativeSecurity) {
-    mountNativeSecurityRoutes(router, { appName, nativeSecurity, cookieOptions, applicationLogger });
-  } else if (authService) {
-    router.get('/security', (req, res) => {
-      res.render('settings/security.njk', {
-        appName,
-        notice: resolveNotice(req.query.notice),
-        errors: [],
-        currentPasswordError: null,
-      });
-    });
-
-    router.post('/security/password', (req, res) => {
-      const result = authService.rotatePassword({
-        currentPassword: req.body?.currentPassword,
-        newPassword: req.body?.newPassword,
-        confirmation: req.body?.confirmPassword,
-      });
-      if (!result.ok) {
-        res.status(400);
-        res.render('settings/security.njk', {
-          appName,
-          notice: null,
-          errors: result.errors || [],
-          currentPasswordError: result.currentPasswordError || null,
-        });
-        return;
-      }
-      logSettingsActivity(applicationLogger, 'security.password_changed');
-      clearSessionCookie(res, cookieOptions);
-      res.redirect('/login?notice=password_rotated');
-    });
-
-    // Phase 13 — guarded disable-authentication workflow. Only reachable
-    // while authentication is enabled (requireAuth already protects it like
-    // any other route; authTransitionService.disable() also independently
-    // refuses if it somehow finds auth already disabled).
-    router.get('/security/disable', (_req, res) => {
-      res.render('settings/disable-confirm.njk', {
-        appName,
-        currentPasswordError: null,
-      });
-    });
-
-    router.post('/security/disable', async (req, res, next) => {
-      try {
-        const result = await authTransitionService.disable({
-        username: res.locals.auth?.username,
-        currentPassword: req.body?.currentPassword,
-        });
-        if (!result.ok) {
-          if (result.currentPasswordError) {
-            res.status(400);
-            res.render('settings/disable-confirm.njk', {
-              appName,
-              currentPasswordError: result.currentPasswordError,
-            });
-            return;
-          }
-          res.redirect(`/settings/security?notice=${transitionFailureNotice(result)}`);
-          return;
-        }
-        logSettingsActivity(applicationLogger, 'security.disabled');
-        clearSessionCookie(res, cookieOptions);
-        res.redirect('/settings/security?notice=authentication_disabled');
-      } catch (error) { next(error); }
-    });
-  } else {
-    // Phase 13 — browser-based enable-authentication workflow. Available
-    // only while authentication is disabled; the app has no session/auth
-    // wall at all in this mode, so CSRF here is the disabled-mode anonymous
-    // pepper-derived token (see middleware/csrf.js), not session-bound.
-    router.get('/security', (req, res) => {
-      res.render('settings/security-disabled.njk', {
-        appName,
-        notice: resolveNotice(req.query.notice),
-        errors: [],
-        retainedUsername: '',
-      });
-    });
-
-    router.post('/security/enable', async (req, res, next) => {
-      try {
-        const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
-        const result = await authTransitionService.enable({
-          username,
-          password: req.body?.password,
-          confirmation: req.body?.confirmPassword,
-        });
-        if (!result.ok) {
-          if (result.errors) {
-            res.status(400);
-            res.render('settings/security-disabled.njk', {
-              appName,
-              notice: null,
-              errors: result.errors,
-              retainedUsername: username,
-            });
-            return;
-          }
-          res.redirect(`/settings/security?notice=${transitionFailureNotice(result)}`);
-          return;
-        }
-        logSettingsActivity(applicationLogger, 'security.enabled');
-        res.redirect('/login?notice=authentication_enabled');
-      } catch (error) { next(error); }
-    });
-  }
+  mountNativeSecurityRoutes(router, { appName, nativeSecurity, cookieOptions, applicationLogger });
 
   router.post('/backups', async (req, res) => {
     try {
-      const result = await backupService.createBackup(db);
+      const result = await backupService.createBackup();
       logSettingsActivity(applicationLogger, 'backup.created');
       res.redirect(`/settings/backups?notice=${backupCreatedNotice(result)}`);
     } catch (error) {
@@ -2577,15 +2446,18 @@ export function createSettingsRouter({
   });
 
   // GET never mutates — this is purely the confirmation view.
-  router.get('/backups/:filename/restore', (req, res, next) => findManagedBackup(backupService, req.params.filename)
-    .then((backup) => {
+  router.get('/backups/:filename/restore', async (req, res, next) => {
+    try {
+      const backup = await backupService.findBackup(req.params.filename);
       if (!backup) return next(createNotFound());
       return res.render('settings/restore-confirm.njk', { appName, backup });
-    })
-    .catch(next));
+    } catch (error) {
+      return next(error);
+    }
+  });
 
-  // Under the native host the worker owns Restore and adoption:
-  // this request drives its preparation, installation, settlement and, when
+  // The native worker owns Restore; this graph owns the adoption of what it
+  // serves: this request drives its preparation, installation, settlement and, when
   // needed, discard, each one Backup job under the request's own authority,
   // and adopts what the worker reports. The worker's preparation is private,
   // so the application keeps serving meanwhile. Only then is maintenance
@@ -2597,28 +2469,28 @@ export function createSettingsRouter({
   // settlement. An outcome that cannot be confirmed blocks the application
   // instead of serving a graph without a usable, settled database.
   //
-  // One hosted Restore runs at a time in this process. A preparation's token
+  // One Restore runs at a time in this process. A preparation's token
   // is held only by the request that prepared it, so a reversible
   // preparation found held when a Restore begins, or after a preparation
   // whose reply was lost, is one nobody can install: the worker is asked
   // which preparation it holds and that one is discarded by the recovery
   // reference it reports, never whatever happens to be held. A discard whose
   // reply is lost is asked again for the same preparation, never retargeted.
-  let hostedRestoreRunning = false;
+  let restoreRunning = false;
 
-  async function restoreHosted(req, res) {
+  async function restore(req, res) {
     const notice = (code) => res.redirect(`/settings/backups?notice=${code}`);
-    if (typeof backupService?.prepareRestore !== 'function' || !hostedDatabase) return notice('restore_unavailable');
-    if (hostedRestoreRunning) return notice('restore_conflict');
-    hostedRestoreRunning = true;
+    if (!backupService || !hostedDatabase) return notice('restore_unavailable');
+    if (restoreRunning) return notice('restore_conflict');
+    restoreRunning = true;
     try {
-      return await restoreHostedOnce(req, res, notice);
+      return await restoreOnce(req, res, notice);
     } finally {
-      hostedRestoreRunning = false;
+      restoreRunning = false;
     }
   }
 
-  async function restoreHostedOnce(req, res, notice) {
+  async function restoreOnce(req, res, notice) {
     // Discards the one preparation `target` names ({ token } or
     // { reference }); a reply that is lost is asked again for that same
     // preparation, which the worker answers as the first discard ended.
@@ -2758,84 +2630,26 @@ export function createSettingsRouter({
     return unconfirmed('the installation outcome is unknown');
   }
 
-  router.post('/backups/:filename/restore', async (req, res, next) => {
-    if (backupService?.native) return restoreHosted(req, res).catch(next);
-    if (backupService.hasActiveBackups?.()) {
-      return res.redirect('/settings/backups?notice=restore_conflict');
-    }
-    let owner;
-    try {
-      owner = await (beginReplacementAfterRebuild || beginReplacement)();
-      if (
-        backupService.isRestoreInProgress()
-        || backupService.hasActiveBackups?.()
-        || processingJobService?.hasActiveJobs?.()
-      ) {
-        owner.release();
-        return res.redirect('/settings/backups?notice=restore_conflict');
-      }
-    } catch {
-      owner?.release();
-      return res.redirect('/settings/backups?notice=restore_conflict');
-    }
-    let adopted = false;
-    try {
-      // restoreBackup re-resolves and re-validates the filename itself —
-      // traversal, symlink, missing, staging/rollback, and invalid-schema
-      // backups are all rejected there, never trusted from the URL alone.
-      const result = await backupService.restoreBackup(req.params.filename, db, owner);
-      // Phase 12.1: a restored database may carry session rows from whenever
-      // the backup was taken — potentially long-lived, no longer trustworthy
-      // sessions. Wipe them on the connection being adopted, before any
-      // request can resolve against it, rather than relying on whichever
-      // authService happens to be rebuilt around it. Best-effort: a real
-      // restored connection always supports this, but must never block
-      // adopting the connection if it somehow doesn't.
-      try { invalidateAllSessionsForDb(result.db); } catch { /* best-effort */ }
-      await replaceDatabase(result.db, owner);
-      adopted = true;
-      // replaceDatabase rebuilds the app graph and rebinds the shared logger
-      // to the restored database before publishing it. Log only after that
-      // authoritative handoff so the activity record cannot land in the old DB.
-      logSettingsActivity(applicationLogger, 'backup.restored');
-      res.redirect('/settings/backups?notice=restore_success');
-    } catch (err) {
-      // A BackupError carrying `.db` means the live database was already
-      // closed and a recovered connection was reopened before this handler
-      // sees the error — the caller must adopt it even though the restore
-      // itself failed, or every other route is left holding a closed handle.
-      if (err instanceof BackupError && err.db) {
-        try { invalidateAllSessionsForDb(err.db); } catch { /* best-effort */ }
-        try {
-          await replaceDatabase(err.db, owner);
-        } catch (adoptionError) {
-          return next(adoptionError);
-        }
-        adopted = true;
-      }
-      if (!adopted && !db.open) return next(err);
-      res.redirect('/settings/backups?notice=restore_failed');
-    } finally {
-      // A closed old DB is safe only after successful graph adoption. Otherwise
-      // retain ownership: the existing unavailable boundary must stay closed.
-      if (adopted || db.open) owner.release();
-    }
+  router.post('/backups/:filename/restore', (req, res, next) => {
+    restore(req, res).catch(next);
   });
 
   // GET never mutates — this is purely the confirmation view.
-  router.get('/backups/:filename/delete', (req, res, next) => findManagedBackup(backupService, req.params.filename)
-    .then((backup) => {
+  router.get('/backups/:filename/delete', async (req, res, next) => {
+    try {
+      const backup = await backupService.findBackup(req.params.filename);
       if (!backup) return next(createNotFound());
       return res.render('settings/delete-confirm.njk', { appName, backup });
-    })
-    .catch(next));
+    } catch (error) {
+      return next(error);
+    }
+  });
 
   router.post('/backups/:filename/delete', async (req, res) => {
     try {
-      // deleteBackup re-resolves and re-checks the filename itself —
-      // traversal, symlink, staging/rollback and unmanaged names (and, under
-      // the native owner, the live database) are all rejected there, never
-      // trusted from the URL alone.
+      // The worker re-resolves and re-checks the filename itself — traversal,
+      // symlink, staging/rollback and unmanaged names and the live database
+      // are all rejected there, never trusted from the URL alone.
       await backupService.deleteBackup(req.params.filename);
       logSettingsActivity(applicationLogger, 'backup.deleted');
       res.redirect('/settings/backups?notice=backup_deleted');

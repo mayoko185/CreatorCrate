@@ -389,8 +389,9 @@ qual_create_container "$APP" -p "127.0.0.1:$PORT:3000" \
   -e NODE_ENV=production -e PORT=3000 -e TZ=UTC -e APP_NAME=CreatorCrate \
   -e APP_DATA_ROOT=/data/app -e PROJECTS_ROOT=/data/projects -e DATABASE_PATH=/data/app/creatorcrate.db \
   --privileged --user 0:0 --entrypoint sh -v "$(qual_host_path "$OUT/storage"):/storage" \
-  -v "$REPO/$QUAL:/probe:ro" -v "$REPO/native/creatorcrate-native/schema:/schema:ro" \
-  "$IMAGE" -c "$STORAGE_ENTRY" acceptance node /probe/recovery-acceptance.mjs /schema/effects.sql >/dev/null
+  -v "$REPO/$QUAL:/probe:ro" \
+  -v "$REPO/tests/helpers:/app/tests/helpers:ro" \
+  "$IMAGE" -c "$STORAGE_ENTRY" acceptance node /probe/recovery-acceptance.mjs >/dev/null
 qual_docker start "$APP" >/dev/null
 ready=0
 for _ in $(seq 1 300); do

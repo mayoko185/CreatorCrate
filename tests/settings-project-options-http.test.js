@@ -2,9 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
@@ -12,8 +11,8 @@ import {
 } from '../src/services/project-option-catalogue-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function readDocument(db, key) {
   return JSON.parse(dbTemplate(db).get(key));
@@ -65,10 +64,9 @@ describe('settings — Project option catalogues HTTP', () => {
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-project-options-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     // Creation operations need the installation secret: Add requires a creation key.
-    app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+    app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
     ({ agent, csrfToken } = await authenticate(app));
   });
 

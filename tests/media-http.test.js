@@ -21,12 +21,11 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -48,8 +47,7 @@ import { Readable } from 'node:stream';
 import http from 'node:http';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 async function sharp() {
   return (await import('sharp')).default;
@@ -108,11 +106,10 @@ function makeHarness({ withMediaService = true } = {}) {
 
   const appDataRoot = path.join(tmpDir, 'app');
   fs.mkdirSync(appDataRoot, { recursive: true });
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const authentication = installationAuthentication(appDataRoot);
 
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = openDatabase(dbPath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(dbPath);
 
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
@@ -181,7 +178,7 @@ function makeHarness({ withMediaService = true } = {}) {
 
   const app = createApp(
     { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-    { previewService, mediaService, appDataRoot, authState: { csrfPepper } }
+    { previewService, mediaService, appDataRoot, authentication }
   );
 
   return {
@@ -1473,8 +1470,7 @@ describe('media routes — unexpected errors reach the global handler', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    const db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(dbPath);
 
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
@@ -1503,8 +1499,7 @@ describe('media routes — unexpected errors reach the global handler', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    const db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(dbPath);
     const mediaService = createMediaService({ previewService, projectsRoot, previewRoot });
 
     const app = createApp(
@@ -2080,8 +2075,7 @@ describe('media routes — global 500 cache policy', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    const db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(dbPath);
 
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
@@ -2166,8 +2160,7 @@ describe('media routes — HEAD requests', () => {
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    const db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(dbPath);
 
     const counts = {
       thumbnail: { opened: 0, destroyed: 0 },
@@ -2389,8 +2382,7 @@ describe('media routes — original descriptor cleanup', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    const db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(dbPath);
 
     const descriptorCounts = { opened: 0, closed: 0 };
 

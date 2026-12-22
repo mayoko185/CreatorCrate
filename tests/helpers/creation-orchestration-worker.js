@@ -8,9 +8,8 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../../src/services/creation-operation-orchestrator.js';
 import { createWidgetAdapter, WIDGET_TYPE } from './creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './native-authentication-double.js';
 
 const { dbPath, pepper, now, ownerKey, scope, ticket, input, mode, parties, busyTimeout = 20000, barrier } = workerData;
 const gate = new Int32Array(barrier);
@@ -29,8 +28,8 @@ if (mode === 'hold-in-transaction') {
   };
 }
 const repository = createCreationOperationRepository(db);
-const service = createCreationOperationService({ installationSecret: pepper, repository, now: () => now });
-const orchestrator = createCreationOperationOrchestrator({ db, repository, service, adapters: [createWidgetAdapter(hooks)] });
+const service = createCreationServiceDouble({ installation: pepper, repository, now: () => now });
+const orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: [createWidgetAdapter(hooks)] });
 const request = { ticket, ownerKey, operationType: WIDGET_TYPE, scope, input };
 const strip = (d) => ({ disposition: d.disposition, replayed: d.replayed, state: d.state, retryable: d.retryable, result: d.result ?? null, newlyBound: d.newlyBound });
 

@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
@@ -14,8 +13,7 @@ import {
   TagNotFoundError,
   TagValidationError,
 } from '../src/services/tag-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('tag service', () => {
   let tmpDir;
@@ -25,8 +23,7 @@ describe('tag service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-tag-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createTagRepository(db);
     service = createTagService({ tagRepository: repository });
   });

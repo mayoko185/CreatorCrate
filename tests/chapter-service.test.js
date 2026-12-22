@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
 import { ChapterError, createChapterRepository } from '../src/data/chapter-repository.js';
@@ -16,8 +15,8 @@ import {
   ChapterValidationError,
   createChapterService,
 } from '../src/services/chapter-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MISSING_ID = 999999;
 
 describe('chapter service', () => {
@@ -30,8 +29,7 @@ describe('chapter service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-chapter-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     bookRepository = createBookRepository(db);
     chapterRepository = createChapterRepository(db);
     bookContentRepository = createBookContentRepository(db);

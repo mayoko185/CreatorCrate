@@ -2,20 +2,19 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // B7b: Release Detail asks the shared asset presentation partial for its own
 // host-scoped unified-viewer trigger on eligible selected images only. Its
 // saved membership, Role/Order presentation, release actions and read-only
 // states render as before; Release Manage Assets' trigger never appears here.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TRIGGER = 'data-release-detail-viewer-trigger';
 const B7A_TRIGGER = 'data-release-assets-viewer-trigger';
 
@@ -47,10 +46,9 @@ describe('Release Detail unified viewer triggers', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 
@@ -198,10 +196,9 @@ describe('Release Detail Read comic triggers (C2c)', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

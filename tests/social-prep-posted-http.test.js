@@ -3,14 +3,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function postChunkedEntity(app, url, authorization) {
   return new Promise((resolve, reject) => {
@@ -44,8 +42,7 @@ describe('manual social posting confirmation HTTP', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-posted-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectId = Number(db.prepare(`INSERT INTO projects
       (title, slug, project_dir, description, notes, status, project_type, patreon_url)
       VALUES ('Project', 'project', 'project-dir', '', '', 'tbd', 'images', NULL)`).run().lastInsertRowid);

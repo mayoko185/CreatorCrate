@@ -9,13 +9,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createAssetCategoryDefaultCreationIdentityRecorder,
   createAssetCategoryDefaultCreationResultReader,
   createTagCreationIdentityRecorder,
   createTagCreationResultReader,
 } from '../src/data/settings-creation-identity.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '055_add_settings_creation_operations.sql';
@@ -45,15 +46,14 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
     // ID-07.2c's disabled Project category identity (056) is the only later one.
     expect(files.slice(files.indexOf(MIGRATION) + 1)).toEqual(['056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
     expect(files[files.indexOf(MIGRATION) - 1]).toBe('054_add_release_signature_creation_operations.sql');
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-055')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-055')));
     db.prepare("INSERT INTO tags (display_name, normalized_name) VALUES ('Kept', 'kept')").run();
     db.prepare("INSERT INTO asset_category_defaults (display_name, directory_slug, display_order) VALUES ('Kept', 'kept-slug', 99)").run();
     const before = {
       tags: db.prepare('SELECT * FROM tags ORDER BY id').all(),
       categories: db.prepare('SELECT * FROM asset_category_defaults ORDER BY id').all(),
     };
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect({
       tags: db.prepare('SELECT * FROM tags ORDER BY id').all(),
       categories: db.prepare('SELECT * FROM asset_category_defaults ORDER BY id').all(),
@@ -66,8 +66,7 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
   });
 
   it('constrains, freezes and cascades Tag identity rows; the reader trusts only the pairing', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const insertTag = db.prepare('INSERT INTO tags (display_name, normalized_name) VALUES (?, ?) RETURNING id');
     const a = insertTag.get('A', 'a').id;
     const b = insertTag.get('B', 'b').id;
@@ -92,8 +91,7 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
   });
 
   it('constrains, freezes and cascades category identity rows; the reader trusts only the pairing', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const insertCategory = db.prepare(`
       INSERT INTO asset_category_defaults (display_name, directory_slug, display_order) VALUES (?, ?, 500) RETURNING id
     `);

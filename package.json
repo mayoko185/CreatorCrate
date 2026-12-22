@@ -9,16 +9,14 @@
   "packageManager": "pnpm@11.21.0",
   "scripts": {
     "build": "vite build",
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
+    "start": "node scripts/start.js start",
+    "dev": "node scripts/start.js dev",
     "test": "vitest run",
     "test:browser": "playwright test",
     "test:browser:install": "playwright install chromium",
     "test:watch": "vitest",
     "check": "pnpm test",
-    "check:versions": "node scripts/check-release-versions.js",
-    "auth:hash": "node scripts/hash-password.js",
-    "auth:reset": "node scripts/auth-reset.js"
+    "check:versions": "node scripts/check-release-versions.js"
   },
   "dependencies": {
     "7z-wasm": "1.2.0",

@@ -25,6 +25,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { startNativeWorker } from '/app/src/native/worker-supervisor.js';
 import { DatabaseSync } from 'node:sqlite';
+import { initializeApplicationDatabase } from './core-database.mjs';
 import { nativeJobChannel, NativeJobError } from '/app/src/native/job-delivery.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
@@ -1082,20 +1083,9 @@ async function sectionU() {
 // R: records-only Reads, recovery and category delivery through the
 // worker's production composition over an isolated application database.
 
-function applicationDatabase(file, generation) {
-  // As the native application_database fixture: every migration in its own
-  // transaction with foreign keys off, then the generation, then the native
-  // tables.
-  const db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
-  db.exec('PRAGMA journal_mode = WAL');
-  // One argument: node:sqlite takes the SQL arity from the parameter count.
-  db.function('is_project_option_catalogue_v1_valid', { deterministic: true }, (_catalogue) => 1);
-  for (const name of fs.readdirSync('/app/migrations').filter((n) => n.endsWith('.sql')).sort()) {
-    db.exec(`BEGIN;\n${fs.readFileSync(path.join('/app/migrations', name), 'utf8')}\nCOMMIT;`);
-  }
-  db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('creation_operation_generation', generation);
-  db.exec(fs.readFileSync('/app/native/creatorcrate-native/schema/effects.sql', 'utf8'));
-  return db;
+function applicationDatabase(file) {
+  const generation = initializeApplicationDatabase(ACCEPTED_WORKER, file);
+  return { generation, db: new DatabaseSync(file, { enableForeignKeyConstraints: false }) };
 }
 
 async function openProduction(label, { database, generation, projectsRoot }) {
@@ -1124,8 +1114,7 @@ async function sectionR() {
   const token = crypto.randomBytes(32).toString('hex');
   fs.writeFileSync(path.join(projectsRoot, 'p1', '.creatorcrate-owner'), `creatorcrate-owner/1 ${token}\n`);
   const database = path.join(base, 'app.db');
-  const generation = crypto.randomBytes(16).toString('hex');
-  const db = applicationDatabase(database, generation);
+  const { generation, db } = applicationDatabase(database);
   db.prepare("INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES (1, 'p1', 'p1', 'tbd', 'images', 'p1')").run();
   db.prepare("INSERT INTO project_directory_ownership (project_id, token, state) VALUES (1, ?, 'bound')").run(token);
   const category = db.prepare(`INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled)
@@ -1264,9 +1253,8 @@ async function productionFixture(label, projectIds) {
   const projectsRoot = path.join(base, 'projects');
   for (const id of projectIds) fs.mkdirSync(path.join(projectsRoot, `p${id}`), { recursive: true });
   const database = path.join(base, 'app.db');
-  const generation = crypto.randomBytes(16).toString('hex');
   const records = new Map(projectIds.map((id) => [id, { id, project_dir: `p${id}`, status: 'active', archived_at: null }]));
-  return { base, projectsRoot, database, generation, db: applicationDatabase(database, generation), records };
+  return { base, projectsRoot, database, ...applicationDatabase(database), records };
 }
 
 function recoveryClient(s, fixture, scanner) {

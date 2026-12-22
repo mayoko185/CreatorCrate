@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APPLICATION_LOG_MIGRATION = '026_add_application_logs.sql';
@@ -23,8 +24,7 @@ describe('application log migration', () => {
   });
 
   it('creates the application log schema and required indexes without a project foreign key', () => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
 
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").pluck().get('application_logs'))
       .toBe('application_logs');
@@ -51,8 +51,7 @@ describe('application log migration', () => {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
 
-    db = openDatabase(path.join(tmpDir, 'existing.db'));
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'existing.db'), legacyMigrationsDir);
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status, planned_date, published_date, patreon_url)
       VALUES ('Existing', 'existing', '', '', 'tbd', NULL, NULL, NULL)
@@ -63,7 +62,7 @@ describe('application log migration', () => {
       ORDER BY name
     `).pluck().all();
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT id, title FROM projects WHERE id = ?').get(projectId))
       .toEqual({ id: projectId, title: 'Existing' });

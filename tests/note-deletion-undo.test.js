@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { disableAuthState, enableAuthState, ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
 import { createBookPagePreviewSettingsRepository } from '../src/data/book-page-preview-settings-repository.js';
@@ -14,13 +12,10 @@ import { createBookRepository } from '../src/data/book-repository.js';
 import { createChapterRepository } from '../src/data/chapter-repository.js';
 import {
   createNoteDeletionSnapshotRepository,
-  invalidateNoteDeletionSnapshotsForRestore,
 } from '../src/data/note-deletion-snapshot-repository.js';
 import { createNoteRepository } from '../src/data/note-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import {
   createNoteDeletionId,
   createNoteService,
@@ -30,9 +25,14 @@ import {
   NoteOperationError,
   NoteValidationError,
 } from '../src/services/note-service.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const SECRET = 'a'.repeat(64);
+// Owner keys as Core derives them for a request (native/ derives and tests
+// them); this service only compares them. The Undo token is likewise Core's:
+// a restore carries the receipt identity Core verified it for.
+const OWNER = 'a'.repeat(64);
+const OTHER_OWNER = 'b'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -57,7 +57,6 @@ describe('Page deletion Undo', () => {
       bookContentRepository: createBookContentRepository(connection),
       bookPagePreviewSettingsRepository: createBookPagePreviewSettingsRepository(connection),
       noteDeletionSnapshotRepository: createNoteDeletionSnapshotRepository(connection),
-      noteDeletionUndoSecret: SECRET,
       applicationLogger: { info: logInfo },
       noteRevisionSettingsService: { getRevisionRetention: () => 10 },
       now: () => clock.value,
@@ -150,7 +149,7 @@ describe('Page deletion Undo', () => {
   }
 
   function restore(receipt, { svc = service } = {}) {
-    return svc.restoreDeletedNote(receipt.deletionId, { ownerKey, undoToken: receipt.undoToken });
+    return svc.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt });
   }
 
   function expectRefusal(receipt, code, options) {
@@ -175,12 +174,11 @@ describe('Page deletion Undo', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-undo-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     clock = { value: T0 };
     logInfo = vi.fn();
     service = makeService();
-    ownerKey = service.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-a' });
+    ownerKey = OWNER;
     ids = seed();
     logInfo.mockClear();
   });
@@ -206,7 +204,7 @@ describe('Page deletion Undo', () => {
         createdAt: T0,
         expiresAt: T0 + NOTE_DELETION_UNDO_WINDOW_MS,
       });
-      expect(receipt.undoToken).toMatch(/^[0-9a-f]{64}$/);
+      expect(receipt).not.toHaveProperty('undoToken');
 
       const after = liveState(ids.target);
       expect(after.note).toBeUndefined();
@@ -264,18 +262,15 @@ describe('Page deletion Undo', () => {
       const receipt = del(ids.target);
       expect(events()).toEqual(['note.deleted']);
       const logged = JSON.stringify(logInfo.mock.calls);
-      expect(logged).not.toContain(receipt.undoToken);
       expect(logged).not.toContain(receipt.deletionId);
       expect(logged).not.toContain(ownerKey);
       expect(logged).not.toContain('markdown');
     });
 
-    it('keeps no token, secret or owner identity in the snapshot payload', () => {
+    it('keeps no owner identity in the snapshot payload', () => {
       const receipt = del(ids.target);
       const { snapshot_json: json } = snapshotRow(receipt.deletionId);
-      for (const secretValue of [SECRET, receipt.undoToken, ownerKey, 'session-a']) {
-        expect(json).not.toContain(secretValue);
-      }
+      expect(json).not.toContain(ownerKey);
     });
 
     it('rolls the deletion back when the snapshot cannot be stored', () => {
@@ -343,15 +338,14 @@ describe('Page deletion Undo', () => {
       expect(createNoteRepository(db).listForChapter(ids.chapterId).map((p) => p.sort_order)).toEqual([0, 1]);
     });
 
-    it('is unavailable, not silently insecure, without a secret', () => {
-      const unconfigured = makeService(db, { noteDeletionUndoSecret: undefined });
+    it('is unavailable without its snapshot storage', () => {
+      const unconfigured = makeService(db, { noteDeletionSnapshotRepository: null });
       expect(unconfigured.isNoteDeletionUndoConfigured()).toBe(false);
       for (const call of [
         () => unconfigured.deleteNoteWithUndo(ids.first, { deletionId: createNoteDeletionId(), ownerKey }),
-        () => unconfigured.restoreDeletedNote(createNoteDeletionId(), { ownerKey, undoToken: 'x' }),
+        () => unconfigured.restoreDeletedNote(createNoteDeletionId(), { ownerKey, verifiedReceipt: { noteId: ids.first, expiresAt: T0 } }),
         () => unconfigured.getNoteDeletionUndo(createNoteDeletionId(), { ownerKey }),
         () => unconfigured.issueNoteDeletionUndoAction(createNoteDeletionId(), { ownerKey }),
-        () => unconfigured.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'a' }),
       ]) {
         expect(call).toThrow(expect.objectContaining({ code: 'UNDO_NOT_CONFIGURED' }));
       }
@@ -359,8 +353,6 @@ describe('Page deletion Undo', () => {
     });
 
     it.each([
-      ['signing secret', { noteDeletionUndoSecret: undefined }],
-      ['empty signing secret', { noteDeletionUndoSecret: '' }],
       ['snapshot repository', { noteDeletionSnapshotRepository: null }],
     ])('refuses the deletion and changes nothing without a %s', (_label, overrides) => {
       selectPreview([ids.target]);
@@ -518,16 +510,15 @@ describe('Page deletion Undo', () => {
       expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
     });
 
-    it('refuses a wrong owner, and wrong or missing tokens, identically', () => {
+    it('refuses a wrong owner, and an unverified or differently verified receipt, identically', () => {
       const receipt = del(ids.target);
-      const otherOwner = service.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-b' });
       const attempts = [
-        { ownerKey: otherOwner, undoToken: receipt.undoToken },
-        { ownerKey: undefined, undoToken: receipt.undoToken },
-        { ownerKey, undoToken: 'f'.repeat(64) },
-        { ownerKey, undoToken: receipt.undoToken.slice(1) },
-        { ownerKey, undoToken: undefined },
-        { ownerKey, undoToken: '' },
+        { ownerKey: OTHER_OWNER, verifiedReceipt: receipt },
+        { ownerKey: undefined, verifiedReceipt: receipt },
+        { ownerKey, verifiedReceipt: { ...receipt, noteId: ids.first } },
+        { ownerKey, verifiedReceipt: { ...receipt, expiresAt: receipt.expiresAt + 1 } },
+        { ownerKey, verifiedReceipt: {} },
+        { ownerKey, verifiedReceipt: null },
         { ownerKey },
       ];
       for (const attempt of attempts) {
@@ -536,26 +527,10 @@ describe('Page deletion Undo', () => {
       }
       expect(() => service.restoreDeletedNote(receipt.deletionId))
         .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(() => service.restoreDeletedNote(createNoteDeletionId(), { ownerKey, undoToken: receipt.undoToken }))
+      expect(() => service.restoreDeletedNote(createNoteDeletionId(), { ownerKey, verifiedReceipt: receipt }))
         .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE', status: 404 }));
       expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
       expect(service.getNote(ids.first).id).toBe(ids.first);
-    });
-
-    it('binds owners by kind and tokens outside the disabled-mode CSRF oracle', () => {
-      expect(service.deriveNoteDeletionOwnerKey({ kind: 'browser', identity: 'session-a' })).not.toBe(ownerKey);
-      expect(() => service.deriveNoteDeletionOwnerKey({ kind: 'user', identity: 'a' })).toThrow(NoteValidationError);
-      expect(() => service.deriveNoteDeletionOwnerKey({ kind: 'session', identity: '' })).toThrow(NoteValidationError);
-
-      // A visitor can have any text HMACed as a CSRF token by choosing their cookie.
-      const receipt = del(ids.target);
-      const message = JSON.stringify([
-        'note-deletion-undo-token', 1, receipt.deletionId, ownerKey, receipt.noteId, receipt.expiresAt,
-      ]);
-      expect(deriveDisabledModeCsrfToken(SECRET, message)).not.toBe(receipt.undoToken);
-      expect(crypto.createHmac('sha256', SECRET)
-        .update(Buffer.concat([Buffer.from([0xff]), Buffer.from(message)]))
-        .digest('hex')).toBe(receipt.undoToken);
     });
 
     it('lets only one of two connections restore', () => {
@@ -767,7 +742,7 @@ describe('Page deletion Undo', () => {
   });
 
   describe('getNoteDeletionUndo', () => {
-    it('reports safe status through every state and never exposes the payload or a token', () => {
+    it('reports safe status through every state and never exposes the payload', () => {
       const receipt = del(ids.target);
       const read = () => service.getNoteDeletionUndo(receipt.deletionId, { ownerKey });
 
@@ -803,7 +778,7 @@ describe('Page deletion Undo', () => {
         .toThrow(expect.objectContaining({ code }));
     }
 
-    it('issues a working token from the owned opportunity alone', () => {
+    it('gives the receipt identity to verify from the owned opportunity alone', () => {
       selectPreview([ids.target]);
       const before = liveState(ids.target);
       const { deletionId } = del(ids.target);
@@ -812,48 +787,31 @@ describe('Page deletion Undo', () => {
 
       const action = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
 
-      expect(action).toEqual({
-        ...service.getNoteDeletionUndo(deletionId, { ownerKey }),
-        undoToken: expect.stringMatching(/^[0-9a-f]{64}$/),
-      });
+      expect(action).toEqual(service.getNoteDeletionUndo(deletionId, { ownerKey }));
       // Issuing neither consumes the opportunity nor records anything.
       expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey })).toEqual(action);
       expect(events()).toEqual([]);
 
-      expect(service.restoreDeletedNote(deletionId, { ownerKey, undoToken: action.undoToken }))
+      expect(service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt: action }))
         .toMatchObject({ noteId: ids.target, status: 'restored' });
       expect(liveState(ids.target)).toEqual(before);
     });
 
-    it('reissues the original token through the same HMAC and stores no token', () => {
-      const receipt = del(ids.target);
-      const { undoToken } = service.issueNoteDeletionUndoAction(receipt.deletionId, { ownerKey });
-      expect(undoToken).toBe(receipt.undoToken);
-
-      const message = JSON.stringify([
-        'note-deletion-undo-token', 1, receipt.deletionId, ownerKey, receipt.noteId, receipt.expiresAt,
-      ]);
-      expect(deriveDisabledModeCsrfToken(SECRET, message)).not.toBe(undoToken);
-      expect(JSON.stringify(snapshotRow(receipt.deletionId))).not.toContain(undoToken);
-    });
-
-    it('exposes no payload, owner key or secret', () => {
+    it('exposes no payload or owner key', () => {
       const { deletionId } = del(ids.target);
       const action = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
       expect(Object.keys(action).sort()).toEqual([
-        'bookId', 'chapterId', 'createdAt', 'deletionId', 'expiresAt', 'noteId', 'restoredAt', 'status', 'undoToken',
+        'bookId', 'chapterId', 'createdAt', 'deletionId', 'expiresAt', 'noteId', 'restoredAt', 'status',
       ]);
       const serialized = JSON.stringify(action);
-      for (const hidden of [ownerKey, SECRET, 'markdown', 'snapshot']) {
+      for (const hidden of [ownerKey, 'markdown', 'snapshot']) {
         expect(serialized).not.toContain(hidden);
       }
     });
 
     it('issues nothing for a wrong, missing or malformed owner, or an unknown deletion', () => {
       const { deletionId } = del(ids.target);
-      const otherSession = service.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-b' });
-      const sameTextOtherKind = service.deriveNoteDeletionOwnerKey({ kind: 'browser', identity: 'session-a' });
-      for (const owner of [otherSession, sameTextOtherKind, undefined, '', 'nope', ownerKey.toUpperCase()]) {
+      for (const owner of [OTHER_OWNER, undefined, '', 'nope', ownerKey.toUpperCase()]) {
         expect(() => service.issueNoteDeletionUndoAction(deletionId, { ownerKey: owner }))
           .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
       }
@@ -864,15 +822,14 @@ describe('Page deletion Undo', () => {
       expectNoAction(undefined, 'UNDO_UNAVAILABLE');
     });
 
-    it('still requires the token: the locator and owner alone cannot restore', () => {
+    it('still requires the verified receipt: the locator and owner alone cannot restore', () => {
       const { deletionId } = del(ids.target);
       const issued = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      for (const undoToken of [undefined, '', 'f'.repeat(64), issued.undoToken.slice(1)]) {
-        expect(() => service.restoreDeletedNote(deletionId, { ownerKey, undoToken }))
+      for (const verifiedReceipt of [undefined, null, { noteId: issued.noteId }, { expiresAt: issued.expiresAt }]) {
+        expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
           .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
       }
-      const otherOwner = service.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-b' });
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey: otherOwner, undoToken: issued.undoToken }))
+      expect(() => service.restoreDeletedNote(deletionId, { ownerKey: OTHER_OWNER, verifiedReceipt: issued }))
         .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
       expect(() => service.getNote(ids.target)).toThrow(NoteNotFoundError);
       expect(snapshotRow(deletionId).snapshot_json).not.toBeNull();
@@ -903,13 +860,13 @@ describe('Page deletion Undo', () => {
       expect(snapshotRow(deletionId)).toBeUndefined();
     });
 
-    it('issues nothing once consumed, and a reissued token cannot replay', () => {
+    it('issues nothing once consumed, and the verified receipt cannot replay', () => {
       const { deletionId } = del(ids.target);
-      const { undoToken } = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      service.restoreDeletedNote(deletionId, { ownerKey, undoToken });
+      const verifiedReceipt = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
+      service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt });
 
       expectNoAction(deletionId, 'UNDO_ALREADY_RESTORED');
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, undoToken }))
+      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
         .toThrow(expect.objectContaining({ code: 'UNDO_ALREADY_RESTORED' }));
       expect(service.getNote(ids.target).id).toBe(ids.target);
     });
@@ -920,27 +877,17 @@ describe('Page deletion Undo', () => {
       expectNoAction(old.deletionId, 'UNDO_UNAVAILABLE');
 
       const restored = del(ids.first);
-      invalidateNoteDeletionSnapshotsForRestore(db);
+      db.prepare('DELETE FROM note_deletion_snapshots').run();
       expectNoAction(restored.deletionId, 'UNDO_UNAVAILABLE');
-    });
-
-    it('issues nothing under a different signing secret, even for the stored owner key', () => {
-      const { deletionId, undoToken } = del(ids.target);
-      const rotated = makeService(db, { noteDeletionUndoSecret: 'b'.repeat(64) });
-      const action = rotated.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      expect(action.undoToken).not.toBe(undoToken);
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, undoToken: action.undoToken }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(rotated.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-a' })).not.toBe(ownerKey);
     });
 
     it('leaves a conflict for restoration to report, unchanged and retryable', () => {
       const { deletionId } = del(ids.target);
       service.createNote({ bookId: ids.bookId, chapterId: ids.chapterId, title: 'New sibling', content: '' });
-      const { undoToken } = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, undoToken }))
+      const verifiedReceipt = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
+      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
         .toThrow(expect.objectContaining({ code: 'UNDO_ORDER_CHANGED' }));
-      expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey }).undoToken).toBe(undoToken);
+      expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey })).toEqual(verifiedReceipt);
     });
 
     it('reports an unexpected read failure without leaking it', () => {
@@ -1017,41 +964,36 @@ describe('Page deletion Undo', () => {
 
       closeDatabase(db);
       db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
       clock.value = T0 + NOTE_DELETION_UNDO_WINDOW_MS - 1;
       const restarted = makeService();
-      const sameOwner = restarted.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-a' });
-      expect(sameOwner).toBe(ownerKey);
 
-      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey: sameOwner }).status).toBe('available');
+      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey }).status).toBe('available');
       expect(restarted.restoreDeletedNote(receipt.deletionId, {
-        ownerKey: sameOwner, undoToken: receipt.undoToken,
+        ownerKey, verifiedReceipt: receipt,
       }).noteId).toBe(ids.target);
 
       expect(liveState(ids.target)).toEqual(before);
-      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey: sameOwner }).status).toBe('restored');
+      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey }).status).toBe('restored');
       expect(snapshotRow(receipt.deletionId).snapshot_json).toBeNull();
       expect(db.pragma('foreign_key_check')).toEqual([]);
     });
 
-    it('recovers from the owner identity alone, without the token from the deletion call', () => {
+    it('recovers from the owner identity alone, without the receipt of the deletion call', () => {
       selectPreview([ids.target]);
       const before = liveState(ids.target);
       const { deletionId } = del(ids.target);
 
       closeDatabase(db);
       db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
       clock.value = T0 + NOTE_DELETION_UNDO_WINDOW_MS - 1;
       const restarted = makeService();
-      const sameOwner = restarted.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'session-a' });
 
-      expect(restarted.getNoteDeletionUndo(deletionId, { ownerKey: sameOwner }).status).toBe('available');
-      const { undoToken } = restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey: sameOwner });
-      expect(restarted.restoreDeletedNote(deletionId, { ownerKey: sameOwner, undoToken }).noteId).toBe(ids.target);
+      expect(restarted.getNoteDeletionUndo(deletionId, { ownerKey }).status).toBe('available');
+      const verifiedReceipt = restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey });
+      expect(restarted.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }).noteId).toBe(ids.target);
 
       expect(liveState(ids.target)).toEqual(before);
-      expect(() => restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey: sameOwner }))
+      expect(() => restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey }))
         .toThrow(expect.objectContaining({ code: 'UNDO_ALREADY_RESTORED' }));
     });
   });
@@ -1150,7 +1092,7 @@ describe('note_deletion_snapshots migration and backups', () => {
     legacyMigrationsDir = path.join(root, 'legacy-migrations');
     fs.mkdirSync(legacyMigrationsDir);
     for (const name of fs.readdirSync(MIGRATIONS_DIR)) {
-      if (name.endsWith('.sql') && name !== MIGRATION) {
+      if (name.endsWith('.sql') && name < MIGRATION) {
         fs.copyFileSync(path.join(MIGRATIONS_DIR, name), path.join(legacyMigrationsDir, name));
       }
     }
@@ -1160,131 +1102,34 @@ describe('note_deletion_snapshots migration and backups', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('is configured by createApp only when the persistent pepper is supplied', () => {
+  it('is configured by every createApp graph', () => {
     const databasePath = path.join(root, 'app.db');
     const projectsRoot = path.join(root, 'projects');
     fs.mkdirSync(projectsRoot);
-    const db = openDatabase(databasePath);
+    const db = openTestDatabase(databasePath);
     try {
-      runMigrations(db, MIGRATIONS_DIR);
-      const build = (extra) => createApp(
-        { appName: 'Test', db, projectsRoot },
-        { appDataRoot: root, databasePath, ...extra },
-      );
-      expect(build({ authState: { csrfPepper: SECRET } }).locals.noteService.isNoteDeletionUndoConfigured()).toBe(true);
-      expect(build({}).locals.noteService.isNoteDeletionUndoConfigured()).toBe(false);
+      const app = createApp({ appName: 'Test', db, projectsRoot }, { appDataRoot: root, databasePath });
+      expect(app.locals.noteService.isNoteDeletionUndoConfigured()).toBe(true);
     } finally {
       closeDatabase(db);
     }
   });
 
-  describe('createApp signing wiring', () => {
-    const OWNER = { kind: 'browser', identity: 'visitor-cookie' };
-    let databasePath;
-    let projectsRoot;
-
-    function build(db, opts) {
-      return createApp(
-        { appName: 'Test', db, projectsRoot },
-        { appDataRoot: root, databasePath, ...opts },
-      ).locals.noteService;
-    }
-
-    function open() {
-      const db = openDatabase(databasePath);
-      runMigrations(db, MIGRATIONS_DIR);
-      return db;
-    }
-
-    beforeEach(() => {
-      databasePath = path.join(root, 'wiring.db');
-      projectsRoot = path.join(root, 'wiring-projects');
-      fs.mkdirSync(projectsRoot);
-    });
-
-    it('signs with the persisted pepper, which is stable across a full restart', () => {
-      const { csrfPepper } = ensureAuthEnablement(root);
-      let db = open();
-      try {
-        const { noteId } = seedLegacyPage(db);
-        const first = build(db, { authState: { csrfPepper } });
-        const ownerKey = first.deriveNoteDeletionOwnerKey(OWNER);
-        expect(ownerKey).toBe(crypto.createHmac('sha256', csrfPepper)
-          .update(Buffer.from([0xff]))
-          .update(JSON.stringify(['note-deletion-owner', 1, OWNER.kind, OWNER.identity]))
-          .digest('hex'));
-        const { deletionId } = first.deleteNoteWithUndo(noteId, {
-          deletionId: createNoteDeletionId(), ownerKey,
-        });
-
-        closeDatabase(db);
-        db = open();
-        const reloaded = ensureAuthEnablement(root);
-        expect(reloaded.csrfPepper).toBe(csrfPepper);
-        const second = build(db, { authState: { csrfPepper: reloaded.csrfPepper } });
-        const sameOwner = second.deriveNoteDeletionOwnerKey(OWNER);
-        expect(sameOwner).toBe(ownerKey);
-
-        expect(second.getNoteDeletionUndo(deletionId, { ownerKey: sameOwner }).status).toBe('available');
-        const { undoToken } = second.issueNoteDeletionUndoAction(deletionId, { ownerKey: sameOwner });
-        expect(second.restoreDeletedNote(deletionId, { ownerKey: sameOwner, undoToken }).noteId).toBe(noteId);
-        expect(second.getNote(noteId).content).toBe('kept');
-      } finally {
-        closeDatabase(db);
-      }
-    });
-
-    it('keeps the pepper when authentication is enabled and disabled again', () => {
-      const { csrfPepper } = ensureAuthEnablement(root);
-      enableAuthState(root, { sessionSecret: 'c'.repeat(64), csrfPepper });
-      expect(ensureAuthEnablement(root).csrfPepper).toBe(csrfPepper);
-      disableAuthState(root, { csrfPepper });
-      expect(ensureAuthEnablement(root).csrfPepper).toBe(csrfPepper);
-    });
-
-    it('fails closed through createApp when no pepper is supplied', () => {
-      const db = open();
-      try {
-        const { noteId } = seedLegacyPage(db);
-        const service = build(db, {});
-        expect(service.isNoteDeletionUndoConfigured()).toBe(false);
-        expect(() => service.deleteNoteWithUndo(noteId, {
-          deletionId: createNoteDeletionId(), ownerKey: 'a'.repeat(64),
-        })).toThrow(expect.objectContaining({ code: 'UNDO_NOT_CONFIGURED' }));
-        expect(service.getNote(noteId).id).toBe(noteId);
-        expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
-      } finally {
-        closeDatabase(db);
-      }
-    });
-
-    it('takes the signing key only from server state, not from request-facing options', () => {
-      const db = open();
-      try {
-        const service = build(db, { noteDeletionUndoSecret: SECRET });
-        expect(service.isNoteDeletionUndoConfigured()).toBe(false);
-      } finally {
-        closeDatabase(db);
-      }
-    });
-  });
-
   it('applies once to a populated database and preserves existing data', () => {
-    const db = openDatabase(path.join(root, 'legacy.db'));
+    let db = openMigratedDatabase(path.join(root, 'legacy.db'), legacyMigrationsDir);
     try {
-      runMigrations(db, legacyMigrationsDir);
       expect(hasTable(db)).toBe(false);
       const { noteId } = seedLegacyPage(db);
       const note = db.prepare('SELECT * FROM notes WHERE id = ?').get(noteId);
 
-      runMigrations(db, MIGRATIONS_DIR);
+      db = migrateDatabase(db);
       expect(hasTable(db)).toBe(true);
       expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename = ?').all(MIGRATION)).toHaveLength(1);
       expect(db.prepare('SELECT * FROM notes WHERE id = ?').get(noteId)).toEqual(note);
       expect(db.pragma('foreign_key_check')).toEqual([]);
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
 
-      expect(() => runMigrations(db, MIGRATIONS_DIR)).not.toThrow();
+      expect(() => { db = migrateDatabase(db); }).not.toThrow();
       expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
     } finally {
       closeDatabase(db);
@@ -1295,13 +1140,11 @@ describe('note_deletion_snapshots migration and backups', () => {
     let db;
     let databasePath;
     let backupService;
-    let owner;
 
     function start(migrationsDir) {
       databasePath = path.join(root, 'creatorcrate.db');
-      db = openDatabase(databasePath);
-      runMigrations(db, migrationsDir);
-      backupService = createBackupService({ appDataRoot: root, databasePath, migrationsDir: MIGRATIONS_DIR });
+      db = openMigratedDatabase(databasePath, migrationsDir);
+      backupService = createNativeRestoreDouble({ appDataRoot: root, databasePath, migrationsDir: MIGRATIONS_DIR });
     }
 
     function makeLiveService(connection) {
@@ -1315,18 +1158,10 @@ describe('note_deletion_snapshots migration and backups', () => {
         bookContentRepository: createBookContentRepository(connection),
         bookPagePreviewSettingsRepository: createBookPagePreviewSettingsRepository(connection),
         noteDeletionSnapshotRepository: createNoteDeletionSnapshotRepository(connection),
-        noteDeletionUndoSecret: SECRET,
       });
     }
 
-    function restoreOwner(connection) {
-      owner = beginReplacementMaintenance(connection, () => connection.open);
-      return owner;
-    }
-
     afterEach(() => {
-      owner?.release();
-      owner = null;
       try {
         closeDatabase(db);
       } catch {
@@ -1338,47 +1173,17 @@ describe('note_deletion_snapshots migration and backups', () => {
       start(MIGRATIONS_DIR);
       const { noteId } = seedLegacyPage(db);
       const service = makeLiveService(db);
-      const ownerKey = service.deriveNoteDeletionOwnerKey({ kind: 'browser', identity: 'visitor' });
+      const ownerKey = OWNER;
       const receipt = service.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey });
       const backup = await backupService.createBackup(db);
 
-      const result = await backupService.restoreBackup(backup.filename, db, restoreOwner(db));
-      db = result.db;
+      db = await backupService.restoreInto(backup.filename, db);
 
       expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
       const restored = makeLiveService(db);
-      expect(() => restored.restoreDeletedNote(receipt.deletionId, { ownerKey, undoToken: receipt.undoToken }))
+      expect(() => restored.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt }))
         .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
       expect(db.prepare('SELECT 1 FROM notes WHERE id = ?').get(noteId)).toBeUndefined();
-    });
-
-    it('leaves live opportunities intact when the restore rolls back', async () => {
-      start(MIGRATIONS_DIR);
-      const { noteId } = seedLegacyPage(db);
-      const backup = await backupService.createBackup(db);
-      const service = makeLiveService(db);
-      const ownerKey = service.deriveNoteDeletionOwnerKey({ kind: 'browser', identity: 'visitor' });
-      const receipt = service.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey });
-
-      const failing = createBackupService({
-        appDataRoot: root,
-        databasePath,
-        migrationsDir: MIGRATIONS_DIR,
-        _hooks: { afterStagedRestorePrepared() { throw new Error('injected'); } },
-      });
-      let thrown;
-      try {
-        await failing.restoreBackup(backup.filename, db, restoreOwner(db));
-      } catch (error) {
-        thrown = error;
-      }
-      expect(thrown?.db).toBeTruthy();
-      db = thrown.db;
-
-      const recovered = makeLiveService(db);
-      expect(recovered.restoreDeletedNote(receipt.deletionId, {
-        ownerKey, undoToken: receipt.undoToken,
-      }).noteId).toBe(noteId);
     });
 
     it('restores a backup from before the migration', async () => {
@@ -1386,9 +1191,11 @@ describe('note_deletion_snapshots migration and backups', () => {
       const { noteId } = seedLegacyPage(db);
       expect(hasTable(db)).toBe(false);
       const backup = await backupService.createBackup(db);
+      // The installation is upgraded and used before the earlier Backup returns.
+      db = migrateDatabase(db);
+      db.prepare("UPDATE notes SET title = 'Later title' WHERE id = ?").run(noteId);
 
-      const result = await backupService.restoreBackup(backup.filename, db, restoreOwner(db));
-      db = result.db;
+      db = await backupService.restoreInto(backup.filename, db);
 
       expect(hasTable(db)).toBe(true);
       expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);

@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
@@ -14,7 +14,7 @@ import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
 import {
@@ -24,6 +24,7 @@ import {
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { parseProjectFilterIds } from '../src/routes/projects.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   const original = await importOriginal();
@@ -32,7 +33,6 @@ vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   ]));
 });
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const imageFingerprint = (db) => projectImagePolicyFingerprint(
   createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(db) }).getPolicy(),
 );
@@ -398,12 +398,11 @@ describe('project HTTP workflow', () => {
     previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
 } from '../../src/services/project-option-catalogue-service.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // ID-07.2d — Settings → Defaults Project Status / Project Type "Add" through
 // the shared creation controller. A keyed Add creates at most one option and
@@ -47,14 +47,13 @@ async function withApp(run) {
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const control = { drop: null };
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot, authState: { csrfPepper }, creationOperationIntegrationRouter: responseDropper(control),
+      appDataRoot, authentication, creationOperationIntegrationRouter: responseDropper(control),
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));

@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
@@ -16,8 +15,8 @@ import {
 } from '../src/services/processing-recovery-evidence-service.js';
 import { bindTestProjectOwnership, snapshotTree } from './helpers/project-ownership.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TOKEN = '0123456789abcdef';
 const RUN = 'run-wp7a';
 
@@ -161,8 +160,7 @@ describe('processing recovery evidence service (WP7A)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-service-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     repo = createProcessingRecoveryEvidenceRepository(db);
     projectA = insertProject('project-a');
     projectB = insertProject('project-b');

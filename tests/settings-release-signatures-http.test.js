@@ -2,14 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { RELEASE_SIGNATURES_KEY } from '../src/services/release-signature-settings-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const SIGNATURES_URL = '/settings/release-signatures';
 
 describe('settings — release signatures HTTP', () => {
@@ -21,8 +20,7 @@ describe('settings — release signatures HTTP', () => {
 
   beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-signatures-http-'));
-    db = openDatabase(path.join(dir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(dir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG });
     ({ agent, csrfToken } = await authenticate(app));
   });

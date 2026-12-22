@@ -2,8 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { fileURLToPath } from 'node:url';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MANUAL_STATES_MIGRATION = '036_add_manual_social_preparation_states.sql';
@@ -16,8 +17,7 @@ describe('social preparation migration', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-migration-'));
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
   });
 
   afterEach(() => {
@@ -148,8 +148,7 @@ describe('social preparation migration', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name < MANUAL_STATES_MIGRATION)) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(preManualStatesDir, filename));
     }
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, preManualStatesDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), preManualStatesDir);
 
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status, project_type)
@@ -198,7 +197,7 @@ describe('social preparation migration', () => {
     const sequencesBefore = db.prepare('SELECT name, seq FROM sqlite_sequence ORDER BY name').all();
 
     fs.copyFileSync(path.join(MIGRATIONS_DIR, MANUAL_STATES_MIGRATION), path.join(preManualStatesDir, MANUAL_STATES_MIGRATION));
-    runMigrations(db, preManualStatesDir);
+    db = migrateDatabase(db, preManualStatesDir);
 
     expect(db.prepare("SELECT * FROM social_prep_sessions WHERE id = 'legacy-session'").get()).toEqual(sessionBefore);
     expect(db.prepare('SELECT * FROM release_social_platforms WHERE release_id = ?').get(releaseId)).toEqual(platformBefore);
@@ -235,8 +234,7 @@ describe('social preparation migration', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name < POSTED_MIGRATION)) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(prePostedDir, filename));
     }
-    db = openDatabase(path.join(tmpDir, 'posted-upgrade.db'));
-    runMigrations(db, prePostedDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'posted-upgrade.db'), prePostedDir);
     const { releaseId } = createProjectAndRelease();
     insertSession(releaseId, 'migration-session', 'finished');
     const statuses = ['pending', 'starting', 'preparing', 'uploading', 'auth_required', 'prepared', 'staging', 'ready', 'failed', 'cancelled'];
@@ -252,7 +250,7 @@ describe('social preparation migration', () => {
     const sequencesBefore = db.prepare('SELECT name, seq FROM sqlite_sequence ORDER BY name').all();
 
     fs.copyFileSync(path.join(MIGRATIONS_DIR, POSTED_MIGRATION), path.join(prePostedDir, POSTED_MIGRATION));
-    runMigrations(db, prePostedDir);
+    db = migrateDatabase(db, prePostedDir);
 
     expect(db.prepare('SELECT release_id, platform, session_id, status, detail_code, message, attempts, prepared_at, created_at, updated_at FROM release_social_platforms ORDER BY platform').all())
       .toEqual(rowsBefore);
@@ -272,8 +270,7 @@ describe('social preparation migration', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name < SELECTION_MIGRATION)) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(priorDir, filename));
     }
-    db = openDatabase(path.join(tmpDir, 'selection-upgrade.db'));
-    runMigrations(db, priorDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'selection-upgrade.db'), priorDir);
     const { releaseId } = createProjectAndRelease();
     insertSession(releaseId, 'historical-session', 'finished');
     db.prepare(`INSERT INTO release_social_platforms
@@ -282,7 +279,7 @@ describe('social preparation migration', () => {
         '2029-01-01 00:00:00', '2029-02-01 00:00:00')`).run(releaseId);
     const before = db.prepare('SELECT * FROM release_social_platforms WHERE release_id = ?').get(releaseId);
     fs.copyFileSync(path.join(MIGRATIONS_DIR, SELECTION_MIGRATION), path.join(priorDir, SELECTION_MIGRATION));
-    runMigrations(db, priorDir);
+    db = migrateDatabase(db, priorDir);
     const { is_selected: selected, ...after } = db.prepare('SELECT * FROM release_social_platforms WHERE release_id = ?').get(releaseId);
     expect(selected).toBe(1);
     expect(after).toEqual(before);

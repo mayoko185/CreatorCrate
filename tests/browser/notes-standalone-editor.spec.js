@@ -4,11 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createServer } from 'node:http';
+import { openTestDatabase } from '../helpers/database.js';
 
 // Notes Editor WP04A-4: the standalone Notes forms — GET /notes/new (Book and
 // Chapter) and GET /notes/:id/edit, the host page with New Page or Edit Page
@@ -62,15 +63,14 @@ async function withStandalone(page, run, { javaScriptEnabled = true, browser = n
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   let context = null;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
-      authState: { csrfPepper },
+      authentication,
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
     });

@@ -1,16 +1,53 @@
-// Login and logout of the Rust-led connected composition, with the
-// browser behavior of routes/auth.js: the same form, cookies, notices,
-// redirects and refusal responses. The native owner verifies the pre-login
-// CSRF token and the credentials, applies throttling and issues and revokes
-// sessions; nothing here checks a credential or keeps a throttle.
+// Login and logout: the form, cookies, notices, redirects and refusal
+// responses. The native owner verifies the pre-login CSRF token and the
+// credentials, applies throttling and issues and revokes sessions; nothing
+// here checks a credential or keeps a throttle.
 
+import net from 'node:net';
 import express from 'express';
-import { getSessionToken, setSessionCookie, clearSessionCookie } from '../middleware/auth.js';
+import { isSafeRedirectTarget, getSessionToken, setSessionCookie, clearSessionCookie } from '../middleware/auth.js';
 import { setAnonCsrfCookie, clearAnonCsrfCookie, getAnonCsrfSecret } from '../middleware/csrf.js';
-import { getClientAddress } from '../auth/login-throttle.js';
 import { NativeAuthorityUnavailableError } from '../auth/native-authority.js';
-import { isSafeReturnPath } from './auth.js';
 import { sendAuthenticationUnavailable } from '../middleware/native-auth.js';
+
+function normalizeAddress(value) {
+  if (typeof value !== 'string') return 'unknown';
+  const candidate = value.trim();
+  if (!candidate) return 'unknown';
+  if (candidate.startsWith('::ffff:') && net.isIP(candidate.slice(7))) return candidate.slice(7);
+  if (net.isIP(candidate)) return candidate;
+  return 'unknown';
+}
+
+/**
+ * The client address the native owner's login throttle is keyed by. The
+ * forwarded address is believed only behind a configured trusted proxy.
+ */
+export function getClientAddress(req, { trustProxy = false } = {}) {
+  if (trustProxy) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const first = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    if (typeof first === 'string') {
+      const address = normalizeAddress(first.split(',')[0]);
+      if (address !== 'unknown') return address;
+    }
+  }
+  return normalizeAddress(req.socket?.remoteAddress || req.ip);
+}
+
+/**
+ * Validate a next path for safe redirect after login.
+ *
+ * Accepts local application paths (starting with /) but rejects:
+ *   - /login and /logout (would create loops)
+ *   - protocol-relative URLs, absolute URLs, backslash variants,
+ *     and control characters
+ */
+export function isSafeReturnPath(target) {
+  if (!isSafeRedirectTarget(target)) return false;
+  if (target === '/login' || target.startsWith('/login?') || target === '/logout' || target.startsWith('/logout?')) return false;
+  return true;
+}
 
 function sanitizeNext(value) {
   return typeof value === 'string' && isSafeReturnPath(value) ? value : '';

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '022_add_project_type.sql';
@@ -41,15 +42,14 @@ describe('project type migration', () => {
   });
 
   it('adds the non-null project_type column and migrates existing projects to images', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     const migrations = createPreProjectTypeMigrationsDir(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), migrations);
     const existingId = Number(db.prepare(`
       INSERT INTO projects (title, slug, status) VALUES ('Existing', 'existing', 'ready')
     `).run().lastInsertRowid);
 
     addProjectTypeMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(db.pragma('table_info(projects)')).toEqual(expect.arrayContaining([
       expect.objectContaining({
@@ -61,10 +61,9 @@ describe('project type migration', () => {
   });
 
   it('migration 022 defaults new rows, accepts every allowed type, and rejects invalid database values', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
     const migrations = createPreProjectTypeMigrationsDir(tmpDir);
     addProjectTypeMigration(migrations);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'fresh.db'), migrations);
 
     const insert = db.prepare('INSERT INTO projects (title, slug, project_type) VALUES (?, ?, ?)');
     for (const projectType of ['images', 'comic', 'animation', 'wallpaper']) {

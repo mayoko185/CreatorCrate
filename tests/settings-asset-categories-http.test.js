@@ -10,9 +10,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
@@ -20,10 +19,11 @@ import {
   PREVIEW_CATEGORY_KEY,
   PREVIEW_CATEGORY_DISABLED_VALUE,
 } from '../src/services/preview-category-settings-service.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 // Creation operations need the installation secret: adding a default category requires a creation key.
-const CREATION_AUTH_STATE = Object.freeze({ csrfPepper: '7'.repeat(64) });
+const CREATION_AUTHENTICATION = installationAuthentication('settings-creation');
 
 // The Add form as its script sends it: keyed, answered as JSON.
 function addCategory(agent, body) {
@@ -38,8 +38,7 @@ function setupTmp() {
   const projectsRoot = path.join(tmpDir, 'projects');
   fs.mkdirSync(projectsRoot, { recursive: true });
   const databasePath = path.join(appDataRoot, 'creatorcrate.db');
-  const db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(databasePath);
   return { tmpDir, appDataRoot, projectsRoot, databasePath, db };
 }
 
@@ -147,7 +146,7 @@ describe('settings — asset category defaults HTTP', () => {
       ]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE }
+        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent } = await authenticate(app);
 
@@ -161,7 +160,7 @@ describe('settings — asset category defaults HTTP', () => {
       const fake = makeFakeCategoryService();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE }
+        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -195,7 +194,7 @@ describe('settings — asset category defaults HTTP', () => {
       const fake = makeFakeCategoryService([seed]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE }
+        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -220,7 +219,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('listing', () => {
     it('renders both enabled and disabled defaults, plus the future-projects notice', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const listBefore = await agent.get('/settings/asset-categories').expect(200);
@@ -239,7 +238,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('keeps Add and Delete explicit while wiring category detail fields for automatic save', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
 
       const res = await agent.get('/settings/asset-categories').expect(200);
@@ -270,7 +269,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('renders defaults in deterministic display_order then id order', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
 
       const res = await agent.get('/settings/asset-categories').expect(200);
@@ -282,7 +281,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('renders an empty state once every default has been deleted', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults').all().map((r) => r.id);
@@ -298,7 +297,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('global asset-browser default control', () => {
     it('renders distinct Settings-only identities for the browser-default and Preview preference regions', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
 
       const res = await agent.get('/settings/asset-categories').expect(200);
@@ -312,7 +311,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('groups both preferences as independent forms in one Defaults section', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       await agent.post('/settings/asset-categories/browser-default').type('form')
         .send({ defaultCategory: 'wip', _csrf: csrfToken }).expect(302);
@@ -351,7 +350,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('returns both preference regions so a rejected Preview save leaves the Asset browser default intact', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       await agent.post('/settings/asset-categories/browser-default').type('form')
         .send({ defaultCategory: 'wip', _csrf: csrfToken }).expect(302);
@@ -371,7 +370,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('selects All by default and offers enabled global categories only', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const final = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       await agent.post(`/settings/asset-categories/${final.id}/enabled`).type('form').send({ enabled: '0', _csrf: csrfToken }).expect(302);
@@ -402,7 +401,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('selects an enabled global slug while displaying the category label', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       await agent.post('/settings/asset-categories/browser-default').type('form')
         .send({ defaultCategory: 'wip', _csrf: csrfToken }).expect(302);
@@ -415,7 +414,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('warns for stale, disabled, and malformed stored values without rewriting them', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const final = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -439,7 +438,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('saves All and an enabled slug without changing project preference rows or copied categories', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Global Default Independence');
       const categoriesBefore = ctx.db.prepare('SELECT * FROM project_asset_categories WHERE project_id = ? ORDER BY id').all(projectId);
@@ -460,7 +459,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects unknown and disabled slugs with 422, retaining the submitted value and prior storage', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const finalDefault = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       ctx.db.prepare('UPDATE app_meta SET value = ? WHERE key = ?').run('wip', 'asset_browser.default_category');
@@ -487,7 +486,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('requires CSRF and does not render arbitrary notice values', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
 
       await agent.post('/settings/asset-categories/browser-default').type('form')
@@ -499,7 +498,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('does not expose a global category using the reserved all slug as a second selectable meaning', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await addCategory(agent, { displayName: 'Ambiguous All', directorySlug: 'all', enabled: 'on', _csrf: csrfToken }).expect(201);
@@ -517,7 +516,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('appears directly after Asset browser default and selects Disabled when unset', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
 
       const res = await agent.get('/settings/asset-categories').expect(200);
@@ -551,7 +550,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('offers enabled defaults and excludes disabled defaults', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const final = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       await agent.post(`/settings/asset-categories/${final.id}/enabled`).type('form').send({ enabled: '0', _csrf: csrfToken }).expect(302);
@@ -563,7 +562,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('persists a valid global slug and reflects it on the page without changing the browser default', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const browserDefaultBefore = getGlobalBrowserDefault(ctx.db);
 
@@ -581,7 +580,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('persists Disabled and turns the preview setting off', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await agent.post('/settings/asset-categories/preview-category').type('form')
@@ -596,7 +595,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects unknown, malformed, and disabled submissions with retained values and no overwrite', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const final = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       await agent.post('/settings/asset-categories/preview-category').type('form')
@@ -633,7 +632,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('adding', () => {
     it('adds a valid default and persists enabled/disabled creation state', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await addCategory(agent, { displayName: 'Storyboards', directorySlug: 'storyboards', enabled: 'on', _csrf: csrfToken })
@@ -650,7 +649,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('defaults an omitted enabled field to enabled', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await addCategory(agent, { displayName: 'Drafts', directorySlug: 'drafts', _csrf: csrfToken }).expect(201);
@@ -660,7 +659,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('refuses add validation failures for either switch state and rejects malformed values', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       // The scripted form keeps its own draft (switch included) on a refusal.
@@ -676,7 +675,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('trims display name and validates through the service', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await addCategory(agent, { displayName: '  Storyboards  ', directorySlug: 'storyboards', _csrf: csrfToken })
@@ -688,7 +687,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects an invalid display name with a controlled response', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const res = await addCategory(agent, { displayName: '   ', directorySlug: 'valid-slug', _csrf: csrfToken })
@@ -701,7 +700,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects an invalid directory slug with a controlled response', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const res = await addCategory(agent, { displayName: 'Valid Name', directorySlug: '../escape', _csrf: csrfToken })
@@ -713,7 +712,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects a duplicate case-insensitive slug safely, without a stack trace', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const res = await addCategory(agent, { displayName: 'Dup', directorySlug: 'FINAL', _csrf: csrfToken })
@@ -728,7 +727,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('performs no filesystem operation when adding a default', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const before = fs.readdirSync(ctx.projectsRoot, { recursive: true }).sort();
@@ -744,7 +743,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('editing', () => {
     it('changes the display name', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -758,7 +757,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('changes the directory slug', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -772,7 +771,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects a case-insensitive slug conflict with another default', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('wip');
 
@@ -787,7 +786,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rerenders edit validation errors inside the affected card with retained values', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -812,7 +811,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('leaves already-copied project-owned categories unchanged and performs no filesystem or manifest operation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const projectId = await createProject(agent, csrfToken, 'Edit Independence');
@@ -835,7 +834,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('returns a not-found response for an unknown default ID', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       await agent.post('/settings/asset-categories/999999').type('form')
@@ -849,7 +848,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('enable/disable', () => {
     it('unified switch route parses unchecked and hidden-plus-checked values', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -864,7 +863,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects malformed switch values with 422 and retains the stored state', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -876,7 +875,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('disables an enabled default and re-enables it', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -889,7 +888,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('keeps a disabled default visible in the list', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
 
@@ -900,7 +899,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('leaves existing project-owned categories unchanged after disabling their default', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const projectId = await createProject(agent, csrfToken, 'Toggle Independence');
@@ -915,7 +914,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('only enabled defaults are copied into a newly created project', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const finalDefault = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
@@ -945,7 +944,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('persists a complete valid reorder as contiguous zero-based positions', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const reversed = [...ids].reverse();
@@ -962,7 +961,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('persists a valid arbitrary order through the single orderedCategoryIds field', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const rows = listGlobalRows();
       const orderedRows = [rows[2], rows[0], rows[4], rows[1], rows[3]];
@@ -977,7 +976,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('reorders enabled and disabled defaults together', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const finalDefault = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       await agent.post(`/settings/asset-categories/${finalDefault.id}/enabled`).type('form').send({ enabled: '0', _csrf: csrfToken }).expect(302);
@@ -999,7 +998,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects duplicate IDs without partial mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const before = await reorderSnapshot(ctx);
@@ -1014,7 +1013,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects a missing/incomplete ID set without partial mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const before = await reorderSnapshot(ctx);
@@ -1029,7 +1028,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects an unknown ID without partial mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const before = await reorderSnapshot(ctx);
@@ -1044,7 +1043,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects malformed (non-integer) IDs without partial mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const before = await reorderSnapshot(ctx);
@@ -1059,7 +1058,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects missing, empty, decimal, partial, non-positive, unsafe, and repeated-field payloads with 422', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = listGlobalRows().map((row) => row.id);
       const tail = ids.slice(1).join(',');
@@ -1085,7 +1084,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects project-owned and stale IDs as invalid exact sets without mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Global Reorder Isolation Input');
       await agent.post(`/projects/${projectId}/asset-categories`).type('form')
@@ -1111,7 +1110,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('accepts an empty order after the current global set is empty', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       ctx.db.prepare('DELETE FROM asset_category_defaults').run();
 
@@ -1125,7 +1124,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rerenders the list in the new deterministic order after a successful reorder', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults ORDER BY display_order').all().map((r) => r.id);
       const reversed = [...ids].reverse();
@@ -1146,7 +1145,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('preserves the global browser default and all existing project state', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Global Reorder Project Isolation');
       const projectCategoriesBefore = listProjectRows(projectId);
@@ -1213,7 +1212,7 @@ describe('settings — asset category defaults HTTP', () => {
       ]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE }
+        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -1233,7 +1232,7 @@ describe('settings — asset category defaults HTTP', () => {
       });
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE }
+        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -1249,7 +1248,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('Move Up/Down controls persist a swap via the same reorder contract', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const wipRow = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('wip');
 
@@ -1262,7 +1261,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('Move Down preserves the existing boundary and redirect behavior', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const krz = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('krz');
 
@@ -1278,7 +1277,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('Move Up/Move Down at boundaries remain no-op successful moves', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const first = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       const last = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('wm-lq');
@@ -1298,7 +1297,7 @@ describe('settings — asset category defaults HTTP', () => {
   describe('deleting', () => {
     it('deletes a default', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('wm-lq');
 
@@ -1308,7 +1307,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('supports deleting the final remaining default, leaving an empty but valid list', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       const ids = ctx.db.prepare('SELECT id FROM asset_category_defaults').all().map((r) => r.id);
       for (const id of ids) {
@@ -1321,7 +1320,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('leaves existing project-owned categories unchanged after deleting their default, with no directory or manifest mutation', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
 
       const projectId = await createProject(agent, csrfToken, 'Delete Independence');
@@ -1339,7 +1338,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('returns a not-found response deleting an unknown ID', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       await agent.post('/settings/asset-categories/999999/delete').type('form').send({ _csrf: csrfToken }).expect(404);
     });
@@ -1349,7 +1348,7 @@ describe('settings — asset category defaults HTTP', () => {
 
   it('records only effective global preference changes without storing category slugs in activity context', async () => {
     ctx = setupTmp();
-    const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+    const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
     const { agent, csrfToken } = await authenticate(app);
 
     await agent.post('/settings/asset-categories/browser-default').type('form')
@@ -1376,7 +1375,7 @@ describe('settings — asset category defaults HTTP', () => {
 
   it('records committed defaults when legacy preference snapshots are unavailable', async () => {
     ctx = setupTmp();
-    const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+    const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
     const { agent, csrfToken } = await authenticate(app);
     app.locals.assetBrowserPreferenceService.getGlobalPreference = () => {
       throw new Error('legacy snapshot unavailable');
@@ -1417,7 +1416,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     async function start() {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent, csrfToken } = await authenticate(app);
       return { app, agent, csrfToken };
     }
@@ -1586,7 +1585,7 @@ describe('settings — asset category defaults HTTP', () => {
     it('H14 keeps authentication, CSRF and maintenance in front of the precondition', async () => {
       ctx = setupTmp();
       const maintenanceState = { active: false };
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE, maintenanceState });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION, maintenanceState });
       const { agent, csrfToken } = await authenticate(app);
       const s0 = bySlug('final');
       const before = allRows();
@@ -1612,14 +1611,14 @@ describe('settings — asset category defaults HTTP', () => {
   describe('authentication and CSRF', () => {
     it('requires authentication to view the page', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const request = (await import('supertest')).default;
       await request(app).get('/settings/asset-categories').expect(302);
     });
 
     it('rejects a mutation POST with a missing CSRF token', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
       await agent.post('/settings/asset-categories').type('form')
         .send({ displayName: 'X', directorySlug: 'x' })
@@ -1631,7 +1630,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('rejects a mutation POST with an invalid CSRF token', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
       await agent.post('/settings/asset-categories').type('form')
         .send({ displayName: 'X', directorySlug: 'x', _csrf: 'not-a-real-token' })
@@ -1640,7 +1639,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('GET never mutates state', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
       const before = ctx.db.prepare('SELECT * FROM asset_category_defaults ORDER BY id').all();
       await agent.get('/settings/asset-categories?edit=1').expect(200);
@@ -1650,7 +1649,7 @@ describe('settings — asset category defaults HTTP', () => {
 
     it('destructive delete is not exposed through GET', async () => {
       ctx = setupTmp();
-      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authState: CREATION_AUTH_STATE });
+      const app = createApp({ appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot }, { authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION });
       const { agent } = await authenticate(app);
       const row = ctx.db.prepare('SELECT * FROM asset_category_defaults WHERE directory_slug = ?').get('final');
       await agent.get(`/settings/asset-categories/${row.id}/delete`).expect(404);

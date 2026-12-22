@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { ApplicationLogRepositoryError } from '../src/data/application-log-repository.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 
 function activeSettingsNavLabels(html, expectedCurrentSettingsChild) {
@@ -46,8 +46,7 @@ describe('settings — logs HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-logs-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG });
     repository = app.locals.applicationLogRepository;
     ({ agent, csrfToken } = await authenticate(app));

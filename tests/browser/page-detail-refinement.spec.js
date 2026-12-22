@@ -2,12 +2,12 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { build } from 'vite';
 import { createAssetManifest } from '../../src/asset-manifest.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 test('Page detail keeps its small content heading and omits a matching Markdown H1 at desktop and mobile', async ({ page }) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-detail-refinement-'));
@@ -15,12 +15,11 @@ test('Page detail keeps its small content heading and omits a matching Markdown 
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
 
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const viteDistRoot = path.join(root, 'client');
     await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
     const assetManifest = createAssetManifest({
@@ -29,7 +28,7 @@ test('Page detail keeps its small content heading and omits a matching Markdown 
     });
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot, assetManifest },
+      { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest },
     );
     const book = app.locals.bookService.createBook({ title: 'Refinement Book' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Refinement Chapter' });
@@ -183,12 +182,11 @@ test('Page and Revision Assets metadata wraps long relative paths inside its car
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
 
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const viteDistRoot = path.join(root, 'client');
     await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
     const assetManifest = createAssetManifest({
@@ -197,7 +195,7 @@ test('Page and Revision Assets metadata wraps long relative paths inside its car
     });
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot, assetManifest },
+      { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest },
     );
     const book = app.locals.bookService.createBook({ title: 'Asset Wrap Book' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Asset Wrap Chapter' });

@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
+import { createDatabaseFile } from './helpers/database.js';
 
 // A13: readiness follows the application context's own standing. A committed
 // native security transition the graph cannot adopt leaves the context
@@ -11,7 +11,6 @@ import request from 'supertest';
 // report that application ready merely because SQLite still answers, neither
 // during the transition's maintenance nor after its release.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const deferred = () => {
   let resolve;
   const promise = new Promise((r) => { resolve = r; });
@@ -28,29 +27,27 @@ beforeEach(async () => {
   vi.resetModules();
   modules = {
     db: await import('../src/db.js'),
-    app: await import('../src/app.js'),
-    context: await import('../src/app-context.js'),
-    authState: await import('../src/auth/auth-state.js'),
+    app: await import('./helpers/app.js'),
+    context: await import('./helpers/app.js'),
+    double: await import('./helpers/native-authentication-double.js'),
   };
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-readiness-'));
   dbPath = path.join(tmp, 'app.db');
-  const db = modules.db.openDatabase(dbPath);
-  modules.db.runMigrations(db, MIGRATIONS_DIR);
-  modules.db.closeDatabase(db);
+  createDatabaseFile(dbPath);
 });
 
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-// The connected composition's context over a native authority whose enable
-// decision the test holds. The graph itself is the ordinary disabled-mode
-// application (the native authority's request handling is not under test);
+// The application context over a native authority whose enable decision the
+// test holds. The graph itself is the ordinary disabled-mode application (the
+// authority's request handling is not under test);
 // building the enabled graph fails when `adoptionFails` says so, which is the
 // adoption failure the transitions must turn into the blocked standing.
 function connectedContext({ authority, adoptionFails = () => false }) {
-  const db = modules.db.openDatabase(dbPath, { existing: true });
-  const { csrfPepper } = modules.authState.ensureAuthEnablement(tmp);
+  const db = modules.db.openDatabase(dbPath);
+  const authentication = modules.double.installationAuthentication(tmp);
   const maintenanceState = { active: false };
   let transitions = null;
   const appFactory = (deps, opts) => {
@@ -58,18 +55,18 @@ function connectedContext({ authority, adoptionFails = () => false }) {
       throw new Error('the enabled graph could not be built');
     }
     const {
-      nativeAuthority: _authority, nativeSecurityTransitions, nativeAuthEnabled: _mode, authConfig: _settings, ...ordinary
+      nativeAuthority: _authority, nativeConnection: _connection, nativeSecurityTransitions, nativeAuthEnabled: _mode, authConfig: _settings, ...ordinary
     } = opts;
     transitions = nativeSecurityTransitions;
-    return modules.app.createApp(deps, ordinary);
+    return modules.app.createApp(deps, { ...ordinary, authentication });
   };
   const context = modules.context.createApplicationContext({
     appName: 'CreatorCrate',
     appOpts: {
       appDataRoot: tmp,
-      authState: { csrfPepper },
       maintenanceState,
       nativeAuthority: authority,
+      nativeConnection: { state: 'ready' },
       nativeAuthEnabled: false,
       authSettings: {},
     },

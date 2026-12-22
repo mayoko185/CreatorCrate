@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { calendarResetFiltersDestination } from '../src/static/client/calendar-filters-defaults.js';
 import { getLocalTodayIso } from '../src/util/date.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
 const css = fs.readFileSync(fileURLToPath(new URL('../src/static/creatorcrate.css', import.meta.url)), 'utf8');
 
 function project(db, title) {
@@ -45,12 +45,11 @@ describe('Calendar presentation', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-calendar-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, migrationsDir);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 
@@ -738,12 +737,11 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-calendar-defaults-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, migrationsDir);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

@@ -2,19 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { parseBookImportArchive } from '../src/services/book-import-service.js';
 import { BOOK_TRANSFER_LIMITS } from '../src/services/book-transfer-limits.js';
 import { buildDerivativePipeline, IMAGE_DERIVATIVE_CONFIG } from '../src/services/preview-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const ANIMATION_KEYS = ['animated', 'frameCount', 'delays', 'delay', 'loop', 'duration'];
 
 function sha256(bytes) {
@@ -109,8 +108,7 @@ describe('Book cover transfer integration', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(previewRoot, { recursive: true });
     fs.mkdirSync(exportTempRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       { appDataRoot, bookExportTempRoot: exportTempRoot },

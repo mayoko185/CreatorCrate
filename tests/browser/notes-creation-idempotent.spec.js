@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
+import { graphCreation, installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // ID-05 — the production Notes creation dialogs on the shared idempotent
 // creation controller: Book Detail → New Page, Chapter Detail → New Page and
@@ -105,15 +107,15 @@ async function withNotes(page, run) {
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
     const gate = createGate();
+    const authentication = installationAuthentication('f'.repeat(64));
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: 'f'.repeat(64) },
+      authentication,
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
       // The isolated test seam (after parsing, authentication and CSRF, ahead
@@ -164,6 +166,7 @@ async function withNotes(page, run) {
     const dialog = () => page.locator(`#${ctx().dialogId}`);
     const panel = () => dialog().locator('[data-creation-recovery]');
     const t = {
+      creation: graphCreation(app, { database: db, installation: authentication }).service,
       app, db, origin, page, gate, project, other, assetId, book, chapter, otherBook, noteService, requests, navigations, consoleErrors, hosts,
       get host() { return host; },
       get ctx() { return ctx(); },
@@ -1014,7 +1017,7 @@ test('R/X/S/T: Chapter — without browser storage two admitted originals stay d
     expect(refused.status()).toBe(409);
     expect((await refused.json()).code).toBe('CREATION_UNRESOLVED');
     const ownerKey = t.db.prepare('SELECT owner_key FROM creation_operations WHERE operation_id = ?').get(first).owner_key;
-    const creation = t.app.locals.creationOperationService.issue({ ownerKey, operationType: 'notes.page.create', targetScope: t.ctx.scope });
+    const creation = t.creation.issue({ ownerKey, operationType: 'notes.page.create', targetScope: t.ctx.scope });
     const second = creation.operationId;
     const delivered = await page.request.post(`${t.origin}/notes`, {
       headers: { 'X-CSRF-Token': csrf, Accept: 'application/json', 'Idempotency-Key': creation.ticket },
@@ -1847,7 +1850,7 @@ async function issueElsewhere(t, page) {
   if (issued.status() === 409) {
     expect((await issued.json()).code).toBe('CREATION_UNRESOLVED');
     const { owner_key: ownerKey } = t.db.prepare('SELECT owner_key FROM creation_operations WHERE target_scope = ? LIMIT 1').get(t.ctx.scope);
-    return t.app.locals.creationOperationService.issue({ ownerKey, operationType: t.ctx.type, targetScope: t.ctx.scope }).operationId;
+    return t.creation.issue({ ownerKey, operationType: t.ctx.type, targetScope: t.ctx.scope }).operationId;
   }
   expect(issued.status()).toBe(201);
   return (await issued.json()).creation.operationId;

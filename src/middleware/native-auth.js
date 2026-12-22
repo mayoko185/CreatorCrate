@@ -1,9 +1,8 @@
-// Session resolution and CSRF protection of the Rust-led connected
-// composition, the counterparts of middleware/auth.js and
-// middleware/csrf.js over the native authentication owner
-// (auth/native-authority.js). The browser contract is unchanged: cookie
-// names, scopes, lifetimes and security attributes, CSRF extraction (`_csrf`
-// body field or `X-CSRF-Token` header), redirects and refusal responses.
+// Session resolution and CSRF protection over the native authentication owner
+// (auth/native-authority.js). This process keeps only the browser contract:
+// cookie names, scopes, lifetimes and security attributes, CSRF extraction
+// (`_csrf` body field or `X-CSRF-Token` header), redirects and refusal
+// responses.
 //
 // Enabled mode: each request with a session cookie is resolved by the owner;
 // the session's CSRF token it returns (a browser-visible derived value, the

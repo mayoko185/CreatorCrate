@@ -2,9 +2,8 @@ import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
@@ -13,14 +12,14 @@ import { createBookPrimaryImageRepository } from '../src/data/book-primary-image
 import { createBookPrimaryImageService } from '../src/services/book-primary-image-service.js';
 import { createBookService } from '../src/services/book-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Book dual-source domain', () => {
   let db, books, assets, managed, selections, covers, service, book, projectAssets, records, logs;
   const projectSource = (id) => ({ kind: 'project_asset', id });
   const managedSource = (id) => ({ kind: 'managed_asset', id });
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     books = createBookRepository(db);
     assets = createAssetRepository(db);
     managed = createManagedAssetRepository(db);

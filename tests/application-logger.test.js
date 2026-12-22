@@ -2,13 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createApplicationLogger } from '../src/services/application-logger.js';
-import { createApplicationContext } from '../src/app-context.js';
+import { createApplicationContext, enableAuthentication } from './helpers/app.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function record(overrides = {}) {
   return {
@@ -208,10 +206,8 @@ describe('application logger database lifecycle', () => {
   it('keeps one logger instance while rebinding writes to the replacement database', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-application-logger-'));
     temporaryDirectories.push(directory);
-    const initialDb = openDatabase(path.join(directory, 'initial.db'));
-    const replacementDb = openDatabase(path.join(directory, 'replacement.db'));
-    runMigrations(initialDb, MIGRATIONS_DIR);
-    runMigrations(replacementDb, MIGRATIONS_DIR);
+    const initialDb = openTestDatabase(path.join(directory, 'initial.db'));
+    const replacementDb = openTestDatabase(path.join(directory, 'replacement.db'), { ownGeneration: true });
     const appContext = createApplicationContext({ appName: 'CreatorCrate', appOpts: {} }, initialDb);
 
     try {
@@ -235,7 +231,7 @@ describe('application logger database lifecycle', () => {
     }
   });
 
-  it('keeps successful same-database auth rebuilds on one repository and one prune window', () => {
+  it('keeps successful same-database auth rebuilds on one repository and one prune window', async () => {
     let nowMs = 1_000;
     const initialRepository = { insert: vi.fn(), prune: vi.fn() };
     const applicationLogger = createApplicationLogger({ repository: initialRepository, now: () => nowMs });
@@ -261,7 +257,7 @@ describe('application logger database lifecycle', () => {
 
     expect(initialRepository.prune).toHaveBeenCalledOnce();
 
-    appContext.replaceAuthConfig({ enabled: true });
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
 
     expect(appContext.app.applicationLogger).toBe(logger);
     expect(appContext.app.applicationLogRepository).toBe(repository);
@@ -275,7 +271,7 @@ describe('application logger database lifecycle', () => {
     expect(initialRepository.prune).toHaveBeenCalledTimes(2);
   });
 
-  it('restores the same repository and retention eligibility when a same-database auth rebuild fails', () => {
+  it('restores the same repository and retention eligibility when a same-database auth rebuild fails', async () => {
     let nowMs = 1_000;
     const initialRepository = { insert: vi.fn(), prune: vi.fn() };
     const applicationLogger = createApplicationLogger({ repository: initialRepository, now: () => nowMs });
@@ -283,7 +279,7 @@ describe('application logger database lifecycle', () => {
     const appFactory = ({ db }, opts) => {
       opts.applicationLogger.rebindRepository(opts.applicationLogRepository);
       opts.applicationLogger.prune();
-      if (opts.authConfig?.fail) {
+      if (opts.nativeAuthEnabled) {
         throw new Error('same-database candidate app construction failed');
       }
       return {
@@ -300,7 +296,7 @@ describe('application logger database lifecycle', () => {
     const originalApp = appContext.app;
 
     expect(initialRepository.prune).toHaveBeenCalledOnce();
-    expect(() => appContext.replaceAuthConfig({ fail: true })).toThrow('same-database candidate app construction failed');
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'adoption_failed' });
     expect(appContext.app).toBe(originalApp);
     expect(applicationLogger.getRepository()).toBe(initialRepository);
     expect(initialRepository.prune).toHaveBeenCalledOnce();
@@ -386,10 +382,8 @@ describe('application logger database lifecycle', () => {
   it('keeps processing lifecycle logging on the shared logger across database replacement', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-logger-'));
     temporaryDirectories.push(directory);
-    const initialDb = openDatabase(path.join(directory, 'initial.db'));
-    const replacementDb = openDatabase(path.join(directory, 'replacement.db'));
-    runMigrations(initialDb, MIGRATIONS_DIR);
-    runMigrations(replacementDb, MIGRATIONS_DIR);
+    const initialDb = openTestDatabase(path.join(directory, 'initial.db'));
+    const replacementDb = openTestDatabase(path.join(directory, 'replacement.db'), { ownGeneration: true });
     const appContext = createApplicationContext({ appName: 'CreatorCrate', appOpts: {} }, initialDb);
 
     try {
@@ -428,8 +422,7 @@ describe('application logger database lifecycle', () => {
   it('persists delimiter-aware secret and path redactions through the application log repository', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-application-log-sanitization-'));
     temporaryDirectories.push(directory);
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const logger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
 
     try {
@@ -496,8 +489,7 @@ describe('application logger database lifecycle', () => {
   it('redacts generic auth-bearing text while preserving descriptive auth prose through the application log repository', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-application-log-generic-auth-'));
     temporaryDirectories.push(directory);
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const logger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
 
     try {
@@ -546,8 +538,7 @@ describe('application logger database lifecycle', () => {
   it('redacts structurally stack-shaped strings before persisting them through the application log repository', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-application-log-stack-text-'));
     temporaryDirectories.push(directory);
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const logger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const stackText = 'Error: failed\n    at run (relative.js:1:1)';
 
@@ -586,8 +577,7 @@ describe('application logger database lifecycle', () => {
   it('enforces one shared traversal budget across nested arrays and objects', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-application-log-entry-budget-'));
     temporaryDirectories.push(directory);
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const logger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const branchingArrays = Array.from(
       { length: 10 },

@@ -300,7 +300,8 @@ describe('real child IPC drain', () => {
   });
 
   it.each(['normal', 'pause', 'stop', 'generation'])('preserves source retirement and processing ownership during %s drainage', async action => {
-    const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
+    const { closeDatabase } = await import('../src/db.js');
+    const { openTestDatabase } = await import('./helpers/database.js');
     const { createProjectRepository } = await import('../src/data/project-repository.js');
     const { createAssetRepository } = await import('../src/data/asset-repository.js');
     const { createPreviewService } = await import('../src/services/preview-service.js');
@@ -311,8 +312,7 @@ describe('real child IPC drain', () => {
     const projectsRoot = path.join(root, 'projects');
     const directory = path.join(projectsRoot, '1-drain');
     fs.mkdirSync(directory, { recursive: true });
-    const db = openDatabase(path.join(root, 'test.db'));
-    runMigrations(db, fileURLToPath(new URL('../migrations/', import.meta.url)));
+    const db = openTestDatabase(path.join(root, 'test.db'));
     const projects = createProjectRepository(db);
     const project = projects.create({ title: 'Drain', slug: 'drain', projectType: 'images', description: '',
       notes: '', status: 'tbd', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null });

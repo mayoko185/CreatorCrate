@@ -15,8 +15,7 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
 import { createWatermarkScaleMapRepository } from '../src/data/watermark-scale-map-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -27,16 +26,15 @@ import { createProcessingPresetService } from '../src/services/processing-preset
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createProcessingRouter } from '../src/routes/processing.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
 import {
   createProcessingPresetCreationAdapters,
   PROCESSING_PRESET_CREATE_OPERATION,
   PROCESSING_PRESET_IMPORT_OPERATION,
   processingPresetCreationScope,
 } from '../src/services/processing-preset-creation-operations.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const OPERATOR = Object.freeze({ enabled: true, authenticated: true, username: 'operator' });
 
 describe('Processing preset HTTP contract (seeded presets, client-shaped payloads)', () => {
@@ -60,8 +58,7 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-preset-http-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     // The watermarkService below is a stand-in for HTTP-contract purposes;
     // a bindable watermarkId still needs a real row for the FK constraint.
     db.prepare(`
@@ -87,15 +84,19 @@ describe('Processing preset HTTP contract (seeded presets, client-shaped payload
     });
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const creationOperationRepository = createCreationOperationRepository(db);
-    orchestrator = createCreationOperationOrchestrator({
+    orchestrator = createIssuingOrchestrator({
       db,
       repository: creationOperationRepository,
-      service: createCreationOperationService({ installationSecret: '7'.repeat(64), repository: creationOperationRepository }),
+      service: createCreationServiceDouble({ installation: '7'.repeat(64), repository: creationOperationRepository }),
       adapters: createProcessingPresetCreationAdapters(),
       applicationLogger,
     });
 
     app = express();
+    // The routes bind each request's orchestrator natively; here one operator's.
+    app.locals.nativeCreationOperations = {
+      forRequest: async () => ({ orchestrator, ownerKey: orchestrator.resolveOwnerKey({ auth: OPERATOR }) }),
+    };
     app.use(express.json());
     app.use((_req, res, next) => { res.locals.auth = OPERATOR; next(); });
     app.use(createProcessingRouter({

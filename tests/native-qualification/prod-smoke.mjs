@@ -1,12 +1,12 @@
 // Disposable production smoke, run by prod-smoke.sh inside the disposable
 // production container (docker exec, as the creatorcrate runtime user)
-// against the ordinary server on localhost:3000, whose native worker
-// directory is hidden by an empty tmpfs. Uses disposable tmpfs data only.
+// against the default Rust-led server on localhost:3000. Uses disposable data
+// only.
 // Ends with "PROD-SMOKE RESULT PASS|FAIL"; exit status 0 only if every check
 // passed.
 import { createRequire } from 'node:module';
 import {
-  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync,
 } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -192,10 +192,30 @@ function files(root, dir = root) {
   return out;
 }
 
+// A process's command line, parent and user; null once it has exited.
+function processFacts(pid) {
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    return {
+      args: readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'),
+      parent: Number(/^PPid:\s*(\d+)/m.exec(status)[1]),
+      uid: Number(/^Uid:\s*(\d+)/m.exec(status)[1]),
+    };
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ESRCH') return null;
+    throw err;
+  }
+}
+
 async function main() {
   const sharp = createRequire('/app/package.json')('sharp');
-  check('native worker binary unavailable to the application', !existsSync('/app/native/bin/creatorcrate-native-worker'),
-    `/app/native/bin contains: [${readdirSync('/app/native/bin').join(', ')}]`);
+  const core = processFacts(1);
+  check('CreatorCrate Core is the main process', core.args[0] === '/app/native/bin/creatorcrate-native-worker' && core.args[1] === '--serve',
+    core.args.slice(0, 2).join(' '));
+  const web = readdirSync('/proc').filter((name) => /^[0-9]+$/.test(name)).map(processFacts)
+    .filter((entry) => entry?.args[1] === '/app/src/server.js');
+  check('Core launched the one web process', web.length === 1 && web[0].parent === 1, `parents [${web.map((entry) => entry.parent).join(', ')}]`);
+  check('both run as the runtime user', [core, ...web].every((entry) => entry.uid === process.getuid() && entry.uid !== 0), `uid ${process.getuid()}`);
 
   const health = await http('GET', '/health');
   check('GET /health', health.status === 200 && health.data.status === 'ok' && health.data.database === 'ok', JSON.stringify(health.data));

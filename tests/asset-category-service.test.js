@@ -6,9 +6,9 @@ import {
   AssetCategoryStaleError,
 } from '../src/services/asset-category-service.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { fileURLToPath } from 'node:url';
+import { closeDatabase } from '../src/db.js';
 import { parseEnabledField } from '../src/services/asset-category-validation.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function makeFakeRepository(overrides = {}) {
   return {
@@ -476,8 +476,7 @@ describe('asset category service', () => {
   // WP11C-F7: the details save's stale-write precondition, against SQLite.
   describe('WP11C-F7 editDefault with the reviewed saved details', () => {
     function realService() {
-      const db = openDatabase(':memory:');
-      runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+      const db = openTestDatabase();
       const repository = createAssetCategoryRepository(db);
       return { db, repository, service: createAssetCategoryService(repository) };
     }

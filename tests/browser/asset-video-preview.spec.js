@@ -2,14 +2,13 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
+import { openTestDatabase } from '../helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
 const DIALOG = '#asset-video-preview-dialog';
 
 // Real, decodable WebM clips recorded by Chromium itself, so the intrinsic
@@ -67,7 +66,7 @@ async function openFixture(page) {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   fs.mkdirSync(previewRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   const close = async () => {
     if (server) {
@@ -79,11 +78,10 @@ async function openFixture(page) {
     fs.rmSync(root, { recursive: true, force: true });
   };
   try {
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     const project = app.locals.projectService.create({ title: 'Video Preview Browser Project', status: 'tbd' });
     const directory = path.join(projectsRoot, project.project_dir, 'renders');

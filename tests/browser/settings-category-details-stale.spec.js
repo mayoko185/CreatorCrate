@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
 import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // WP11C-F7: an older Category Details Save REQUEST that reaches the server
 // after a newer, acknowledged save of the same category must not overwrite
@@ -57,8 +57,7 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
+  db = openTestDatabase(path.join(root, 'test.db'));
   const real = createAssetCategoryService(createAssetCategoryRepository(db));
   categories = {
     ...real,
@@ -86,9 +85,9 @@ test.beforeAll(async () => {
       return real.deleteDefault(id);
     },
   };
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const authentication = installationAuthentication(appDataRoot);
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot, assetCategoryService: categories,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetCategoryService: categories,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });

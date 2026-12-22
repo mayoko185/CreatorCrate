@@ -3,19 +3,17 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createAssetManifest,
   VITE_DEV_ASSETS,
   VITE_ENTRY_KEY,
 } from '../src/asset-manifest.js';
-import { ASSET_MODES } from '../src/app.js';
+import { ASSET_MODES } from './helpers/app.js';
 import { DEVELOPMENT_SECURITY_CSP, SECURITY_CSP } from '../src/middleware/security-headers.js';
 import { loadProductionAssetManifest } from '../src/server.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Vite production asset app integration', () => {
   let tmpDir;
@@ -58,8 +56,7 @@ describe('Vite production asset app integration', () => {
       distRoot,
       requiredEntries: [VITE_ENTRY_KEY],
     });
-    db = openDatabase(path.join(appDataRoot, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(appDataRoot, 'test.db'));
     app = createApp(
       { appName: 'CreatorCrate', db },
       { appDataRoot, assetManifest: assets, assetMode: ASSET_MODES.PRODUCTION, viteDistRoot: distRoot },

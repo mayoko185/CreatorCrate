@@ -2,13 +2,11 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('release-management HTTP compatibility route', () => {
   let db;
@@ -21,10 +19,9 @@ describe('release-management HTTP compatibility route', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

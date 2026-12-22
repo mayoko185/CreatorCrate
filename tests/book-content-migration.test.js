@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PRE_010_MIGRATION_FILENAMES = [
@@ -110,8 +111,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('creates the schema, generated unique indexes, and no rows on an empty database', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.pragma("table_info('book_contents')")).toEqual([
       { cid: 0, name: 'book_id', type: 'INTEGER', notnull: 1, dflt_value: null, pk: 1 },
@@ -136,21 +136,20 @@ describe('Book-content migration (010_add_book_contents)', () => {
       ...PRE_010_MIGRATION_FILENAMES,
       '010_add_book_contents.sql',
     ]);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT COUNT(*) FROM book_contents').pluck().get()).toBe(0);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
   it('backfills Chapters only in current Chapter order with contiguous positions', () => {
-    db = openDatabase(path.join(tmpDir, 'chapters-only.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'chapters-only.db'), createPre010MigrationsDir(tmpDir));
 
     const bookId = insertBook(db, 'Chapters Only', 0);
     const laterChapterId = insertChapter(db, bookId, 'Later', 5);
     const firstTiedChapterId = insertChapter(db, bookId, 'First Tie', 1);
     const secondTiedChapterId = insertChapter(db, bookId, 'Second Tie', 1);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     const rows = contentsForBook(db, bookId);
     expect(rows).toEqual([
@@ -162,8 +161,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('backfills direct Pages only, preserving direct order and excluding Chapter Pages', () => {
-    db = openDatabase(path.join(tmpDir, 'direct-pages.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'direct-pages.db'), createPre010MigrationsDir(tmpDir));
 
     const directBookId = insertBook(db, 'Direct Pages', 0);
     const firstDirectPageId = insertPage(db, {
@@ -186,7 +184,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
       sortOrder: 0,
     });
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(contentsForBook(db, directBookId)).toEqual([
       { book_id: directBookId, item_type: 'page', item_id: secondDirectPageId, sort_order: 0 },
@@ -204,8 +202,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('places Chapters before direct Pages and preserves both relative orders', () => {
-    db = openDatabase(path.join(tmpDir, 'mixed-book.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'mixed-book.db'), createPre010MigrationsDir(tmpDir));
 
     const bookId = insertBook(db, 'Mixed Book', 0);
     const highChapterId = insertChapter(db, bookId, 'High Chapter', 9);
@@ -228,7 +225,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
       bookId, title: 'Second Direct Page', content: 'second', sortOrder: 0,
     });
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     const rows = contentsForBook(db, bookId);
     expect(rows).toEqual([
@@ -244,8 +241,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('restarts each Book sequence at zero without cross-Book membership leakage', () => {
-    db = openDatabase(path.join(tmpDir, 'multiple-books.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'multiple-books.db'), createPre010MigrationsDir(tmpDir));
 
     const firstBookId = insertBook(db, 'First Book', 4);
     const firstChapterId = insertChapter(db, firstBookId, 'First Chapter', 0);
@@ -257,7 +253,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
       bookId: secondBookId, title: 'Second Page', content: 'second', sortOrder: 2,
     });
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(contentsForBook(db, firstBookId)).toEqual([
       { book_id: firstBookId, item_type: 'chapter', item_id: firstChapterId, sort_order: 0 },
@@ -271,8 +267,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('preserves the real pre-010 hierarchy, associations, timestamps, IDs, ordering, and sequences', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), createPre010MigrationsDir(tmpDir));
 
     const firstBookId = insertBook(db, 'First Book', 7, '2026-01-01 10:00:00', '2026-01-02 10:00:00');
     const secondBookId = insertBook(db, 'Second Book', 2, '2026-01-03 10:00:00', '2026-01-04 10:00:00');
@@ -361,7 +356,7 @@ describe('Book-content migration (010_add_book_contents)', () => {
       { book_id: secondBookId, item_type: 'page', item_id: otherDirectPageId, sort_order: 1 },
     ];
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(existingDataSnapshot(db)).toEqual(before);
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
@@ -412,10 +407,9 @@ describe('Book-content migration (010_add_book_contents)', () => {
   });
 
   it('enforces item type, position, membership, and Book foreign-key constraints', () => {
-    db = openDatabase(path.join(tmpDir, 'constraints.db'));
-    runMigrations(db, createPre010MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'constraints.db'), createPre010MigrationsDir(tmpDir));
     const bookId = insertBook(db, 'Constraint Book', 0);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     const insert = db.prepare(`
       INSERT INTO book_contents (book_id, item_type, item_id, sort_order)

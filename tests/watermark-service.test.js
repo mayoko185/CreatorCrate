@@ -3,13 +3,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createWatermarkRepository } from '../src/data/watermark-repository.js';
 import { createWatermarkService, WatermarkServiceError } from '../src/services/watermark-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 async function png({ width = 20, height = 10, alpha = 1 } = {}) {
   return sharp({
@@ -32,8 +30,7 @@ describe('managed Watermark service', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-watermark-'));
     storageRoot = path.join(tmpDir, 'watermarks');
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createWatermarkRepository(db);
     service = createWatermarkService({ repository, storageRoot });
   });

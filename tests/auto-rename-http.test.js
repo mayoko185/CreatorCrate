@@ -3,9 +3,8 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -17,10 +16,9 @@ import { createAssetCategoryRepository } from '../src/data/asset-category-reposi
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('category-scoped Auto Rename HTTP integration', () => {
   let db;
@@ -195,10 +193,10 @@ describe('category-scoped Auto Rename HTTP integration', () => {
   async function buildInjectedApp(autoRenameService) {
     const isolatedAppDataRoot = path.join(tmpDir, `injected-${Math.random().toString(16).slice(2)}`);
     fs.mkdirSync(isolatedAppDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(isolatedAppDataRoot);
+    const authentication = installationAuthentication(isolatedAppDataRoot);
     const injectedApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-      { appDataRoot: isolatedAppDataRoot, authState: { csrfPepper }, autoRenameService }
+      { appDataRoot: isolatedAppDataRoot, authentication, autoRenameService }
     );
     const csrf = await getDisabledModeCsrf(injectedApp, isolatedAppDataRoot);
     return { app: injectedApp, ...csrf };
@@ -238,16 +236,15 @@ describe('category-scoped Auto Rename HTTP integration', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(previewRoot, { recursive: true });
 
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     assetRepository = createAssetRepository(db);
     preferenceRepository = createAssetBrowserPreferenceRepository(db);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       {
         appDataRoot,
-        authState: { csrfPepper },
+        authentication,
         autoRenameSigningKey: Buffer.from('creatorcrate-http-auto-rename-key'),
       }
     );

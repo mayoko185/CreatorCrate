@@ -11,14 +11,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import { NOTE_PAGE_CREATE_OPERATION as PAGE } from '../src/services/note-creation-operations.js';
 import request from 'supertest';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '4'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -68,6 +68,8 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     return { response, html: response.text, ticket: ticketOf(response.text)?.[1] ?? null, mode: ticketOf(response.text)?.[2] ?? null };
   }
 
+  // Issues below the application's own exclusive policy.
+  const seeding = () => graphCreation(app, { database: db, installation: PEPPER, now: () => clock }).service;
   const nativePost = (body, { ticket = null } = {}) => agent.post('/notes').type('form')
     .send({ _csrf: csrf, ...(ticket ? { _creationOperation: ticket } : {}), ...body });
 
@@ -77,12 +79,11 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     fs.mkdirSync(appDataRoot);
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
-    db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     clock = T0;
     app = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot, authState: { csrfPepper: PEPPER }, authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
+    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
     ({ agent, csrfToken: csrf } = await authenticate(app));
     book = app.locals.bookService.createBook({ title: 'Standalone Book' });
     chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Standalone Chapter' });
@@ -172,7 +173,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
   it('A — a first visit without authentication can prepare a usable key for that visitor', async () => {
     const visitorApp = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot: path.join(tmpDir, 'app'), authState: { csrfPepper: PEPPER }, creationOperationNow: () => clock });
+    }, { appDataRoot: path.join(tmpDir, 'app'), authentication: installationAuthentication(PEPPER), creationOperationNow: () => clock });
     const visitor = request.agent(visitorApp);
     const first = await visitor.get('/notes/new').query({ bookId: book.id }).expect(200);
     expect(first.headers['set-cookie'].some((cookie) => cookie.startsWith('cc_csrf_anon='))).toBe(true);
@@ -525,7 +526,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       expect(refused.body).toMatchObject({ code: 'CREATION_UNRESOLVED', creation: { disposition: 'unresolved', counts: { accepted: 0, unused: 1 } } });
       expect(refused.body.creation.ticket).toBeUndefined();
       const owner = opRow(a).owner_key;
-      const b = app.locals.creationOperationService.issue({ ownerKey: owner, operationType: PAGE, targetScope: `book:${book.id}` }).operationId;
+      const b = seeding().issue({ ownerKey: owner, operationType: PAGE, targetScope: `book:${book.id}` }).operationId;
       expect((await preparedForm({ bookId: book.id })).ticket).toBeNull();
       const close = (operationId) => agent.post('/creation-operations/recovery/close').type('form')
         .send({ _csrf: csrf, operationType: PAGE, scope: `book:${book.id}`, operationId }).expect(303);
@@ -558,7 +559,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       const k1 = await preparedForm({ bookId: book.id });
       // WP04A-F3: the other unresolved form is seeded below the orchestrator
       // (exclusive issuance would refuse it beside K1).
-      app.locals.creationOperationService.issue({ ownerKey: opsFor(`book:${book.id}`)[0].owner_key, operationType: PAGE, targetScope: `book:${book.id}` });
+      seeding().issue({ ownerKey: opsFor(`book:${book.id}`)[0].owner_key, operationType: PAGE, targetScope: `book:${book.id}` });
       const refused = await nativePost({ bookId: String(book.id), title: '   ', content: 'keep' }, { ticket: k1.ticket }).expect(422);
       expect(ticketOf(refused.text)).toBeNull();
       expect(refused.text).toContain('Title is required.');
@@ -568,16 +569,9 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('a failed check never clears issuance, and concurrent preparations serialize on the writer lock', async () => {
-      const orchestrator = app.locals.creationOperationOrchestrator;
-      // The owner key from one real preparation, which is then closed.
-      const first = await preparedForm({ bookId: book.id });
-      const owner = opsFor(`book:${book.id}`)[0].owner_key;
-      await agent.post('/creation-operations/close').set('X-CSRF-Token', csrf).set('Idempotency-Key', first.ticket).send({}).expect(200);
-      const auth = { enabled: true, authenticated: true, username: AUTH_CONFIG.username };
-      const issue = () => orchestrator.issueExclusive({ ownerKey: owner, operationType: PAGE, scope: `book:${book.id}`, context: { auth } });
       // Two preparations racing the same empty state: only one is issued.
-      const results = [issue(), issue()];
-      expect(results.map((r) => r.disposition).sort()).toEqual(['issued', 'unresolved']);
+      const results = await Promise.all([preparedForm({ bookId: book.id }), preparedForm({ bookId: book.id })]);
+      expect(results.filter((form) => form.ticket !== null)).toHaveLength(1);
       // Another connection holding the writer lock: busy, nothing issued.
       const other = openDatabase(db.name);
       other.pragma('busy_timeout = 0');
@@ -586,8 +580,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       db.pragma('busy_timeout = 0');
       const opsBefore = count('creation_operations');
       try {
-        expect(orchestrator.issueExclusive({ ownerKey: owner, operationType: PAGE, scope: `chapter:${chapter.id}`, context: { auth } }))
-          .toMatchObject({ disposition: 'contention' });
+        expect((await preparedForm({ chapterId: chapter.id })).ticket).toBeNull();
       } finally {
         other.exec('ROLLBACK');
         closeDatabase(other);

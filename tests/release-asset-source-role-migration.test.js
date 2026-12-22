@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -29,8 +30,7 @@ describe('release asset source-role migration', () => {
 
   it('converts source to attachment without losing rows, identity, order, or foreign keys', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-assets-'));
-    db = openDatabase(path.join(tmpDir, 'legacy.sqlite'));
-    runMigrations(db, createPre028MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'legacy.sqlite'), createPre028MigrationsDir(tmpDir));
 
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status)
@@ -62,7 +62,7 @@ describe('release asset source-role migration', () => {
       releaseId, attachmentAssetId,
     );
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare(`
       SELECT release_id, asset_id, role, sort_order, created_at

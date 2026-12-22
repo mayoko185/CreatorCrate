@@ -2,17 +2,15 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { createStaticCredentialProvider } from '../../src/auth/credential-provider.js';
-import { createLoginThrottler } from '../../src/auth/login-throttle.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // Package C3b: Release Manage Assets Save recovery, read-only presentation and
 // the authorization/CSRF boundary in real Chromium. Every test builds its own
@@ -50,11 +48,10 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot,
     assetManifest: manifest(),
   });
   server = app.listen(0, '127.0.0.1');
@@ -1246,14 +1243,11 @@ test.describe('with authentication enabled', () => {
     const authDataRoot = path.join(root, 'auth-app');
     fs.mkdirSync(authProjectsRoot);
     fs.mkdirSync(authDataRoot);
-    authDb = openDatabase(path.join(root, 'auth.db'));
-    runMigrations(authDb, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const provider = createStaticCredentialProvider({ username: AUTH_CONFIG.username, passwordHash: AUTH_CONFIG.passwordHash });
+    authDb = openTestDatabase(path.join(root, 'auth.db'));
     authApp = createApp({ appName: 'CreatorCrate', db: authDb, projectsRoot: authProjectsRoot }, {
       appDataRoot: authDataRoot,
-      authConfig: { ...AUTH_CONFIG, credentialProvider: provider },
-      credentialProvider: provider,
-      loginThrottler: createLoginThrottler({ baseDelayMs: 0, maxDelayMs: 0 }),
+      authConfig: AUTH_CONFIG,
+      authentication: installationAuthentication(authDataRoot),
       useViteAssets: true,
       viteDistRoot,
       assetManifest: manifest(),

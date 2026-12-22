@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   BookPagePreviewSettingsRepositoryError,
   createBookPagePreviewSettingsRepository,
 } from '../src/data/book-page-preview-settings-repository.js';
 import { createNoteRepository } from '../src/data/note-repository.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Book Page-preview settings repository', () => {
   let db;
@@ -15,8 +13,7 @@ describe('Book Page-preview settings repository', () => {
   let noteRepository;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     repository = createBookPagePreviewSettingsRepository(db);
     noteRepository = createNoteRepository(db);
   });

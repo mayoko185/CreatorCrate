@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import {
@@ -15,8 +14,7 @@ import {
   PRIMARY_IMAGE_ERROR_CODES,
   ProjectPrimaryImageError,
 } from '../src/services/project-primary-image-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('project primary-image service', () => {
   let tmpDir;
@@ -30,8 +28,7 @@ describe('project primary-image service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-primary-image-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     primaryImageRepository = createProjectPrimaryImageRepository(db);

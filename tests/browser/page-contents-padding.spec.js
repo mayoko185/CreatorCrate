@@ -2,12 +2,12 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { build } from 'vite';
 import { createAssetManifest } from '../../src/asset-manifest.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 test('New and Edit Page primary sections have compact overall padding', async ({ page }) => {
   // Sixteen form/viewport combinations, each with a full disclosure, keyboard
@@ -17,15 +17,14 @@ test('New and Edit Page primary sections have compact overall padding', async ({
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const viteDistRoot = path.join(root, 'client');
     await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
     const assetManifest = createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite/manifest.json') });
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot, assetManifest });
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest });
     const book = app.locals.bookService.createBook({ title: 'Padding Book' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Padding Chapter' });
     const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Padding Page', content: 'Editor content' });

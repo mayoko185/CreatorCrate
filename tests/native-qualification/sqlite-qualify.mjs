@@ -1,12 +1,13 @@
 // Mixed-process SQLite qualification, run by sqlite-qualify.sh inside a
 // disposable container of the production `runtime` image as its runtime user:
 //
-//   node /probe/sqlite-qualify.mjs /schema/effects.sql
+//   node /probe/sqlite-qualify.mjs
 //
 // One disposable database on the container's own filesystem is shared by this
-// Node.js process (the application's better-sqlite3, migrations, Backup and
-// Restore) and separate native worker processes (the real Rust Store). Nothing
-// here is reachable from the production application.
+// Node.js process (the application's better-sqlite3) and separate native
+// worker processes (the initializer and the real Rust Store). The Node.js Backup
+// and Restore are the outgoing ones, from the historical reference mounted at
+// /app/reference. Nothing here is reachable from the production application.
 //
 // Prints one [PASS]/[FAIL] line per check and ends with
 // "SQLITE QUALIFICATION RESULT PASS" only when every check passed.
@@ -16,19 +17,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
-import { openDatabase, closeDatabase, runMigrations } from '/app/src/db.js';
+import { openDatabase, closeDatabase } from '/app/src/db.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
-import { createBackupService } from '/app/src/services/backup-service.js';
-import { managedUploadTracker } from '/app/src/services/managed-upload-tracker.js';
+import { createBackupService } from '/app/reference/src/services/backup-service.js';
+import { managedUploadTracker } from '/app/reference/src/services/managed-upload-tracker.js';
 import { startNativeWorker, bundledWorkerPath } from '/app/src/native/worker-supervisor.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
+import { initializeApplicationDatabase } from './core-database.mjs';
 
 // This file is mounted outside /app, so the application's own copy of the
 // library is resolved from the application.
 const Database = createRequire('/app/package.json')('better-sqlite3');
 
-const [candidateSql] = process.argv.slice(2);
 const ROOT = '/tmp/cc-sqlite-qualification';
 const APP_DATA = path.join(ROOT, 'app');
 const DB_PATH = path.join(APP_DATA, 'creatorcrate.db');
@@ -87,9 +88,8 @@ async function main() {
   for (const dir of [APP_DATA, INPUT_ROOT, WORK_ROOT]) fs.mkdirSync(dir);
 
   console.log('== application database');
+  initializeApplicationDatabase(WORKER, DB_PATH, { migrations: MIGRATIONS });
   let db = openDatabase(DB_PATH);
-  runMigrations(db, MIGRATIONS);
-  db.exec(fs.readFileSync(candidateSql, 'utf8'));
   const generation1 = readCreationGeneration(db);
   const projects = () => createProjectRepository(db);
   let projectN = 0;

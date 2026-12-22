@@ -2,12 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApplicationContext } from '../src/app-context.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApplicationContext, enableAuthentication } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createSharpRuntime, SHARP_RUNTIME_CONFIGURATION } from '../src/services/sharp-runtime.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function createSharpApi() {
   return {
@@ -22,8 +20,7 @@ describe('Sharp runtime initialization', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-sharp-runtime-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
   });
 
   afterEach(() => {
@@ -44,7 +41,7 @@ describe('Sharp runtime initialization', () => {
     expect(sharpApi.cache).toHaveBeenCalledWith(SHARP_RUNTIME_CONFIGURATION.cache);
   });
 
-  it('initializes before the app service graph and survives auth-context rebuilds without reconfiguration', () => {
+  it('initializes before the app service graph and survives auth-context rebuilds without reconfiguration', async () => {
     const sharpApi = createSharpApi();
     const runtime = createSharpRuntime({ sharpApi });
     const appContext = createApplicationContext(
@@ -52,7 +49,7 @@ describe('Sharp runtime initialization', () => {
       db,
     );
 
-    appContext.replaceAuthConfig(null);
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
 
     expect(sharpApi.concurrency).toHaveBeenCalledOnce();
     expect(sharpApi.cache).toHaveBeenCalledOnce();

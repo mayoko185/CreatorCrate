@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { buildRevisionToken, serializeMeta, parseMeta, compareFreshness } from '../src/storage/preview-cache.js';
 import { normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
+import { migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const migrations = fileURLToPath(new URL('../migrations/', import.meta.url));
 const migration = '047_add_generated_image_input_fingerprint.sql';
@@ -14,12 +15,11 @@ let root, db;
 afterEach(() => { if (db) closeDatabase(db); if (root) fs.rmSync(root, { recursive: true, force: true }); db = null; root = null; });
 function fixture(legacy = false) {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-input-migration-'));
-  db = openDatabase(path.join(root, 'test.sqlite'));
   const before = path.join(root, 'migrations'); fs.mkdirSync(before);
   for (const name of fs.readdirSync(migrations)) {
     if (!legacy || name < migration) fs.copyFileSync(path.join(migrations, name), path.join(before, name));
   }
-  runMigrations(db, before);
+  db = openMigratedDatabase(path.join(root, 'test.sqlite'), before);
 }
 it('adds one nullable fingerprint on a fresh install', () => {
   fixture();
@@ -38,7 +38,7 @@ it('preserves an existing publication, both derivatives and ordinary NULL on upg
       VALUES(1,'thumbnail','webp',32,32,123),(1,'preview','png',320,320,1234);`);
   const before = db.prepare('SELECT * FROM generated_image_publications').get();
   const children = db.prepare('SELECT * FROM generated_image_derivatives').all();
-  runMigrations(db, migrations); runMigrations(db, migrations);
+  db = migrateDatabase(db); db = migrateDatabase(db);
   expect(db.prepare('SELECT * FROM generated_image_publications').get()).toEqual({ ...before, source_input_fingerprint: null });
   expect(db.prepare('SELECT * FROM generated_image_derivatives').all()).toEqual(children);
   for (const invalid of ['', 'A'.repeat(64), 'a'.repeat(63), 'g'.repeat(64)]) {

@@ -19,3 +19,4 @@ compose.yaml
 README.md
 native/target/
 native/bin/
+test-results/

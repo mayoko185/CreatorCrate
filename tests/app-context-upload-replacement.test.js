@@ -5,10 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { createApplicationContext } from '../src/app-context.js';
-import { openDatabase, runMigrations } from '../src/db.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
+import { createApp, createApplicationContext, enableAuthentication } from './helpers/app.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { managedUploadTracker as tracker } from '../src/services/managed-upload-tracker.js';
 import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js';
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
@@ -16,6 +15,7 @@ import { createBookImportOrchestrationService } from '../src/services/book-impor
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/book-cover-multipart.js', async (original) => {
   const actual = await original();
@@ -34,20 +34,19 @@ const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
 
 describe('WP7D3B2 replacement and restore ownership', () => {
   let tmp, db, context, backup, owner, candidate;
-  let restoreOverride, adoptOverride, failBuild, connections;
+  let installOverride, adoptOverride, failBuild, connections;
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp7d3b2-'));
     const databasePath = path.join(tmp, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, migrationsDir);
-    backup = createBackupService({ appDataRoot: tmp, databasePath, migrationsDir });
+    db = openTestDatabase(databasePath);
+    backup = createNativeRestoreDouble({ appDataRoot: tmp, databasePath, migrationsDir });
     connections = new Set([db]);
-    restoreOverride = null;
+    installOverride = null;
     adoptOverride = null;
     failBuild = false;
-    const service = { ...backup, restoreBackup: (...args) => (restoreOverride || backup.restoreBackup)(...args) };
+    const service = { ...backup, installRestore: (token) => (installOverride || backup.installRestore)(token) };
     context = createApplicationContext({ appName: 'CreatorCrate', appOpts: {
-      appDataRoot: tmp, databasePath, migrationsDir, backupService: service,
+      appDataRoot: tmp, databasePath, migrationsDir, backupService: service, hostedDatabase: backup.hostedDatabase,
     } }, db, (deps, opts) => {
       if (failBuild) throw new Error('injected reconstruction failure');
       return createApp(deps, { ...opts,
@@ -74,10 +73,10 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   });
   const restore = (filename = 'missing.sqlite') => request(context.handleRequest)
     .post(`/settings/backups/${filename}/restore`);
+  const restoreSaved = async () => restore((await backup.createBackup()).filename);
   const newDb = () => {
-    candidate = openDatabase(':memory:');
+    candidate = openTestDatabase(':memory:', { ownGeneration: true });
     connections.add(candidate);
-    runMigrations(candidate, migrationsDir);
     return candidate;
   };
   const assertAdmissionOpen = () => {
@@ -90,9 +89,8 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     const sourceRoot = path.join(tmp, 'source');
     fs.mkdirSync(sourceRoot);
     fs.mkdirSync(path.join(sourceRoot, 'exports'));
-    const sourceDb = openDatabase(path.join(sourceRoot, 'source.db'));
+    const sourceDb = openTestDatabase(path.join(sourceRoot, 'source.db'), { ownGeneration: true });
     connections.add(sourceDb);
-    runMigrations(sourceDb, migrationsDir);
     const sourceApp = createApp({ appName: 'CreatorCrate', db: sourceDb }, {
       appDataRoot: sourceRoot, bookExportTempRoot: path.join(sourceRoot, 'exports'),
     });
@@ -115,7 +113,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
 
   function authenticatedImportContext(wrapImages) {
     context = createApplicationContext({ appName: 'CreatorCrate', appOpts: {
-      appDataRoot: tmp, databasePath: db.name, migrationsDir, backupService: backup,
+      appDataRoot: tmp, databasePath: db.name, migrationsDir, backupService: backup, hostedDatabase: backup.hostedDatabase,
       authConfig: AUTH_CONFIG,
     } }, db, (deps, opts) => {
       const images = createManagedImageService({
@@ -253,7 +251,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
           expect(tracker.activeCount).toBe(upload ? 1 : 0);
           expect(lease?.signal.aborted || false).toBe(false);
           expect(context.app.locals.maintenanceState.active).toBe(false);
-          const response = await restore();
+          const response = await restoreSaved();
           expect(response.headers.location).toBe('/settings/backups?notice=restore_conflict');
         } else {
           context.replaceDatabase(replacement);
@@ -288,7 +286,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     try {
       expect(tracker.activeCount).toBe(1);
       expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(0);
-      expect((await restore()).headers.location).toBe('/settings/backups?notice=restore_conflict');
+      expect((await restoreSaved()).headers.location).toBe('/settings/backups?notice=restore_conflict');
       expect(() => context.replaceDatabase(newDb())).toThrow();
       expect(db.open).toBe(true);
       expect(context.db).toBe(db);
@@ -305,14 +303,12 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     const saved = await backup.createBackup(db);
     const entered = deferred(), serviceGate = deferred(), produced = deferred(), adoptionGate = deferred();
     const originalApp = context.app;
-    restoreOverride = async (...args) => {
+    installOverride = async (token) => {
       entered.resolve();
       await serviceGate.promise;
-      const result = await backup.restoreBackup(...args);
-      candidate = result.db;
-      return result;
+      return backup.installRestore(token);
     };
-    adoptOverride = async () => { produced.resolve(); await adoptionGate.promise; };
+    adoptOverride = async (attached) => { candidate = attached; produced.resolve(); await adoptionGate.promise; };
     const pending = restore(saved.filename).then((r) => r);
     await entered.promise;
     const refused = async () => {
@@ -324,12 +320,11 @@ describe('WP7D3B2 replacement and restore ownership', () => {
       expect(tracker.activeCount).toBe(0);
     };
     try {
-      expect(db.open).toBe(true);
+      // This graph's connection is closed before the worker may replace anything.
+      expect(db.open).toBe(false);
       await refused();
       serviceGate.resolve();
       await produced.promise;
-      expect(db.open).toBe(false);
-      expect(backup.isRestoreInProgress()).toBe(false);
       expect(context.app).toBe(originalApp);
       await refused();
     } finally { serviceGate.resolve(); adoptionGate.resolve(); }
@@ -349,14 +344,12 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   });
 
   it('adopts a recovered usable database before releasing maintenance', async () => {
+    const saved = await backup.createBackup();
+    const generation = readCreationGeneration(db);
     const entered = deferred(), gate = deferred();
-    restoreOverride = async (_filename, connection, capability) => {
-      tracker.assertMaintenanceOwner(capability, connection);
-      connection.close();
-      throw new BackupError('Recovered', { db: newDb() });
-    };
-    adoptOverride = async () => { entered.resolve(); await gate.promise; };
-    const pending = restore().then((r) => r);
+    installOverride = async (token) => ({ operation: 'restore_install', outcome: 'recovered', token, generation });
+    adoptOverride = async (attached) => { candidate = attached; entered.resolve(); await gate.promise; };
+    const pending = restore(saved.filename).then((r) => r);
     await entered.promise;
     try {
       expect(context.db).toBe(db);
@@ -370,20 +363,19 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   });
 
   it.each(['no recovery', 'adoption failure'])('fails closed after retirement: %s', async (mode) => {
-    restoreOverride = async (_filename, connection, capability) => {
-      tracker.assertMaintenanceOwner(capability, connection);
-      connection.close();
+    const saved = await backup.createBackup();
+    installOverride = async (token) => {
       if (mode === 'no recovery') throw new Error('injected fatal restore failure');
       failBuild = true;
-      return { db: newDb() };
+      return backup.installRestore(token);
     };
-    await restore().expect(500);
+    await restore(saved.filename).expect(503);
+    expect(context.blocked).toMatch(/^Restore/);
     expect(db.open).toBe(false);
     expect(context.db).toBe(db);
     expect(context.app.locals.managedUploadTracker).toBe(tracker);
     expect(tracker.begin()).toBeNull();
     await request(context.handleRequest).post('/notes/books').field('title', 'Blocked').expect(503);
-    if (candidate) expect(candidate.open).toBe(false);
   });
 
   it('failed direct rebuild cleans the candidate but retains the usable graph and tracker', () => {
@@ -397,22 +389,21 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     assertAdmissionOpen();
   });
 
-  it('requires an authentic owner immediately before live checkpoint/close', async () => {
-    const saved = await backup.createBackup(db);
-    const checkpoint = vi.spyOn(db, 'pragma');
-    await expect(backup.restoreBackup(saved.filename, db)).rejects.toThrow(/ownership/);
-    await expect(backup.restoreBackup(saved.filename, db, { assertCanRetire() {} })).rejects.toThrow(/ownership/);
-    expect(checkpoint).not.toHaveBeenCalled();
+  it('requires an authentic owner to replace the database', () => {
+    expect(() => context.replaceDatabase(newDb(), { assertCanRetire() {} })).toThrow(/ownership is required/);
+    expect(candidate.open).toBe(false);
+    expect(context.db).toBe(db);
     expect(db.open).toBe(true);
   });
 
-  it('delayed restore cannot retire a no-longer-current database or release the next owner', async () => {
-    const saved = await backup.createBackup(db);
+  it('a delayed replacement cannot retire a no-longer-current database or release the next owner', () => {
     const stale = context.beginReplacement();
-    const pending = backup.restoreBackup(saved.filename, db, stale);
     context.replaceDatabase(newDb(), stale);
+    const adopted = context.db;
     expect(tracker.begin()).toBeNull();
-    await expect(pending).rejects.toThrow(/not current/);
+    expect(() => context.replaceDatabase(newDb(), stale)).toThrow(/not current/);
+    expect(context.db).toBe(adopted);
+    expect(adopted.open).toBe(true);
     expect(db.open).toBe(true);
     stale.release();
     owner = context.beginReplacement();
@@ -431,19 +422,19 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     expect(context.db).toBe(db);
     expect(tracker.begin()).toBeNull();
   });
-  it.each([false, true])('direct auth replacement refuses an upload (processing=%s) without changing the graph', (processing) => {
+  it.each([false, true])('an authentication transition refuses an upload (processing=%s) without changing the graph', async (processing) => {
     const app = context.app;
     const reservation = processing ? context.processingJobService.reserveSubmission(1) : null;
     const lease = tracker.begin();
     try {
-      expect(() => context.replaceAuthConfig(null)).toThrow();
+      expect(await enableAuthentication(context)).toEqual({ outcome: 'conflict' });
       expect(context.app).toBe(app);
       expect(db.open).toBe(true);
       expect(tracker.activeCount).toBe(1);
       expect(lease.signal.aborted).toBe(false);
       expect(app.locals.maintenanceState.active).toBe(false);
     } finally { lease.complete(); reservation?.release(); }
-    context.replaceAuthConfig(null);
+    expect(await enableAuthentication(context)).toEqual({ outcome: 'committed' });
     expect(context.app).not.toBe(app);
     expect(context.app.locals.managedUploadTracker).toBe(tracker);
     assertAdmissionOpen();
@@ -462,7 +453,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   it('cannot use a capability from another graph even when the connection is shared', () => {
     const other = createApplicationContext({ appName: 'Other' }, db, () => ({}));
     owner = context.beginReplacement();
-    expect(() => other.replaceAuthConfig(null, owner)).toThrow(/not current/);
+    expect(() => other.replaceDatabase(db, owner)).toThrow(/not current/);
     expect(db.open).toBe(true);
     expect(tracker.begin()).toBeNull();
   });

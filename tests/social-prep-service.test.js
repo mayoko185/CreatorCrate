@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { createSocialPrepService, SocialPrepServiceError } from '../src/services/social-prep-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('social preparation lifecycle service', () => {
   let db;
@@ -20,8 +18,7 @@ describe('social preparation lifecycle service', () => {
   let configuredPlatforms;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     clock = new Date('2030-01-01T00:00:00Z');
     projectId = Number(db.prepare(`INSERT INTO projects (title, slug, description, notes, status, project_type)
       VALUES ('Project', 'project', '', '', 'ready', 'images')`).run().lastInsertRowid);

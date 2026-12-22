@@ -2,15 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const ORIGINAL_LINK = 'https://www.patreon.com/posts/original';
 
 describe('Social Preparation release link HTTP', () => {
@@ -26,8 +25,7 @@ describe('Social Preparation release link HTTP', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-release-link-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectId = Number(db.prepare(`INSERT INTO projects
       (title, slug, project_dir, description, notes, status, project_type, patreon_url)
       VALUES ('Project', 'project', 'project-dir', '', '', 'tbd', 'images', 'https://example.com/project')`).run().lastInsertRowid);

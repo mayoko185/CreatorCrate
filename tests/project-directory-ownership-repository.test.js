@@ -2,15 +2,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createProjectDirectoryOwnershipRepository,
   InvalidProjectOwnershipError,
   ProjectOwnershipTokenConflictError,
 } from '../src/data/project-directory-ownership-repository.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TOKEN_X = '0'.repeat(63) + '1';
 const TOKEN_Y = '0'.repeat(63) + '2';
 const TOKEN_Z = '0'.repeat(63) + '3';
@@ -34,8 +33,7 @@ describe('project directory ownership repository', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-ownership-repo-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     repo = createProjectDirectoryOwnershipRepository(db);
     projectA = insertProject('project-a');
     projectB = insertProject('project-b');

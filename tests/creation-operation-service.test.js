@@ -1,50 +1,33 @@
-// ID-01 — creation-operation tickets, owner identity, payload fingerprints
-// and generation-aware evidence classification.
+// The creation-operation service of one request: what it admits and how it
+// classifies this database's evidence, over ticket verifications, owner keys
+// and fingerprints that Core established. Core's own derivation, signing and
+// refusal of tickets is tested with it (authentication/security/tests.rs,
+// authentication/admission/tests/service.rs, persistence/issuance/tests.rs).
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import {
   createCreationOperationRepository,
-  rotateCreationGenerationForRestore,
 } from '../src/data/creation-operation-repository.js';
+import { rotateRestoredGeneration } from './helpers/native-restore-double.js';
 import {
-  createCreationOperationService,
+  createNativeRequestCreationService,
   creationOwnerSubject,
   encodeFingerprintFields,
   CreationOperationConfigurationError,
   CreationOperationInputError,
   MAX_CREATION_TICKET_LENGTH,
 } from '../src/services/creation-operation-service.js';
-import { createAuthService } from '../src/services/auth-service.js';
-import { createAuthMiddleware } from '../src/middleware/auth.js';
-import { createDisabledModeCsrfMiddleware, readDisabledModeVisitorSecret } from '../src/middleware/csrf.js';
-import { hashPassword } from '../src/auth/password-hash.js';
+import { createCreationServiceDouble } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '7'.repeat(64);
-const FOREIGN_PEPPER = '8'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
 const TYPE = 'note.create';
 const SCOPE = 'chapter:7';
-
-function seededRandom(seed) {
-  let counter = 0;
-  return (size) => {
-    counter += 1;
-    return crypto.createHash('sha256').update(`${seed}:${counter}`).digest().subarray(0, size);
-  };
-}
-
-function tamper(text, index) {
-  const chars = text.split('');
-  chars[index] = chars[index] === 'A' ? 'B' : 'A';
-  return chars.join('');
-}
 
 describe('creation-operation service', () => {
   let tmpDir;
@@ -55,16 +38,13 @@ describe('creation-operation service', () => {
   let ownerA;
   let ownerB;
 
-  function makeService(overrides = {}) {
-    return createCreationOperationService({
-      installationSecret: PEPPER, repository, now: () => clock, randomBytes: seededRandom('ops'), ...overrides,
-    });
+  function makeService() {
+    return createCreationServiceDouble({ installation: PEPPER, repository, now: () => clock });
   }
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-svc-'));
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
     repository = createCreationOperationRepository(db);
     clock = T0;
     service = makeService();
@@ -79,85 +59,28 @@ describe('creation-operation service', () => {
 
   const expectFor = (ownerKey, purpose = 'admit') => ({ ownerKey, operationType: TYPE, targetScope: SCOPE, purpose });
 
-  it('A: issues a persisted operation and verifies its ticket', () => {
+  it('admits the claims Core verified for this request, and only its own owner', () => {
     const issued = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    expect(issued.ticket.startsWith('cco1.')).toBe(true);
-    expect(issued.operationId).toMatch(/^[0-9a-f]{32}$/);
-    expect(issued.admissionDeadline).toBe(T0 + 7 * DAY);
     const verified = service.verifyTicket(issued.ticket, expectFor(ownerA));
-    expect(verified.ok).toBe(true);
-    expect(verified.claims).toMatchObject({
-      version: 1, installationId: service.installationId, generation: repository.getCurrentGeneration(),
-      operationId: issued.operationId, operationType: TYPE, targetScope: SCOPE, admissionDeadline: T0 + 7 * DAY,
-    });
+    expect(verified).toMatchObject({ ok: true, claims: { operationId: issued.operationId, ownerKey: ownerA, capability: 'deliver' } });
     expect(service.assess(verified.claims)).toMatchObject({ status: 'issued', executable: true });
+
+    const own = createNativeRequestCreationService({
+      repository, ownerKey: ownerA, now: () => clock, verifications: new Map([[issued.ticket, verified]]),
+    });
+    expect(own.verifyTicket(issued.ticket, expectFor(ownerA)).ok).toBe(true);
+    // Another owner's claim to the same verified ticket reads as a forgery.
+    expect(own.verifyTicket(issued.ticket, expectFor(ownerB))).toEqual({ ok: false, code: 'TICKET_INVALID' });
   });
 
-  it('uses 128 bits of fresh randomness per operation id', () => {
-    const real = makeService({ randomBytes: crypto.randomBytes });
-    const ids = new Set(Array.from({ length: 200 }, () => real.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE }).operationId));
-    expect(ids.size).toBe(200);
-  });
-
-  it('B: rejects any signature or payload tampering', () => {
-    const { ticket } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    const [prefix, payload, mac] = ticket.split('.');
-    expect(service.verifyTicket(`${prefix}.${payload}.${tamper(mac, 3)}`, expectFor(ownerA))).toEqual({ ok: false, code: 'TICKET_INVALID' });
-    // Rewrite the claims (a later deadline) and keep the old MAC.
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    claims[6] += DAY;
-    const forged = Buffer.from(JSON.stringify(claims)).toString('base64url');
-    expect(service.verifyTicket(`${prefix}.${forged}.${mac}`, expectFor(ownerA))).toEqual({ ok: false, code: 'TICKET_INVALID' });
-  });
-
-  it('C: rejects malformed, non-canonical and oversized tickets', () => {
-    const { ticket } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    const [prefix, payload, mac] = ticket.split('.');
-    const nonCanonicalJson = Buffer.from(` ${Buffer.from(payload, 'base64url').toString('utf8')}`).toString('base64url');
-    for (const bad of [
-      undefined, null, 42, '', 'cco1', 'cco1..', `${ticket}.x`, `${prefix}.${payload}`, `${prefix}.${payload}.${mac}=`,
-      `${prefix}.${payload}!.${mac}`, `${prefix}.${payload}.${mac.slice(0, -2)}`, `${prefix}.${nonCanonicalJson}.${mac}`,
-      `${prefix}.${Buffer.from('{"v":1}').toString('base64url')}.${mac}`, 'x'.repeat(MAX_CREATION_TICKET_LENGTH + 1),
-      `${prefix}.${'A'.repeat(MAX_CREATION_TICKET_LENGTH)}.${mac}`,
-    ]) {
-      expect(service.verifyTicket(bad, expectFor(ownerA)).code, String(bad).slice(0, 40)).toBe('TICKET_MALFORMED');
+  it('reports a refusal of Core unchanged and refuses a malformed ticket itself', () => {
+    const refusing = createNativeRequestCreationService({
+      repository, ownerKey: ownerA, verifications: new Map([['cco1.x.y', { ok: false, code: 'TICKET_FOREIGN_INSTALLATION' }]]),
+    });
+    expect(refusing.verifyTicket('cco1.x.y', expectFor(ownerA, 'recover'))).toEqual({ ok: false, code: 'TICKET_FOREIGN_INSTALLATION' });
+    for (const bad of [undefined, null, 42, '', 'x'.repeat(MAX_CREATION_TICKET_LENGTH + 1)]) {
+      expect(refusing.verifyTicket(bad, expectFor(ownerA)).code, String(bad).slice(0, 40)).toBe('TICKET_MALFORMED');
     }
-  });
-
-  it('D: rejects unsupported ticket versions', () => {
-    const { ticket } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    const [, payload, mac] = ticket.split('.');
-    expect(service.verifyTicket(`cco2.${payload}.${mac}`, expectFor(ownerA)).code).toBe('TICKET_UNSUPPORTED_VERSION');
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    claims[0] = 2;
-    const v2 = Buffer.from(JSON.stringify(claims)).toString('base64url');
-    expect(service.verifyTicket(`cco1.${v2}.${mac}`, expectFor(ownerA)).code).toBe('TICKET_UNSUPPORTED_VERSION');
-  });
-
-  it('E/P: rejects a ticket from another installation, even for the same database', () => {
-    const foreign = makeService({ installationSecret: FOREIGN_PEPPER });
-    expect(foreign.installationId).not.toBe(service.installationId);
-    const foreignOwner = foreign.deriveOwnerKey({ kind: 'operator', identity: 'admin' });
-    expect(foreignOwner).not.toBe(ownerA);
-    const { ticket } = foreign.issue({ ownerKey: foreignOwner, operationType: TYPE, targetScope: SCOPE });
-    expect(service.verifyTicket(ticket, expectFor(ownerA))).toEqual({ ok: false, code: 'TICKET_FOREIGN_INSTALLATION' });
-    expect(service.verifyTicket(ticket, expectFor(ownerA, 'recover')).code).toBe('TICKET_FOREIGN_INSTALLATION');
-    // Relabelling it with this installation's id does not make its MAC valid here.
-    const [prefix, payload, mac] = ticket.split('.');
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    claims[1] = service.installationId;
-    const relabelled = Buffer.from(JSON.stringify(claims)).toString('base64url');
-    expect(service.verifyTicket(`${prefix}.${relabelled}.${mac}`, expectFor(ownerA)).code).toBe('TICKET_INVALID');
-    expect(service.verifyTicket(`${prefix}.${relabelled}.${mac}`, expectFor(foreignOwner)).code).toBe('TICKET_INVALID');
-  });
-
-  it('F: rejects a copied ticket presented by a different owner', () => {
-    const { ticket, operationId, generation } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    expect(service.verifyTicket(ticket, expectFor(ownerB))).toEqual({ ok: false, code: 'TICKET_INVALID' });
-    expect(service.verifyTicket(ticket, expectFor(ownerB, 'recover'))).toEqual({ ok: false, code: 'TICKET_INVALID' });
-    // Recovery through the ledger is owner-scoped as well.
-    expect(repository.findOwnedOperation({ operationId, generation, ownerKey: ownerB })).toBeNull();
-    expect(repository.listOwnerScopeOperations({ ownerKey: ownerB, operationType: TYPE, targetScope: SCOPE })).toEqual([]);
   });
 
   it('G/H: rejects a ticket repurposed for another operation type or target scope', () => {
@@ -166,63 +89,13 @@ describe('creation-operation service', () => {
     expect(service.verifyTicket(ticket, { ...expectFor(ownerA), targetScope: 'chapter:8' }).code).toBe('TICKET_SCOPE_MISMATCH');
   });
 
-  it('I: keeps the same owner across sessions of the same operator (real session middleware)', () => {
-    const authService = createAuthService({
-      db, username: 'Admin', passwordHash: hashPassword('correct horse battery'), sessionSecret: 'c'.repeat(64), sessionTtlHours: 1,
-    });
-    const cookieOptions = { name: 'cc_session', path: '/', secure: false, maxAgeMs: 3600_000 };
-    const { resolveSession } = createAuthMiddleware({ authService, cookieOptions });
-    const resolve = (token) => {
-      const res = { locals: {}, clearCookie() {} };
-      resolveSession({ headers: { cookie: `cc_session=${token}` } }, res, () => {});
-      return res.locals.auth;
-    };
-    const first = resolve(authService.login('Admin', 'correct horse battery').token);
-    const second = resolve(authService.login('admin', 'correct horse battery').token);
-    expect(first.csrfSecret).not.toBe(second.csrfSecret);
-    const keyFirst = service.deriveOwnerKey(creationOwnerSubject({ auth: first }));
-    const keySecond = service.deriveOwnerKey(creationOwnerSubject({ auth: second }));
-    expect(keySecond).toBe(keyFirst);
-    const { ticket } = service.issue({ ownerKey: keyFirst, operationType: TYPE, targetScope: SCOPE });
-    db.prepare('DELETE FROM sessions').run(); // every session gone, as after a restore or sign-out
-    const third = resolve(authService.login('admin', 'correct horse battery').token);
-    const verified = service.verifyTicket(ticket, expectFor(service.deriveOwnerKey(creationOwnerSubject({ auth: third })), 'recover'));
-    expect(verified.ok).toBe(true);
-    // Unauthenticated or missing identity: no owner, never a fallback.
+  it('I/J: names an owner only for the identity of the mode in force, never a fallback', () => {
+    expect(creationOwnerSubject({ auth: { enabled: true, authenticated: true, username: 'admin' } })).toEqual({ kind: 'operator', identity: 'admin' });
     expect(creationOwnerSubject({ auth: { enabled: true, authenticated: false } })).toBeNull();
-    expect(creationOwnerSubject({ auth: { enabled: true, authenticated: true, csrfSecret: 'x' } })).toBeNull();
+    expect(creationOwnerSubject({ auth: { enabled: true, authenticated: true, csrfToken: 'x' } })).toBeNull();
     expect(creationOwnerSubject({ auth: { enabled: true, authenticated: false }, visitorSecret: 'v' })).toBeNull();
-  });
-
-  it('J: isolates anonymous visitors, and a lost visitor cookie never inherits old operations', () => {
-    const csrf = createDisabledModeCsrfMiddleware({ cookieSecure: false, csrfPepper: PEPPER });
-    const visit = (cookieHeader) => {
-      const issuedCookies = [];
-      const req = { headers: cookieHeader ? { cookie: cookieHeader } : {} };
-      const res = { locals: {}, cookie(name, value) { issuedCookies.push(`${name}=${value}`); } };
-      csrf.exposeCsrfToken(req, res, () => {});
-      const cookie = cookieHeader || issuedCookies[0];
-      return readDisabledModeVisitorSecret({ headers: { cookie } });
-    };
-    const visitorOne = visit(null);
-    const visitorTwo = visit(null);
-    expect(visitorOne).not.toBe(visitorTwo);
-    const disabledAuth = { enabled: false };
-    const keyOne = service.deriveOwnerKey(creationOwnerSubject({ auth: disabledAuth, visitorSecret: visitorOne }));
-    const keyTwo = service.deriveOwnerKey(creationOwnerSubject({ auth: disabledAuth, visitorSecret: visitorTwo }));
-    expect(keyOne).not.toBe(keyTwo);
-    // Same cookie later: same owner.
-    expect(service.deriveOwnerKey(creationOwnerSubject({ auth: disabledAuth, visitorSecret: visit(`cc_csrf_anon=${visitorOne}`) }))).toBe(keyOne);
-    const { ticket } = service.issue({ ownerKey: keyOne, operationType: TYPE, targetScope: SCOPE });
-    expect(service.verifyTicket(ticket, expectFor(keyTwo, 'recover')).code).toBe('TICKET_INVALID');
-    // An expired/missing cookie yields no owner, and a reissued cookie is a new owner.
-    expect(creationOwnerSubject({ auth: disabledAuth, visitorSecret: null })).toBeNull();
-    const reissued = visit(null);
-    const keyReissued = service.deriveOwnerKey(creationOwnerSubject({ auth: disabledAuth, visitorSecret: reissued }));
-    expect(service.verifyTicket(ticket, expectFor(keyReissued, 'recover')).code).toBe('TICKET_INVALID');
-    // Operator and browser owners are separate even for an identical identity string.
-    expect(service.deriveOwnerKey({ kind: 'browser', identity: 'admin' }))
-      .not.toBe(service.deriveOwnerKey({ kind: 'operator', identity: 'admin' }));
+    expect(creationOwnerSubject({ auth: { enabled: false }, visitorSecret: 'v' })).toEqual({ kind: 'browser', identity: 'v' });
+    expect(creationOwnerSubject({ auth: { enabled: false }, visitorSecret: null })).toBeNull();
   });
 
   it('K: refuses first admission at or after the admission deadline', () => {
@@ -266,7 +139,6 @@ describe('creation-operation service', () => {
     const dbPath = db.name;
     closeDatabase(db);
     db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
     repository = createCreationOperationRepository(db);
     service = makeService();
     expect(repository.getCurrentGeneration()).toBe(generationBefore);
@@ -274,7 +146,7 @@ describe('creation-operation service', () => {
     expect(service.verifyTicket(pending.ticket, expectFor(ownerA)).ok).toBe(true);
 
     // A new timeline (as a managed restore does).
-    rotateCreationGenerationForRestore(db, { randomBytes: crypto.randomBytes });
+    rotateRestoredGeneration(db);
     expect(repository.getCurrentGeneration()).not.toBe(generationBefore);
     // M: old-generation tickets cannot be admitted, and the ledger refuses writes.
     expect(service.verifyTicket(pending.ticket, expectFor(ownerA)).code).toBe('TICKET_GENERATION_FENCED');
@@ -301,27 +173,15 @@ describe('creation-operation service', () => {
     expect(service.assess(claims)).toEqual({ status: 'missing', executable: false, operation: null });
   });
 
-  it('R: separates ticket signing, owner keys, fingerprints and the pepper’s existing uses', () => {
+  it('R: compares a stored fingerprint only in its own version and form', () => {
     const canonical = encodeFingerprintFields([['title', 'same']]);
     const fp = service.computeFingerprint(TYPE, canonical);
-    expect(fp).toEqual({ fingerprintVersion: 1, payloadFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
-    const { ticket } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
-    const mac = Buffer.from(ticket.split('.')[2], 'base64url').toString('hex');
-    const naive = crypto.createHmac('sha256', PEPPER).update(canonical).digest('hex');
-    const disabledCsrf = crypto.createHmac('sha256', PEPPER).update('admin').digest('hex');
-    const all = [fp.payloadFingerprint, mac, ownerA, naive, disabledCsrf, service.installationId];
-    expect(new Set(all).size).toBe(all.length);
-    // The fingerprint depends on the operation type and version, and is stable.
-    expect(service.computeFingerprint('book.create', canonical).payloadFingerprint).not.toBe(fp.payloadFingerprint);
-    expect(service.computeFingerprint(TYPE, encodeFingerprintFields([['title', 'same']]))).toEqual(fp);
     expect(service.fingerprintMatches(fp, TYPE, canonical)).toBe(true);
     expect(service.fingerprintMatches(fp, TYPE, encodeFingerprintFields([['title', 'same ']]))).toBe(false);
     expect(() => service.fingerprintMatches({ fingerprintVersion: 9, payloadFingerprint: fp.payloadFingerprint }, TYPE, canonical))
       .toThrow(CreationOperationInputError);
     expect(service.fingerprintMatches({ fingerprintVersion: 1, payloadFingerprint: 'short' }, TYPE, canonical)).toBe(false);
     expect(() => service.computeFingerprint(TYPE, { title: 'x' })).toThrow(CreationOperationInputError);
-    expect(makeService({ installationSecret: FOREIGN_PEPPER }).computeFingerprint(TYPE, canonical).payloadFingerprint)
-      .not.toBe(fp.payloadFingerprint);
   });
 
   it('encodes canonical intent fields without conflating distinct forms', () => {
@@ -339,44 +199,38 @@ describe('creation-operation service', () => {
     expect(() => encodeFingerprintFields([['v', 'a'], ['v', 'b']])).toThrow(CreationOperationInputError);
   });
 
-  it('S: never exposes secrets, keys or payloads in tickets, errors or serialized state', () => {
+  it('S: never exposes identities, tickets or payloads in errors or serialized state', () => {
     const markdown = '# Secret draft body that must not leak';
     const canonical = encodeFingerprintFields([['content', markdown]]);
     const fp = service.computeFingerprint(TYPE, canonical);
     const issued = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
     const { claims } = service.verifyTicket(issued.ticket, expectFor(ownerA));
     repository.bindPayload({ ...claims, ...fp, now: T0 + 1 });
-    const decodedTicket = Buffer.from(issued.ticket.split('.')[1], 'base64url').toString('utf8');
     const diagnostics = [
-      issued.ticket, decodedTicket, JSON.stringify(service), JSON.stringify(service.assess(claims)),
+      JSON.stringify(service), JSON.stringify(service.assess(claims)),
       JSON.stringify(db.prepare('SELECT * FROM creation_operations').all()),
-      JSON.stringify(service.verifyTicket('cco1.x.y', expectFor(ownerA))),
-      JSON.stringify(service.verifyTicket(tamper(issued.ticket, issued.ticket.length - 3), expectFor(ownerB))),
     ];
     const errors = [];
     for (const attempt of [
       () => service.deriveOwnerKey({ kind: 'root', identity: 'x' }),
       () => service.verifyTicket(issued.ticket, { ...expectFor(ownerA), purpose: 'execute' }),
-      () => makeService({ installationSecret: undefined }).issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE }),
+      () => createNativeRequestCreationService({ repository, ownerKey: ownerA }).verifyTicket(issued.ticket, expectFor(ownerA)),
       () => service.computeFingerprint(TYPE, markdown),
     ]) {
       try { attempt(); } catch (error) { errors.push(`${error.name}: ${error.message} ${error.stack}`); }
     }
     expect(errors).toHaveLength(4);
     const haystack = [...diagnostics, ...errors].join('\n');
-    expect(haystack).not.toContain(PEPPER);
     expect(haystack).not.toContain('Secret draft body');
     expect(haystack).not.toContain('admin');
-    expect(decodedTicket).not.toContain(ownerA);
-    expect(issued.ticket).not.toContain(ownerA);
+    expect(errors.join('\n')).not.toContain(issued.ticket);
   });
 
-  it('reports an unconfigured service without inventing an insecure fallback', () => {
-    for (const secret of [undefined, null, '', 'short', 'Z'.repeat(64)]) {
-      const unconfigured = makeService({ installationSecret: secret });
-      expect(unconfigured.isConfigured()).toBe(false);
-      expect(() => unconfigured.deriveOwnerKey({ kind: 'operator', identity: 'admin' })).toThrow(CreationOperationConfigurationError);
-      expect(() => unconfigured.installationId).toThrow(CreationOperationConfigurationError);
-    }
+  it('refuses anything Core did not establish for this request, without a fallback', () => {
+    const { ticket } = service.issue({ ownerKey: ownerA, operationType: TYPE, targetScope: SCOPE });
+    const bare = createNativeRequestCreationService({ repository });
+    expect(() => bare.deriveOwnerKey({ kind: 'operator', identity: 'admin' })).toThrow(CreationOperationInputError);
+    expect(() => bare.verifyTicket(ticket, expectFor(ownerA))).toThrow(CreationOperationConfigurationError);
+    expect(() => bare.computeFingerprint(TYPE, encodeFingerprintFields([['title', 'x']]))).toThrow(CreationOperationConfigurationError);
   });
 });

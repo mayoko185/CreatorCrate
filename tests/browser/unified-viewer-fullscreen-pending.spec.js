@@ -2,13 +2,13 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // B4 correction: a fullscreen-entry request still pending when the unified
 // viewer is closed or destroyed, then granted by the browser. Run in real
@@ -39,11 +39,10 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authState: { csrfPepper }, useViteAssets: true, viteDistRoot,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });

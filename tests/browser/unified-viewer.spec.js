@@ -6,15 +6,16 @@ import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { build } from 'vite';
 import yazl from 'yazl';
-import { createApplicationContext } from '../../src/app-context.js';
-import { createBackupService } from '../../src/services/backup-service.js';
+import { createApplicationContext } from '../helpers/app.js';
+import { createNativeRestoreDouble } from '../helpers/native-restore-double.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // Cross-host integration qualification of the unified viewer
 // against the COMPILED production client (a scratch Vite build in a temporary
@@ -64,17 +65,16 @@ test.beforeAll(async () => {
   await build({ root: PROJECT_ROOT, configFile: path.join(PROJECT_ROOT, 'vite.config.js'),
     build: { outDir: viteDistRoot }, logLevel: 'silent' });
   compiledManifest = JSON.parse(fs.readFileSync(path.join(viteDistRoot, '.vite', 'manifest.json'), 'utf8'));
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   comicCacheRoot = defaultComicPreparationCacheRoot(appDataRoot);
   runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
   await runtime.start();
-  backupService = createBackupService({ appDataRoot, databasePath: path.join(root, 'test.db'),
+  backupService = createNativeRestoreDouble({ appDataRoot, databasePath: path.join(root, 'test.db'),
     migrationsDir: fileURLToPath(new URL('../../migrations', import.meta.url)) });
   appContext = createApplicationContext({ appName: 'CreatorCrate', projectsRoot, previewRoot, appOpts: {
     appDataRoot, databasePath: path.join(root, 'test.db'), migrationsDir: fileURLToPath(new URL('../../migrations', import.meta.url)),
-    backupService, maintenanceState: { active: false }, authState: { csrfPepper }, comicRuntime: runtime, useViteAssets: true, viteDistRoot,
+    backupService, hostedDatabase: backupService.hostedDatabase, maintenanceState: { active: false }, authentication, comicRuntime: runtime, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   } }, db);
@@ -1157,7 +1157,7 @@ test('a restored application serves the compiled viewer with retained image and 
   const backed = await page.request.post(`${baseURL}/settings/backups`, { form: { _csrf: token }, maxRedirects: 0 });
   expect(backed.status()).toBe(302);
   expect(backed.headers().location).toBe('/settings/backups?notice=backup_created');
-  const backup = backupService.listBackups()[0].filename;
+  const [backup] = backupService.filenames();
   db.prepare('UPDATE projects SET title=? WHERE id=?').run('After backup', Number(f.a));
   const retired = db;
   const restored = await page.request.post(`${baseURL}/settings/backups/${backup}/restore`, { form: { _csrf: token }, maxRedirects: 0 });

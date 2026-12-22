@@ -2,16 +2,15 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { openDatabase, runMigrations } from '../../src/db.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { createWorkflowQueryService } from '../../src/services/workflow-query-service.js';
 import {
   THREE, calendarUrl, closeDialog, closeDropdown, createCalendarFixture, dialog, enhanced, expectEntries, expectRepeated,
   openDialog, openDropdown, pageAuthority, query, settled, watch,
 } from './calendar-filters-defaults-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // R6: while a monthless Today GET is pending (or failed), the month picker
 // opens on the month the server resolves Today to — never the abandoned
@@ -33,9 +32,8 @@ test.beforeAll(async () => {
   const appDataRoot = path.join(state.root, 'app');
   fs.mkdirSync(state.projectsRoot);
   fs.mkdirSync(appDataRoot);
-  state.db = openDatabase(path.join(state.root, 'test.db'));
-  runMigrations(state.db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  state.db = openTestDatabase(path.join(state.root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   let app = null;
   const catalogue = new Proxy({}, {
     get(_target, key) {
@@ -51,7 +49,7 @@ test.beforeAll(async () => {
   };
   app = createApp(
     { appName: 'CreatorCrate', db: state.db, projectsRoot: state.projectsRoot, previewRoot: path.join(state.root, 'previews') },
-    { appDataRoot, authState: { csrfPepper }, workflowQueryService },
+    { appDataRoot, authentication, workflowQueryService },
   );
   state.app = app;
   state.releases = createReleaseRepository(state.db);

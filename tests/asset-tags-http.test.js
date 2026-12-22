@@ -2,13 +2,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 
 import { assetTagReviewToken } from '../src/services/asset-tag-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP10A1-F3: every tag save carries the reviewed-state witness of the saved set
 // its form showed. Tests written before it send the form a page would render
@@ -35,7 +35,6 @@ function currentTagReview(database, projectId, assetId) {
   return assetTagReviewToken({ projectId, assetId, tagIds }) || PLACEHOLDER_TAG_REVIEW;
 }
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 
 function activeNavKeys(html) {
@@ -74,8 +73,7 @@ describe('asset tags — HTTP', () => {
     previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
 
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     tagReviewDb = db;
     app = createApp({ appName: APP_NAME, db, projectsRoot, previewRoot }, { authConfig: AUTH_CONFIG });
     ({ agent, csrfToken } = await authenticate(app));

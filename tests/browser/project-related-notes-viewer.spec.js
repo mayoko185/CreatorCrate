@@ -2,15 +2,15 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { createReleaseService } from '../../src/services/release-service.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // WP7.4: Related Notes assets on Project Detail open CreatorCrate's existing
 // viewers in place of navigating to Asset Details: an eligible image (its
@@ -41,13 +41,12 @@ test.beforeAll(async () => {
   const previewRoot = path.join(appDataRoot, 'previews');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(previewRoot, { recursive: true });
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
   await runtime.start();
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-    appDataRoot, authState: { csrfPepper }, comicRuntime: runtime,
+    appDataRoot, authentication, comicRuntime: runtime,
   });
   await app.locals.generatedImagePublicationLifecycle.waitForIdle();
   const server = app.listen(0, '127.0.0.1');

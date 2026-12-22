@@ -2,14 +2,14 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import yazl from 'yazl';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { createReleaseService } from '../../src/services/release-service.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // B7c: Project Detail opens eligible release-strip image thumbnails in the
 // unified viewer (single image only) on the real page with isolated SQLite and
@@ -40,12 +40,11 @@ test.beforeAll(async () => {
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   app = createApp(
     { appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(root, 'previews') },
-    { appDataRoot, authState: { csrfPepper } },
+    { appDataRoot, authentication },
   );
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));

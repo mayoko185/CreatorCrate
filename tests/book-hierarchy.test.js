@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations } from '../src/db.js';
 import { createNoteRepository } from '../src/data/note-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createChapterRepository } from '../src/data/chapter-repository.js';
@@ -9,6 +8,7 @@ import { BookContentIntegrityError, BookValidationError } from '../src/services/
 import {
   BookHierarchyValidationError, buildCurrentBookHierarchy, parseBookHierarchyPayload, planBookHierarchy,
 } from '../src/services/book-hierarchy.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const page = (id) => ({ type: 'page', id });
 const chapter = (id, pages = []) => ({ type: 'chapter', id, pages });
@@ -88,8 +88,7 @@ describe('authoritative Book hierarchy and pure plan', () => {
   const migrations = fileURLToPath(new URL('../migrations', import.meta.url));
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, migrations);
+    db = openTestDatabase();
     db.exec(`
       INSERT INTO books (id, title, sort_order) VALUES (10, 'Book', 0), (20, 'Foreign', 1);
       INSERT INTO chapters (id, book_id, title, sort_order)

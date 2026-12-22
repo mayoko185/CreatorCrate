@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createNoteRevisionSettingsService,
@@ -11,8 +10,7 @@ import {
   NOTE_REVISION_RETENTION_KEY,
   NoteRevisionSettingsValidationError,
 } from '../src/services/note-revision-settings-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { createDatabaseFile } from './helpers/database.js';
 
 describe('Note revision settings service', () => {
   let tmpDir;
@@ -23,7 +21,6 @@ describe('Note revision settings service', () => {
 
   function openService() {
     db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
     repository = createAppMetaRepository(db);
     service = createNoteRevisionSettingsService({ appMetaRepository: repository });
   }
@@ -31,6 +28,7 @@ describe('Note revision settings service', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-revision-settings-'));
     databasePath = path.join(tmpDir, 'test.db');
+    createDatabaseFile(databasePath);
     openService();
   });
 

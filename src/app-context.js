@@ -8,6 +8,7 @@ import { createProcessingConcurrencyService } from './services/processing-concur
 import { createApplicationLogger } from './services/application-logger.js';
 import { createReleaseNotificationRuntime } from './services/release-notification-runtime.js';
 import { createComicRuntime } from './services/comic-runtime.js';
+import { requireCoreAuthentication } from './auth/native-authority.js';
 import { createNativeSecurityTransitions } from './auth/native-security-transitions.js';
 import { createAdmittedRequestWork, trackAdmittedHandlers } from './services/admitted-request-work.js';
 
@@ -29,11 +30,9 @@ const RESTORE_BLOCK = 'Restore';
  * closed connection.
  *
  * Connection ownership: this module never closes a database connection the
- * caller has not already finished with. The Restore owner closes the
- * previous live connection and opens and verifies the restored one
- * (`backup-service` `restoreBackup`, or under the native host the Settings
- * Restore of the worker's adopted database); this module only ever closes a
- * *new* connection it was
+ * caller has not already finished with. The Settings Restore closes the
+ * previous live connection, and opens and verifies the database the native
+ * worker then serves; this module only ever closes a *new* connection it was
  * just handed, and only when building the new app around it throws, so
  * that connection is never leaked. The previous connection is not touched
  * here, successfully or otherwise.
@@ -44,7 +43,8 @@ const RESTORE_BLOCK = 'Restore';
  * @param {string} [deps.previewRoot]
  * @param {object} [deps.appOpts] - forwarded to every `createApp` call
  *   (appDataRoot, databasePath, migrationsDir, backupService,
- *   maintenanceState, etc). `onDatabaseReplaced` is always overridden with
+ *   maintenanceState, etc). `nativeAuthority`, `nativeConnection` and
+ *   `nativeAuthEnabled` are required. `onDatabaseReplaced` is always overridden with
  *   this context's own `replaceDatabase`, so a restore always adopts into
  *   the same context that served the request that triggered it.
  * @param {import('better-sqlite3').Database} initialDb
@@ -55,9 +55,11 @@ export function createApplicationContext(
   initialDb,
   appFactory = createApp
 ) {
-  // Phase 13: mutable so a runtime auth enable/disable (replaceAuthConfig)
-  // can update just the `authConfig` slice without losing whatever else a
-  // prior rebuild (e.g. a live restore) already carried forward. Never
+  const { nativeAuthority } = requireCoreAuthentication(appOpts, 'createApplicationContext');
+
+  // Mutable so a committed authentication transition (replaceAuthentication)
+  // can update just its standing and browser settings without losing whatever
+  // else a prior rebuild (e.g. a live restore) already carried forward. Never
   // mutated directly — always replaced wholesale by a candidate object only
   // after that candidate has already been proven to build successfully.
   let activeAppOpts = { ...appOpts };
@@ -72,12 +74,11 @@ export function createApplicationContext(
   // Phase: asset actions chunk 3 — constructed exactly once per application
   // context (i.e. once per process, since server.js creates exactly one
   // context) and threaded through every buildApp call below, including
-  // replaceDatabase and replaceAuthConfig rebuilds. This is what makes the
+  // replaceDatabase and replaceAuthentication rebuilds. This is what makes the
   // scanner and the asset action service share one lock across a live
   // database restore: buildApp always places it after `...opts`, so even a
   // stray same-named key in `opts` can never shadow the shared instance
-  // with an independent one — exactly like onDatabaseReplaced/
-  // onAuthConfigReplaced below.
+  // with an independent one — exactly like onDatabaseReplaced below.
   const projectOperationCoordinator = createProjectOperationCoordinator();
   // This logger deliberately outlives an individual app graph. createApp
   // rebinds its repository to the candidate database before that graph is
@@ -123,19 +124,18 @@ export function createApplicationContext(
     }
   }
 
-  // The Rust-led connected composition's live security transitions
-  // (auth/native-security-transitions.js). A committed transition the graph
-  // could not adopt blocks every new request until an explicit restart.
-  const nativeAuthority = activeAppOpts.nativeAuthority ?? null;
+  // Live security transitions (auth/native-security-transitions.js). A
+  // committed transition the graph could not adopt blocks every new request
+  // until an explicit restart.
   let blocked = null;
-  const nativeSecurityTransitions = nativeAuthority ? createNativeSecurityTransitions({
+  const nativeSecurityTransitions = createNativeSecurityTransitions({
     authority: nativeAuthority,
-    currentMode: () => activeAppOpts.nativeAuthEnabled === true,
+    currentMode: () => activeAppOpts.nativeAuthEnabled,
     beginReplacement: () => beginReplacementAfterRebuild(),
     adopt: (enabled, owner) => adoptNativeStanding(enabled, owner),
     block: (reason) => { blocked ??= reason; },
     applicationLogger,
-  }) : null;
+  });
 
   // Every request of every graph this context publishes is admitted here, so
   // retirement can close admission once and await the work already admitted,
@@ -147,7 +147,7 @@ export function createApplicationContext(
       { appName, db, projectsRoot, previewRoot },
       {
         ...opts,
-        ...(nativeSecurityTransitions ? { nativeSecurityTransitions } : {}),
+        nativeSecurityTransitions,
         applicationUnavailable: () => blocked,
         blockApplication: (reason) => { blocked ??= reason; },
         autoRenameSigningKey,
@@ -163,7 +163,6 @@ export function createApplicationContext(
         beginReplacement: () => beginReplacement(db, app),
         beginReplacementAfterRebuild: () => beginReplacementAfterRebuild(db, app),
         onDatabaseReplaced: replaceDatabase,
-        onAuthConfigReplaced: replaceAuthConfig,
       }
     );
     return trackAdmittedHandlers(app);
@@ -306,7 +305,7 @@ export function createApplicationContext(
       newApp.locals?.legacyManifestCleanup?.prepare();
       newApp.locals?.generatedImageRebuildService?.recover();
       // A restored database arrives with its publication index already reset
-      // and marked for regeneration (see backup-service), never for import.
+      // and marked for regeneration by the native worker, never for import.
       newApp.locals?.generatedImagePublicationLifecycle?.prepare();
       replacementApplicationLogRepository = newApp.locals?.applicationLogRepository
         || applicationLogger.getRepository?.()
@@ -333,20 +332,6 @@ export function createApplicationContext(
   }
 
   /**
-   * Phase 13 — swap just the auth configuration (enable/disable/rebuild
-   * auth) against the *current* database, with no restart. Builds against a
-   * candidate options object first; `activeAppOpts` and `current` are only
-   * committed after `buildApp` returns successfully, so a failed rebuild
-   * (e.g. a malformed authConfig) never leaves the live context out of sync
-   * with what it's supposed to be running — the caller (auth-transition-
-   * service.js) sees the thrown error and is responsible for rolling back
-   * whatever managed-state files it had already written.
-   */
-  function replaceAuthConfig(newAuthConfig, maintenanceOwner) {
-    return replaceAuthentication({ authConfig: newAuthConfig }, maintenanceOwner);
-  }
-
-  /**
    * Adopt the native owner's committed standing: the graph of
    * `enabled`'s mode, with that mode's browser settings and nothing else of
    * authentication, under the maintenance the transition already holds.
@@ -358,37 +343,39 @@ export function createApplicationContext(
     }, maintenanceOwner);
   }
 
+  /**
+   * Swap just the authentication standing against the *current* database,
+   * with no restart. Builds against a candidate options object first;
+   * `activeAppOpts` and `current` are only committed after `buildApp` returns
+   * successfully, so a failed rebuild leaves the previous graph published and
+   * its caller decides what the committed native standing then requires.
+   */
   function replaceAuthentication(changes, maintenanceOwner) {
-    const owner = maintenanceOwner ?? beginReplacement();
+    managedUploadTracker.assertMaintenanceOwner(maintenanceOwner, current.db, current);
+    assertNoActiveProcessingJobs();
+    const previousLoggerRepository = applicationLogger.getRepository?.();
+    const candidateOpts = { ...activeAppOpts, ...changes };
+    let newApp;
     try {
-      managedUploadTracker.assertMaintenanceOwner(owner, current.db, current);
-      assertNoActiveProcessingJobs();
-      const previousLoggerRepository = applicationLogger.getRepository?.();
-      const candidateOpts = { ...activeAppOpts, ...changes };
-      let newApp;
-      try {
-        newApp = buildApp(current.db, candidateOpts, applicationLogRepository);
-        newApp.locals?.projectOwnershipAdoption?.prepare();
-        newApp.locals?.legacyManifestCleanup?.prepare();
-        newApp.locals?.generatedImageRebuildService?.recover({ restartAutomatic: false });
-        newApp.locals?.generatedImagePublicationLifecycle?.prepare();
-      } catch (err) {
-        if (previousLoggerRepository) {
-          applicationLogger.rebindRepository(previousLoggerRepository);
-        }
-        throw err;
+      newApp = buildApp(current.db, candidateOpts, applicationLogRepository);
+      newApp.locals?.projectOwnershipAdoption?.prepare();
+      newApp.locals?.legacyManifestCleanup?.prepare();
+      newApp.locals?.generatedImageRebuildService?.recover({ restartAutomatic: false });
+      newApp.locals?.generatedImagePublicationLifecycle?.prepare();
+    } catch (err) {
+      if (previousLoggerRepository) {
+        applicationLogger.rebindRepository(previousLoggerRepository);
       }
-      activeAppOpts = candidateOpts;
-      current.app.locals?.projectOwnershipAdoption?.stop();
-      current.app.locals?.legacyManifestCleanup?.stop();
-      current.app.locals?.generatedImageRebuildService?.stop();
-      current.app.locals?.generatedImagePublicationLifecycle?.stop();
-      // F2: requests authorized under the replaced auth configuration end with it.
-      current.app.locals?.comicMediaService?.stop?.();
-      current = { db: current.db, app: newApp };
-    } finally {
-      if (!maintenanceOwner) owner.release();
+      throw err;
     }
+    activeAppOpts = candidateOpts;
+    current.app.locals?.projectOwnershipAdoption?.stop();
+    current.app.locals?.legacyManifestCleanup?.stop();
+    current.app.locals?.generatedImageRebuildService?.stop();
+    current.app.locals?.generatedImagePublicationLifecycle?.stop();
+    // Requests authorized under the replaced authentication standing end with it.
+    current.app.locals?.comicMediaService?.stop?.();
+    current = { db: current.db, app: newApp };
   }
 
   return {
@@ -428,7 +415,6 @@ export function createApplicationContext(
     replaceDatabase,
     beginReplacement,
     beginReplacementAfterRebuild,
-    replaceAuthConfig,
     /** Why new requests are refused until restart, or null. */
     get blocked() {
       return blocked;

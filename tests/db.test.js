@@ -5,9 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import {
-  openDatabase, runMigrations, assertMigrationsApplied, closeDatabase, DatabaseError, registerSqlFunctions,
-} from '../src/db.js';
+import { openDatabase, assertMigrationsApplied, closeDatabase, DatabaseError } from '../src/db.js';
+import { createDatabaseFile, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -27,15 +26,15 @@ describe('database and migrations', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('opens a database at the configured path', () => {
+  it('opens the existing database at the configured path', () => {
+    createDatabaseFile(dbPath);
     db = openDatabase(dbPath);
     expect(db).toBeInstanceOf(Database);
-    expect(fs.existsSync(dbPath)).toBe(true);
+    expect(db.name).toBe(dbPath);
   });
 
   it('creates the migration bookkeeping table', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const row = db
       .prepare('SELECT name FROM sqlite_master WHERE type = ? AND name = ?')
       .get('table', 'schema_migrations');
@@ -43,8 +42,7 @@ describe('database and migrations', () => {
   });
 
   it('applies migrations successfully', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const row = db
       .prepare('SELECT name FROM sqlite_master WHERE type = ? AND name = ?')
       .get('table', 'app_meta');
@@ -52,8 +50,7 @@ describe('database and migrations', () => {
   });
 
   it('creates intended project indexes without a duplicate slug index', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const indexes = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'projects'")
       .pluck()
@@ -69,8 +66,7 @@ describe('database and migrations', () => {
   });
 
   it('creates the project_dir column in the baseline schema', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db
       .prepare("SELECT name FROM pragma_table_info('projects')")
       .pluck()
@@ -79,8 +75,7 @@ describe('database and migrations', () => {
   });
 
   it('adds idx_projects_project_dir index', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const indexes = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'projects'")
       .pluck()
@@ -89,9 +84,8 @@ describe('database and migrations', () => {
   });
 
   it('records every migration in order and is idempotent across repeated runs', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
+    db = migrateDatabase(db);
     const applied = db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
     expect(applied).toEqual([
       '001_initial.sql',
@@ -126,8 +120,7 @@ describe('database and migrations', () => {
   });
 
   it('creates the complete fresh-install table set with foreign keys enabled', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const tables = db.prepare(`
       SELECT name
@@ -173,8 +166,7 @@ describe('database and migrations', () => {
   });
 
   it('creates managed Watermark scale maps without changing existing provenance tables', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db.prepare("SELECT name FROM pragma_table_info('watermark_scale_maps')").pluck().all();
     expect(columns).toEqual(['id', 'display_name', 'definition_json', 'created_at', 'updated_at', 'system_key']);
     expect(() => db.prepare(`
@@ -189,14 +181,13 @@ describe('database and migrations', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name <= '014_add_managed_watermarks.sql')) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(dbPath, legacyMigrationsDir);
     const watermarkId = Number(db.prepare(`
       INSERT INTO watermarks (display_name, storage_key, sha256, width, height)
       VALUES ('Existing', 'wm-00000000-0000-0000-0000-000000000000.png', ?, 1, 1)
     `).run('a'.repeat(64)).lastInsertRowid);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT id, display_name FROM watermarks WHERE id = ?').get(watermarkId))
       .toEqual({ id: watermarkId, display_name: 'Existing' });
@@ -212,13 +203,12 @@ describe('database and migrations', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name <= '015_add_watermark_scale_maps.sql')) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(dbPath, legacyMigrationsDir);
     const scaleMapId = Number(db.prepare(`
       INSERT INTO watermark_scale_maps (display_name, definition_json) VALUES ('Existing map', '{}')
     `).run().lastInsertRowid);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT id, system_key FROM watermark_scale_maps WHERE id = ?').get(scaleMapId))
       .toEqual({ id: scaleMapId, system_key: null });
@@ -239,8 +229,7 @@ describe('database and migrations', () => {
     for (const filename of fs.readdirSync(MIGRATIONS_DIR).filter((name) => name <= '020_retire_project_watermarks.sql')) {
       fs.copyFileSync(path.join(MIGRATIONS_DIR, filename), path.join(legacyMigrationsDir, filename));
     }
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyMigrationsDir);
+    db = openMigratedDatabase(dbPath, legacyMigrationsDir);
     const canonicalId = Number(db.prepare(`
       INSERT INTO watermark_scale_maps (display_name, system_key, definition_json)
       VALUES ('Reference', 'reference-watermark-scale-map', '{}')
@@ -254,7 +243,7 @@ describe('database and migrations', () => {
       VALUES ('watermark', 'Legacy binding', '{}', ?)
     `).run(historicalId);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT scale_map_id FROM processing_presets WHERE display_name = ?').get('Legacy binding'))
       .toEqual({ scale_map_id: null });
@@ -263,8 +252,7 @@ describe('database and migrations', () => {
   });
 
   it('rejects published as a project status', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     expect(() => db.prepare(`
       INSERT INTO projects (title, slug, status)
@@ -273,15 +261,14 @@ describe('database and migrations', () => {
   });
 
   it('closes cleanly', () => {
-    db = openDatabase(dbPath);
+    db = openTestDatabase(dbPath);
     expect(() => closeDatabase(db)).not.toThrow();
   });
 
   // ─── Phase 4: asset migration tests ──────────────────────────────
 
   it('creates the assets table from the baseline schema', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const row = db
       .prepare("SELECT name FROM sqlite_master WHERE type = ? AND name = ?")
       .get('table', 'assets');
@@ -289,8 +276,7 @@ describe('database and migrations', () => {
   });
 
   it('assets table has foreign key to projects', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     // Verify foreign key exists by checking table DDL
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'assets'")
@@ -300,8 +286,7 @@ describe('database and migrations', () => {
   });
 
   it('assets table has expected indexes', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const indexes = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'assets'")
       .pluck()
@@ -316,8 +301,7 @@ describe('database and migrations', () => {
   });
 
   it('assets table has expected columns', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db
       .prepare("SELECT name FROM pragma_table_info('assets')")
       .pluck()
@@ -338,8 +322,7 @@ describe('database and migrations', () => {
   // ─── Phase 5B: release migration tests ──────────────────────────────
 
   it('creates the releases table from the baseline schema', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const row = db
       .prepare("SELECT name FROM sqlite_master WHERE type = ? AND name = ?")
       .get('table', 'releases');
@@ -347,8 +330,7 @@ describe('database and migrations', () => {
   });
 
   it('releases table has foreign key to projects', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'releases'")
       .pluck()
@@ -357,8 +339,7 @@ describe('database and migrations', () => {
   });
 
   it('releases table has expected indexes', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const indexes = db
       .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'releases'")
       .all();
@@ -379,8 +360,7 @@ describe('database and migrations', () => {
   });
 
   it('releases table has expected columns', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db
       .prepare("SELECT name FROM pragma_table_info('releases')")
       .pluck()
@@ -402,8 +382,7 @@ describe('database and migrations', () => {
   });
 
   it('releases table has no obsolete status check constraint', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'releases'")
       .pluck()
@@ -412,8 +391,7 @@ describe('database and migrations', () => {
   });
 
   it('creates releases without an obsolete status column in fresh databases', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const projectId = db.prepare(`
       INSERT INTO projects (title, slug, status)
@@ -433,8 +411,7 @@ describe('database and migrations', () => {
   // ─── Phase 5C: release_assets migration tests ──────────────────────────
 
   it('creates the release_assets table from the baseline schema', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const row = db
       .prepare("SELECT name FROM sqlite_master WHERE type = ? AND name = ?")
       .get('table', 'release_assets');
@@ -442,8 +419,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has composite primary key on (release_id, asset_id)', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const pk = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'release_assets'")
       .pluck()
@@ -452,8 +428,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has foreign key to releases with cascade delete', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'release_assets'")
       .pluck()
@@ -462,8 +437,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has foreign key to assets with cascade delete', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'release_assets'")
       .pluck()
@@ -472,8 +446,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has role check constraint', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'release_assets'")
       .pluck()
@@ -482,8 +455,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has sort_order check constraint (non-negative)', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'release_assets'")
       .pluck()
@@ -492,8 +464,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has expected indexes', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const indexes = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'release_assets'")
       .pluck()
@@ -504,8 +475,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets has expected columns', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db
       .prepare("SELECT name FROM pragma_table_info('release_assets')")
       .pluck()
@@ -519,8 +489,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets cascades delete when release is deleted', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     // Create project
     const projectId = db.prepare(`
@@ -552,8 +521,7 @@ describe('database and migrations', () => {
   });
 
   it('release_assets cascades delete when asset is deleted', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const projectId = db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status, patreon_url)
@@ -583,8 +551,7 @@ describe('database and migrations', () => {
   // ─── Phase 1: asset category migration tests ────────────────────────
 
   it('creates the asset category tables from the baseline schema', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)")
       .all('asset_category_defaults', 'project_asset_categories')
@@ -594,8 +561,7 @@ describe('database and migrations', () => {
   });
 
   it('seeds the five required defaults, enabled, in exact order', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const rows = db
       .prepare('SELECT display_name, directory_slug, display_order, enabled FROM asset_category_defaults ORDER BY display_order ASC, id ASC')
       .all();
@@ -610,8 +576,7 @@ describe('database and migrations', () => {
   });
 
   it('does not seed obsolete defaults or nested export paths', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const slugs = db
       .prepare('SELECT directory_slug FROM asset_category_defaults')
       .pluck()
@@ -624,8 +589,7 @@ describe('database and migrations', () => {
   });
 
   it('project_asset_categories references the owning project correctly', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const ddl = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'project_asset_categories'")
@@ -648,8 +612,7 @@ describe('database and migrations', () => {
   });
 
   it('project_asset_categories has no live relationship to asset_category_defaults', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const columns = db
       .prepare("SELECT name FROM pragma_table_info('project_asset_categories')")
       .pluck()
@@ -658,8 +621,7 @@ describe('database and migrations', () => {
   });
 
   it('produces the expected final assets table schema in the baseline', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const columns = db
       .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('assets')")
@@ -707,8 +669,14 @@ describe('hosted migration confirmation', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-hosted-db-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
   });
+
+  // A database nothing has initialized.
+  const bareDatabase = () => {
+    closeDatabase(db);
+    db = new Database(path.join(tmpDir, 'bare.db'));
+  };
 
   afterEach(() => {
     closeDatabase(db);
@@ -716,7 +684,6 @@ describe('hosted migration confirmation', () => {
   });
 
   it('accepts a database whose every migration is recorded and changes nothing', () => {
-    runMigrations(db, MIGRATIONS_DIR);
     const schema = schemaOf(db);
     const ledger = ledgerOf(db);
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).not.toThrow();
@@ -725,21 +692,27 @@ describe('hosted migration confirmation', () => {
   });
 
   it('refuses a database without a migration ledger and creates nothing', () => {
+    bareDatabase();
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(DatabaseError);
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/no migration ledger/);
     expect(schemaOf(db)).toEqual([]);
   });
 
-  it('attaches only an existing database file when asked to, creating nothing', () => {
+  it('attaches only an existing database file, creating nothing', () => {
     const missing = path.join(tmpDir, 'missing.db');
-    expect(() => openDatabase(missing, { existing: true })).toThrow(DatabaseError);
+    expect(() => openDatabase(missing)).toThrow(DatabaseError);
+    // No option asks for another behavior.
+    expect(() => openDatabase(missing, { existing: false })).toThrow(DatabaseError);
     expect(fs.existsSync(missing)).toBe(false);
-    const existing = openDatabase(path.join(tmpDir, 'test.db'), { existing: true });
+    const existing = openDatabase(path.join(tmpDir, 'test.db'));
     closeDatabase(existing);
   });
 
+  it.each([':memory:', '', ' ', undefined])('refuses %j, which SQLite would answer with a new empty database', (name) => {
+    expect(() => openDatabase(name)).toThrow(/must be an existing file/);
+  });
+
   it('refuses a pending migration, naming it, without applying it', () => {
-    runMigrations(db, MIGRATIONS_DIR);
     const [first] = ledgerOf(db);
     db.prepare('DELETE FROM schema_migrations WHERE filename = ?').run(first.filename);
     const schema = schemaOf(db);
@@ -757,7 +730,6 @@ describe('hosted migration confirmation', () => {
   };
 
   it('accepts a ledger whose table name differs only in case and changes nothing', () => {
-    runMigrations(db, MIGRATIONS_DIR);
     const recorded = ledgerOf(db);
     renameLedger(db, 'SCHEMA_MIGRATIONS');
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'SCHEMA_MIGRATIONS'").pluck().get())
@@ -772,7 +744,6 @@ describe('hosted migration confirmation', () => {
   });
 
   it('still compares recorded filenames exactly in a case-variant ledger', () => {
-    runMigrations(db, MIGRATIONS_DIR);
     renameLedger(db, 'Schema_Migrations');
     const [first] = ledgerOf(db);
     db.prepare('UPDATE schema_migrations SET filename = ? WHERE filename = ?').run(first.filename.toUpperCase(), first.filename);
@@ -784,6 +755,7 @@ describe('hosted migration confirmation', () => {
   });
 
   it('refuses a ledger that is not a table, or that cannot be read, and changes nothing', () => {
+    bareDatabase();
     db.exec("CREATE VIEW schema_migrations AS SELECT '001_initial.sql' AS filename");
     let schema = schemaOf(db);
     expect(() => assertMigrationsApplied(db, MIGRATIONS_DIR)).toThrow(/no migration ledger/);
@@ -808,7 +780,7 @@ describe('hosted database attachment identity', () => {
     .get();
   const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const attach = (file, generation) => {
-    const connection = openDatabase(file, { existing: true, generation });
+    const connection = openDatabase(file, { generation });
     opened.push(connection);
     return connection;
   };
@@ -817,11 +789,9 @@ describe('hosted database attachment identity', () => {
   // the way an independent installation would be, then closed.
   function establish(name, { journal = 'wal' } = {}) {
     const file = path.join(tmpDir, name);
+    const generation = createDatabaseFile(file, { ownGeneration: true });
     const connection = new Database(file);
     connection.pragma(`journal_mode = ${journal}`);
-    registerSqlFunctions(connection);
-    runMigrations(connection, MIGRATIONS_DIR);
-    const generation = generationOf(connection);
     connection.close();
     return { file, generation };
   }

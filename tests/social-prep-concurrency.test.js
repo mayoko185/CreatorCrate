@@ -1,18 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { createSocialPrepCapabilityService } from '../src/services/social-prep-capability.js';
 import { createSocialPrepService } from '../src/services/social-prep-service.js';
 import { digestToken, generateMediaToken } from '../src/services/social-prep-tokens.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const POSTED_RACE_WORKER = new URL('./helpers/social-prep-posted-race-worker.js', import.meta.url);
 const BARRIER_TIMEOUT_MS = 5_000;
 
@@ -20,9 +19,8 @@ describe('social preparation activation serialization', () => {
   function setup() {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-'));
     const databasePath = path.join(directory, 'social.db');
-    const db = openDatabase(databasePath);
+    const db = openTestDatabase(databasePath);
     const rivalDb = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
     return { directory, db, rivalDb };
   }
 
@@ -53,12 +51,11 @@ describe('social preparation activation serialization', () => {
   function createRaceFixture() {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-posted-race-'));
     const databasePath = path.join(directory, 'social.db');
-    const db = openDatabase(databasePath);
+    const db = openTestDatabase(databasePath);
     const oldConfirmationAt = new Date('2030-01-01T00:10:00Z');
     const reprepareAt = new Date('2030-01-01T01:00:00Z');
     let initialized = false;
     try {
-      runMigrations(db, MIGRATIONS_DIR);
       const projectId = Number(db.prepare(`INSERT INTO projects (title, slug, description, notes, status, project_type)
         VALUES ('Race Project', 'race-project', '', '', 'ready', 'images')`).run().lastInsertRowid);
       const releaseId = Number(db.prepare(`INSERT INTO releases (project_id, title, description, published_date)

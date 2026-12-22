@@ -2,12 +2,12 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { resolveProjectDir } from '../../src/storage/project-storage.js';
 import sharp from 'sharp';
+import { openTestDatabase } from '../helpers/database.js';
 
 async function withProjectsApp(run, setup) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-projects-list-'));
@@ -15,12 +15,11 @@ async function withProjectsApp(run, setup) {
   const appDataRoot = path.join(root, 'app');
   const previewRoot = path.join(root, 'previews');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot); fs.mkdirSync(previewRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authentication });
     const active = app.locals.projectService.create({
       title: 'Active List Project With A Deliberately Long Title For Truncation',
       status: 'ready',

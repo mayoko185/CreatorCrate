@@ -6,13 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
-import { createApplicationContext } from '../src/app-context.js';
-import { resolveBackupDir, generateBackupFilename } from '../src/storage/backup-storage.js';
+import { closeDatabase } from '../src/db.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { createApplicationContext } from './helpers/app.js';
 import { createCreationOperationRepository, readCreationGeneration } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService, encodeFingerprintFields } from '../src/services/creation-operation-service.js';
+import { encodeFingerprintFields } from '../src/services/creation-operation-service.js';
+import { createCreationServiceDouble, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '5'.repeat(64);
@@ -36,8 +36,8 @@ describe('creation generation across managed restore', () => {
   let backupService;
   let clock;
 
-  const serviceFor = (connection, installationSecret = PEPPER) => createCreationOperationService({
-    installationSecret, repository: createCreationOperationRepository(connection), now: () => clock,
+  const serviceFor = (connection, installationSecret = PEPPER) => createCreationServiceDouble({
+    installation: installationSecret, repository: createCreationOperationRepository(connection), now: () => clock,
   });
   const ownerOf = (svc) => svc.deriveOwnerKey({ kind: 'operator', identity: 'admin' });
   const verify = (svc, ticket, purpose) => svc.verifyTicket(ticket, { ownerKey: ownerOf(svc), operationType: TYPE, targetScope: SCOPE, purpose });
@@ -55,18 +55,15 @@ describe('creation generation across managed restore', () => {
   }
 
   async function restore(filename) {
-    const connection = db;
-    const owner = beginReplacementMaintenance(connection, () => db === connection && connection.open);
-    try {
-      const result = await backupService.restoreBackup(filename, connection, owner);
-      db = result.db;
-      return result;
-    } catch (error) {
-      if (error instanceof BackupError && error.db) db = error.db;
-      throw error;
-    } finally {
-      owner.release();
-    }
+    db = await backupService.restoreInto(filename, db);
+  }
+
+  // Places `file` in the managed directory, as an operator's copy of a Backup.
+  function manage(file) {
+    const filename = 'creatorcrate-2027-01-15T080000Z.sqlite';
+    fs.mkdirSync(backupService.directory, { recursive: true });
+    fs.copyFileSync(file, path.join(backupService.directory, filename));
+    return filename;
   }
 
   beforeEach(() => {
@@ -74,9 +71,8 @@ describe('creation generation across managed restore', () => {
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot);
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    db = openTestDatabase(databasePath);
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     clock = 1_800_000_000_000;
   });
 
@@ -87,16 +83,13 @@ describe('creation generation across managed restore', () => {
 
   it('A: restores a pre-ledger backup intact, migrates it and gives it a new generation', async () => {
     const legacyPath = path.join(tmpDir, 'legacy.db');
-    const legacy = openDatabase(legacyPath);
-    runMigrations(legacy, preLedgerMigrations(path.join(tmpDir, 'pre-049')));
+    const legacy = openMigratedDatabase(legacyPath, preLedgerMigrations(path.join(tmpDir, 'pre-049')));
     legacy.prepare(`INSERT INTO projects (title, slug, status, project_type) VALUES ('Legacy', 'legacy', 'tbd', 'images')`).run();
     legacy.prepare(`INSERT INTO books (title, sort_order) VALUES ('B', 0)`).run();
     legacy.prepare(`INSERT INTO notes (book_id, title, content) VALUES (1, 'N', ?)`).run('exact\r\nbytes  \n');
     legacy.pragma('journal_mode = DELETE');
     legacy.close();
-    const backupDir = resolveBackupDir(appDataRoot);
-    const filename = generateBackupFilename(backupDir, new Date(clock));
-    fs.copyFileSync(legacyPath, path.join(backupDir, filename));
+    const filename = manage(legacyPath);
     const liveGeneration = readCreationGeneration(db);
 
     await restore(filename);
@@ -150,49 +143,16 @@ describe('creation generation across managed restore', () => {
     expect(svc.assess(verify(svc, fresh.ticket, 'recover').claims).status).toBe('committed');
   });
 
-  it('E: a failed restore leaves the live database and its generation authoritative', async () => {
-    const svc = serviceFor(db);
-    const live = commitOperation(svc, db, 21);
-    const liveGeneration = readCreationGeneration(db);
-    const backup = await backupService.createBackup(db);
-    let stagedGeneration;
-    backupService = createBackupService({
-      appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR,
-      _hooks: {
-        afterStagedRestorePrepared(stagingPath) {
-          const staged = new Database(stagingPath, { readonly: true });
-          try { stagedGeneration = readCreationGeneration(staged); } finally { staged.close(); }
-          throw new Error('injected adoption failure');
-        },
-      },
-    });
-
-    await expect(restore(backup.filename)).rejects.toBeInstanceOf(BackupError);
-
-    expect(stagedGeneration).toMatch(/^[0-9a-f]{32}$/);
-    expect(stagedGeneration).not.toBe(liveGeneration);
-    expect(readCreationGeneration(db)).toBe(liveGeneration);
-    const recovered = serviceFor(db);
-    expect(recovered.assess(verify(recovered, live.ticket, 'recover').claims).status).toBe('committed');
-    const next = recovered.issue({ ownerKey: ownerOf(recovered), operationType: TYPE, targetScope: SCOPE });
-    expect(verify(recovered, next.ticket, 'admit').ok).toBe(true);
-    expect(fs.readdirSync(appDataRoot).filter((name) => /restoring|rollback/.test(name))).toEqual([]);
-  });
-
   it('G: restores another installation’s backup but never trusts its tickets or owners', async () => {
     const foreignPath = path.join(tmpDir, 'foreign.db');
-    const foreignDb = openDatabase(foreignPath);
-    runMigrations(foreignDb, MIGRATIONS_DIR);
+    const foreignDb = openTestDatabase(foreignPath, { ownGeneration: true });
     const foreignSvc = serviceFor(foreignDb, FOREIGN_PEPPER);
     const foreignTicket = commitOperation(foreignSvc, foreignDb, 31);
     foreignDb.prepare(`INSERT INTO projects (title, slug, status, project_type) VALUES ('Foreign', 'foreign', 'tbd', 'images')`).run();
     foreignDb.pragma('wal_checkpoint(TRUNCATE)');
     foreignDb.pragma('journal_mode = DELETE');
     foreignDb.close();
-    const backupDir = resolveBackupDir(appDataRoot);
-    const filename = generateBackupFilename(backupDir, new Date(clock));
-    fs.copyFileSync(foreignPath, path.join(backupDir, filename));
-    expect(backupService.validateBackup(filename)).toEqual({ valid: true, errors: [] });
+    const filename = manage(foreignPath);
 
     await restore(filename);
 
@@ -216,7 +176,7 @@ describe('creation generation across managed restore', () => {
       expect(seen.has(generation)).toBe(false);
       seen.add(generation);
     }
-    const backupDb = new Database(path.join(resolveBackupDir(appDataRoot), backup.filename), { readonly: true });
+    const backupDb = new Database(path.join(backupService.directory, backup.filename), { readonly: true });
     try {
       // The backup file itself is never modified by restoring it.
       expect(seen.has(readCreationGeneration(backupDb))).toBe(true);
@@ -232,41 +192,39 @@ describe('creation generation across managed restore', () => {
       appName: 'CreatorCrate',
       projectsRoot,
       appOpts: {
-        appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService,
-        maintenanceState: { active: false }, authState: { csrfPepper: PEPPER },
+        appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService, hostedDatabase: backupService.hostedDatabase,
+        maintenanceState: { active: false }, authentication: installationAuthentication(PEPPER),
       },
     }, db);
-    const oldService = context.app.locals.creationOperationService;
-    expect(oldService.isConfigured()).toBe(true);
+    const oldApp = context.app;
+    const oldService = serviceFor(context.db);
     const owner = ownerOf(oldService);
     const before = oldService.issue({ ownerKey: owner, operationType: TYPE, targetScope: SCOPE });
     const oldGeneration = before.generation;
     const backup = await backupService.createBackup(context.db);
 
     const maintenance = context.beginReplacement();
-    let result;
     try {
-      result = await backupService.restoreBackup(backup.filename, context.db, maintenance);
-      context.replaceDatabase(result.db, maintenance);
+      context.replaceDatabase(await backupService.restoreInto(backup.filename, context.db), maintenance);
     } finally {
       maintenance.release();
     }
     db = context.db;
-    const newService = context.app.locals.creationOperationService;
-    expect(newService).not.toBe(oldService);
-    expect(newService.installationId).toBe(oldService.installationId);
+    expect(context.app).not.toBe(oldApp);
+    expect(context.app.locals.creationOperationService).not.toBe(oldApp.locals.creationOperationService);
+    const newService = serviceFor(context.db);
 
     // The obsolete graph's ledger is bound to the closed, replaced connection.
     expect(() => oldService.issue({ ownerKey: owner, operationType: TYPE, targetScope: SCOPE })).toThrow(/not open|closed/i);
     const oldClaims = newService.verifyTicket(before.ticket, { ownerKey: owner, operationType: TYPE, targetScope: SCOPE, purpose: 'recover' }).claims;
-    expect(() => oldService.assess(oldClaims)).toThrow(/not open|closed/i);
+    expect(() => oldApp.locals.creationOperationService.assess(oldClaims)).toThrow(/not open|closed/i);
 
     // The published graph reads the rotated generation and fences the old ticket.
     const newGeneration = readCreationGeneration(context.db);
     expect(newGeneration).not.toBe(oldGeneration);
     expect(newService.verifyTicket(before.ticket, { ownerKey: owner, operationType: TYPE, targetScope: SCOPE, purpose: 'admit' }).code)
       .toBe('TICKET_GENERATION_FENCED');
-    expect(newService.assess(oldClaims)).toMatchObject({ status: 'historical', executable: false });
+    expect(context.app.locals.creationOperationService.assess(oldClaims)).toMatchObject({ status: 'historical', executable: false });
     const after = newService.issue({ ownerKey: owner, operationType: TYPE, targetScope: SCOPE });
     expect(after.generation).toBe(newGeneration);
     // Even a stale caller that still holds the old generation cannot write through the new connection.

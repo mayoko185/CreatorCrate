@@ -2,9 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -36,8 +35,7 @@ import {
 } from '../src/storage/project-storage.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('asset scanner', () => {
   let tmpDir;
@@ -99,8 +97,7 @@ describe('asset scanner', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     projectRepo = createProjectRepository(db);
     assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     const appMetaRepository = createAppMetaRepository(db);

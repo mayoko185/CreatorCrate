@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createReleaseSignatureSettingsService,
@@ -11,8 +10,7 @@ import {
   ReleaseSignatureIntegrityError,
   ReleaseSignatureValidationError,
 } from '../src/services/release-signature-settings-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('release signature settings service', () => {
   let dir;
@@ -22,8 +20,7 @@ describe('release signature settings service', () => {
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-signatures-'));
-    db = openDatabase(path.join(dir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(dir, 'test.db'));
     repository = createAppMetaRepository(db);
     service = createReleaseSignatureSettingsService({ db, appMetaRepository: repository });
   });

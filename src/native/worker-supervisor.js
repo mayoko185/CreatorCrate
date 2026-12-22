@@ -284,6 +284,11 @@ async function resolveExecutable(executable) {
 // inherited channel descriptor of its frontend.
 export const NATIVE_CHANNEL_VARIABLE = 'CREATORCRATE_NATIVE_CHANNEL_FD';
 
+// Set by the native host at launch (`connected::GENERATION_VARIABLE`): the
+// creation generation of the database its initializer established and its own
+// store verified.
+export const NATIVE_GENERATION_VARIABLE = 'CREATORCRATE_NATIVE_GENERATION';
+
 // The host's channel presented as the connection's child: one duplex socket
 // for input and output, no stderr (the host writes its own diagnostics), and
 // "exit" when the channel has closed, the host having ended the session. It

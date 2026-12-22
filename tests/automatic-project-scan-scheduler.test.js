@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { createApplicationContext } from '../src/app-context.js';
+import { createApplicationContext } from './helpers/app.js';
 import {
   AUTO_SCAN_LAST_COMPLETED_AT_KEY,
   AUTO_SCAN_NEXT_SCHEDULED_AT_KEY,

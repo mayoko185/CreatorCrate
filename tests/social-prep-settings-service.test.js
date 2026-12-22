@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createSocialPrepSettingsService,
@@ -11,8 +10,7 @@ import {
   SOCIAL_PREP_ENABLED_KEY,
   SOCIAL_PREP_PLATFORMS_KEY,
 } from '../src/services/social-prep-settings-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Social Preparation settings service', () => {
   let tmpDir;
@@ -22,8 +20,7 @@ describe('Social Preparation settings service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-settings-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createAppMetaRepository(db);
     service = createSocialPrepSettingsService({ appMetaRepository: repository });
   });

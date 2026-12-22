@@ -2,14 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createReleaseService, ReleaseParentArchivedError } from '../src/services/release-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function projectInput(title) {
   return {
@@ -59,8 +57,7 @@ describe('legacy status-only Archived release boundaries', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-archived-release-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     releaseRepository = createReleaseRepository(db);
     assetRepository = createAssetRepository(db);

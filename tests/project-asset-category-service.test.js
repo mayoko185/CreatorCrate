@@ -6,8 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
@@ -27,8 +26,7 @@ import {
 } from '../src/services/project-asset-category-service.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function validProjectInput(overrides = {}) {
   return {
@@ -124,8 +122,7 @@ describe('project asset category service', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     projectRepository = createProjectRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);

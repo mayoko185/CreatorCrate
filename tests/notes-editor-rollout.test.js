@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { EditorState } from '@codemirror/state';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { enhanceNotesEditor } from '../src/static/client/notes-editor.js';
 import { textareaRenderOf } from '../src/static/client/notes-markdown-source.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // Notes Editor WP04A-1: the CodeMirror rollout's shared integration. A Notes
 // form declares the editor it is written with (notes/form.njk
@@ -18,7 +18,6 @@ import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 // loading each engine once; and (WP04A-1-F1) every migrated CodeMirror form,
 // Page Detail's included, has its native submission refused by its host.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
 function makeForm(authoritative, { engine = null, title = 'Page', newContent = false } = {}) {
@@ -391,10 +390,9 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(appDataRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
     project = app.locals.projectService.create({ title: 'Rollout Project', status: 'tbd' });
     book = app.locals.bookService.createBook({ title: 'Rollout Book' });

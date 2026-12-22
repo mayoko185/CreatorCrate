@@ -2,10 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
@@ -13,8 +12,7 @@ import { ChapterNotFoundError } from '../src/services/chapter-service.js';
 import { createNoteDeletionId } from '../src/services/note-service.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 import { issueCreationTicket, keyedChapterPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function getNewNoteDialog(html) {
   return html.match(/<dialog\b[^>]*id="note-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -256,12 +254,11 @@ describe('top-level Notes HTTP slice', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });

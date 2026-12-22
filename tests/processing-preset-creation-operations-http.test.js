@@ -9,16 +9,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import {
   PROCESSING_PRESET_CREATE_OPERATION as TYPE,
   processingPresetCreationScope as scopeOf,
 } from '../src/services/processing-preset-creation-operations.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '7'.repeat(64);
 const T0 = 1_800_000_000_000;
 const URL_PATH = '/processing/presets';
@@ -90,13 +90,12 @@ describe('ID-07.2e Save as preset creation', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id072e-http-'));
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot);
-    db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     control = { dropNext: null };
     app = createApp({ appName: 'CreatorCrate', db }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: PEPPER },
+      authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });

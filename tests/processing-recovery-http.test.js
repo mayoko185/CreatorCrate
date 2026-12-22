@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createProcessingRecoveryRouter } from '../src/routes/processing-recovery.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
@@ -18,9 +18,9 @@ import { createProjectOperationCoordinator } from '../src/services/project-opera
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PRIVATE_PATH = '.creatorcrate-convert-staging/0123456789abcdef.0.output';
 const url = (id, action = '') => `/projects/${id}/assets/processing/recovery${action ? `/${action}` : ''}`;
 
@@ -124,8 +124,7 @@ describe('Recovery Details HTTP API', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-recovery-http-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     clock = 0;
     sequence = 0;
     repository = createProcessingRecoveryEvidenceRepository(db, {
@@ -589,15 +588,15 @@ describe('Recovery Details HTTP API', () => {
 
     it('disabled-auth mode still requires the normal visitor CSRF header', async () => {
       const row = addEvidence(projectA, { artifactRole: 'originals-copy', artifactPath: 'Final/originals/source.png' });
-      const csrfPepper = 'a'.repeat(64);
-      const instance = fullApp({ authState: { csrfPepper } });
+      const authentication = installationAuthentication(tmpDir);
+      const instance = fullApp({ authentication });
       const agent = request.agent(instance);
       const { response, calls } = await captureFsCalls(() => agent.get(url(projectA.id)));
       expect(response.status).toBe(200);
       expect(calls).toEqual([]);
       const cookie = response.headers['set-cookie'].find((value) => value.startsWith('cc_csrf_anon='));
       const secret = decodeURIComponent(cookie.split(';')[0].split('=')[1]);
-      const token = deriveDisabledModeCsrfToken(csrfPepper, secret);
+      const token = authentication.visitorToken(secret);
       for (const action of ['refresh', 'cleanup']) {
         await agent.post(url(projectA.id, action)).send({ evidenceIds: [row.evidenceId] }).expect(403);
         await agent.post(url(projectA.id, action)).set('X-CSRF-Token', token).send({ evidenceIds: [row.evidenceId] }).expect(200);

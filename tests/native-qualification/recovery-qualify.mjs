@@ -2,7 +2,7 @@
 // `bash tests/native-qualification/sqlite-qualify.sh recovery` inside a
 // disposable container of the production `runtime` image as its runtime user:
 //
-//   node /probe/recovery-qualify.mjs /schema/effects.sql
+//   node /probe/recovery-qualify.mjs
 //
 // One disposable migrated database holds a legacy Watermark mutation group
 // adopted by the real native transfer and then made historical by a Restore's
@@ -27,8 +27,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { openDatabase, closeDatabase, runMigrations } from '/app/src/db.js';
-import { readCreationGeneration, rotateCreationGenerationForRestore } from '/app/src/data/creation-operation-repository.js';
+import { openDatabase, closeDatabase } from '/app/src/db.js';
+import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
+// The outgoing Restore's rotation, from the mounted historical reference.
+import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createAssetRepository } from '/app/src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '/app/src/data/asset-category-repository.js';
@@ -50,8 +52,8 @@ import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
+import { initializeApplicationDatabase } from './core-database.mjs';
 
-const [candidateSql] = process.argv.slice(2);
 const ROOT = '/tmp/cc-recovery-qualification';
 const DB_PATH = path.join(ROOT, 'creatorcrate.db');
 const PROJECTS = path.join(ROOT, 'projects');
@@ -94,9 +96,8 @@ function rejectionOf(promise) {
 
 async function main() {
   for (const dir of [ROOT, PROJECTS, NATIVE, path.join(ROOT, 'in'), path.join(ROOT, 'work')]) fs.mkdirSync(dir);
+  initializeApplicationDatabase(WORKER, DB_PATH);
   const db = openDatabase(DB_PATH);
-  runMigrations(db, '/app/migrations');
-  db.exec(fs.readFileSync(candidateSql, 'utf8'));
   const original = readCreationGeneration(db);
   const projects = createProjectRepository(db);
   const assets = createAssetRepository(db);

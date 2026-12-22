@@ -3,12 +3,12 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // C2b: Read Comic presentation on the Asset Details page, rendered by the real
 // route from indexed rows (no archive is opened; these rows have no file on
@@ -17,7 +17,6 @@ import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 // own identity and the server's indexed hint; missing and unanchored comics
 // keep their notices, and images and videos keep their own media.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const COMIC_MIME = {
   cbz: 'application/vnd.comicbook+zip',
   cbr: 'application/vnd.comicbook-rar',
@@ -66,8 +65,7 @@ describe('Asset Details Read Comic presentation (C2b)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-details-comic-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot });

@@ -1,4 +1,5 @@
-// Phase 12.1 — request-level session resolution and route protection.
+// Session-cookie transport and redirect safety shared by the native
+// authentication middleware and routes. Nothing here decides who is signed in.
 //
 // Exempt paths never require authentication: health checks, the login/logout
 // primitives themselves, and static assets (already served and terminated by
@@ -109,55 +110,4 @@ export function clearSessionCookie(res, cookieOptions) {
 
 export function getSessionToken(req, cookieOptions) {
   return parseCookies(req.headers.cookie)[cookieOptions.name];
-}
-
-/**
- * @param {object} opts
- * @param {ReturnType<import('../services/auth-service.js').createAuthService>} opts.authService
- * @param {{name: string, path: string, secure: boolean, maxAgeMs: number}} opts.cookieOptions
- */
-export function createAuthMiddleware({ authService, cookieOptions }) {
-  // Resolves the session on every request and exposes safe state via
-  // res.locals.auth — never the raw token, never session internals.
-  function resolveSession(req, res, next) {
-    const token = getSessionToken(req, cookieOptions);
-    if (!token) {
-      res.locals.auth = { enabled: true, authenticated: false };
-      return next();
-    }
-
-    const session = authService.getSession(token);
-    if (!session) {
-      // Covers both "no such session" and "expired" — either way the
-      // cookie is stale and should not be sent back by the client again.
-      clearSessionCookie(res, cookieOptions);
-      res.locals.auth = { enabled: true, authenticated: false };
-      return next();
-    }
-
-    // Phase 12.2: csrfSecret is exposed to res.locals.auth so the CSRF
-    // middleware can derive the per-request token. It must never appear in
-    // rendered output — only the derived token (_csrf in res.locals) does.
-    res.locals.auth = { enabled: true, authenticated: true, username: session.username, csrfSecret: session.csrfSecret };
-    next();
-  }
-
-  function requireAuth(req, res, next) {
-    if (isExemptPath(req.path)) return next();
-    if (res.locals.auth && res.locals.auth.authenticated) return next();
-
-    const wantsHtml = req.method === 'GET' && req.accepts(['html', 'json']) === 'html';
-    if (wantsHtml) {
-      const nextPath = isSafeRedirectTarget(req.originalUrl) ? req.originalUrl : null;
-      const query = nextPath ? `?next=${encodeURIComponent(nextPath)}` : '';
-      res.redirect(`/login${query}`);
-      return;
-    }
-
-    // Mutating requests and API/JSON requests never get an HTML redirect —
-    // the mutation is rejected outright, before any handler runs.
-    res.status(401).json({ status: 'error', message: 'Authentication required.' });
-  }
-
-  return { resolveSession, requireAuth };
 }

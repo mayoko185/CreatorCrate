@@ -3,19 +3,17 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { extractCsrfToken } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function projectInput(title, overrides = {}) {
   return {
@@ -48,8 +46,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
 
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);
@@ -800,10 +797,10 @@ describe('cross-project Asset Viewer HTTP route', () => {
   it('accepts the CSRF tokens rendered in the NSFW and defaults forms', async () => {
     const csrfAppDataRoot = path.join(tmpDir, 'csrf-app');
     fs.mkdirSync(csrfAppDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(csrfAppDataRoot);
+    const authentication = installationAuthentication(csrfAppDataRoot);
     const csrfApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot: csrfAppDataRoot, authState: { csrfPepper } },
+      { appDataRoot: csrfAppDataRoot, authentication },
     );
     const agent = request.agent(csrfApp);
     const rendered = await agent.get('/asset-viewer').expect(200);
@@ -2066,10 +2063,10 @@ describe('cross-project Asset Viewer HTTP route', () => {
       seedLibrary();
       const csrfAppDataRoot = path.join(tmpDir, 'csrf-wp9a');
       fs.mkdirSync(csrfAppDataRoot, { recursive: true });
-      const { csrfPepper } = ensureAuthEnablement(csrfAppDataRoot);
+      const authentication = installationAuthentication(csrfAppDataRoot);
       const csrfApp = createApp(
         { appName: 'CreatorCrate', db, projectsRoot },
-        { appDataRoot: csrfAppDataRoot, authState: { csrfPepper } },
+        { appDataRoot: csrfAppDataRoot, authentication },
       );
       const agent = request.agent(csrfApp);
       const rendered = await agent.get('/asset-viewer').expect(200);

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const LEGACY_MIGRATION_FILENAMES = [
@@ -37,8 +38,7 @@ describe('asset picker order-index migration', () => {
 
   it('adds the index to an existing schema without changing existing asset data', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-picker-migration-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, createLegacyMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'test.db'), createLegacyMigrationsDir(tmpDir));
 
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, status) VALUES ('Legacy Project', 'legacy-project', 'tbd')
@@ -51,8 +51,8 @@ describe('asset picker order-index migration', () => {
       SELECT id, project_id, relative_path, filename, is_present FROM assets WHERE id = ?
     `).get(assetId);
 
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
+    db = migrateDatabase(db);
 
     expect(db.pragma("index_list('assets')")).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'idx_assets_picker_project_filename' }),

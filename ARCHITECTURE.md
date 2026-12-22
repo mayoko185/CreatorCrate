@@ -38,6 +38,27 @@ and introduced product and component versioning, is formally accepted:
 ACCEPTED WITH ASSIGNED RECEIVERS, after the final independent review MR-WP1-R2
 ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-wp1-checkpoint-01-prep--formal-acceptance-and-checkpoint-preparation)).
 Its development checkpoint is prepared but not yet committed or published.
+*Subsequent standing (MR-0A-WP1):* that checkpoint, MR-WP1-CHECKPOINT-01, is
+committed as `682f4de8` and published to `origin/main`
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-0a-wp1--historical-reference-custody-and-confirmed-legacy-retirement)).
+*Subsequent standing (MR-0A-CLOSE-01):* Stage 0A, described below, is formally
+accepted: ACCEPTED WITH ASSIGNED RECEIVERS
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-0a-close-01--formal-stage-0a-acceptance-and-documentation-closeout)).
+
+**Composition (MR-0A-Q1).** Every operational start runs through Core. Docker runs
+`creatorcrate-native-worker --serve` directly. On Linux, `pnpm start` and
+`pnpm dev` run [`scripts/start.js`](scripts/start.js), which resolves the
+configuration, checks its inputs and replaces itself (`process.execve`) with
+the same Core command, so there is no launcher process, supervisor or
+fallback. `src/server.js` is the web process Core launches: without Core's
+channel it exits before reading or creating anything. The outgoing
+authentication operator commands are removed (MR-0A-Q2), and so are the
+outgoing authentication, Backup and Restore implementations. The Node migration
+runner and database initialization are removed too (MR-0A-WP5-B; accepted
+WITH ASSIGNED RECEIVERS): Core alone creates and migrates the application database, for
+operation, tests and qualification probes alike (§8).
+The supported platforms stay native Linux and Docker, including Docker on
+Windows ([DEPLOYMENT.md](docs/native/DEPLOYMENT.md#supported-targets)).
 
 Superseded Node backend implementations are retired progressively
 ([MR-D13](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)). When a
@@ -49,10 +70,35 @@ supported deployment requirements and historical compatibility
 responsibilities are established. Necessary Web integration, active
 transitional implementations and required historical compatibility stay, and
 a dormant native implementation does not make its Node counterpart obsolete.
-No Node backend code has been removed under this decision yet, so the Node
-implementations this document describes are still present. MR-D13 is
-established governing policy; its first retrospective retirement, Stage 0A,
-follows the publication of the MR-WP1 checkpoint and needs its own assignment.
+
+Stage 0A applies MR-D13 retrospectively, one package at a time:
+
+- **0A-1** (MR-0A-WP1; formally accepted WITH ASSIGNED RECEIVERS): four
+  unused surfaces of the outgoing credential provider, configuration and
+  Backup service. Genuine outgoing behavior for compatibility qualification
+  comes from pinned historical revisions (MR-0A-Q3;
+  [procedure](docs/native/DEPLOYMENT.md#historical-reference-procedure)).
+- **0A-2** (MR-0A-WP2; formally accepted WITH ASSIGNED RECEIVERS): the
+  independent Node startup, its installation guard and the `auth:reset` and
+  `auth:hash` commands.
+- **0A-3** (MR-0A-WP3; formally accepted WITH ASSIGNED RECEIVERS): the
+  outgoing Node Backup, Restore and rollback (§15).
+- **0A-4** (MR-0A-WP4; formally accepted WITH ASSIGNED RECEIVERS): the
+  outgoing Node authentication, credential, session, throttle and
+  security-derivation authority (§14, §8).
+- **0A-5** (both batches and cumulative 0A-5 formally accepted WITH ASSIGNED
+  RECEIVERS): the Node database initialization and migration
+  runner. Its first batch (MR-0A-WP5-A) moved ordinary test databases to Core.
+  The second (MR-0A-WP5-B) converted the remaining callers and removed the
+  runner, its ledger creation and the create-capable open.
+
+The complete Stage 0A, with its cumulative functional verification, is formally
+accepted WITH ASSIGNED RECEIVERS. That is development acceptance: it
+activates nothing in production.
+Every other Node implementation this document describes is still present. A
+backend responsibility that a later stage transfers to Core retires its Node
+implementation in that stage (Stages 1 to 6;
+[sequence](docs/native/NATIVE-MIGRATION-ROADMAP.md#remaining-execution-sequence-mr-d12)).
 
 The approved native Rust migration is documented separately under
 [docs/native/](docs/native/): the target
@@ -1266,12 +1312,12 @@ uncommitted and not activated). See
 [NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#naa-wp6-resume-01--connected-web-authentication).
 Under the host the frontend never migrates the application database
 (DBF-L4-WP2B-A, pending independent review): it attaches only to the
-existing file (`openDatabase(path, { existing: true })`) and confirms that
+existing file (`openDatabase(path, { generation })`) and confirms that
 every migration of its own directory is recorded
 (`assertMigrationsApplied` in [`db.js`](src/db.js)), refusing to start
 otherwise. The host's native initializer, run under installation ownership
 before the frontend exists, is the composition's only migration authority.
-A direct start keeps `runMigrations`. The ledger is found as the native
+Nothing in Node.js migrates a database. The ledger is found as the native
 initializer finds it, a table named `schema_migrations` in any case, so a
 ledger the host accepts is never refused for its name's case; recorded
 filenames are compared exactly, and an unreadable ledger is refused
@@ -1324,10 +1370,9 @@ independent review pending; WP6 not accepted).* No Rust source changed.
   - A hosted start establishes the channel, handshake, capabilities and
     owner readiness before it opens or migrates the application database.
     (Since DBF-L4-WP2B-A it only confirms the host's migrations; see above.)
-  - A direct start first examines `APP_DATA_ROOT` with `lstat`
-    ([`native-installation-guard.js`](src/auth/native-installation-guard.js)).
-    Native authority names, interrupted evidence or unexaminable evidence
-    refuse it before SQLite or any outgoing authentication.
+  - A direct start was first examined for native evidence. *Superseded
+    (MR-0A-WP2):* a start without the channel is always refused, before
+    anything is read, and that examination is removed.
   - The conversion sentinel is unchanged.
   - `main({ createNativeComposition })` lets a host-launched qualification
     frontend supply the isolated native processing and recovery
@@ -2076,9 +2121,9 @@ interactive credential reset showed a root-started operator command reducing
 itself and then reading the password from the Docker-allocated terminal
 without echo; user-reported, recorded by DBF-L4-WP2B-CLOSE-01.)
 
-The sequence below is the frontend's own startup, as the host launches it, or
-when `src/server.js` is started directly for an installation without native
-authority.
+The sequence below is the frontend's own startup, as the host launches it.
+Without the host's channel it exits before the first step (MR-0A-WP2). The
+environment is complete when it starts: only `scripts/start.js` reads `.env`.
 
 [`src/server.js`](src/server.js) is the process entry point and the only
 place that reads the environment, touches `process.exit`, or owns timers and
@@ -2092,19 +2137,20 @@ signals. Its `main()` runs a fixed, fail-fast sequence:
    `PROJECTS_ROOT`, and the database's parent directory exist and are
    readable/writable. A misconfigured bind mount fails here, not at the first
    request.
+   It then connects to the host and waits for its authentication standing; an
+   unusable channel, handshake or authority ends startup.
 3. **Ensure derived roots** — `ensurePreviewRoot()` creates the preview cache
    root. Derived directories (`previews/`, `backups/`) are computed from
    `APP_DATA_ROOT` and are deliberately *not* configurable; they are owned
    directories, not operator inputs.
 4. **Load the asset manifest** — in production only, the Vite manifest is
    read and validated (see §16). A missing or malformed build aborts startup.
-5. **Open the database and migrate** — `openDatabase()` then
-   `runMigrations()` from [`src/db.js`](src/db.js).
-6. **Resolve authentication state** — `ensureAuthEnablement()` reads (or
-   lazily creates as explicitly *disabled*) the managed auth-enablement file.
-   If auth is enabled, a managed credential provider is constructed; an
-   enabled state with no credential file is a hard startup failure rather
-   than a silent default.
+5. **Attach the database** — `openDatabase()` opens only the existing file of
+   the generation the host named, and `assertMigrationsApplied()` confirms the
+   host's migrations ([`src/db.js`](src/db.js)). Nothing is created or
+   migrated here.
+6. **Apply the authentication standing** — the host's standing alone decides
+   whether login is required.
 7. **Build the application context** — `createApplicationContext()` builds
    the Express app around the open connection (see §4 and §5), then recovers
    the generated-image rebuild record, runs the publication lifecycle's
@@ -2173,11 +2219,14 @@ service graph when the connection changes:
   half-swapped state.
 - On failure, `current` is untouched and `newDb` is closed here so it is
   never leaked.
-- `replaceAuthConfig(newAuthConfig)` does the same for an auth
-  enable/disable transition, against the *current* database. It builds a
-  candidate options object first and commits `activeAppOpts` only after the
-  rebuild succeeds, so a malformed auth config can never desynchronize the
-  live context from what it claims to be running.
+- `replaceAuthentication` (internal) does the same for the authentication
+  standing Core has committed or reports, against the *current* database and
+  under the transition's maintenance ownership. It builds a candidate options
+  object first and commits `activeAppOpts` only after the rebuild succeeds.
+  Nothing outside the context can change the standing: only
+  [`native-security-transitions.js`](src/auth/native-security-transitions.js)
+  reaches it, after Core has decided. A committed standing that cannot be
+  built blocks the context until a restart (§14).
 
 **Connection-ownership invariant.** `app-context.js` never closes a
 connection the caller still owns. The backup service owns closing the
@@ -2205,9 +2254,9 @@ key in the options object can never shadow it:
   same-database rebuilds without sending retained workers to a closed/restored
   database. The logger owns redaction and persistence policy, and sink failures
   remain non-fatal;
-- the `onDatabaseReplaced` / `onAuthConfigReplaced` hooks, so a restore
-  triggered by a request always adopts back into the same context that
-  served it.
+- the `onDatabaseReplaced` hook and the native security transitions, so a
+  Restore or an authentication change triggered by a request always adopts
+  back into the same context that served it.
 
 Before either database or auth-context replacement, the context refuses the
 rebuild while the processing-job service has queued or running work. That
@@ -2253,6 +2302,15 @@ The wiring style is deliberate and consistent:
   application context owns its instance so that a permitted later rebuild
   keeps the same process-local job registry and project coordinator; a direct
   `createApp` caller receives a fresh in-memory instance instead.
+
+**Core's authentication is required.** `createApp` and
+`createApplicationContext` refuse to build without `nativeAuthority`,
+`nativeConnection` and an explicit `nativeAuthEnabled`
+(`requireCoreAuthentication`), in the disabled mode as well. There is no
+default, no local authority and no flag that relaxes this. Ordinary graph
+tests supply an in-memory stand-in of the owner through the same options
+(`tests/helpers/app.js`, `tests/helpers/native-authentication-double.js`); it
+is not evidence of Core's behavior.
 
 **Rooted vs rootless builds.** `projectsRoot` and `previewRoot` are optional.
 When `projectsRoot` is absent, the filesystem-backed services
@@ -2338,7 +2396,7 @@ this codebase.
 
 **Failure flows across layers as typed errors, not strings.** Each layer
 defines its own error class — `ConfigError`, `FilesystemError`,
-`StorageError`, `DatabaseError`, `AssetManifestError`, `BackupError`,
+`StorageError`, `DatabaseError`, `AssetManifestError`, `NativeBackupError`,
 `PreviewCacheError`, `MediaError`, `AssetProcessingError`,
 `WatermarkServiceError`, `ProjectOperationError`, `AutoRenameError`,
 `ProjectValidationError`, `ProjectNotFoundError`, `AuthStateError`,
@@ -2617,8 +2675,8 @@ constraints; changing it is an architectural decision, not a refactor.
    asset and project rows through the hardened asset-file boundary.
 7. **`resolveSession`** — resolves the session cookie into
    `res.locals.auth`. Exposes only safe state (`enabled`, `authenticated`,
-   `username`, and the CSRF secret for the next middleware); never the raw
-   token. A stale cookie is cleared.
+   `username`, and the browser-visible CSRF token), as Core resolved it; never
+   the raw token or a secret. A stale cookie is cleared.
 8. **Cache policy** — `private, no-store` for `/login`, anything under
    `/settings`, and all HTML responses while auth is enabled.
 9. **`exposeCsrfToken`** — must run after session resolution and before any
@@ -2654,31 +2712,61 @@ media paths can never be shadowed by a future broadening of the viewer route.
 
 ## 8. SQLite persistence and the migration model
 
-[`src/db.js`](src/db.js) is small on purpose. It owns three things:
+[`src/db.js`](src/db.js) is small on purpose. It owns the Web connection, not
+the database's lifecycle:
 
-- `openDatabase(path)` — opens `better-sqlite3` with `journal_mode = WAL`
-  and `foreign_keys = ON`. Both pragmas are part of the contract: WAL for
-  concurrent readers during a backup, foreign keys for referential
-  integrity.
-- `runMigrations(db, dir)` — the migration runner.
+- `openDatabase(path, { generation })` — attaches an existing database with
+  `better-sqlite3`, `journal_mode = WAL` and `foreign_keys = ON`. Both
+  pragmas are part of the contract: WAL for concurrent readers during a
+  backup, foreign keys for referential integrity. It never creates one: a
+  missing file is refused, and so is a name (such as `:memory:`) that SQLite
+  would answer with a new empty database. With `generation`, the file opened
+  must be the database Core initialized.
+- `registerSqlFunctions(db)` — the application's deterministic SQL functions.
+- `assertMigrationsApplied(db, dir)` — confirms, reading only, that every
+  migration is recorded.
 - `closeDatabase(db)`.
 
-**Current transitional behavior.** Node.js is today the database lifecycle
-authority: this module, the startup migration runner and the Backup and
-Restore service (§15). The approved target transfers that lifecycle to one
-Rust authority while preserving this migration history, the database format
-and the backup format; it is not implemented and not active (see "Database
-ownership" under [Governing contracts](#governing-contracts)).
+**Lifecycle authority.** Core owns the database lifecycle: it creates and
+migrates the database under installation ownership, and performs Backup and
+Restore (§15), before or around the Web's connection. The Web attaches the
+existing database whose generation Core names, and never migrates it.
+
+**Test databases.** Tests obtain a complete application database from
+[`tests/helpers/database.js`](tests/helpers/database.js), never from a
+migration engine of their own. Its first use in a test process runs Core's
+initializer (the qualification-only `--initialize-database` command) on a
+disposable file and verifies the result: this release's Core, exactly this
+tree's migrations, a canonical generation that matches Core's report,
+integrity, foreign keys, and a single checkpointed file that nothing holds
+open. Each database is then a separate copy of those bytes, on disk or in
+memory. Copies share the template's creation generation, as a copied real
+database does; a test about distinct identities asks for `ownGeneration`,
+which initializes again. The helper refuses an existing target file, and
+without a matching Core in `native/bin/` it refuses to prepare anything, so
+these tests run on Linux AMD64. A prepared database also has Core's native
+tables, as every operational one does.
+
+Migration history, upgrades and failing migrations are tested through Core as
+well (`applyMigrations`, `openMigratedDatabase`, `migrateDatabase`). The helper
+chooses only which migration files Core receives; it executes no migration and
+writes no ledger row. Core refuses an incomplete set, so a migration that a
+historical database has not reached is represented by a statement that cannot
+succeed. Core commits every migration before it, rolls it back and stops, and
+the helper checks that exactly the given migrations are recorded. An upgrade
+retires the connection, runs Core on the file and attaches it again, as a new
+release does. Qualification probes create their databases through
+[`core-database.mjs`](tests/native-qualification/core-database.mjs).
 
 **Migration model.** [`migrations/`](migrations/) holds forward-only SQL
-files named `NNN_description.sql`. The runner:
+files named `NNN_description.sql`. Core's initializer:
 
 - creates `schema_migrations (filename, applied_at)` if absent;
 - sorts files with a numeric-aware collation and applies each unapplied file
   **inside a transaction together with its own `schema_migrations` row**, so
   a file is either fully applied and recorded, or neither;
 - toggles `PRAGMA foreign_keys = OFF` **around** (never inside) each
-  transaction, restoring the prior value in a `finally`. This is required
+  transaction, restoring the prior value whatever the outcome. This is required
   because SQLite cannot change that pragma inside a transaction, and
   table-rebuild migrations — the standard way to alter a `CHECK` constraint
   — would cascade-delete child rows if foreign keys were on while the parent
@@ -3044,13 +3132,14 @@ package. Nothing below describes a domain as protected.
 `creation_operations` ledger, its triggers, and the
 `creation_operation_generation` app_meta record);
 `src/data/creation-operation-repository.js` (guarded ledger primitives,
-`readCreationGeneration`, `rotateCreationGenerationForRestore`);
-`src/services/creation-operation-service.js` (tickets, owners, fingerprints,
-evidence classification). `createApp` exposes one
-`app.locals.creationOperationService` per graph, built around that graph's
-connection, keyed by `authState.csrfPepper`; without a pepper (most test
-fixtures) it reports `isConfigured() === false` and refuses every keyed
-primitive.
+`readCreationGeneration`);
+`src/services/creation-operation-service.js` (canonical payload encoding,
+owner subjects, evidence classification and the per-request service,
+`createNativeRequestCreationService`). Core issues and verifies every ticket
+and derives every owner key and fingerprint; the Web holds no key and has no
+ticket authority of its own (the outgoing secret-backed service is removed,
+MR-0A-WP4). The per-request service carries only what Core answered for that
+one request, so `createApp` publishes the orchestrator, not a service.
 
 **Ledger.** One row per server-issued operation: a compact receipt with
 operation id (128-bit random), database generation, pseudonymous owner key,
@@ -3110,7 +3199,7 @@ busy-snapshot error under contention.
 
 **Owners.** With authentication enabled the owner is the authenticated
 operator's stable username (from the session row), never the per-session
-CSRF secret, so signing in again recovers the same operations. With
+identity, so signing in again recovers the same operations. With
 authentication disabled it is the existing disabled-mode CSRF visitor cookie;
 a lost or expired cookie is a new owner and never inherits old operations.
 Neither mode falls back to the other, and authentication/CSRF behavior is
@@ -3132,9 +3221,9 @@ ledger: `issued`, `expired`, `accepted`, terminal states, `historical`
 authentication, CSRF or authorization; ID-02 and domain integrations enforce
 those.
 
-**Keys.** HKDF-SHA256 over the persistent installation secret
-(`csrfPepper`, auth-enablement.json, outside the database and backups) with a
-distinct `info` per purpose: ticket MAC, owner key, payload fingerprint,
+**Keys.** HKDF-SHA256 over the persistent installation secret (the pepper in
+Core's authentication storage, outside the application database and its
+Backups; never sent to the Web) with a distinct `info` per purpose: ticket MAC, owner key, payload fingerprint,
 public installation id. Replacing the pepper changes the installation: all
 earlier tickets, owner keys and fingerprints then fail closed.
 
@@ -3171,9 +3260,8 @@ rebuild migrations of receipt-referenced tables must preserve the
 
 **Generation fencing.** The generation identifies a database timeline. It is
 created by the migration, stable across restarts, and rotated only by a
-managed restore (`rotateCreationGenerationForRestore` in
-`prepareStagedRestore`, after migrations and before the staged file is
-published). Triggers refuse deleting it or rotating it to a non-new value.
+managed Restore (Core, `restore/transform.rs`, after migrations and before the
+staged file is published). Triggers refuse deleting it or rotating it to a non-new value.
 Because every write rereads it from the connection's own database, a graph
 built around a restored database uses the new generation, and a replaced
 graph's repository is bound to a closed connection. An operation from an
@@ -3434,7 +3522,7 @@ per-domain canonicalization is unchanged.
 ever receives a caller-owned object. Supported shape: a plain object whose
 `auth` is narrowed to exactly `{ enabled, authenticated, username }`
 (booleans and a bounded string; every other auth field, including the
-session's `csrfSecret`, is not captured), and whose other values are plain
+session's CSRF token, is not captured), and whose other values are plain
 data (null, booleans, finite numbers, strings, dense arrays, plain or
 null-prototype objects; `undefined` entries are omitted), deep-copied and
 deep-frozen. Functions, class instances (requests, responses, sessions,
@@ -4363,7 +4451,8 @@ operation identity (A4-F1, A4-F2):
   first GET is that visitor's (`readDisabledModeVisitorSecret`, `csrf.js`).
 - *Authoritative issuance clearance.* Preparation — and the fresh key of a
   `rejected`/`closed`/`expired` re-render — goes through
-  `orchestrator.issueExclusive` (`prepareNativeCreationForm({ exclusive: true })`).
+  Core's exclusive issuance (`prepareNativeCreationForm({ exclusive: true })`,
+  the native job `creation_prepare`).
   For the same owner, `notes.page.create` and parent scope it issues only
   when no operation is **admitted and unresolved** (`accepted` in the current
   timeline, also beyond its unused-ticket deadline) and none is **issued and
@@ -4373,9 +4462,8 @@ operation identity (A4-F1, A4-F2):
   unused ticket stops fencing only at its admission deadline, when admission
   itself refuses it (`bindPayload` → expired). Closed, committed, rejected,
   expired and replaced-timeline operations do not fence.
-- *Atomic check-and-issue.* The count
-  (`repository.countOwnerScopeAttention`) and the insert (`service.issue`) are
-  one `BEGIN IMMEDIATE` transaction, so two competing preparations cannot
+- *Atomic check-and-issue.* Core counts the owner's operations in the scope
+  and inserts the new one in one immediate transaction, so two competing preparations cannot
   both read the same empty state: the second sees the first's row and is
   withheld. A busy writer lock is `contention`, any other failure
   `outcome-unknown`; a failed or incomplete look never clears issuance.
@@ -6246,17 +6334,17 @@ admission is closed. Upload or processing conflicts refuse without cancellation,
 waiting, or changing live resources; only the attempted owner is released.
 Capabilities are bound to the originating connection and current graph identity.
 
-Settings holds its owner across validation, asynchronous restore, old-DB close,
-verification/recovery, and awaited graph adoption. Immediately before checkpoint
-and close, `restoreBackup(filename, db, owner)` validates authentic, still-current
-ownership. Unowned or delayed stale calls cannot retire a connection. Adoption
-accepts the existing owner without reacquisition; direct replacement acquires its
-own. Rejected candidates are still closed, never the current live connection.
+Settings acquires its owner once Core holds a prepared Restore, and keeps it
+across the connection's closure, installation, attachment, awaited graph
+adoption and settlement (§15). Adoption accepts the existing owner without
+reacquisition; direct replacement acquires its own. Rejected candidates are
+still closed, never the current live connection.
 
-Pre-close failure releases maintenance with the original usable graph intact.
-Recovered connections are adopted before release. Post-close failure without a
-usable adopted graph keeps admission closed and uses the existing error handler.
-Successful restore activity is logged only after adoption. Auth enable/disable
+A refused or failed preparation never takes the owner. A conflict discards the
+preparation and leaves the graph serving. An original that Core serves again is
+adopted before release. An outcome that cannot be confirmed keeps admission
+closed and refuses requests. Successful Restore activity is logged only after
+adoption. Auth enable/disable
 hold ownership from the existing conflict seam through session invalidation,
 rebuild and rollback. Every graph retains the same tracker and active counts.
 
@@ -8016,72 +8104,71 @@ listening.
 
 ## 14. Authentication and security architecture
 
-Authentication is **optional, browser-managed, and outside the database.**
+Authentication is **optional, browser-managed, and outside the application
+database.** CreatorCrate Core is its only authority, whether login is required
+or not. It decides the standing, credentials, throttling, sessions,
+transitions, pre-login and visitor CSRF, Page Undo and creation ownership,
+creation-ticket issuance and verification, and every request-bound authority.
+It keeps them in its own authentication storage under `APP_DATA_ROOT`, which
+neither a Backup nor a Restore touches, so a Restore cannot change who can log
+in, and enabling authentication needs no redeploy.
 
-**Two compositions.** What follows describes the outgoing composition, in
-which `src/server.js` is started directly and Node.js is the authority. Under
-the Rust-led host (the release worker's `--serve`, which launches
-`src/server.js` with `CREATORCRATE_NATIVE_CHANNEL_FD`), the native
-authentication owner is the only authority instead: it decides standing,
-credentials, throttling, sessions, transitions, pre-login and visitor CSRF,
-Page Undo and creation ownership, creation-ticket issuance and verification
-and every request-bound native authority, over
-[`native-authority.js`](src/auth/native-authority.js),
-[`native-auth.js`](src/middleware/native-auth.js) and
-[`routes/native-auth.js`](src/routes/native-auth.js). In that composition
-the managed files below are neither read nor written, Node holds no pepper or
-session secret, and a host that cannot serve authentication stops startup
-(no fallback). Cookie names, attributes, redirects and refusal presentation
-are the same in both. The connected composition is nonproduction (see the
-NAA-WP6-RESUME-01 record in section 1).
+**What the Web keeps** is transport and presentation:
 
-**Identity lives in `APP_DATA_ROOT`, never in the environment and never in
-SQLite.** Two managed files, both written atomically with `0600` permissions
-and a directory fsync:
+- [`native-authority.js`](src/auth/native-authority.js) asks Core on behalf of
+  one request, over that request's own evidence, and turns an answer that
+  cannot be had into `NativeAuthorityUnavailableError` (503). There is no
+  fallback and no cached decision.
+- [`middleware/native-auth.js`](src/middleware/native-auth.js) resolves the
+  session, renders the CSRF token Core answered and refuses unauthenticated or
+  unverified requests; [`auth.js`](src/middleware/auth.js) and
+  [`csrf.js`](src/middleware/csrf.js) hold its cookie, redirect-target and
+  submitted-token helpers.
+- [`routes/native-auth.js`](src/routes/native-auth.js) presents login and
+  logout. It owns `getClientAddress` (the throttle's client key; forwarded
+  addresses count only when proxy trust is configured) and
+  `isSafeReturnPath` (the bounded-decoding check of the post-login `next`).
+- [`native-security-transitions.js`](src/auth/native-security-transitions.js)
+  coordinates enablement, disablement and password change.
 
-- an auth-enablement record (whether login is required, the session secret,
-  and a CSRF pepper), handled by
-  [`auth-state.js`](src/auth/auth-state.js);
-- an operator credential record (username and password hash), handled by
-  [`credential-provider.js`](src/auth/credential-provider.js).
+The Web holds no pepper, credential, session secret or throttle. The outgoing
+Node.js implementation (managed credential and enablement files, password
+hashing, session rows, throttle, transition service, CSRF, creation-ticket and
+Undo derivations) is removed (MR-0A-WP4, Stage 0A package 0A-4). Where
+compatibility qualification needs it, it runs from a pinned revision
+([procedure](docs/native/DEPLOYMENT.md#historical-reference-procedure)). The
+historical session table and its migrations stay part of the application
+schema; nothing reads or writes that table.
 
 `config.js` contributes only genuinely deployment-level settings — session
 TTL, cookie `Secure`, proxy trust, HSTS — which apply whether or not auth is
-currently enabled. This split is why a database restore cannot change who
-can log in, and why enabling auth needs no redeploy.
+currently enabled.
 
-**Fail-closed startup.** An absent enablement file means "never enabled" and
-is lazily written as an explicit *disabled* state with a fresh pepper —
-nothing identity-related is ever silently defaulted. An *enabled* state with
-no credential file is a malformed configuration and aborts startup rather
-than bootstrapping a default account.
+**Fail-closed startup.** A Web process whose host cannot serve authentication,
+or a graph composed without it, does not start.
 
-**Transitions are centralized.** Every enable/disable goes through
-[`auth-transition-service.js`](src/auth/auth-transition-service.js), which
-enforces one ordering in one place: stage the file writes → invalidate all
-sessions → adopt the new auth mode via the context's `replaceAuthConfig` →
-roll the files back if adoption fails. Sessions are invalidated *before*
-adoption, deliberately: the worst outcome of a failed transition is
-"everyone was logged out and can log back in", never "the mode changed but
-sessions were not actually revoked". Routes and the recovery CLI never touch
-the managed files directly.
+**Transitions are centralized.** An enablement or disablement takes
+maintenance ownership (refused while an upload or processing job is active),
+Core commits it and revokes the affected sessions, and the context adopts the
+new standing in the running process (`replaceAuthentication`, §4). A password
+change leaves the mode alone, and Core revokes every session. An outcome the
+Web cannot confirm is never repeated: it reads Core's present standing and
+adopts what it observes, still under the same maintenance ownership. A
+standing that cannot be read or adopted blocks new requests with 503 until a
+restart.
 
-**Sessions** are server-side rows. The cookie carries an opaque token; the
-database stores only its HMAC. Session state reaches templates solely
-through `res.locals.auth`.
+**Sessions** are Core's. The cookie carries an opaque token; session state
+reaches templates solely through `res.locals.auth`.
 
-**CSRF** ([`csrf.js`](src/middleware/csrf.js)) is session-bound, not a plain
-double-submit cookie. The token is `HMAC(session secret, "csrf")`, verified
-in constant time, and destroyed with the session row. Two supplementary
-modes exist because there is not always a session:
+**CSRF** is session-bound, not a plain double-submit cookie, and Core verifies
+every submitted token. Two supplementary modes exist because there is not
+always a session:
 
 - *Login*: a short-lived, `HttpOnly`, `/login`-scoped anonymous cookie holds
-  a secret from which the form token is derived, so the login form is
-  protected without being exempted.
+  a secret Core minted and from which it derives the form token, so the login
+  form is protected without being exempted.
 - *Auth-disabled*: state-changing forms are still protected, using an
-  anonymous cookie combined with the persistent server-only pepper from the
-  enablement file — which is exactly why the pepper is created even when auth
-  has never been enabled.
+  anonymous visitor cookie and a token Core derives for it.
 
 **Page deletion Undo** is authorized by server-derived values, with two separate
 things not to be confused: the `deletionId` is a public 256-bit locator, safe in a
@@ -8089,127 +8176,86 @@ URL and on its own worth nothing, while the *action token* is the secret that
 restoration requires. Neither knowing a locator nor holding a token works without
 the matching owner.
 
-- *Owner.* `resolvePageDeletionOwnerKey` takes identity only from server-established
-  state: the authenticated session (`res.locals.auth.csrfSecret`) when auth is on,
-  the disabled-mode CSRF visitor cookie when it is off. Neither mode falls back to
+- *Owner.* Core derives it only from the request's own evidence: the authenticated
+  session when auth is on, the disabled-mode CSRF visitor cookie when it is off. Neither mode falls back to
   the other, and no request body, query or header can name an owner. Only an HMAC of
   that identity (`owner_key`) is stored. Signing out, session invalidation, clearing
   the visitor cookie or changing auth mode therefore ends access to earlier
   opportunities.
-- *Keys.* `owner_key` and the token are HMACs under the persistent CSRF pepper,
-  separated by purpose labels (`note-deletion-owner`, `note-deletion-undo-token`).
-  Because disabled-mode CSRF signs a visitor-chosen cookie string with the same key
-  and shows the result, it is a chosen-message oracle over UTF-8 text.
-  `noteDeletionHmac` therefore prefixes its messages with a `0xFF` byte, which can
-  never occur in UTF-8, keeping them outside anything that oracle can sign. Do not
-  drop the prefix or derive a sub-key from a plain text label.
+- *Keys.* Core derives `owner_key` and the token under its pepper with separate
+  purpose labels, domain-separated from the visitor CSRF tokens it shows
+  (`authentication/security.rs`). The Web asks for them per request
+  (`resolvePageDeletionOwnerKey`, `native-authority.js`) and derives neither.
 - *Token.* It is derived on demand and bound to the deletion, owner, Page and expiry.
   It is never stored in the snapshot, and never placed in a URL, HTML, browser storage
   or a log. Its one way out of the server is a `private, no-store` status GET, which
   re-derives it only after verifying the owner and that the opportunity is still
   active. The Delete response does not carry it, so nothing has to retain it.
-- *Verification.* Owner keys and tokens are compared in constant time over validated
-  hex. Other owners' records answer exactly as unknown ones do. The restore POST also
+- *Verification.* Core verifies the token against the receipt of its own requester,
+  in constant time. Other owners' records answer exactly as unknown ones do. The restore POST also
   passes the ordinary authentication and CSRF middleware, and takes the token from
   its CSRF-protected body only.
 
 **Other defenses**: a strict CSP with no inline script; `no-store` on
 `/login`, `/settings/*`, and all HTML while auth is enabled; open-redirect
 hardening on the post-login `next` parameter that bounded-decodes
-percent-encoding and fails closed on malformed input; and bounded in-memory
-login throttling keyed by username plus client address (forwarded addresses
-are trusted only when proxy trust is explicitly configured).
+percent-encoding and fails closed on malformed input; and Core's bounded login
+throttling keyed by username plus client address (forwarded addresses are
+trusted only when proxy trust is explicitly configured).
 
-**Recovery** is host-side by design:
-[`scripts/auth-reset.js`](scripts/auth-reset.js) and
-[`scripts/hash-password.js`](scripts/hash-password.js) require filesystem
-access to `APP_DATA_ROOT`, so a lockout cannot be resolved over the network.
+**Recovery** is host-side by design: Core's operator commands require
+filesystem access to `APP_DATA_ROOT`, so a lockout cannot be resolved over the
+network. The emergency credential reset replaces the operator's password and
+ends every session; authentication stays enabled
+([DEPLOYMENT.md](docs/native/DEPLOYMENT.md#database-lifecycle-and-maintenance-approved-l4-target)).
+The outgoing `auth:reset` and `auth:hash` commands are removed.
 
 ---
 
 ## 15. Backup and restore architecture
 
 Backups cover the **SQLite database only** — never project media, previews,
-or the managed auth files. That scope is intentional and is what makes a
+or Core's authentication storage. That scope is intentional and is what makes a
 restore safe: it can never modify artwork, and it cannot change who can log
 in.
 
-[`backup-service.js`](src/services/backup-service.js) is built once in
-`server.js` and reused across restores, because it holds no connection
-reference — callers pass a live `db` per call.
+CreatorCrate Core is the only Backup and Restore authority. The Web process
+builds one thin client of it (`createNativeBackupService`,
+[`backup-client.js`](src/native/backup-client.js)) when it has Core's
+connection. An application graph without that connection has no Backup
+authority: Settings reports the Backups as unavailable, creation fails and a
+Restore is refused before anything changes. Tests may inject a client and the
+`hostedDatabase` attachment seam. Neither is an operational fallback.
 
-**Create** uses SQLite's online backup API (safe against concurrent readers
-and writers) and gives each invocation a private staging directory beneath
-`backups/`. It switches the staged copy's journal mode to `DELETE` so a managed
-backup is always exactly one file with no WAL sidecars, validates it, then
-allocates the timestamped managed filename immediately before the synchronous
-rename. Concurrent backups therefore cannot share staging or publication
-paths, and cleanup removes only the invocation's private directory. A failure
-never leaves a valid-looking partial backup behind. Retention pruning runs only
-after the new backup is installed, never deletes the backup just created,
-and reports failures as warnings rather than turning a successful backup
-into a failed one. The shared service counts every admitted backup from its
-synchronous entry until operation-owned cleanup finishes. Concurrent backups
-remain allowed, but restore admission fails while that count is non-zero.
+The outgoing Node.js implementation (`backup-service.js`, its Restore
+rollback, `release-notification-restore.js`, the Backup directory helpers and
+the three staged-Restore transformations) is removed (MR-0A-WP3, Stage 0A
+package 0A-3; formally accepted WITH ASSIGNED RECEIVERS). The Web keeps only the managed filename shape,
+`isManagedBackupFilename` ([`backup-storage.js`](src/storage/backup-storage.js)).
+Where compatibility qualification needs the outgoing behavior, it runs from a
+pinned revision
+([procedure](docs/native/DEPLOYMENT.md#historical-reference-procedure)).
 
-Retention enumerates only managed-file metadata (regular-file status, size,
-mtime, and managed filename) and applies the same newest-first ordering used by
-Settings; it does not open historical snapshots. Settings listing layers live
-validation over that metadata, and restore independently validates the selected
-backup again immediately before any destructive work.
+A Restore replaces the live connection, and the Web coordinates its own side:
 
-**Validate** rejects symlinks, non-regular files, and empty files, then
-opens the candidate read-only and checks `integrity_check`, the presence of
-`schema_migrations`, the required initial-migration marker, and — critically
-— that it contains **no migration this application version does not know
-about**, so a newer database cannot be restored into an older binary.
-
-**Restore** is the only operation that replaces the live connection. Its
-contract:
-
-1. Only a managed filename resolved through `resolveBackupFile` is accepted
-   (traversal, separators, symlinked components, and the `.staging`/
-   `.rollback` shapes are all rejected).
-2. It is validated again immediately before use.
-3. The backup is copied to a staging file beside the live database,
-   opened, migrated, and its derived generated-image publication index reset
-   in one transaction (all publication, derivative, and intent rows removed;
-   the lifecycle record set to `restore`/`completed`/`repairRequired`, see
-   §12). Every Page deletion Undo opportunity is also removed from the staged
-   copy, because the signing pepper lives outside the database and would
-   otherwise revive the snapshots the backup carries. The staged copy's
-   creation-operation generation is rotated (§8, "Idempotent creation
-   foundation"), so no ticket or operation from before the restore can
-   authorize a creation write against it. The staged file is
-   returned to a single rollback-journal file and fsynced. All of this happens before the live database is touched, so a
-   failed restore reopens the original with its publication rows and intents
-   intact, and the only file that can ever be installed is already reset.
-   Generated cache directories are not deleted.
-4. The live connection is checkpointed and **closed by this call**, then the
-   live database (and its WAL/SHM) is renamed aside to `.rollback` and the
-   staged file is renamed into place — all same-filesystem renames.
-5. The new file is opened, migrated, and health-checked.
-6. **On any failure after the original was moved aside, the original is
-   restored and reopened**, and the resulting `BackupError` carries that
-   recovered connection on `.db`. The prior database is never silently
-   discarded.
-
-The **maintenance boundary** is the caller's responsibility. Settings acquires
-current-graph managed-upload ownership before invoking restore and checks the
-existing processing and backup-service conflicts. The service's `beginRestore` /
-`endRestore` exclusion is supplementary: it ends before graph adoption, whereas
-Settings retains the owner until a usable graph is adopted (see WP7D3B2 above).
-The backup service also rejects restore atomically at its own admission boundary
-while any backup creation remains active. The final pre-checkpoint/close gate
-independently verifies the current-graph owner and live connection. No
-unconditional boolean reset reopens a dead graph.
-
-Finally, the route adopts the connection: it wipes session rows on the
-connection about to become live (a restored database may carry stale,
-no-longer-trustworthy sessions) and then calls `replaceDatabase`. It does
-this **in both the success and the failure path**, because a `BackupError`
-carrying `.db` means the old handle is already closed and every route would
-otherwise be left holding it.
+1. Core prepares a private, validated, migrated and transformed copy: the
+   generated-image publication index emptied and marked for regeneration
+   (§12), Page deletion Undo opportunities removed, release notifications
+   disabled, and a fresh creation generation (§8). The live database is not
+   touched, so a refusal here leaves the graph serving.
+2. Settings takes maintenance ownership (WP7D3B2 above). Active processing or
+   an upload refuses the Restore, and the preparation is discarded.
+3. The Web closes its connection, and Core installs. Core refuses while any
+   earlier connection remains open, and returns the original on a failure.
+4. The Web attaches the generation Core reports, rebuilds the application
+   graph (`replaceDatabase`, `onDatabaseReplaced`) and settles the adoption.
+   A lost settlement reply is asked again.
+5. Sessions issued before an installed or recovered database are revoked in
+   the separate authentication database, which a Restore never replaces.
+6. Maintenance is released only with a usable, settled graph. An installation
+   or settlement that cannot be confirmed keeps maintenance, answers 503 and
+   refuses requests until a restart, which Core refuses in turn while
+   unsettled Restore material remains.
 
 ### Native Backup owner (connected composition)
 
@@ -8231,9 +8277,9 @@ the candidate; pending consolidated independent corrective review; not
 accepted
 ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#dbf-l4-wp3-wp1-c4--consolidated-staged-validation-and-accounting-integration)).*
 Under the native host the Rust worker permanently owns managed Backup creation,
-validation, listing, deletion, retention and publication (L4-WP3-D01); the
-outgoing `backup-service.js` above is never constructed there and serves only
-the non-hosted composition. There is no fallback between them. Settings keeps
+validation, listing, deletion, retention and publication (L4-WP3-D01). The
+outgoing `backup-service.js`, which served the non-hosted composition, is
+removed (MR-0A-WP3). Settings keeps
 its routes, confirmation pages, CSRF, notices and activity logging and talks to
 the owner through [`backup-client.js`](src/native/backup-client.js):
 

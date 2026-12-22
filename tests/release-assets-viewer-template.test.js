@@ -5,13 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nunjucks from 'nunjucks';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import { buildReleaseAssetPresentation } from '../src/services/release-asset-presenter.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { formatIsoTimestamp, formatSqliteTimestamp } from '../src/util/date.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // B7a: the shared asset presentation partial emits the unified-viewer trigger
 // only for a caller that names it (Release Manage Assets), and only on an
@@ -19,7 +20,6 @@ import { getDisabledModeCsrf } from './helpers/auth.js';
 // partial render exactly as before.
 
 const VIEWS_DIR = fileURLToPath(new URL('../src/views', import.meta.url));
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TRIGGER = 'data-release-assets-viewer-trigger';
 
 function row(overrides = {}) {
@@ -133,10 +133,9 @@ describe('Release Manage Assets page scoping', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 
@@ -233,10 +232,9 @@ describe('Release Manage Assets Read comic triggers (C2c)', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

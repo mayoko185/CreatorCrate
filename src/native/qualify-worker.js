@@ -400,7 +400,15 @@ export async function qualifyArchive({
     log(`started: pid ${connection.pid}, capabilities ${connection.identity.capabilities.join(', ')}`);
     let submission = 0;
     const request = (type, fields) => connection.jobRequest(type, fields);
-    const submit = (job) => request('job_submit', { submission: ++submission, job });
+    // The worker hands each submission its delivery owner, whose token every
+    // later transition of that job must present.
+    const owners = new Map();
+    const submit = async (job) => {
+      const accepted = await request('job_submit', { submission: ++submission, job });
+      owners.set(accepted.job_id, accepted.owner);
+      return accepted;
+    };
+    const cancel = (id) => connection.jobRequest('job_cancel', { job_id: id }, { owner: owners.get(id) });
     const roundTrips = [];
     const timed = async (call) => {
       const t = performance.now();
@@ -459,7 +467,7 @@ export async function qualifyArchive({
         }
         const summary = await timed(() => request('engine_query'));
         exercised.codecWaiting = summary.running === 2 && summary.codec_active === 1;
-        await timed(() => request('job_cancel', { job_id: side.job_id }));
+        await timed(() => cancel(side.job_id));
         for (let i = 0; i < 5000; i++) {
           waiting = await timed(() => request('job_query', { job_id: side.job_id }));
           if (waiting.state !== 'running') break;
@@ -472,7 +480,7 @@ export async function qualifyArchive({
         }
         exercised.capacity = (await rejection(timed(() => submit({ kind: 'stage_file', project: 'other', input: 'side.bin' })))) === 'capacity_reached';
         const cancelled = [];
-        for (const id of queued) cancelled.push((await timed(() => request('job_cancel', { job_id: id }))).state);
+        for (const id of queued) cancelled.push((await timed(() => cancel(id))).state);
         exercised.queuedCancelled = cancelled.every((state) => state === 'cancelled');
       }
       await delay(5);
@@ -506,7 +514,7 @@ export async function qualifyArchive({
       await delay(5);
     }
     const [runningCodec] = codecChildren(connection.pid);
-    await timed(() => request('job_cancel', { job_id: runningId }));
+    await timed(() => cancel(runningId));
     for (;;) {
       running = await timed(() => request('job_query', { job_id: runningId }));
       if (running.state !== 'running') break;
@@ -685,7 +693,15 @@ export async function qualifyWatermark({
     log(`started: pid ${connection.pid}, capabilities ${connection.identity.capabilities.join(', ')}`);
     let submission = 0;
     const request = (type, fields) => connection.jobRequest(type, fields);
-    const submit = (job) => request('job_submit', { submission: ++submission, job });
+    // The worker hands each submission its delivery owner, whose token every
+    // later transition of that job must present.
+    const owners = new Map();
+    const submit = async (job) => {
+      const accepted = await request('job_submit', { submission: ++submission, job });
+      owners.set(accepted.job_id, accepted.owner);
+      return accepted;
+    };
+    const cancel = (id) => connection.jobRequest('job_cancel', { job_id: id }, { owner: owners.get(id) });
     const roundTrips = [];
     const timed = async (call) => {
       const t = performance.now();
@@ -761,7 +777,7 @@ export async function qualifyWatermark({
         }
         const summary = await sample();
         exercised.waiterObserved = summary.running === 2 && summary.codec_active === 1 && waiting.progress.completed === 0;
-        await timed(() => request('job_cancel', { job_id: waiter.job_id }));
+        await timed(() => cancel(waiter.job_id));
         do {
           waiting = await timed(() => request('job_query', { job_id: waiter.job_id }));
           await delay(2);
@@ -773,7 +789,7 @@ export async function qualifyWatermark({
         }
         exercised.capacity = (await rejection(timed(() => submit({ kind: 'stage_file', project: 'other', input: 'side.bin' })))) === 'capacity_reached';
         const cancelled = [];
-        for (const id of queued) cancelled.push((await timed(() => request('job_cancel', { job_id: id }))).state);
+        for (const id of queued) cancelled.push((await timed(() => cancel(id))).state);
         exercised.queuedCancelled = cancelled.every((state) => state === 'cancelled');
       }
       await delay(5);
@@ -828,7 +844,7 @@ export async function qualifyWatermark({
       [renderPid] = codecChildren(connection.pid).filter((pid) => readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('watermark_render'));
       if (renderPid === undefined) await delay(1);
     }
-    await timed(() => request('job_cancel', { job_id: activeId }));
+    await timed(() => cancel(activeId));
     let active;
     do {
       active = await timed(() => request('job_query', { job_id: activeId }));
@@ -844,7 +860,7 @@ export async function qualifyWatermark({
       between = await timed(() => request('job_query', { job_id: betweenId }));
       await delay(2);
     } while (!terminal(between) && between.progress.completed < 2);
-    await timed(() => request('job_cancel', { job_id: betweenId }));
+    await timed(() => cancel(betweenId));
     do {
       between = await timed(() => request('job_query', { job_id: betweenId }));
       await delay(5);

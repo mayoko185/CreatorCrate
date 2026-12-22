@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import { makeZip } from './helpers/zip-fixture.js';
 
@@ -13,7 +12,6 @@ import { makeZip } from './helpers/zip-fixture.js';
 // continuations whose client has gone) and the scheduler's issued cycle, and
 // only then retires the database.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const deferred = () => {
   let resolve;
   let reject;
@@ -33,10 +31,10 @@ beforeEach(async () => {
     work: await import('../src/services/admitted-request-work.js'),
     server: await import('../src/server.js'),
     db: await import('../src/db.js'),
-    context: await import('../src/app-context.js'),
-    app: await import('../src/app.js'),
-    authState: await import('../src/auth/auth-state.js'),
-    csrf: await import('../src/middleware/csrf.js'),
+    fixture: await import('./helpers/database.js'),
+    context: await import('./helpers/app.js'),
+    app: await import('./helpers/app.js'),
+    double: await import('./helpers/native-authentication-double.js'),
     assets: await import('../src/data/asset-repository.js'),
     scheduler: await import('../src/services/automatic-project-scan-scheduler.js'),
   };
@@ -99,17 +97,16 @@ describe('admitted request work', () => {
   });
 
   it('wraps every handler of the real application graph, keeping error-handler arity', () => {
-    const db = m.db.openDatabase(path.join(tmp, 'app.db'));
-    m.db.runMigrations(db, MIGRATIONS_DIR);
+    const db = m.fixture.openTestDatabase(path.join(tmp, 'app.db'));
     const projectsRoot = path.join(tmp, 'projects');
     const previewRoot = path.join(tmp, 'previews');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(previewRoot);
-    const { csrfPepper } = m.authState.ensureAuthEnablement(tmp);
+    const authentication = m.double.installationAuthentication(tmp);
     try {
       const context = m.context.createApplicationContext({
         appName: 'CreatorCrate', projectsRoot, previewRoot,
-        appOpts: { appDataRoot: tmp, authState: { csrfPepper } },
+        appOpts: { appDataRoot: tmp, authentication },
       }, db);
       const handlers = [];
       const visit = (layer) => {
@@ -183,12 +180,11 @@ describe('retirement of a detached primary-image continuation', () => {
     const previewRoot = path.join(tmp, 'previews');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(previewRoot);
-    const db = m.db.openDatabase(path.join(tmp, 'app.db'));
-    m.db.runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = m.authState.ensureAuthEnablement(tmp);
+    const db = m.fixture.openTestDatabase(path.join(tmp, 'app.db'));
+    const authentication = m.double.installationAuthentication(tmp);
     const context = m.context.createApplicationContext({
       appName: 'CreatorCrate', projectsRoot, previewRoot,
-      appOpts: { appDataRoot: tmp, authState: { csrfPepper } },
+      appOpts: { appDataRoot: tmp, authentication },
     }, db);
     const server = http.createServer((req, res) => context.handleRequest(req, res));
     await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
@@ -196,7 +192,7 @@ describe('retirement of a detached primary-image continuation', () => {
 
     const health = await fetch(`${base}/health`);
     const cookie = health.headers.getSetCookie().find((c) => c.startsWith('cc_csrf_anon=')).split(';')[0];
-    const csrfToken = m.csrf.deriveDisabledModeCsrfToken(csrfPepper, decodeURIComponent(cookie.split('=')[1]));
+    const csrfToken = authentication.visitorToken(decodeURIComponent(cookie.split('=')[1]));
     const form = (fields) => new URLSearchParams({ ...fields, _csrf: csrfToken }).toString();
     const headers = { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' };
 

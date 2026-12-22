@@ -94,12 +94,15 @@ COPY vite.config.js ./
 COPY client ./client
 # The release version check and its tests read each component's version
 # declaration; only those files are copied, not the Core or Helper sources.
+# The tests also load the direct start script.
 COPY release-manifest.json Dockerfile ./
-COPY scripts/check-release-versions.js ./scripts/
+COPY scripts/check-release-versions.js scripts/start.js ./scripts/
 COPY native/Cargo.lock ./native/
 COPY native/creatorcrate-native/Cargo.toml ./native/creatorcrate-native/
 COPY helper/windows/src/OpenLocally/OpenLocally.csproj ./helper/windows/src/OpenLocally/
 COPY helper/windows/installer/CreatorCrate.OpenLocally.iss ./helper/windows/installer/
+# Test databases are prepared by Core itself (tests/helpers/database.js).
+COPY --from=native-build --chmod=0755 /out/creatorcrate-native-worker ./native/bin/creatorcrate-native-worker
 RUN pnpm test
 
 FROM base AS runtime

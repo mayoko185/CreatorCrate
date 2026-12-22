@@ -6,13 +6,15 @@ import express from 'express';
 import nunjucks from 'nunjucks';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { prepareNativeCreationForm, runCreationDelivery } from '../../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../../src/middleware/creation-operation-transport.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
 import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from '../helpers/creation-fixture-domain.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // ID-03 — the shared creation controller and recovery interface in a real
 // browser, against the production bundle and CSP, with a disposable widget
@@ -151,9 +153,14 @@ function fixtureRouter(getApp) {
     return res.type('html').send(nunjucks.renderString(`{% extends "layout.njk" %}{% set page_title = "Widget" %}{% block content %}<h2 data-widget-page="{{ id }}">{{ title }}</h2>{% endblock %}`, { ...app.locals, ...res.locals, ...widget }));
   });
   // Native keyed create form (works without JavaScript).
-  router.get('/fixture/shelves/1/widgets/new', (req, res) => {
+  // Core issues only to a CSRF-verified request, so a fresh form is prepared by POST.
+  router.get('/fixture/shelves/1/widgets/new', (req, res, next) => {
+    if (typeof req.query.resumeOperation === 'string') return next();
+    return res.type('html').send(nunjucks.renderString(`{% extends "layout.njk" %}{% set page_title = "Native widget" %}{% block content %}<form method="post" action="/fixture/shelves/1/widgets/new"><input type="hidden" name="_csrf" value="{{ _csrf }}"><button class="button button-primary" type="submit">Start</button></form>{% endblock %}`, { ...getApp().locals, ...res.locals }));
+  });
+  router.all('/fixture/shelves/1/widgets/new', async (req, res) => {
     const app = getApp();
-    const prepared = prepareNativeCreationForm({
+    const prepared = await prepareNativeCreationForm({
       orchestrator: app.locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       resumeOperationId: typeof req.query.resumeOperation === 'string' ? req.query.resumeOperation : null,
     });
@@ -179,10 +186,9 @@ async function withFixture(page, run, { hooks = {} } = {}) {
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
     installFixtureSchema(db);
     addShelf(db, 1);
     let app;
@@ -194,7 +200,7 @@ async function withFixture(page, run, { hooks = {} } = {}) {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: 'e'.repeat(64) },
+      authentication: installationAuthentication('e'.repeat(64)),
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
       creationOperationAdapters: [adapter],
@@ -317,6 +323,7 @@ test.describe('ID-03 creation recovery (disposable fixture domain)', () => {
 
       // 17: native keyed form, then its 303 redirect to the established result.
       await page.goto(`${t.origin}/fixture/shelves/1/widgets/new`);
+      await page.getByRole('button', { name: 'Start' }).click();
       await page.fill('#n-title', 'Native widget');
       await page.fill('#n-part', 'p');
       await Promise.all([page.waitForURL(/\/fixture\/widgets\/\d+$/), page.getByRole('button', { name: 'Create' }).click()]);

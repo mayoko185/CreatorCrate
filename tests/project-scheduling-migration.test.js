@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '032_remove_project_scheduling.sql';
@@ -82,9 +83,8 @@ describe('Project scheduling migration (032)', () => {
   });
 
   it('removes only Project dates while preserving retained values, Releases, children, and indexes', () => {
-    db = openDatabase(path.join(tmpDir, 'populated.db'));
     const migrations = copyPre032Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'populated.db'), migrations);
 
     db.prepare(`
       INSERT INTO projects (
@@ -134,7 +134,7 @@ describe('Project scheduling migration (032)', () => {
     `).get();
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(projectColumns(db)).toEqual(RETAINED_PROJECT_COLUMNS);
     expect(projectTableSql(db)).not.toMatch(/planned_date|published_date|projects_planned_date_format|projects_published_date_format/i);
@@ -173,16 +173,15 @@ describe('Project scheduling migration (032)', () => {
   });
 
   it('preserves a deleted highest Project ID in sqlite_sequence', () => {
-    db = openDatabase(path.join(tmpDir, 'deleted-high-water.db'));
     const migrations = copyPre032Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'deleted-high-water.db'), migrations);
     db.prepare("INSERT INTO projects (id, title, slug) VALUES (7, 'Retained', 'retained')").run();
     db.prepare("INSERT INTO projects (id, title, slug) VALUES (99, 'Deleted', 'deleted')").run();
     db.prepare('DELETE FROM projects WHERE id = 99').run();
     expect(projectSequence(db)).toBe(99);
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(projectSequence(db)).toBe(99);
     expect(db.prepare("INSERT INTO projects (title, slug) VALUES ('Next', 'next')").run().lastInsertRowid)
@@ -190,14 +189,13 @@ describe('Project scheduling migration (032)', () => {
   });
 
   it('preserves an empty Project table historical sequence', () => {
-    db = openDatabase(path.join(tmpDir, 'empty-high-water.db'));
     const migrations = copyPre032Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'empty-high-water.db'), migrations);
     db.prepare("INSERT INTO projects (id, title, slug) VALUES (42, 'Deleted', 'deleted')").run();
     db.prepare('DELETE FROM projects').run();
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(db.prepare('SELECT COUNT(*) FROM projects').pluck().get()).toBe(0);
     expect(projectSequence(db)).toBe(42);
@@ -207,9 +205,8 @@ describe('Project scheduling migration (032)', () => {
   });
 
   it('rolls back the schema, data, sequence, and migration record when execution fails', () => {
-    db = openDatabase(path.join(tmpDir, 'rollback.db'));
     const migrations = copyPre032Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'rollback.db'), migrations);
     db.prepare(`
       INSERT INTO projects (id, title, slug, planned_date, published_date)
       VALUES (17, 'Original', 'original', '2026-11-01', '2026-11-02')
@@ -219,7 +216,10 @@ describe('Project scheduling migration (032)', () => {
     const originalSequence = projectSequence(db);
     addMigration(migrations, `${fs.readFileSync(path.join(MIGRATIONS_DIR, MIGRATION_FILENAME), 'utf8')}\nSELECT * FROM migration_failure;\n`);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(projectTableSql(db)).toBe(originalSql);
     expect(projectColumns(db)).toContain('planned_date');
@@ -238,10 +238,9 @@ describe('Project scheduling migration (032)', () => {
   });
 
   it('is safe after migration 032 and is not reapplied by repeated migration runs', () => {
-    db = openDatabase(path.join(tmpDir, 'current.db'));
     const migrations = copyPre032Migrations(tmpDir);
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'current.db'), migrations);
     const tableSql = projectTableSql(db);
     const columns = Object.fromEntries(
       db.pragma("table_info('projects')").map((column) => [column.name, column])
@@ -268,7 +267,7 @@ describe('Project scheduling migration (032)', () => {
     expect(() => db.prepare("INSERT INTO projects (title, slug, project_type) VALUES ('Invalid', 'invalid-type', 'video')").run())
       .toThrow(/CHECK constraint failed/i);
 
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(projectTableSql(db)).toBe(tableSql);
     expect(db.prepare('SELECT applied_at FROM schema_migrations WHERE filename = ?').pluck().get(MIGRATION_FILENAME))

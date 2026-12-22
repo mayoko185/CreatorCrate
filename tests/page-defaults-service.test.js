@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectPageDefaultRepository } from '../src/data/project-page-default-repository.js';
@@ -13,8 +12,7 @@ import {
   PageDefaultValidationError,
   PAGE_DEFAULT_DEFINITIONS,
 } from '../src/services/page-defaults-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function createInMemoryProjectPageDefaultRepository() {
   const values = new Map();
@@ -61,8 +59,7 @@ describe('page defaults service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-default-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createAppMetaRepository(db);
     projectPageDefaultRepository = createInMemoryProjectPageDefaultRepository();
     statusCatalogue = [
@@ -1304,8 +1301,7 @@ describe('page defaults saved-state metadata and scoped reset (WP1)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-default-reset-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     appMeta = createAppMetaRepository(db);
     projectDefaults = createProjectPageDefaultRepository(db);
     const projects = createProjectRepository(db);
@@ -1781,8 +1777,7 @@ describe('page defaults multivalue compatibility (WP2)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-default-multi-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     appMeta = createAppMetaRepository(db);
     projectDefaults = createProjectPageDefaultRepository(db);
     projectId = createProjectRepository(db).create({

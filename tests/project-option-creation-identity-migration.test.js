@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createProjectOptionCreationIdentityRecorder,
   createProjectOptionCreationResultReader,
@@ -17,6 +17,7 @@ import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
 } from '../src/services/project-option-catalogue-service.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '057_add_project_option_creation_operations.sql';
@@ -59,11 +60,10 @@ describe('migration 057 — Project option creation identity', () => {
     expect(files.at(-2)).toBe('059_add_processing_preset_import_batches.sql');
     expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
     expect(files.at(-5)).toBe('056_add_project_asset_category_creation_operations.sql');
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-057')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-057')));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     const before = { status: stored(PROJECT_STATUS_CATALOGUE_KEY), type: stored(PROJECT_TYPE_CATALOGUE_KEY) };
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect({ status: stored(PROJECT_STATUS_CATALOGUE_KEY), type: stored(PROJECT_TYPE_CATALOGUE_KEY) }).toEqual(before);
     expect(rows()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
@@ -72,8 +72,7 @@ describe('migration 057 — Project option creation identity', () => {
   });
 
   it('constrains and freezes identity rows; the reader trusts only the pairing', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     withEntry(PROJECT_TYPE_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     const recorder = createProjectOptionCreationIdentityRecorder(db);
@@ -104,8 +103,7 @@ describe('migration 057 — Project option creation identity', () => {
   });
 
   it('retires a row only when its value leaves its own catalogue; ids are never reused', () => {
-    db = openDatabase(path.join(tmpDir, 'retire.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'retire.db'));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     withEntry(PROJECT_TYPE_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     const recorder = createProjectOptionCreationIdentityRecorder(db);

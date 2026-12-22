@@ -1,5 +1,5 @@
 /**
- * Phase 11.2 live-restore fix — application-context tests.
+ * Application-context tests.
  *
  * Two concerns:
  *   1. A deterministic, same-process, end-to-end restore: the running HTTP
@@ -16,20 +16,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { createApplicationContext } from '../src/app-context.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { hashPassword } from '../src/auth/password-hash.js';
-import { generateSessionToken, hashSessionToken } from '../src/auth/session-token.js';
-import { createStaticCredentialProvider, createManagedCredentialProvider } from '../src/auth/credential-provider.js';
-import { createLoginThrottler } from '../src/auth/login-throttle.js';
-import { ensureAuthEnablement, enableAuthState, readAuthEnablement } from '../src/auth/auth-state.js';
-import { extractCsrfToken } from './helpers/auth.js';
+import { createApplicationContext, enableAuthentication } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -55,15 +52,14 @@ describe('live restore — same-process application context', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    db = openTestDatabase(databasePath);
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     maintenanceState = { active: false };
 
     appContext = createApplicationContext({
       appName: APP_NAME,
       projectsRoot,
-      appOpts: { appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService, maintenanceState },
+      appOpts: { appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService, hostedDatabase: backupService.hostedDatabase, maintenanceState },
     }, db);
   });
 
@@ -87,9 +83,9 @@ describe('live restore — same-process application context', () => {
       .post('/settings/backups')
       .expect(302);
     expect(backupRes.headers.location).toBe('/settings/backups?notice=backup_created');
-    const backups = backupService.listBackups();
+    const backups = backupService.filenames();
     expect(backups).toHaveLength(1);
-    const backupFilename = backups[0].filename;
+    const [backupFilename] = backups;
     const backupPath = path.join(appDataRoot, 'backups', backupFilename);
     expect(
       db.prepare("SELECT COUNT(*) AS c FROM application_logs WHERE event = 'backup.restored'").get().c
@@ -161,7 +157,7 @@ describe('live restore — same-process application context', () => {
   it('exports logs from the restored database, not the retired pre-restore connection', async () => {
     const backupRes = await request(appContext.handleRequest).post('/settings/backups').expect(302);
     expect(backupRes.headers.location).toBe('/settings/backups?notice=backup_created');
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
     appContext.app.locals.applicationLogRepository.insert({
       occurredAtMs: Date.now(), level: 'info', kind: 'activity', subsystem: 'settings',
       event: 'state_b.only', message: 'Written after the backup.', context: {},
@@ -182,7 +178,7 @@ describe('live restore — same-process application context', () => {
   it('returns 503 maintenance during replacement and healthy again immediately after', async () => {
     const backupRes = await request(appContext.handleRequest).post('/settings/backups').expect(302);
     expect(backupRes.headers.location).toBe('/settings/backups?notice=backup_created');
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
 
     maintenanceState.active = true;
     await request(appContext.handleRequest).get('/health').expect(503);
@@ -228,7 +224,7 @@ describe('live restore — same-process application context', () => {
     //    between backup and restore in this test).
     const backupRes = await request(appContext.handleRequest).post('/settings/backups').expect(302);
     expect(backupRes.headers.location).toBe('/settings/backups?notice=backup_created');
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
 
     // 3. Restore through the HTTP restore workflow — this closes the
     //    pre-restore connection and swaps in a new one.
@@ -366,7 +362,7 @@ describe('application context — coordinator persistence across reconstruction'
     };
   }
 
-  it('passes the same projectOperationCoordinator instance to every buildApp call', () => {
+  it('passes the same projectOperationCoordinator instance to every buildApp call', async () => {
     const initialDb = makeFakeDb('initial');
     const receivedCoordinators = [];
     const fakeFactory = (_appDeps, opts) => {
@@ -384,12 +380,12 @@ describe('application context — coordinator persistence across reconstruction'
     expect(receivedCoordinators[0]).toBeTruthy();
 
     appContext.replaceDatabase(makeFakeDb('replacement-1'));
-    appContext.replaceAuthConfig({ fakeAuthConfig: true });
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
     appContext.replaceDatabase(makeFakeDb('replacement-2'));
 
     expect(receivedCoordinators).toHaveLength(4);
     // Every rebuild — including replaceDatabase (live restore) and
-    // replaceAuthConfig — received the exact same coordinator instance
+    // an authentication transition — received the exact same coordinator instance
     // constructed once at createApplicationContext time.
     const [first, ...rest] = receivedCoordinators;
     for (const coordinator of rest) {
@@ -397,7 +393,7 @@ describe('application context — coordinator persistence across reconstruction'
     }
   });
 
-  it('passes the same processing concurrency service to every buildApp call', () => {
+  it('passes the same processing concurrency service to every buildApp call', async () => {
     const initialDb = makeFakeDb('initial');
     const receivedServices = [];
     const fakeFactory = (_appDeps, opts) => {
@@ -412,7 +408,7 @@ describe('application context — coordinator persistence across reconstruction'
     );
 
     appContext.replaceDatabase(makeFakeDb('replacement-1'));
-    appContext.replaceAuthConfig({ fakeAuthConfig: true });
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
 
     expect(appContext.processingConcurrencyService.concurrency).toBe(1);
     const [first, ...rest] = receivedServices;
@@ -456,7 +452,8 @@ describe('application context — coordinator persistence across reconstruction'
     await new Promise((resolve) => setImmediate(resolve));
     expect(service.getJob(runningJobId).state).toBe('running');
     expect(() => receivedBuildOptions[0].assertNoActiveProcessingJobs()).toThrow(/processing jobs are active/);
-    expect(() => appContext.replaceAuthConfig({ enabled: true })).toThrow(/processing jobs are active/);
+    expect((await enableAuthentication(appContext)).outcome).toBe('conflict');
+    expect(receivedServices).toHaveLength(1);
     expect(service.cancel(cancelledJobId)).toBe(true);
     releaseRunningJob();
 
@@ -496,7 +493,7 @@ describe('application context — coordinator persistence across reconstruction'
     expect(receivedCoordinators[0]).not.toBe(impostor);
   });
 
-  it('passes one signing key to every app rebuild and accepts a deterministic injected key', () => {
+  it('passes one signing key to every app rebuild and accepts a deterministic injected key', async () => {
     const initialDb = makeFakeDb('initial');
     const receivedKeys = [];
     const injectedKey = Buffer.from('deterministic-auto-rename-context-key');
@@ -512,7 +509,7 @@ describe('application context — coordinator persistence across reconstruction'
     );
 
     appContext.replaceDatabase(makeFakeDb('replacement-1'));
-    appContext.replaceAuthConfig({ enabled: true });
+    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
 
     expect(receivedKeys).toHaveLength(3);
     for (const key of receivedKeys) {
@@ -522,28 +519,19 @@ describe('application context — coordinator persistence across reconstruction'
   });
 });
 
-// ─── Phase 12.1: authentication + live restore ──────────────────────────
-
 describe('live restore — authentication interaction', () => {
   let tmpDir;
   let appDataRoot;
   let projectsRoot;
   let databasePath;
   let db;
+  let sessionRevocations;
   let backupService;
   let maintenanceState;
   let appContext;
 
   const PASSWORD = 'CorrectHorseBatteryStaple';
   const ROTATED_PASSWORD = 'NewCorrectHorseBattery';
-  const AUTH_CONFIG = {
-    username: 'admin',
-    passwordHash: hashPassword(PASSWORD),
-    sessionSecret: 'a'.repeat(32),
-    sessionTtlHours: 24,
-    cookieSecure: false,
-  };
-  let credentialProvider;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-auth-restore-'));
@@ -552,11 +540,10 @@ describe('live restore — authentication interaction', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    db = openTestDatabase(databasePath);
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     maintenanceState = { active: false };
-    credentialProvider = createStaticCredentialProvider({ username: 'admin', passwordHash: AUTH_CONFIG.passwordHash });
+    sessionRevocations = [];
 
     appContext = createApplicationContext(
       {
@@ -567,10 +554,11 @@ describe('live restore — authentication interaction', () => {
           databasePath,
           migrationsDir: MIGRATIONS_DIR,
           backupService,
+          hostedDatabase: backupService.hostedDatabase,
+          invalidateRestoredSessions: () => { sessionRevocations.push(appContext.db); },
           maintenanceState,
-          authConfig: { ...AUTH_CONFIG, credentialProvider },
-          credentialProvider,
-          loginThrottler: createLoginThrottler({ baseDelayMs: 0, maxDelayMs: 0 }),
+          authConfig: AUTH_CONFIG,
+          authentication: installationAuthentication(tmpDir),
         },
       },
       db
@@ -608,25 +596,24 @@ describe('live restore — authentication interaction', () => {
     await request(appContext.handleRequest).get('/health').expect(200);
   });
 
-  it('a session created before a restore is rejected afterward (restore invalidates all sessions)', async () => {
+  it('revokes the sessions issued before a restore once the restored database is adopted', async () => {
     const agent = request.agent(appContext.handleRequest);
     const { csrfToken } = await login(agent);
-    await agent.get('/projects').expect(200);
-
     await agent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
+    const retired = appContext.db;
+    expect(sessionRevocations).toEqual([]);
 
     await agent.post(`/settings/backups/${backupFilename}/restore`).type('form').send({ _csrf: csrfToken }).expect(302);
 
-    // The same cookie must no longer authenticate against the rebuilt app —
-    // the restored database's session table was wiped.
-    await agent.get('/projects').expect(302);
+    expect(appContext.db).not.toBe(retired);
+    expect(sessionRevocations).toEqual([appContext.db]);
   });
 
-  it('a new login works immediately after a restore (auth service rebuilt against the new db)', async () => {
+  it('a new login works immediately after a restore', async () => {
     const { agent: setupAgent, csrfToken } = await login(request.agent(appContext.handleRequest));
     await setupAgent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
 
     await setupAgent
       .post(`/settings/backups/${backupFilename}/restore`)
@@ -639,10 +626,10 @@ describe('live restore — authentication interaction', () => {
     await agent.get('/projects').expect(200);
   });
 
-  it('a restore rebuild keeps the live credential provider authority instead of reverting the environment hash', async () => {
+  it('a restore keeps the rotated operator credential, which the application database does not hold', async () => {
     const { agent: setupAgent, csrfToken } = await login(request.agent(appContext.handleRequest));
     await setupAgent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
 
     const rotatePage = await setupAgent.get('/settings/security').expect(200);
     await setupAgent
@@ -690,7 +677,7 @@ describe('live restore — authentication interaction', () => {
   it('mutating requests stay blocked without authentication after a restore', async () => {
     const { agent: setupAgent, csrfToken } = await login(request.agent(appContext.handleRequest));
     await setupAgent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
     await setupAgent
       .post(`/settings/backups/${backupFilename}/restore`)
       .type('form')
@@ -704,97 +691,87 @@ describe('live restore — authentication interaction', () => {
       .expect(401);
   });
 
-  // Phase 12.1 cleanup addendum: the auth service (and its per-instance
-  // cleanup-cadence state) is rebuilt from scratch on every replaceDatabase
-  // call (see app-context.js's buildApp), so a restore must never leave the
-  // expired-session sweep bound to the closed pre-restore connection.
-  it('a restore rebuilds the cleanup guard against the new database, not the closed pre-restore connection', async () => {
-    const { agent: setupAgent, csrfToken } = await login(request.agent(appContext.handleRequest));
-    await setupAgent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
-    await setupAgent.post(`/settings/backups/${backupFilename}/restore`).type('form').send({ _csrf: csrfToken }).expect(302);
-
-    // Log in again against the rebuilt app to get a valid, live session.
-    const agent = request.agent(appContext.handleRequest);
-    await login(agent, { fetchAuthenticatedCsrf: false });
-
-    // Insert an already-expired session row directly against the *current*
-    // (post-restore) db handle — proof that whatever sweep runs must be
-    // reading/writing this new connection, not a stale closed one.
-    const staleToken = generateSessionToken();
-    const staleHash = hashSessionToken(staleToken, AUTH_CONFIG.sessionSecret);
-    appContext.db
-      .prepare('INSERT INTO sessions (id, username, created_at, expires_at) VALUES (?, ?, ?, ?)')
-      .run(staleHash, 'admin', new Date(Date.now() - 2000).toISOString(), new Date(Date.now() - 1000).toISOString());
-
-    // A fresh AuthService instance is due for its sweep immediately, so a
-    // single authenticated request through the rebuilt app removes the
-    // stale row via the production getSession trigger.
-    await agent.get('/projects').expect(200);
-
-    expect(
-      appContext.db.prepare('SELECT id FROM sessions WHERE id = ?').get(staleHash)
-    ).toBeUndefined();
-  });
 });
 
-// ─── Phase 13: runtime auth enable/disable toggling ─────────────────────
-
-describe('application context — replaceAuthConfig (restart-free auth toggling)', () => {
-  let tmpDir;
-  let appContext;
+describe('application context — authentication transitions without a restart', () => {
+  let key;
+  let installation;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-replace-auth-'));
+    key = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-replace-auth-'));
+    installation = installationAuthentication(key);
   });
 
   afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(key, { recursive: true, force: true });
   });
 
-  it('rebuilds against the current db, not the original constructor db, and commits only on success', () => {
-    const initialDb = { id: 'initial' };
-    const calls = [];
-    const factory = (config, opts) => {
-      calls.push({ db: config.db, authConfig: opts.authConfig });
-      if (opts.authConfig?.fail) {
-        throw new Error('simulated auth rebuild failure');
-      }
-      return { db: config.db, authConfig: opts.authConfig };
-    };
+  function transitioning({ fails = () => false } = {}) {
+    const initialDb = { id: 'initial', open: true };
+    let transitions;
+    const context = createApplicationContext(
+      { appName: APP_NAME, appOpts: { authentication: installation, authSettings: AUTH_CONFIG } },
+      initialDb,
+      (config, opts) => {
+        transitions = opts.nativeSecurityTransitions;
+        if (fails(opts)) throw new Error('simulated auth rebuild failure');
+        return { db: config.db, authConfig: opts.authConfig ?? null, enabled: opts.nativeAuthEnabled };
+      },
+    );
+    return { context, initialDb, transitions: () => transitions };
+  }
 
-    appContext = createApplicationContext({ appName: APP_NAME, appOpts: {} }, initialDb, factory);
-    expect(appContext.app.authConfig).toBeUndefined();
+  it('rebuilds against the current db in the committed mode, both ways', async () => {
+    const { context, initialDb, transitions } = transitioning();
+    expect(context.app).toMatchObject({ authConfig: null, enabled: false });
 
-    appContext.replaceAuthConfig({ enabled: true });
-    expect(appContext.app.authConfig).toEqual({ enabled: true });
-    expect(appContext.app.db).toBe(initialDb);
+    expect(await enableAuthentication(context)).toEqual({ outcome: 'committed' });
+    expect(context.app).toMatchObject({ authConfig: AUTH_CONFIG, enabled: true });
+    expect(context.app.db).toBe(initialDb);
 
-    // A failed rebuild never commits — the prior (enabled) app stays active.
-    expect(() => appContext.replaceAuthConfig({ fail: true })).toThrow('simulated auth rebuild failure');
-    expect(appContext.app.authConfig).toEqual({ enabled: true });
-
-    // Disabling (authConfig -> null) still builds against the *current* db.
-    appContext.replaceAuthConfig(null);
-    expect(appContext.app.authConfig).toBeNull();
-    expect(appContext.app.db).toBe(initialDb);
+    const { token } = installation.issueSession('admin');
+    expect(await transitions().disable(token, { username: 'admin', current: 'CorrectHorseBatteryStaple' })).toMatchObject({ outcome: 'committed' });
+    expect(context.app).toMatchObject({ authConfig: null, enabled: false });
+    expect(context.app.db).toBe(initialDb);
+    expect(context.blocked).toBeNull();
   });
 
-  it('a subsequent replaceDatabase carries forward whatever authConfig is currently live, not the original one', () => {
-    const initialDb = { id: 'initial' };
-    const factory = (config, opts) => ({ db: config.db, authConfig: opts.authConfig });
-    appContext = createApplicationContext({ appName: APP_NAME, appOpts: { authConfig: { enabled: false } } }, initialDb, factory);
+  it('publishes nothing and refuses new requests when the committed mode cannot be built', async () => {
+    const { context } = transitioning({ fails: (opts) => opts.nativeAuthEnabled });
+    const before = context.app;
+    expect((await enableAuthentication(context)).outcome).toBe('adoption_failed');
+    expect(context.app).toBe(before);
+    expect(installation.enabled).toBe(true);
+    expect(context.blocked).toEqual(expect.any(String));
+  });
 
-    appContext.replaceAuthConfig({ enabled: true, marker: 'toggled-on' });
-    const newDb = { id: 'replacement' };
-    appContext.replaceDatabase(newDb);
+  it('adopts the observed mode when the reply to an applied transition is lost, both ways', async () => {
+    const { context, transitions } = transitioning();
+    const lost = (input, answer) => { answer(input); throw new Error('the reply was lost'); };
+    installation.answerNext('enable', lost);
+    expect(await enableAuthentication(context)).toEqual({ outcome: 'observed_adopted', enabled: true });
+    expect(context.app).toMatchObject({ authConfig: AUTH_CONFIG, enabled: true });
 
-    expect(appContext.app.db).toBe(newDb);
-    expect(appContext.app.authConfig).toEqual({ enabled: true, marker: 'toggled-on' });
+    installation.answerNext('disable', lost);
+    const { token } = installation.issueSession('admin');
+    expect(await transitions().disable(token, { username: 'admin', current: 'CorrectHorseBatteryStaple' }))
+      .toEqual({ outcome: 'observed_adopted', enabled: false });
+    expect(context.app).toMatchObject({ authConfig: null, enabled: false });
+    expect(context.blocked).toBeNull();
+  });
+
+  it('a subsequent replaceDatabase carries forward the mode now live, not the original one', async () => {
+    const { context } = transitioning();
+    await enableAuthentication(context);
+    const newDb = { id: 'replacement', open: true };
+    context.replaceDatabase(newDb);
+
+    expect(context.app.db).toBe(newDb);
+    expect(context.app).toMatchObject({ authConfig: AUTH_CONFIG, enabled: true });
   });
 });
 
-describe('live restore — does not change auth mode or revert managed credentials', () => {
+describe('live restore — does not change the authentication mode or credentials', () => {
   let tmpDir;
   let appDataRoot;
   let projectsRoot;
@@ -803,29 +780,21 @@ describe('live restore — does not change auth mode or revert managed credentia
   let backupService;
   let maintenanceState;
   let appContext;
+  let authentication;
 
   const PASSWORD = 'CorrectHorseBatteryStaple';
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-restore-auth-mode-'));
+    authentication = installationAuthentication(tmpDir);
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    db = openTestDatabase(databasePath);
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     maintenanceState = { active: false };
-
-    const pepper = ensureAuthEnablement(appDataRoot).csrfPepper;
-    const sessionSecret = 'd'.repeat(64);
-    enableAuthState(appDataRoot, { sessionSecret, csrfPepper: pepper });
-    const credentialProvider = createManagedCredentialProvider({
-      appDataRoot,
-      bootstrapUsername: 'admin',
-      bootstrapPasswordHash: hashPassword(PASSWORD),
-    });
 
     appContext = createApplicationContext(
       {
@@ -836,10 +805,10 @@ describe('live restore — does not change auth mode or revert managed credentia
           databasePath,
           migrationsDir: MIGRATIONS_DIR,
           backupService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState,
-          authConfig: { sessionTtlHours: 24, cookieSecure: false, sessionSecret, credentialProvider },
-          authState: { csrfPepper: pepper },
-          loginThrottler: createLoginThrottler({ baseDelayMs: 0, maxDelayMs: 0 }),
+          authConfig: AUTH_CONFIG,
+          authentication,
         },
       },
       db
@@ -852,9 +821,7 @@ describe('live restore — does not change auth mode or revert managed credentia
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('a database restore leaves the managed auth-enablement state and password untouched', async () => {
-    const stateBefore = readAuthEnablement(appDataRoot);
-
+  it('a database restore ends the sessions and leaves the mode and password untouched', async () => {
     const agent = request.agent(appContext.handleRequest);
     const loginPage = await agent.get('/login').expect(200);
     await agent
@@ -866,7 +833,7 @@ describe('live restore — does not change auth mode or revert managed credentia
     const backupCsrf = extractCsrfToken(backupsPage.text);
 
     await agent.post('/settings/backups').type('form').send({ _csrf: backupCsrf }).expect(302);
-    const backupFilename = backupService.listBackups()[0].filename;
+    const [backupFilename] = backupService.filenames();
 
     await agent
       .post(`/settings/backups/${backupFilename}/restore`)
@@ -874,13 +841,15 @@ describe('live restore — does not change auth mode or revert managed credentia
       .send({ _csrf: backupCsrf })
       .expect(302);
 
-    // Restore invalidates sessions (existing Phase 11.2 contract) — the old
+    // Restore invalidates sessions through Core — the old
     // cookie no longer authenticates.
     await agent.get('/projects').expect(302);
 
-    // But the managed auth-enablement state itself is untouched by the
+    expect(authentication.calls.filter((call) => call === 'invalidate')).toHaveLength(1);
+
+    // But the authentication mode itself is untouched by the
     // restore, and the password still works with a fresh login.
-    expect(readAuthEnablement(appDataRoot)).toEqual(stateBefore);
+    expect(authentication.enabled).toBe(true);
     const newAgent = request.agent(appContext.handleRequest);
     const newLoginPage = await newAgent.get('/login').expect(200);
     await newAgent

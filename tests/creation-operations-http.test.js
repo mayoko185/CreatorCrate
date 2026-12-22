@@ -10,17 +10,17 @@ import crypto from 'node:crypto';
 import express from 'express';
 import request from 'supertest';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { runCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
 import {
   addShelf, counts, createWidgetAdapter, GADGET_TYPE, installFixtureSchema, shelfScope, WIDGET_TYPE,
 } from './helpers/creation-fixture-domain.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'c'.repeat(64);
@@ -77,7 +77,7 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     let built;
     const opts = {
       appDataRoot,
-      authState: { csrfPepper: auth ? PEPPER : ensureAuthEnablement(appDataRoot).csrfPepper },
+      authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
       creationOperationNow: () => clock,
       creationOperationAdapters: [
         createWidgetAdapter(hooks),
@@ -108,8 +108,7 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     db.pragma('busy_timeout = 50');
     installFixtureSchema(db);
     addShelf(db, 1);
@@ -378,19 +377,22 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     expect((await agent.get('/creation-operations/status').set('Idempotency-Key', ticket)).status).toBe(404);
   });
 
-  it('without registered adapters nothing can be minted, and without a pepper the routes are unavailable', async () => {
+  it('without registered adapters nothing can be minted, and without a connection to Core nothing is issued', async () => {
     const bare = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
-      authConfig: AUTH_CONFIG, authState: { csrfPepper: PEPPER },
+      authConfig: AUTH_CONFIG, authentication: installationAuthentication(PEPPER),
     });
     const { agent, csrfToken } = await authenticate(bare);
     const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrfToken).send({ operationType: WIDGET_TYPE, scope: shelfScope(1) });
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('CREATION_TYPE_UNSUPPORTED');
     await agent.post('/fixture/shelves/1/widgets').set('X-CSRF-Token', csrfToken).send({}).expect(404);
-    const unconfigured = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
-      authConfig: AUTH_CONFIG,
+    const installation = installationAuthentication(PEPPER);
+    const nativeConnection = issuingConnection(installation, { database: () => db });
+    const unconnected = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
+      authConfig: AUTH_CONFIG, authentication: installation, nativeConnection, creationOperationAdapters: [createWidgetAdapter()],
     });
-    const second = await authenticate(unconfigured);
+    const second = await authenticate(unconnected);
+    await nativeConnection.close();
     expect((await second.agent.post('/creation-operations').set('X-CSRF-Token', second.csrfToken).send({ operationType: WIDGET_TYPE, scope: shelfScope(1) })).status).toBe(503);
     expect(db.prepare('SELECT COUNT(*) FROM creation_operations').pluck().get()).toBe(0);
   });
@@ -399,15 +401,10 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     const { agent, csrfToken } = await authenticate(app);
     const committed = (await issue(agent, csrfToken)).body.creation;
     await agent.post('/fixture/shelves/1/widgets').set('X-CSRF-Token', csrfToken).set('Idempotency-Key', committed.ticket).send({ title: 'Kept' });
-    const backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    const backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     const { filename } = await backupService.createBackup(db);
     const lost = (await issue(agent, csrfToken)).body.creation;
-    const owner = beginReplacementMaintenance(db, () => db.open);
-    try {
-      db = (await backupService.restoreBackup(filename, db, owner)).db;
-    } finally {
-      owner.release();
-    }
+    db = await backupService.restoreInto(filename, db);
     const restored = makeApp({ connection: db });
     const session = await authenticate(restored);
     const historical = await session.agent.get('/creation-operations/status').set('Idempotency-Key', committed.ticket);
@@ -457,9 +454,7 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     // and the snapshot cannot be changed by the hook.
     expect(received[0].mutated).toBe(false);
     expect(received[0].context).toEqual({ auth: { enabled: true, authenticated: true, username: TEST_USERNAME } });
-    const operatorKey = app.locals.creationOperationOrchestrator.resolveOwnerKey({
-      auth: { enabled: true, authenticated: true, username: TEST_USERNAME },
-    });
+    const operatorKey = installationAuthentication(PEPPER).creationOwnerKey({ kind: 'operator', identity: TEST_USERNAME });
     expect(row(operationId)).toMatchObject({ state: 'committed', owner_key: operatorKey });
     expect(db.prepare('SELECT title, creation_key FROM fixture_widgets').all()).toEqual([{ title: 'Route context', creation_key: operationId }]);
 

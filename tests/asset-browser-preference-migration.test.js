@@ -2,12 +2,11 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
+import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 const GLOBAL_DEFAULT_KEY = 'asset_browser.default_category';
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function createProject(repository, title) {
   return repository.create({
@@ -39,9 +38,7 @@ describe('asset-browser preferences in the baseline schema', () => {
   });
 
   it('records the single consolidated migration', () => {
-    db = openDatabase(dbPath);
-
-    expect(() => runMigrations(db, MIGRATIONS_DIR)).not.toThrow();
+    expect(() => { db = openTestDatabase(dbPath); }).not.toThrow();
 
     const applied = db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
     expect(applied).toEqual([
@@ -52,8 +49,7 @@ describe('asset-browser preferences in the baseline schema', () => {
   });
 
   it('creates the preference table with timestamps, project cascade, and no category foreign key', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     const columns = db.pragma('table_info(project_asset_browser_preferences)').map((column) => column.name);
     expect(columns).toEqual([
@@ -73,18 +69,16 @@ describe('asset-browser preferences in the baseline schema', () => {
   });
 
   it('does not overwrite an existing global metadata value on repeated runs', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     db.prepare('UPDATE app_meta SET value = ? WHERE key = ?').run('exports', GLOBAL_DEFAULT_KEY);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get(GLOBAL_DEFAULT_KEY)).toBe('exports');
   });
 
   it('cascades preference deletion when a project is deleted', () => {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const projectRepository = createProjectRepository(db);
     const project = createProject(projectRepository, 'Cascade Project');
 
@@ -103,8 +97,7 @@ describe('asset-browser preferences in the baseline schema', () => {
     let projectId;
 
     beforeEach(() => {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openTestDatabase(dbPath);
       projectId = createProject(createProjectRepository(db), 'Constraint Project').id;
     });
 

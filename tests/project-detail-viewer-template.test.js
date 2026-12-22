@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // B7c: Project Detail's release-thumbnail strips mark eligible image links
 // (and only those) with their own host-scoped unified-viewer trigger, through
@@ -16,7 +16,6 @@ import { getDisabledModeCsrf } from './helpers/auth.js';
 // limit, video tiles, release links and release actions render as before;
 // no other host's trigger appears on the page.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TRIGGER = 'data-project-detail-viewer-trigger';
 const OTHER_TRIGGERS = ['data-release-detail-viewer-trigger', 'data-release-assets-viewer-trigger'];
 
@@ -58,10 +57,9 @@ describe('Project Detail release-strip unified viewer triggers', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent } = await getDisabledModeCsrf(app, appDataRoot));
   });
 

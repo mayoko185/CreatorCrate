@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import {
   isProjectOptionCatalogueV1DocumentValid,
 } from '../src/services/project-option-catalogue-v1.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '034_make_project_options_deletable.sql';
@@ -78,21 +79,19 @@ describe('Project option deletable foundation migration (034)', () => {
   });
 
   it('materializes missing scalar New Project defaults on upgrade and fresh install', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), migrations);
 
     expect(metaValue(db, STATUS_DEFAULT_KEY)).toBeUndefined();
     expect(metaValue(db, TYPE_DEFAULT_KEY)).toBeUndefined();
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(metaValue(db, STATUS_DEFAULT_KEY)).toBe('tbd');
     expect(metaValue(db, TYPE_DEFAULT_KEY)).toBe('images');
     closeDatabase(db);
 
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
     expect(metaValue(db, STATUS_DEFAULT_KEY)).toBe('tbd');
     expect(metaValue(db, TYPE_DEFAULT_KEY)).toBe('images');
   });
@@ -100,14 +99,13 @@ describe('Project option deletable foundation migration (034)', () => {
   it.each(['client-review', 'tbd'])(
     'preserves an existing %s Status default while adding Type and retaining unrelated settings',
     (statusDefault) => {
-      db = openDatabase(path.join(tmpDir, `${statusDefault}.db`));
       const migrations = copyPre034Migrations(tmpDir);
-      runMigrations(db, migrations);
+      db = openMigratedDatabase(path.join(tmpDir, `${statusDefault}.db`), migrations);
       setMetaValue(db, STATUS_DEFAULT_KEY, statusDefault);
       setMetaValue(db, 'page_defaults.new_project.unrelated', 'keep-me');
 
       addMigration(migrations);
-      runMigrations(db, migrations);
+      db = migrateDatabase(db, migrations);
 
       expect(metaValue(db, STATUS_DEFAULT_KEY)).toBe(statusDefault);
       expect(metaValue(db, TYPE_DEFAULT_KEY)).toBe('images');
@@ -116,9 +114,8 @@ describe('Project option deletable foundation migration (034)', () => {
   );
 
   it('removes only archived from the ordered Status catalogue and preserves Project data and schema contracts', () => {
-    db = openDatabase(path.join(tmpDir, 'preservation.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'preservation.db'), migrations);
 
     const statusCatalogue = {
       version: 1,
@@ -162,7 +159,7 @@ describe('Project option deletable foundation migration (034)', () => {
     expect(columnsBefore.project_type.dflt_value).toBe("'images'");
 
     addMigration(migrations);
-    runMigrations(db, migrations);
+    db = migrateDatabase(db, migrations);
 
     expect(JSON.parse(metaValue(db, STATUS_CATALOGUE_KEY))).toEqual({
       ...statusCatalogue,
@@ -206,9 +203,8 @@ describe('Project option deletable foundation migration (034)', () => {
   });
 
   it('rolls back the table, defaults, catalogue, sequence, and migration record on failure', () => {
-    db = openDatabase(path.join(tmpDir, 'rollback.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'rollback.db'), migrations);
     db.prepare(`
       INSERT INTO projects (id, title, slug, status, project_type)
       VALUES (41, 'Original', 'original', 'archived', 'comic')
@@ -221,7 +217,10 @@ describe('Project option deletable foundation migration (034)', () => {
       path.join(MIGRATIONS_DIR, MIGRATION_FILENAME), 'utf8',
     )}\nSELECT * FROM migration_failure;\n`);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(projectTableSql(db)).toBe(originalSql);
     expect(db.prepare('SELECT id, status, project_type FROM projects').get())
@@ -241,14 +240,16 @@ describe('Project option deletable foundation migration (034)', () => {
   });
 
   it('rejects a malformed Status catalogue without repairing or partially migrating it', () => {
-    db = openDatabase(path.join(tmpDir, 'malformed.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'malformed.db'), migrations);
     setMetaValue(db, STATUS_CATALOGUE_KEY, '{not-json');
     const originalSql = projectTableSql(db);
     addMigration(migrations);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(metaValue(db, STATUS_CATALOGUE_KEY)).toBe('{not-json');
     expect(metaValue(db, STATUS_DEFAULT_KEY)).toBeUndefined();
@@ -320,9 +321,8 @@ describe('Project option deletable foundation migration (034)', () => {
       },
     ],
   ])('rejects %s and rolls back every migration change', (_description, invalidCatalogue) => {
-    db = openDatabase(path.join(tmpDir, 'semantic-invalid.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'semantic-invalid.db'), migrations);
     db.prepare(`
       INSERT INTO projects (id, title, slug, status, project_type)
       VALUES (61, 'Existing', 'existing', 'ready', 'graded-comic')
@@ -338,7 +338,10 @@ describe('Project option deletable foundation migration (034)', () => {
     setMetaValue(db, STATUS_CATALOGUE_KEY, serializedInvalidCatalogue);
     addMigration(migrations);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(metaValue(db, STATUS_CATALOGUE_KEY)).toBe(serializedInvalidCatalogue);
     expect(metaValue(db, TYPE_CATALOGUE_KEY)).toBe(typeCatalogueBefore);
@@ -391,21 +394,23 @@ describe('Project option deletable foundation migration (034)', () => {
       ],
     }],
   ])('keeps runtime and migration v1 validation aligned for %s', (_description, document) => {
-    db = openDatabase(path.join(tmpDir, 'parity.db'));
+    const databasePath = path.join(tmpDir, 'parity.db');
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(databasePath, migrations);
+    setMetaValue(db, STATUS_CATALOGUE_KEY, JSON.stringify(document));
+    closeDatabase(db);
+    addMigration(migrations);
 
-    const migrationResult = db.prepare(
-      'SELECT is_project_option_catalogue_v1_valid(?) AS valid',
-    ).pluck().get(JSON.stringify(document));
-
-    expect(Boolean(migrationResult)).toBe(isProjectOptionCatalogueV1DocumentValid(document));
+    // Core's validation function runs only inside migration 034, which
+    // refuses the catalogue it does not accept.
+    const migrate = () => applyMigrations(databasePath, migrations);
+    if (isProjectOptionCatalogueV1DocumentValid(document)) expect(migrate).not.toThrow();
+    else expect(migrate).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
   });
 
   it('rejects a missing Status catalogue and rolls back every migration change', () => {
-    db = openDatabase(path.join(tmpDir, 'missing-catalogue.db'));
     const migrations = copyPre034Migrations(tmpDir);
-    runMigrations(db, migrations);
+    db = openMigratedDatabase(path.join(tmpDir, 'missing-catalogue.db'), migrations);
     db.prepare(`
       INSERT INTO projects (id, title, slug, status, project_type)
       VALUES (52, 'Existing', 'existing', 'ready', 'comic')
@@ -415,7 +420,10 @@ describe('Project option deletable foundation migration (034)', () => {
     const rowsBefore = db.prepare(`SELECT ${PROJECT_COLUMNS.join(', ')} FROM projects ORDER BY id`).all();
     addMigration(migrations);
 
-    expect(() => runMigrations(db, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, migrations)).toThrow(`Migration "${MIGRATION_FILENAME}" failed.`);
+    db = openDatabase(databasePath);
 
     expect(metaValue(db, STATUS_CATALOGUE_KEY)).toBeUndefined();
     expect(metaValue(db, STATUS_DEFAULT_KEY)).toBeUndefined();

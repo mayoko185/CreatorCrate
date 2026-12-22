@@ -2,14 +2,14 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // Release Manage Assets opens eligible image thumbnails in the unified
 // viewer (single image only) on the real page with isolated SQLite and
@@ -42,13 +42,12 @@ test.beforeAll(async () => {
   fs.mkdirSync(appDataRoot);
   const viteDistRoot = path.join(root, 'client');
   await build({ build: { outDir: viteDistRoot, sourcemap: true }, logLevel: 'warn' });
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   app = createApp(
     { appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(root, 'previews') },
     {
-      appDataRoot, authState: { csrfPepper }, assetMode: 'production', viteDistRoot,
+      appDataRoot, authentication, assetMode: 'production', viteDistRoot,
       assetManifest: createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
     },
   );

@@ -2,10 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 describe('tags schema in the baseline migration', () => {
   let tmpDir;
@@ -25,8 +23,7 @@ describe('tags schema in the baseline migration', () => {
   });
 
   function migrate() {
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
   }
 
   function createProject(title) {
@@ -86,7 +83,7 @@ describe('tags schema in the baseline migration', () => {
   it('applies on a fresh database, records the single migration, and is idempotent', () => {
     migrate();
 
-    expect(() => runMigrations(db, MIGRATIONS_DIR)).not.toThrow();
+    expect(() => { db = migrateDatabase(db); }).not.toThrow();
 
     const applied = db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all();
     expect(applied).toEqual(['001_initial.sql', '002_add_completed_status.sql', '003_remove_project_priority.sql']);

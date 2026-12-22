@@ -37,17 +37,31 @@ Book, Chapter, and Page create/edit dialogs open on their host pages, including 
 
 ## Quick start
 
+CreatorCrate runs under **CreatorCrate Core**, a native program that owns the installation and starts the web application. There is no way to run the web application without it. Run CreatorCrate with [Docker Compose](#docker-compose) on any host, including Windows, or directly on Linux as below.
+
 ### Local development
 
-**Requirements:** Node.js 24.19.0 and pnpm 11.21.0 (via Corepack).
+**Requirements:** Linux on AMD64 (x86-64), Node.js 24.19.0, pnpm 11.21.0 (via Corepack), and the CreatorCrate Core executable that matches this checkout in `native/bin/`. The command below builds it with Docker; to install one built elsewhere, see [Direct installation](docs/native/DEPLOYMENT.md#direct-installation). On Windows, run the application with Docker Compose. Tests that use a database run Core themselves, so they need the supported Linux AMD64 environment with a matching Core executable; individual repository tools and tests that do not need Core may still run directly on Windows.
 
 ```bash
 corepack enable
 pnpm install
-mkdir -p data/app data/projects
+docker build --platform linux/amd64 --target native-artifact --output type=local,dest=native/bin .
+mkdir -p data/projects
 cp .env.example .env
 pnpm dev
 ```
+
+The first start creates a new installation in `./data/app`. Browser code and styles update as you edit them. After a server or configuration change, press Ctrl+C, wait for `installation released`, and run `pnpm dev` again. Rebuild Core after a change under `native/`.
+
+To run the production build directly on Linux:
+
+```bash
+pnpm build
+pnpm start
+```
+
+If Core, the production build, the dependencies or the projects folder is missing, the command says so and exits without starting anything. Only one CreatorCrate can use an application data folder at a time.
 
 Open <http://localhost:3000>. Run the test suite with:
 
@@ -62,7 +76,7 @@ pnpm test:browser:install
 pnpm test:browser
 ```
 
-The browser suite uses temporary application data, projects, and SQLite state; it does not use the local `data/` directories.
+The browser suite uses temporary application data, projects, and SQLite state; it does not use the local `data/` directories. The application smoke tests start CreatorCrate itself, so they need Linux and Core in `native/bin/`; elsewhere they are skipped.
 
 Run the focused Project Assets scope/reload regression with
 `pnpm test:browser tests/browser/project-assets-defaults-scope.spec.js`.
@@ -73,13 +87,11 @@ use suitable test projects with visible image assets.
 
 ### Docker Compose
 
-CreatorCrate uses two host bind mounts: one for application data and one for project files. Create the directories first, then add the required paths to `.env`:
+Application data lives on the Docker volume `creatorcrate-application`, which the first start creates. Project files live in a host folder. Both settings are optional; put them in `.env` to change them:
 
 ```text
-CREATORCRATE_APP_DATA_PATH=/srv/creatorcrate/app
-CREATORCRATE_PROJECTS_PATH=/srv/creatorcrate/projects
+CREATORCRATE_PROJECTS_PATH=./data/projects
 CREATORCRATE_PORT=3000
-APP_NAME=CreatorCrate
 ```
 
 Start the service and verify it:
@@ -89,15 +101,22 @@ docker compose up -d --build
 curl http://localhost:3000/health
 ```
 
-Stop it with `docker compose down`. The container can be recreated without losing persistent data as long as the bind-mounted directories remain intact.
+Stop it with `docker compose down`. The container can be recreated without losing data. Never add `--volumes` (`-v`): that deletes the application volume and the installation with it.
+
+### Updating an older installation
+
+An installation last used by a version without CreatorCrate Core must be migrated and converted once before its first start, with the old deployment stopped and its data kept intact.
+
+- **Docker:** application data formerly in a host folder (`CREATORCRATE_APP_DATA_PATH`) is no longer mounted. **Migrate before `docker compose up`**; starting first creates a new, empty installation on the volume. Follow [Migrating an existing installation's application data](docs/native/DEPLOYMENT.md#migrating-an-existing-installations-application-data).
+- **Direct Linux:** `pnpm start` and `pnpm dev` refuse the old data and leave it unchanged. Follow [Starting directly](docs/native/DEPLOYMENT.md#starting-directly).
 
 ## Configuration
 
-Copy `.env.example` for local runs. The Compose file supplies the in-container paths and requires both `CREATORCRATE_*_PATH` variables; it publishes `${CREATORCRATE_PORT:-3000}` to container port `3000`.
+Copy `.env.example` for local runs; variables already set in the environment take precedence. The Compose file supplies the in-container paths, and publishes `${CREATORCRATE_PORT:-3000}` to container port `3000`.
 
 | Setting | Purpose | Default |
 | --- | --- | --- |
-| `NODE_ENV` | Application environment | `development` in `.env.example` |
+| `NODE_ENV` | Application environment | Set by the command: `production` for `pnpm start` and Docker, `development` for `pnpm dev` |
 | `PORT` | Local server port | `3000` |
 | `APP_NAME` | Display name | `CreatorCrate` |
 | `APP_DATA_ROOT` | SQLite database, backups, previews, and managed application state | `./data/app` |
@@ -351,34 +370,46 @@ immutable-audit facility.
 
 Authentication is **disabled by default**. Enable it in **Settings > Security** to create the one supported operator account; no password hash or session secret needs to be added to `.env` for the normal browser-managed setup.
 
-- Credentials, auth enablement, and the session secret are managed under `APP_DATA_ROOT`, not stored in SQLite.
-- Password rotation and disabling authentication are available in Settings. For lockout recovery, run `pnpm auth:reset` on the host and restart the application.
+- Credentials, sessions, and secrets are kept by CreatorCrate Core in its own store under `APP_DATA_ROOT/authentication`, not in the application database.
+- Password rotation and disabling authentication are available in Settings. If you are locked out, use the [emergency credential reset](#locked-out).
 - The app uses server-side sessions, CSRF protection, security headers, no-store policies for sensitive pages, and bounded in-memory login throttling.
 - Use TLS and a controlled reverse proxy, VPN, or network ACLs for every network-accessible deployment. An instance with authentication disabled is accessible to anyone who can reach it.
 
 Set `COOKIE_SECURE=true` only when HTTPS is enforced. Set `TRUST_PROXY=true` only behind a proxy you control. Enable `HSTS_ENABLED=true` only after HTTPS is correctly configured for the hostname.
 
+### Locked out
+
+The emergency credential reset sets a new operator password from the host. The username is kept, every session is ended, and **authentication stays enabled**. Stop CreatorCrate, and run it from an interactive terminal:
+
+```bash
+docker compose stop
+docker compose run --rm --no-deps creatorcrate native/bin/creatorcrate-native-worker --examine-authentication-reset /data/application/app
+docker compose run --rm --no-deps creatorcrate native/bin/creatorcrate-native-worker --reset-authentication-credentials /data/application/app --acknowledge-session-invalidation <reference> --confirm-credential-reset <reference>
+docker compose up -d
+```
+
+The first command changes nothing and prints the `reference` the second one needs. For a direct Linux installation, run the same two commands with `native/bin/creatorcrate-native-worker` as described in [Starting directly](docs/native/DEPLOYMENT.md#starting-directly). For every outcome, and for damaged authentication data, see [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#database-lifecycle-and-maintenance-approved-l4-target).
+
 ## Backups and restore
 
 Settings can create, list, restore, and delete managed SQLite backups. Restore runs in maintenance mode, replaces the database, and invalidates active sessions.
 
-> **Important:** Managed backups contain database data only. They do **not** include project files, generated previews, `operator-credential.json`, or `auth-enablement.json`. Back up both `APP_DATA_ROOT` and `PROJECTS_ROOT` at the host/filesystem level, preferably off-host, for disaster recovery.
+> **Important:** Managed backups contain database data only. They do **not** include project files, generated previews, or the authentication store. Back up both `APP_DATA_ROOT` and `PROJECTS_ROOT` at the host/filesystem level, preferably off-host, for disaster recovery.
 
-Restoring a database does not change the current authentication enablement or operator password, because those files are kept outside the database. It also does not modify project files.
+Restoring a database does not change the current authentication enablement or operator password, because they are kept outside the database. It also does not modify project files.
 
 ## Operations
 
 | Task | Command or endpoint |
 | --- | --- |
-| Start production server locally | `pnpm start` |
-| Start development server | `pnpm dev` |
+| Start the production build directly (Linux) | `pnpm start` |
+| Start the development server (Linux) | `pnpm dev` |
 | Run tests once | `pnpm test` |
 | Run tests interactively | `pnpm test:watch` |
 | Run Chromium browser smoke tests | `pnpm test:browser` |
 | Install the Chromium browser for smoke tests | `pnpm test:browser:install` |
 | Run the project check | `pnpm check` |
-| Generate a password hash for scripted deployments | `pnpm auth:hash` |
-| Reset browser-managed authentication after lockout | `pnpm auth:reset` |
+| Recover from an authentication lockout | [Emergency credential reset](#locked-out) |
 | Health check | `GET /health` |
 
 The Compose service has a built-in health check against `http://localhost:3000/health`.

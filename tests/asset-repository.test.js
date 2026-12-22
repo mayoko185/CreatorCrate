@@ -2,19 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import {
-  openDatabase, runMigrations, closeDatabase, registerSqlFunctions, JS_LOWER_SQL_FUNCTION,
-} from '../src/db.js';
+import { closeDatabase, registerSqlFunctions, JS_LOWER_SQL_FUNCTION } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import slugify from '@sindresorhus/slugify';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('asset repository', () => {
   let tmpDir;
@@ -44,8 +40,7 @@ describe('asset repository', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-repo-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     assetRepo = createAssetRepository(db);
     projectRepo = createProjectRepository(db);
     tagRepo = createTagRepository(db);
@@ -4016,8 +4011,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-manage-assets-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     assetRepo = createAssetRepository(db);
     projectRepo = createProjectRepository(db);
     releaseRepo = createReleaseRepository(db);

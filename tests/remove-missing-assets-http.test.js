@@ -2,21 +2,19 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP10B: the existing Remove missing assets route answers the Project Assets
 // confirmation's enhanced submission (Accept: application/json) as JSON, with
 // the real asset action service, repositories, project lock and rules, while
 // the native form contract (redirect with counts, controlled errors) stays.
 // Every reported count is checked against the database and the disk.
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 describe('Remove missing assets — enhanced JSON', () => {
   let tmpDir;
@@ -34,8 +32,7 @@ describe('Remove missing assets — enhanced JSON', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     coordinator = createProjectOperationCoordinator();
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator,

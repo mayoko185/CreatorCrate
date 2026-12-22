@@ -2,17 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import {
   flattenBookPagePreviewCandidates,
   resolveBookPagePreviews,
 } from '../src/routes/notes.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function page(id, title = `Page ${id}`, content = `Content ${id}`) {
   return { id, title, content, updated_at: `2026-09-${String(id).padStart(2, '0')} 12:00:00` };
@@ -169,12 +167,11 @@ describe('Book Page preview HTTP rendering', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });

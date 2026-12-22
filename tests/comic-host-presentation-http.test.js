@@ -3,12 +3,12 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // Read Comic presentation on Project Assets and the Global Asset Library,
 // rendered by the real routes from indexed rows (no archive is opened: the
@@ -17,7 +17,6 @@ import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 // details href, never joins the image slideshow sequence, and carries the
 // project-qualified identity plus the server's indexed revision hint.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const COMIC_MIME = {
   cbz: 'application/vnd.comicbook+zip',
   cbr: 'application/vnd.comicbook-rar',
@@ -70,8 +69,7 @@ describe('Read Comic presentation on Project Assets and the Asset Library', () =
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-comic-host-presentation-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot });

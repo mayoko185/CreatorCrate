@@ -9,8 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
@@ -28,8 +27,8 @@ import {
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const DEFAULT_CATEGORY_SLUGS = ['final', 'krz', 'wip', 'wm', 'wm-lq'];
 
 function input(title, overrides = {}) {
@@ -54,8 +53,7 @@ describe('project directory ownership (PM-1B)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-pm1b-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
     projectRepository = createProjectRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);

@@ -2,20 +2,19 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { createHash } from 'node:crypto';
 import { read7zEntryNames } from '../helpers/seven-zip.js';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createProcessingJobService } from '../../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { openTestDatabase } from '../helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
 let buildRoot;
 let viteDistRoot;
 let assetManifest;
@@ -40,20 +39,19 @@ async function createFixture(page, { sourceNames = ['source.png'], executeArchiv
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const projectOperationCoordinator = createProjectOperationCoordinator();
   const processingJobService = createProcessingJobService({ projectOperationCoordinator });
   let server;
 
   try {
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       assetManifest,
       useViteAssets: true,
       viteDistRoot,
-      authState: { csrfPepper },
+      authentication,
       projectOperationCoordinator, processingJobService,
       alreadyCoordinatedProcessingExecutor: executeArchive ? { createArchives: executeArchive } : undefined,
     });

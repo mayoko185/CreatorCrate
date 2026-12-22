@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { BookError, createBookRepository } from '../src/data/book-repository.js';
 import { ChapterError, createChapterRepository } from '../src/data/chapter-repository.js';
 import { createNoteRepository } from '../src/data/note-repository.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const LEGACY_MIGRATION_FILENAMES = [
@@ -51,8 +52,7 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
   });
 
   it('creates the hierarchy schema on a fresh database without seeding containers', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.prepare(`
       SELECT name
@@ -106,8 +106,7 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
   });
 
   it('backfills existing Notes without losing IDs, associations, content, timestamps, or sequence history', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, createLegacyMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), createLegacyMigrationsDir(tmpDir));
 
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, status) VALUES ('Project One', 'project-one', 'tbd')
@@ -164,7 +163,7 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
       SELECT seq FROM sqlite_sequence WHERE name = 'notes'
     `).pluck().get();
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT title, sort_order, created_at, updated_at FROM books').all()).toEqual([{
       title: 'Notes',
@@ -277,9 +276,8 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
   });
 
   it('rolls back the hierarchy migration when its SQL fails part-way', () => {
-    db = openDatabase(path.join(tmpDir, 'rollback.db'));
     const legacyDir = createLegacyMigrationsDir(tmpDir);
-    runMigrations(db, legacyDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'rollback.db'), legacyDir);
     db.prepare(`
       INSERT INTO notes (title, content, sort_order, created_at, updated_at)
       VALUES ('Legacy Note', 'unchanged', 4, '2026-01-01 00:00:00', '2026-01-02 00:00:00')
@@ -295,7 +293,10 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
       `${fs.readFileSync(path.join(MIGRATIONS_DIR, '008_add_note_hierarchy.sql'), 'utf8')}\nSELECT no_such_migration_function();\n`,
     );
 
-    expect(() => runMigrations(db, failingMigrationsDir)).toThrow(/008_add_note_hierarchy/i);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, failingMigrationsDir)).toThrow(/008_add_note_hierarchy/i);
+    db = openDatabase(databasePath);
     expect(db.prepare(`
       SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('books', 'chapters')
     `).all()).toEqual([]);

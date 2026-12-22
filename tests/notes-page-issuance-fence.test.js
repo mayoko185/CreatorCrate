@@ -2,33 +2,26 @@
 //
 // Every ordinary notes.page.create issuance (the enhanced shared POST
 // /creation-operations, and the native preparation POST /notes/new/prepare)
-// is one check-and-insert writer transaction (orchestrator.issueExclusive,
-// selected by the adapter's `issuance: 'exclusive'`): refused with the typed
-// 409 CREATION_UNRESOLVED while this owner has, for the same Book or Chapter,
-// an issued-and-deliverable or accepted-and-unresolved operation. Cached
-// client discovery is never clearance. Real disposable SQLite databases, the
-// production application and Notes adapters; the races run on independent
-// connections in worker threads released together by a shared barrier.
+// is asked of Core as exclusive (the adapter's `issuance: 'exclusive'`):
+// refused with the typed 409 CREATION_UNRESOLVED while this owner has, for the
+// same Book or Chapter, an issued-and-deliverable or accepted-and-unresolved
+// operation. Cached client discovery is never clearance. Real disposable
+// SQLite databases, the production application and Notes adapters. Core's own
+// check-and-insert transaction is tested with it (persistence/issuance/tests.rs).
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
-import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import {
-  createNoteCreationAdapters,
   NOTE_PAGE_CREATE_OPERATION as PAGE,
   PROJECT_NOTE_CREATE_OPERATION as PROJECT_NOTE,
 } from '../src/services/note-creation-operations.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const WORKER = fileURLToPath(new URL('./helpers/issuance-race-worker.mjs', import.meta.url));
 const PEPPER = '6'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -83,12 +76,11 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     clock = T0;
     app = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot, authState: { csrfPepper: PEPPER }, authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
+    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
     ({ agent, csrfToken: csrf } = await authenticate(app));
     book = app.locals.bookService.createBook({ title: 'Fence Book' });
     chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Fence Chapter' });
@@ -141,42 +133,6 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
     });
   });
 
-  it('C/D — competing issuances on independent connections: exactly one per scope is issued (enhanced×enhanced, native×native, native×enhanced)', async () => {
-    const rounds = 12;
-    const scopes = [];
-    for (let i = 0; i < rounds; i += 1) scopes.push(`book:${app.locals.bookService.createBook({ title: `Race ${i}` }).id}`);
-    const run = async (modes, raceScopes) => {
-      const barrier = new SharedArrayBuffer(8);
-      const gate = new Int32Array(barrier);
-      const workers = modes.map((mode) => new Worker(WORKER, {
-        workerData: { databasePath, pepper: PEPPER, username: AUTH_CONFIG.username, scopes: raceScopes, mode, barrier, now: clock },
-      }));
-      const answers = workers.map((worker) => new Promise((resolve, reject) => {
-        worker.once('message', resolve);
-        worker.once('error', reject);
-      }));
-      while (Atomics.load(gate, 1) < modes.length) await new Promise((resolve) => setTimeout(resolve, 5));
-      Atomics.store(gate, 0, 1);
-      Atomics.notify(gate, 0);
-      return Promise.all(answers);
-    };
-    const outcomes = {};
-    for (const [label, modes, slice] of [
-      ['enhanced-enhanced', ['enhanced', 'enhanced'], scopes.slice(0, 4)],
-      ['native-native', ['native', 'native'], scopes.slice(4, 8)],
-      ['native-enhanced', ['native', 'enhanced'], scopes.slice(8, 12)],
-    ]) {
-      const results = (await run(modes, slice)).flat();
-      outcomes[label] = results.map((r) => [r.scope, r.disposition]);
-      for (const scope of slice) {
-        const dispositions = results.filter((r) => r.scope === scope).map((r) => r.disposition).sort();
-        expect(dispositions, `${label} ${scope}`).toEqual(['issued', 'unresolved']);
-        expect(opsFor(scope), `${label} ${scope}`).toHaveLength(1);
-      }
-    }
-    recordEvidence('CD-independent-connection-races', { outcomes, receipts: graph().receipts });
-  });
-
   it('E — an issued deliverable operation fences until its deadline; G — an expired unused one permits intentional fresh issuance', async () => {
     const scope = `book:${book.id}`;
     await enhancedIssue(scope).expect(201);
@@ -223,7 +179,7 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
     expect((await enhancedIssue(`chapter:${chapter.id}`).expect(201)).body.creation.disposition).toBe('issued');
     const other = app.locals.bookService.createBook({ title: 'Other Book' });
     await enhancedIssue(`book:${other.id}`).expect(201);
-    const orchestrator = app.locals.creationOperationOrchestrator;
+    const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => clock });
     const otherAuth = { enabled: true, authenticated: true, username: 'someone-else' };
     const ownerB = orchestrator.resolveOwnerKey({ auth: otherAuth });
     expect(orchestrator.issue({ ownerKey: ownerB, operationType: PAGE, scope: `book:${book.id}`, context: { auth: otherAuth } }).disposition).toBe('issued');
@@ -253,24 +209,6 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
       db.pragma(`busy_timeout = ${previous}`);
     }
     expect(count('creation_operations')).toBe(0);
-  });
-
-  it('K — a failed unresolved-operation lookup withholds issuance through `issue` itself', () => {
-    const base = createCreationOperationRepository(db);
-    const repository = { ...base, countOwnerScopeAttention: () => { throw new Error('lookup failed'); } };
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => clock });
-    const logged = [];
-    const orchestrator = createCreationOperationOrchestrator({
-      db, repository, service, adapters: createNoteCreationAdapters(),
-      applicationLogger: { error: (r) => logged.push(r), warn: (r) => logged.push(r) },
-    });
-    const auth = { enabled: true, authenticated: true, username: AUTH_CONFIG.username };
-    const ownerKey = orchestrator.resolveOwnerKey({ auth });
-    expect(orchestrator.issue({ ownerKey, operationType: PAGE, scope: `book:${book.id}`, context: { auth } }))
-      .toMatchObject({ disposition: 'outcome-unknown', retryable: true });
-    expect(count('creation_operations')).toBe(0);
-    // Project Note (open issuance) does not consult the lookup.
-    expect(orchestrator.issue({ ownerKey, operationType: PROJECT_NOTE, scope: `project:${projectId}`, context: { auth } }).disposition).toBe('issued');
   });
 
   it('M — verification-only bound recovery completes the original under ccr1 while new issuance stays fenced', async () => {

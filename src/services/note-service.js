@@ -94,7 +94,6 @@ const NOTE_DELETION_CLEANUP_INTERVAL_MS = 60 * 1000;
 const NOTE_DELETION_SNAPSHOT_VERSION = 1;
 const NOTE_DELETION_LIST_LIMIT = 10;
 const HEX_256_BIT = /^[0-9a-f]{64}$/;
-const NOTE_DELETION_OWNER_KINDS = new Set(['session', 'browser']);
 
 const UNDO_ERROR_STATUS = {
   UNDO_UNAVAILABLE: 404,
@@ -113,25 +112,6 @@ export class NoteDeletionUndoError extends Error {
 /** A random 256-bit public locator for one Page deletion. */
 export function createNoteDeletionId() {
   return crypto.randomBytes(32).toString('hex');
-}
-
-/**
- * Purpose-bound HMAC for Undo values. The key is shared with disabled-mode CSRF,
- * where a visitor chooses the cookie string that gets HMACed and can read the
- * result, so that derivation is a chosen-message oracle over UTF-8 text. The
- * leading 0xFF byte can never appear in UTF-8, which keeps these messages
- * outside everything that oracle can sign.
- */
-function noteDeletionHmac(secret, parts) {
-  return crypto.createHmac('sha256', secret)
-    .update(Buffer.from([0xff]))
-    .update(JSON.stringify(parts))
-    .digest('hex');
-}
-
-function hexValuesMatch(expected, submitted) {
-  if (typeof submitted !== 'string' || !HEX_256_BIT.test(submitted)) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(submitted));
 }
 
 function sameJson(left, right) {
@@ -275,12 +255,6 @@ function normalizeRelatedOrderSubmission(submission) {
  * @param {object} [deps.noteRevisionSettingsService]
  * @param {object} [deps.bookPagePreviewSettingsRepository]
  * @param {object} [deps.noteDeletionSnapshotRepository]
- * @param {string} [deps.noteDeletionUndoSecret] - persistent server-only key
- * @param {boolean} [deps.noteDeletionUndoNative] - Undo owner keys and tokens
- *   are derived and verified by the native authentication owner:
- *   no key exists here, owner keys come from the caller, issued actions carry
- *   no token (the caller adds the native one) and a restore needs the
- *   receipt identity the native owner verified its token against
  * @param {() => number} [deps.now] - epoch milliseconds
  */
 export function createNoteService({
@@ -295,8 +269,6 @@ export function createNoteService({
   applicationLogger = null,
   bookPagePreviewSettingsRepository = null,
   noteDeletionSnapshotRepository = null,
-  noteDeletionUndoSecret = null,
-  noteDeletionUndoNative = false,
   now = () => Date.now(),
 } = {}) {
   if (!noteRepository) {
@@ -743,6 +715,10 @@ export function createNoteService({
   }
 
   // ─── Page deletion Undo ──────────────────────────────────────────────────
+  // Owner keys and tokens are derived and verified by the native authentication
+  // owner. No key exists here: owner keys come from the caller, an issued action
+  // carries no token (the caller adds the native one) and a restore needs the
+  // receipt identity the native owner verified its token against.
 
   const noteDeletionUndoConfigured = Boolean(
     db
@@ -751,10 +727,7 @@ export function createNoteService({
     && bookContentRepository
     && bookPagePreviewSettingsRepository
     && noteDeletionSnapshotRepository
-    && (noteDeletionUndoNative === true
-      || (typeof noteDeletionUndoSecret === 'string' && noteDeletionUndoSecret.length > 0))
   );
-  const nativeUndo = noteDeletionUndoNative === true;
 
   function requireNoteDeletionUndo() {
     if (!noteDeletionUndoConfigured) {
@@ -768,13 +741,6 @@ export function createNoteService({
     if (typeof value !== 'string' || !HEX_256_BIT.test(value)) {
       throw new NoteValidationError({ [fieldLabel]: `${fieldLabel} is invalid.` });
     }
-  }
-
-  function undoTokenFor({ id, owner_key: ownerKey, note_id: noteId, expires_at: expiresAt }) {
-    if (nativeUndo) return null;
-    return noteDeletionHmac(noteDeletionUndoSecret, [
-      'note-deletion-undo-token', 1, id, ownerKey, noteId, expiresAt,
-    ]);
   }
 
   let nextNoteDeletionCleanupAt = 0;
@@ -879,7 +845,7 @@ export function createNoteService({
     const receipt = typeof deletionId === 'string' && HEX_256_BIT.test(deletionId)
       ? noteDeletionSnapshotRepository.findReceipt(deletionId)
       : undefined;
-    if (!receipt || !hexValuesMatch(receipt.owner_key, ownerKey)) {
+    if (!receipt || receipt.owner_key !== ownerKey) {
       throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
     }
     return receipt;
@@ -973,15 +939,12 @@ export function createNoteService({
 
   // Any throw rolls back every write here, including the consumption marker.
   const restoreDeletedNoteTx = noteDeletionUndoConfigured
-    ? db.transaction((deletionId, ownerKey, undoToken, verifiedReceipt) => {
+    ? db.transaction((deletionId, ownerKey, verifiedReceipt) => {
       const receipt = loadOwnedReceipt(deletionId, ownerKey);
-      // Natively, the token was verified against this receipt's immutable
-      // identity before the transaction; the row read under the write lock
-      // must still be that receipt.
-      const accepted = nativeUndo
-        ? verifiedReceipt?.noteId === receipt.note_id && verifiedReceipt?.expiresAt === receipt.expires_at
-        : hexValuesMatch(undoTokenFor(receipt), undoToken);
-      if (!accepted) {
+      // The token was verified against this receipt's immutable identity
+      // before the transaction; the row read under the write lock must still
+      // be that receipt.
+      if (verifiedReceipt?.noteId !== receipt.note_id || verifiedReceipt?.expiresAt !== receipt.expires_at) {
         throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
       }
 
@@ -1410,27 +1373,8 @@ export function createNoteService({
     },
 
     /**
-     * Derive the stored owner key from trusted server request context. Never
-     * pass a value taken from a request body, query or custom header.
-     *
-     * @param {{ kind: 'session'|'browser', identity: string }} owner
-     * @returns {string}
-     */
-    deriveNoteDeletionOwnerKey({ kind, identity } = {}) {
-      requireNoteDeletionUndo();
-      if (nativeUndo) {
-        throw new NoteOperationError('Page deletion Undo owners are derived natively.', { code: 'UNDO_NOT_CONFIGURED' });
-      }
-      if (!NOTE_DELETION_OWNER_KINDS.has(kind) || typeof identity !== 'string' || identity.length === 0) {
-        throw new NoteValidationError({ owner: 'owner is invalid.' });
-      }
-      return noteDeletionHmac(noteDeletionUndoSecret, ['note-deletion-owner', 1, kind, identity]);
-    },
-
-    /**
      * Delete a Page and commit its recovery snapshot in one transaction, or
-     * refuse with UNDO_NOT_CONFIGURED and change nothing. The returned undoToken
-     * is derived, never stored; issueNoteDeletionUndoAction derives it again.
+     * refuse with UNDO_NOT_CONFIGURED and change nothing.
      *
      * @param {number} noteId
      * @param {{ deletionId: string, ownerKey: string }} context
@@ -1459,9 +1403,6 @@ export function createNoteService({
         status: 'available',
         createdAt,
         expiresAt,
-        undoToken: undoTokenFor({
-          id: deletionId, owner_key: ownerKey, note_id: note.id, expires_at: expiresAt,
-        }),
       };
     },
 
@@ -1524,14 +1465,13 @@ export function createNoteService({
     },
 
     /**
-     * Re-derive the action token of one active deletion for its verified owner,
-     * so Undo survives navigation, refresh and restart. ownerKey must come from
-     * deriveNoteDeletionOwnerKey over trusted server state. Never put the token
-     * in a URL or log, and only return it in a no-store response.
+     * The receipt identity of one active deletion of its verified owner, which
+     * the native owner derives the action token from, so Undo survives
+     * navigation, refresh and restart. Refused once it can no longer be undone.
      *
      * @param {string} deletionId
      * @param {{ ownerKey: string }} context
-     * @returns {{ deletionId: string, noteId: number, bookId: number, chapterId: number|null, status: 'available', createdAt: number, expiresAt: number, restoredAt: null, undoToken: string }}
+     * @returns {{ deletionId: string, noteId: number, bookId: number, chapterId: number|null, status: 'available', createdAt: number, expiresAt: number, restoredAt: null }}
      * @throws {NoteDeletionUndoError} UNDO_UNAVAILABLE, UNDO_EXPIRED or UNDO_ALREADY_RESTORED
      */
     issueNoteDeletionUndoAction(deletionId, { ownerKey } = {}) {
@@ -1549,7 +1489,6 @@ export function createNoteService({
           createdAt: receipt.created_at,
           expiresAt: receipt.expires_at,
           restoredAt: null,
-          undoToken: undoTokenFor(receipt),
         };
       } catch (error) {
         return rethrowUndoFailure(error, 'The Page deletion could not be read.');
@@ -1561,16 +1500,17 @@ export function createNoteService({
      * A refused or failed attempt changes nothing and keeps the opportunity.
      *
      * @param {string} deletionId
-     * @param {{ ownerKey: string, undoToken: string }} context
+     * @param {{ ownerKey: string, verifiedReceipt: { noteId: number, expiresAt: number } }} context
+     *   `verifiedReceipt` is the identity the native owner verified the token for
      * @returns {{ deletionId: string, noteId: number, bookId: number, chapterId: number|null, status: 'restored', restoredAt: number }}
      */
-    restoreDeletedNote(deletionId, { ownerKey, undoToken, verifiedReceipt = null } = {}) {
+    restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt = null } = {}) {
       requireNoteDeletionUndo();
       cleanupNoteDeletionSnapshots();
 
       let outcome;
       try {
-        outcome = restoreDeletedNoteTx.immediate(deletionId, ownerKey, undoToken, verifiedReceipt);
+        outcome = restoreDeletedNoteTx.immediate(deletionId, ownerKey, verifiedReceipt);
       } catch (error) {
         rethrowUndoFailure(error, 'The Page could not be restored.');
       }

@@ -2,7 +2,7 @@
 // `bash tests/native-qualification/sqlite-qualify.sh registration` inside a
 // disposable container of the production `runtime` image as its runtime user:
 //
-//   node /probe/registration-qualify.mjs /schema/effects.sql
+//   node /probe/registration-qualify.mjs
 //
 // The real native Store (separate worker processes, restarted between steps)
 // issues and settles registration rounds; the real Node.js receipt
@@ -19,16 +19,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
-import { openDatabase, closeDatabase, runMigrations } from '/app/src/db.js';
-import { readCreationGeneration, rotateCreationGenerationForRestore } from '/app/src/data/creation-operation-repository.js';
+import { openDatabase, closeDatabase } from '/app/src/db.js';
+import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
+// The outgoing Restore's rotation, from the mounted historical reference.
+import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createAssetRepository } from '/app/src/data/asset-repository.js';
 import { createRegistrationReceipts } from '/app/src/native/registration-receipts.js';
 import { bundledWorkerPath } from '/app/src/native/worker-supervisor.js';
+import { initializeApplicationDatabase } from './core-database.mjs';
 
 const Database = createRequire('/app/package.json')('better-sqlite3');
 
-const [candidateSql] = process.argv.slice(2);
 const ROOT = '/tmp/cc-registration-qualification';
 const DB_PATH = path.join(ROOT, 'creatorcrate.db');
 const WORKER = bundledWorkerPath();
@@ -69,9 +71,8 @@ const toRequest = (r) => ({ operationId: r.operation_id, generation: r.generatio
 
 async function main() {
   fs.mkdirSync(ROOT);
+  initializeApplicationDatabase(WORKER, DB_PATH, { migrations: MIGRATIONS });
   let db = openDatabase(DB_PATH);
-  runMigrations(db, MIGRATIONS);
-  db.exec(fs.readFileSync(candidateSql, 'utf8'));
   const generation = readCreationGeneration(db);
   const projectId = createProjectRepository(db).create({
     title: 'Registration', slug: 'registration', description: '', notes: '', status: 'planned', projectType: 'images',

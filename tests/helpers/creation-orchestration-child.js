@@ -6,9 +6,8 @@
 //   exit-after-commit        step B commits, process ends before responding
 import Database from 'better-sqlite3';
 import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../../src/services/creation-operation-orchestrator.js';
 import { createWidgetAdapter, WIDGET_TYPE } from './creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './native-authentication-double.js';
 
 process.on('message', ({ dbPath, pepper, now, ownerKey, scope, ticket, input, mode }) => {
   const db = new Database(dbPath, { timeout: 20000 });
@@ -22,8 +21,8 @@ process.on('message', ({ dbPath, pepper, now, ownerKey, scope, ticket, input, mo
   }
   if (mode === 'exit-after-commit') hooks.afterFirstCommit = () => process.exit(42);
   const repository = createCreationOperationRepository(db);
-  const service = createCreationOperationService({ installationSecret: pepper, repository, now: () => now });
-  const orchestrator = createCreationOperationOrchestrator({ db, repository, service, adapters: [createWidgetAdapter(hooks)] });
+  const service = createCreationServiceDouble({ installation: pepper, repository, now: () => now });
+  const orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: [createWidgetAdapter(hooks)] });
   const request = { ticket, ownerKey, operationType: WIDGET_TYPE, scope, input };
   if (mode === 'admit-then-exit') {
     const admitted = orchestrator.admit(request);

@@ -80,25 +80,6 @@ function regenerationRecord(mode, now) {
 }
 
 /**
- * Reset the derived publication index of a staged restore database before it
- * is adopted: remove every committed publication, derivative, and intent, and
- * mark the database for regeneration (never for the legacy-cache import).
- * One transaction; the generated cache directories are not touched.
- *
- * @param {import('better-sqlite3').Database} db - the staged, migrated restore DB
- */
-export function resetGeneratedImagePublicationsForRestore(db, { now = () => new Date() } = {}) {
-  const appMeta = createAppMetaRepository(db);
-  db.transaction(() => {
-    db.prepare('DELETE FROM generated_image_derivatives').run();
-    db.prepare('DELETE FROM generated_image_publications').run();
-    db.prepare('DELETE FROM generated_image_publication_intents').run();
-    appMeta.setValue(GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
-      JSON.stringify(regenerationRecord('restore', now().toISOString())));
-  })();
-}
-
-/**
  * @param {import('better-sqlite3').Database} db
  * @param {{ now?: () => Date }} [options]
  */

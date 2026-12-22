@@ -5,17 +5,17 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import http from 'node:http';
-import { createApp } from '../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { BookValidationError } from '../src/services/book-service.js';
 import { updateBookWithUploadedCover as updateBookWithUploadedCoverHandler } from '../src/middleware/book-edit-multipart.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/managed-image-service.js', async (original) => {
   const actual = await original();
@@ -32,8 +32,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   let tmp, db, app, agent, csrfToken, bytes, book;
   beforeEach(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp7d2b-'));
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') }, {
       appDataRoot: tmp, authConfig: AUTH_CONFIG,
     });

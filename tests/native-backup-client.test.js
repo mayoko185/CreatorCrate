@@ -12,13 +12,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { BACKUP_TABLE_PAGE_SIZE, createNativeBackupService, NativeBackupError } from '../src/native/backup-client.js';
 import { NativeJobError } from '../src/native/job-delivery.js';
 import { READ_REQUESTS, RECOVERY_REQUESTS, readReadResult } from '../src/native/worker-protocol.js';
 import { authorityAction, authorityTarget } from '../src/native/request-authority.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -385,8 +386,7 @@ describe('Settings over the native Backup owner', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-native-backup-'));
     fs.mkdirSync(path.join(tmpDir, 'app'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'projects'), { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
     outcome = () => published();
     await build();
   });
@@ -537,8 +537,8 @@ describe('Settings over the native Backup owner', () => {
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
       { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: {}, authConfig: AUTH_CONFIG },
     );
-    // The listing goes to the (absent) worker, so it is unavailable: the
-    // outgoing service, which would list the empty directory, is never used.
+    // The listing goes to the (absent) worker, so it is unavailable, never an
+    // empty directory's.
     const { agent: connectedAgent, csrfToken: connectedCsrf } = await authenticate(connected);
     const created = await connectedAgent.post('/settings/backups').type('form').send({ _csrf: connectedCsrf }).expect(302);
     expect(created.headers.location).toBe('/settings/backups?notice=backup_failed');
@@ -613,8 +613,7 @@ describe('Settings Restore through the native owner', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-native-restore-'));
     fs.mkdirSync(path.join(tmpDir, 'app'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'projects'), { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
     answers = {
       restore_prepare: () => prepared(),
       restore_install: () => installed(),

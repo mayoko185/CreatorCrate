@@ -8,7 +8,7 @@ import sharp from 'sharp';
 import express from 'express';
 import request from 'supertest';
 import http from 'node:http';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -22,7 +22,7 @@ import { createComicAdmission } from '../src/services/comic-admission.js';
 import { createComicRenditionSupervisor } from '../src/services/comic-rendition-process.js';
 import { createMediaService } from '../src/services/media-service.js';
 import { createMediaRouter } from '../src/routes/media.js';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
 import { createGeneratedImagePublicationLifecycleRepository } from '../src/data/generated-image-publication-lifecycle-repository.js';
@@ -31,12 +31,13 @@ import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import { getCacheDir, readCurrentPointer } from '../src/storage/preview-cache.js';
 import { randomBytes } from 'node:crypto';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
-import { resetGeneratedImagePublicationsForRestore } from '../src/data/generated-image-publication-lifecycle-repository.js';
+import { resetRestoredPublications } from './helpers/native-restore-double.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const migrations = fileURLToPath(new URL('../migrations/', import.meta.url));
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; };
 const turn = () => new Promise(resolve => setImmediate(resolve));
 let h;
@@ -47,8 +48,7 @@ beforeEach(async () => {
   const projectsRoot = path.join(root, 'projects');
   const previewRoot = path.join(root, 'previews');
   fs.mkdirSync(projectsRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, migrations);
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const projects = createProjectRepository(db), assets = createAssetRepository(db);
   let project = projects.create({ title: 'Cover', projectType: 'images', slug: 'cover',
     description: '', notes: '', status: 'tbd', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null });
@@ -121,7 +121,7 @@ describe('existing comic derivative processing', () => {
     const appDataRoot = path.join(h.root, 'app'); fs.mkdirSync(appDataRoot);
     h.composed = createApp({ appName: 'CreatorCrate', db: h.db, projectsRoot: h.projectsRoot, previewRoot: h.previewRoot },
       { previewService: h.preview, processingConcurrencyService: h.pool, comicRuntime: { admission: h.admission, renditions: h.renditions },
-        appDataRoot, authState: { csrfPepper: '1'.repeat(64) }, startGeneratedImageRebuild: false });
+        appDataRoot, authentication: installationAuthentication('1'.repeat(64)), startGeneratedImageRebuild: false });
     h.useComic(h.composed.locals.comicMediaService);
     const { asset } = h.add();
     const entered = deferred(), release = deferred();
@@ -357,7 +357,6 @@ describe('existing comic derivative processing', () => {
   // Native pending-path protection over the candidate schema; only operations
   // recorded for this project and root label protect its asset paths.
   const nativeFence = () => {
-    h.db.exec(fs.readFileSync(fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url)), 'utf8'));
     return createNativePendingPaths(h.db, { rootLabel: 'project' });
   };
   const protect = (relativePath) => {
@@ -671,7 +670,7 @@ describe('existing comic derivative processing', () => {
     expect(repository.page(0, 999).map(asset => asset.id)).toEqual([comic.id, image.id]);
     const rebuilt = await h.preview.ensureTargetGeneration(h.project.id, comic.id, h.settings.getPolicy());
     expect(rebuilt.cacheState).toBe('regenerated');
-    resetGeneratedImagePublicationsForRestore(h.db);
+    resetRestoredPublications(h.db);
     expect(h.publications.findPublication(h.project.id, comic.id)).toBeNull();
     expect((await get(comic)).cacheState).toBe('regenerated');
   });

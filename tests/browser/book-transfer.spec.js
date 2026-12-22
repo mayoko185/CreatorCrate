@@ -2,22 +2,21 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 test('Book transfer stays explicit, reports outcomes, and refreshes from canonical Notes authority', async ({ page }) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-transfer-browser-'));
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const first = app.locals.bookService.createBook({ title: 'First Book' });
     const second = app.locals.bookService.createBook({ title: 'Second Book' });
     server = app.listen(0, '127.0.0.1');
@@ -249,12 +248,11 @@ test('empty Notes shelf gains its first exportable Book after import without nav
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -307,12 +305,11 @@ test('real WP6 archives survive in-flight disabling before and after canonical r
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Portable Book' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));

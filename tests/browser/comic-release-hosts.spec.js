@@ -6,18 +6,19 @@ import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
 import sharp from 'sharp';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetRepository } from '../../src/data/asset-repository.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { createReleaseService } from '../../src/services/release-service.js';
 import { formatProjectDirName } from '../../src/storage/project-storage.js';
 import { bindTestProjectOwnership } from '../helpers/project-ownership.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // C2c: Read Comic on Release Manage Assets and Release Detail, in real
 // Chromium against the compiled production bundle (built here into a temp
@@ -67,13 +68,12 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(previewRoot, { recursive: true });
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  const db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
   await runtime.start();
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-    appDataRoot, authState: { csrfPepper }, comicRuntime: runtime,
+    appDataRoot, authentication, comicRuntime: runtime,
     useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),

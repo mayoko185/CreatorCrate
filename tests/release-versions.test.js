@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import {
   describeReleaseVersions,
   isSemanticVersion,
@@ -21,9 +21,9 @@ import {
 } from '../src/release-versions.js';
 import { readReleaseVersionSources, releaseVersionProblems } from '../scripts/check-release-versions.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 const manifestText = (product, core, web, helper) =>
   JSON.stringify({ product, components: { core, web, helper } });
@@ -163,8 +163,7 @@ describe('Settings version presentation', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-version-http-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
   });
 
   afterEach(() => {

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '031_add_note_revisions.sql';
@@ -43,13 +44,12 @@ describe('Note revisions migration (031)', () => {
   });
 
   it('upgrades a pre-031 database without fabricating revisions for existing Notes', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     const pre031 = copyPre031Migrations(tmpDir);
-    runMigrations(db, pre031);
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), pre031);
     const noteId = insertNote(db, 'Existing Page');
 
     fs.copyFileSync(path.join(MIGRATIONS_DIR, MIGRATION_FILENAME), path.join(pre031, MIGRATION_FILENAME));
-    runMigrations(db, pre031);
+    db = migrateDatabase(db, pre031);
 
     expect(db.prepare('SELECT * FROM note_revisions').all()).toEqual([]);
     expect(db.prepare('SELECT title FROM notes WHERE id = ?').pluck().get(noteId)).toBe('Existing Page');
@@ -59,8 +59,7 @@ describe('Note revisions migration (031)', () => {
   });
 
   it('creates the revision schema and deterministic per-Note index', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.prepare("PRAGMA table_info('note_revisions')").all().map((column) => column.name))
       .toEqual([
@@ -78,8 +77,7 @@ describe('Note revisions migration (031)', () => {
   });
 
   it('cascades revisions when a Note is deleted without linking historical association IDs', () => {
-    db = openDatabase(path.join(tmpDir, 'cascade.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'cascade.db'));
     const noteId = insertNote(db);
     db.prepare(`
       INSERT INTO note_revisions (

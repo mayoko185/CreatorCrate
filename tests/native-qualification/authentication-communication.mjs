@@ -6,8 +6,16 @@
 // `protocol::authentication::tests::connected::worker`, which serves stdin
 // and writes replies to fd 3 while its diagnostics go to stderr.
 //
+//   CREATORCRATE_AUTH_TEST_BINARY=<test binary> CREATORCRATE_OUTGOING=<root> \
+//     node tests/native-qualification/authentication-communication.mjs plain
 //   CREATORCRATE_AUTH_TEST_BINARY=<test binary> \
-//     node tests/native-qualification/authentication-communication.mjs plain|slow
+//     node tests/native-qualification/authentication-communication.mjs slow
+//
+// The supervisor, client, protocol and canonical payload encoding under test
+// are the current tree's. The outgoing CSRF and keyed creation derivations
+// they are compared with come only from CREATORCRATE_OUTGOING, the root of a
+// verified `outgoing` historical reference (historical-reference.mjs), placed
+// where packages resolve to this runtime's own dependencies.
 //
 // `plain` exercises the operations, exact UTF-16 input over many frames,
 // the supported HTTP input contract beyond any aggregate bound (validated by
@@ -16,8 +24,8 @@
 // incomplete input, protected service beside stalled credential input,
 // result ownership until a confirmed release (consumer failure, refused and
 // uncertain releases injected), authorities bound to one action and target,
-// the fixed-purpose derivations differentially against the outgoing Node
-// modules, the allowance bounds and the clearing of
+// the fixed-purpose derivations differentially against that historical
+// reference, the allowance bounds and the clearing of
 // page workspaces and sensitive frames. `slow` interrupts delivery: the
 // owner is held briefly, a login is accepted and the session is closed with
 // that login and a stalled assembly outstanding; the worker reports what it
@@ -31,13 +39,13 @@ const load = (p) => import(pathToFileURL(path.join(root, p)).href);
 const { NODE_COMMUNICATION, NativeWorkerError, startNativeWorker } = await load('src/native/worker-supervisor.js');
 const { authenticationClient } = await load('src/native/authentication-client.js');
 const { EXCHANGES, WorkerErrorResponse } = await load('src/native/worker-protocol.js');
-const { generateAnonCsrf, verifyAnonCsrf } = await load('src/middleware/csrf.js');
-const { createCreationOperationService, encodeFingerprintFields } = await load('src/services/creation-operation-service.js');
+const { encodeFingerprintFields } = await load('src/services/creation-operation-service.js');
 
 const scenario = process.argv[2];
 const binary = process.env.CREATORCRATE_AUTH_TEST_BINARY;
-if (!['plain', 'slow'].includes(scenario) || !binary) {
-  console.error('usage: CREATORCRATE_AUTH_TEST_BINARY=<binary> authentication-communication.mjs plain|slow');
+const outgoingRoot = process.env.CREATORCRATE_OUTGOING ? path.resolve(process.env.CREATORCRATE_OUTGOING) : null;
+if (!['plain', 'slow'].includes(scenario) || !binary || (scenario === 'plain' && (!outgoingRoot || outgoingRoot === root))) {
+  console.error('usage: CREATORCRATE_AUTH_TEST_BINARY=<binary> [CREATORCRATE_OUTGOING=<verified outgoing reference root>] authentication-communication.mjs plain|slow (plain needs the reference)');
   process.exit(2);
 }
 
@@ -218,6 +226,9 @@ if (scenario === 'plain') {
 
   // NAA-WP5-C-C1 fixed-purpose derivations, differentially against the
   // outgoing Node modules under the fixture's pepper.
+  const outgoingModule = (p) => import(pathToFileURL(path.join(outgoingRoot, p)).href);
+  const { generateAnonCsrf, verifyAnonCsrf } = await outgoingModule('src/middleware/csrf.js');
+  const { createCreationOperationService } = await outgoingModule('src/services/creation-operation-service.js');
   const minted = await client.preLoginCsrf({});
   check('a pre-login CSRF secret and token are minted together and verify as the outgoing middleware',
     minted.outcome === 'csrf' && typeof minted.secret === 'string' && verifyAnonCsrf(minted.token, minted.secret), outcomeOf(minted));

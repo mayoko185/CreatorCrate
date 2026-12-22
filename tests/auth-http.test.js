@@ -1,5 +1,7 @@
 /**
- * Phase 12.2 — login/logout UI, route protection, and CSRF protection.
+ * Login/logout UI, route protection, and CSRF protection over the stand-in of
+ * the native authentication owner. Credential verification, throttling and
+ * session lifetime themselves are Core's and are accepted against it.
  *
  * Tests authentication HTTP behavior: login page semantics, valid/invalid
  * credentials, session creation, session fixation prevention, logout,
@@ -11,16 +13,14 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { hashPassword } from '../src/auth/password-hash.js';
-import { isExemptPath, isSafeRedirectTarget } from '../src/middleware/auth.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { isSafeRedirectTarget } from '../src/middleware/auth.js';
+import { getClientAddress } from '../src/routes/native-auth.js';
 import { AUTH_CONFIG, TEST_PASSWORD, extractCsrfToken, countTotalCsrfInputs } from './helpers/auth.js';
-import { createLoginThrottler } from '../src/auth/login-throttle.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { SECURITY_CSP } from '../src/middleware/security-headers.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function countH1(html) {
   return (html.match(/<h1[\s>]/g) || []).length;
@@ -46,7 +46,18 @@ async function loginWithCsrf(app, username = 'admin', password = TEST_PASSWORD) 
   return { agent, csrfToken: sessionCsrf };
 }
 
-describe('isSafeRedirectTarget — Phase 12.2 extensions', () => {
+const THROTTLED = { outcome: 'refused', refusal: { code: 'throttled' } };
+
+describe('client address of a login', () => {
+  it('uses forwarding headers only when trustProxy is enabled and handles malformed addresses safely', () => {
+    const req = { headers: { 'x-forwarded-for': '203.0.113.7, 10.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } };
+    expect(getClientAddress(req, { trustProxy: false })).toBe('127.0.0.1');
+    expect(getClientAddress(req, { trustProxy: true })).toBe('203.0.113.7');
+    expect(getClientAddress({ headers: { 'x-forwarded-for': 'not an ip' }, socket: { remoteAddress: 'also bad' } }, { trustProxy: true })).toBe('unknown');
+  });
+});
+
+describe('isSafeRedirectTarget', () => {
   it.each([
     '/', '/projects', '/releases?status=ready', '/projects/1/assets',
     '/settings', '/settings/backups',
@@ -85,8 +96,7 @@ describe('authenticated app — login/logout/CSRF/routes', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-auth-http-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG });
   });
 
@@ -307,54 +317,44 @@ describe('authenticated app — login/logout/CSRF/routes', () => {
   });
 
   describe('login throttling', () => {
-    it('throttles repeated failed login attempts without creating a permanent lockout', async () => {
-      let clock = 10_000;
-      const throttledApp = createApp(
-        { appName: 'CreatorCrate', db },
-        {
-          authConfig: AUTH_CONFIG,
-          loginThrottler: createLoginThrottler({ now: () => clock, baseDelayMs: 500, maxDelayMs: 500, windowMs: 2000 }),
-        }
-      );
+    it('answers a throttled login like any refused one, and the next allowed one succeeds', async () => {
+      const authentication = installationAuthentication(tmpDir);
+      const throttledApp = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, authentication });
       const agent = request.agent(throttledApp);
-      let page = await agent.get('/login').expect(200);
-      await agent
-        .post('/login')
-        .type('form')
-        .send({ username: 'admin', password: 'wrong', _csrf: extractCsrfToken(page.text) })
-        .expect(401);
+      const login = async (password) => {
+        const page = await agent.get('/login').expect(200);
+        return agent.post('/login').type('form').send({ username: 'admin', password, _csrf: extractCsrfToken(page.text) });
+      };
+      const wrong = await login('wrong');
+      expect(wrong.status).toBe(401);
 
-      page = await agent.get('/login').expect(200);
-      await agent
-        .post('/login')
-        .type('form')
-        .send({ username: 'admin', password: TEST_PASSWORD, _csrf: extractCsrfToken(page.text) })
-        .expect(401);
+      authentication.answerNext('login', THROTTLED);
+      const throttled = await login(TEST_PASSWORD);
+      expect(throttled.status).toBe(401);
+      expect(throttled.text).toContain('Invalid username or password.');
+      expect(throttled.headers['set-cookie'].join('\n')).not.toContain('cc_session=');
 
-      clock += 501;
-      page = await agent.get('/login').expect(200);
-      await agent
-        .post('/login')
-        .type('form')
-        .send({ username: 'admin', password: TEST_PASSWORD, _csrf: extractCsrfToken(page.text) })
-        .expect(302);
+      await login(TEST_PASSWORD).then((response) => expect(response.status).toBe(302));
     });
 
-    it('uses x-forwarded-for only when TRUST_PROXY is enabled', async () => {
-      let clock = 20_000;
-      const throttler = createLoginThrottler({ now: () => clock, baseDelayMs: 1000, maxDelayMs: 1000 });
-      const proxiedApp = createApp(
-        { appName: 'CreatorCrate', db },
-        { authConfig: { ...AUTH_CONFIG, trustProxy: true }, loginThrottler: throttler }
-      );
-      const first = request.agent(proxiedApp);
-      let page = await first.get('/login').set('X-Forwarded-For', '203.0.113.10').expect(200);
-      await first.post('/login').set('X-Forwarded-For', '203.0.113.10').type('form').send({ username: 'admin', password: 'wrong', _csrf: extractCsrfToken(page.text) }).expect(401);
-
-      const second = request.agent(proxiedApp);
-      page = await second.get('/login').set('X-Forwarded-For', '203.0.113.11').expect(200);
-      await second.post('/login').set('X-Forwarded-For', '203.0.113.11').type('form').send({ username: 'admin', password: TEST_PASSWORD, _csrf: extractCsrfToken(page.text) }).expect(302);
-    });
+    it.each([[true, '203.0.113.10'], [false, '127.0.0.1']])(
+      'names x-forwarded-for as the throttled client only when TRUST_PROXY is enabled (%s)', async (trustProxy, expected) => {
+        const authentication = installationAuthentication(tmpDir);
+        const proxiedApp = createApp(
+          { appName: 'CreatorCrate', db }, { authConfig: { ...AUTH_CONFIG, trustProxy }, authentication },
+        );
+        const agent = request.agent(proxiedApp);
+        const page = await agent.get('/login').set('X-Forwarded-For', '203.0.113.10').expect(200);
+        let address;
+        authentication.answerNext('login', (input, answer) => {
+          address = input.address;
+          return answer(input);
+        });
+        await agent.post('/login').set('X-Forwarded-For', '203.0.113.10').type('form')
+          .send({ username: 'admin', password: TEST_PASSWORD, _csrf: extractCsrfToken(page.text) }).expect(302);
+        expect(address).toBe(expected);
+      },
+    );
   });
 
   // ─── Logout ────────────────────────────────────────────────────────────
@@ -407,17 +407,15 @@ describe('authenticated app — login/logout/CSRF/routes', () => {
       .send({ username: 'admin', password: 'not-the-password', _csrf: extractCsrfToken(failedPage.text) })
       .expect(401);
 
-    let now = 1_000;
-    const throttledApp = createApp(
-      { appName: 'CreatorCrate', db },
-      { authConfig: AUTH_CONFIG, loginThrottler: createLoginThrottler({ now: () => now, baseDelayMs: 500, maxDelayMs: 500 }) },
-    );
+    const authentication = installationAuthentication(tmpDir);
+    const throttledApp = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, authentication });
     const throttled = request.agent(throttledApp);
     let page = await throttled.get('/login').expect(200);
     await throttled.post('/login').type('form')
       .send({ username: 'admin', password: 'not-the-password', _csrf: extractCsrfToken(page.text) })
       .expect(401);
     page = await throttled.get('/login').expect(200);
+    authentication.answerNext('login', THROTTLED);
     await throttled.post('/login').type('form')
       .send({ username: 'admin', password: TEST_PASSWORD, _csrf: extractCsrfToken(page.text) })
       .expect(401);
@@ -689,16 +687,16 @@ describe('authenticated app — login/logout/CSRF/routes', () => {
   // ─── Secrets not leaked ──────────────────────────────────────────────
 
   describe('secret leak prevention', () => {
-    it('does not leak the session secret or password hash in a rendered error page', async () => {
-      const res = await request(app).get('/does-not-exist');
-      expect(res.text).not.toContain(AUTH_CONFIG.sessionSecret);
-      expect(res.text).not.toContain(AUTH_CONFIG.passwordHash);
-    });
-
-    it('does not leak secrets in the health response', async () => {
-      const res = await request(app).get('/health');
-      expect(JSON.stringify(res.body)).not.toContain(AUTH_CONFIG.sessionSecret);
-      expect(JSON.stringify(res.body)).not.toContain(AUTH_CONFIG.passwordHash);
+    it('does not leak the session token or password in a rendered error page or the health response', async () => {
+      const { agent } = await loginWithCsrf(app);
+      const { value: token } = agent.jar.getCookie('cc_session', { domain: '127.0.0.1', path: '/', secure: false, script: false });
+      expect(token.length).toBeGreaterThan(20);
+      const missing = await agent.get('/does-not-exist').expect(404);
+      const health = await agent.get('/health').expect(200);
+      for (const text of [missing.text, JSON.stringify(health.body)]) {
+        expect(text).not.toContain(token);
+        expect(text).not.toContain(TEST_PASSWORD);
+      }
     });
   });
 });
@@ -710,8 +708,7 @@ describe('unauthenticated app (no authConfig) — backward compatibility', () =>
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-noauth-12b-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db });
   });
 

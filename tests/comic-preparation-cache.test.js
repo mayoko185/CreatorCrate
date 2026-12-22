@@ -151,7 +151,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, ...mocked, default: { ...actual, ...mocked } };
 });
 
-const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
+const { closeDatabase } = await import('../src/db.js');
+const { openTestDatabase } = await import('./helpers/database.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
 const { createAssetRepository } = await import('../src/data/asset-repository.js');
 const { formatProjectDirName } = await import('../src/storage/project-storage.js');
@@ -162,7 +163,6 @@ const { createComicAdmission, estimateComicOperationBytes } = await import('../s
 const { createComicPreparationCache, defaultComicPreparationCacheRoot, COMIC_PREPARATION_CACHE_DEFAULTS } = await import('../src/services/comic-preparation-cache.js');
 
 const SevenZip = createRequire(import.meta.url)('7z-wasm');
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const COMICS = fileURLToPath(new URL('./fixtures/comic-archives/', import.meta.url));
 const MIB = 1024 * 1024;
 
@@ -213,8 +213,7 @@ function makeHarness() {
   const cacheRoot = path.join(tmpDir, 'app', 'comic-preparations');
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(previewRoot, { recursive: true });
-  const db = openDatabase(path.join(tmpDir, 'test.db'));
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(path.join(tmpDir, 'test.db'));
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
   const previewService = createPreviewService({ db, projectsRoot, previewRoot });

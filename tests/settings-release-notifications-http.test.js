@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import nunjucks from 'nunjucks';
 import request from 'supertest';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createDisabledModeCsrfMiddleware } from '../src/middleware/csrf.js';
+import { createNativeAuthMiddleware } from '../src/middleware/native-auth.js';
 import { createReleaseNotificationSettingsRouter } from '../src/routes/release-notification-settings.js';
 import { createReleaseNotificationService } from '../src/services/release-notification-service.js';
 import { createReleaseNotificationRecentResultService } from '../src/services/release-notification-recent-result-service.js';
@@ -20,7 +20,9 @@ import { createWebhookSender } from '../src/services/release-notification-transp
 import { buildShellModel } from '../src/shell/navigation.js';
 import { formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from '../src/util/date.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
+
 const VIEWS_DIR = fileURLToPath(new URL('../src/views', import.meta.url));
 const BASE = '/settings/release-notifications';
 const CHANNELS = ['email', 'ntfy', 'gotify', 'webhook'];
@@ -148,7 +150,10 @@ describe('settings — Release Notifications HTTP', () => {
     env.addFilter('formatIsoTimestamp', formatIsoTimestamp);
     app.set('view engine', 'njk');
     app.use(express.urlencoded({ extended: true }));
-    const csrf = createDisabledModeCsrfMiddleware({ cookieSecure: false, csrfPepper: 'release-notification-test-pepper' });
+    const csrf = createNativeAuthMiddleware({
+      authority: installationAuthentication(tmpDir).composition().nativeAuthority,
+      cookieOptions: { name: 'cc_session' }, enabled: false,
+    });
     app.use(csrf.exposeCsrfToken);
     app.use(csrf.requireCsrf);
     app.use((req, res, next) => {
@@ -183,8 +188,7 @@ describe('settings — Release Notifications HTTP', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-notification-settings-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     clock = new Date('2026-09-27T12:00:00.000Z');
     notificationService = createReleaseNotificationService({ db, now: () => clock });
     recentResults = createReleaseNotificationRecentResultService({ appMetaRepository: createAppMetaRepository(db) });

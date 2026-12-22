@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
@@ -12,8 +12,8 @@ import {
   RECOVERY_EVIDENCE_PERSISTENCE_FAILED,
 } from '../src/services/processing-recovery-evidence-recorder.js';
 import { createOwnedFile, removeFileIfExactIdentityMatches } from '../src/services/owned-file.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const RECORDER_SOURCE = fileURLToPath(new URL('../src/services/processing-recovery-evidence-recorder.js', import.meta.url));
 const SHA = 'cd'.repeat(32);
 
@@ -83,8 +83,7 @@ describe('processing recovery evidence recorder', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-recorder-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     repo = createProcessingRecoveryEvidenceRepository(db);
     recorder = createProcessingRecoveryEvidenceRecorder({ db, repository: repo });
     assetRepository = createAssetRepository(db);

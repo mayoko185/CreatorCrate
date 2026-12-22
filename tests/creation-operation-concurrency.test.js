@@ -10,13 +10,12 @@ import { fork } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
 import { addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WORKER = new URL('./helpers/creation-orchestration-worker.js', import.meta.url);
 const CHILD = fileURLToPath(new URL('./helpers/creation-orchestration-child.js', import.meta.url));
 const PEPPER = '9'.repeat(64);
@@ -32,8 +31,8 @@ describe('creation orchestration under real contention and crashes (ID-02)', () 
 
   function build(connection) {
     const repository = createCreationOperationRepository(connection);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => T0 });
-    return createCreationOperationOrchestrator({ db: connection, repository, service, adapters: [createWidgetAdapter()] });
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => T0 });
+    return createIssuingOrchestrator({ db: connection, repository, service, adapters: [createWidgetAdapter()] });
   }
   const row = (operationId) => db.prepare('SELECT state FROM creation_operations WHERE operation_id = ?').get(operationId);
 
@@ -67,8 +66,7 @@ describe('creation orchestration under real contention and crashes (ID-02)', () 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-conc-'));
     dbPath = path.join(tmpDir, 'creatorcrate.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     installFixtureSchema(db);
     addShelf(db, 1);
     orchestrator = build(db);

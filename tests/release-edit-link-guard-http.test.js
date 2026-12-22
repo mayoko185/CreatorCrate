@@ -2,14 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createReleaseService } from '../src/services/release-service.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const LOADED_LINK = 'https://example.com/loaded';
 const HELPER_LINK = 'https://example.com/helper';
 
@@ -32,8 +31,7 @@ describe('Edit Release Release-link guard HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-edit-link-guard-'));
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectId = Number(db.prepare(`INSERT INTO projects
       (title, slug, project_dir, description, notes, status, project_type, patreon_url)
       VALUES ('Project', 'project', 'project-dir', '', '', 'tbd', 'images', NULL)`).run().lastInsertRowid);
@@ -47,9 +45,9 @@ describe('Edit Release Release-link guard HTTP', () => {
       applicationLogger: { info: (entry) => activity.push(entry.event) },
       socialPrepSettingsService: { getPlatforms: () => ['x', 'bluesky'] },
     });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { releaseService, appDataRoot, authState: { csrfPepper } });
+      { releaseService, appDataRoot, authentication });
     app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
     releaseService.updateRelease(releaseId, { selectedPlatforms: ['x'] });

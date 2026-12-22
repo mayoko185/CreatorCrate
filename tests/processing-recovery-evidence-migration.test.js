@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '045_add_processing_recovery_evidence.sql';
@@ -76,9 +77,8 @@ describe('processing recovery evidence migration', () => {
 
   it('adds empty tables to an existing 044 database without touching existing rows', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-migration-'));
-    db = openDatabase(path.join(tmpDir, 'legacy.sqlite'));
     const legacyDir = createPreMigrationsDir(tmpDir);
-    runMigrations(db, legacyDir);
+    db = openMigratedDatabase(path.join(tmpDir, 'legacy.sqlite'), legacyDir);
     expect(db.prepare('SELECT MAX(filename) FROM schema_migrations').pluck().get())
       .toBe('044_add_generated_output_provenance.sql');
 
@@ -86,8 +86,8 @@ describe('processing recovery evidence migration', () => {
     const assetId = insertAsset(db, projectId, 'art/cover.png');
     const assetBefore = db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId);
 
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId)).toEqual(assetBefore);
     expect(db.prepare('SELECT COUNT(*) FROM processing_recovery_mutation_groups').pluck().get()).toBe(0);
@@ -99,8 +99,7 @@ describe('processing recovery evidence migration', () => {
 
   it('creates the expected columns, keys, and indexes on a fresh database', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-migration-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
 
     const shape = (table) => db.prepare(`PRAGMA table_info(${table})`).all()
       .map(({ name, type, notnull, pk }) => ({ name, type, notnull, pk }));
@@ -165,8 +164,7 @@ describe('processing recovery evidence migration', () => {
 
   it('enforces controlled values, exact-identity text, and project-consistent groups', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-migration-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     const first = insertProject(db, 'first');
     const second = insertProject(db, 'second');
 
@@ -201,8 +199,7 @@ describe('processing recovery evidence migration', () => {
 
   it('keeps evidence on asset deletion, blocks deleting a referenced group, and cascades with the project', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-evidence-migration-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     const first = insertProject(db, 'first');
     const second = insertProject(db, 'second');
     const assetId = insertAsset(db, first, 'art/cover.png');

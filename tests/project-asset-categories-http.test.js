@@ -12,17 +12,17 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { ProjectAssetCategoryError } from '../src/services/project-asset-category-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import request from 'supertest';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 
 function setupTmp() {
@@ -32,8 +32,7 @@ function setupTmp() {
   const projectsRoot = path.join(tmpDir, 'projects');
   fs.mkdirSync(projectsRoot, { recursive: true });
   const databasePath = path.join(appDataRoot, 'creatorcrate.db');
-  const db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(databasePath);
   return { tmpDir, appDataRoot, projectsRoot, databasePath, db };
 }
 
@@ -64,7 +63,7 @@ function categoryReleasePath(projectId, categoryId) {
 
 // ID-06.3: category Release creation requires a creation ticket, so these
 // apps get the app data root and CSRF pepper the creation ledger needs.
-const KEYED_APP_OPTIONS = (ctx) => ({ appDataRoot: ctx.appDataRoot, authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+const KEYED_APP_OPTIONS = (ctx) => ({ appDataRoot: ctx.appDataRoot, authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
 
 // ID-06.3: category Release creation requires a creation ticket.
 async function issueCategoryReleaseTicket(agent, csrfToken, projectId, categoryId) {

@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
@@ -15,8 +14,7 @@ import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createBookService } from '../src/services/book-service.js';
 import { createChapterService } from '../src/services/chapter-service.js';
 import { createNoteService } from '../src/services/note-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Notes hierarchy activity logging', () => {
   let tmpDir;
@@ -34,8 +32,7 @@ describe('Notes hierarchy activity logging', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-notes-activity-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     bookRepository = createBookRepository(db);
     bookContentRepository = createBookContentRepository(db);
     chapterRepository = createChapterRepository(db);

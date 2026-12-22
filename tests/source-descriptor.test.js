@@ -21,9 +21,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { openAssetFile, closeAssetFile } from '../src/storage/asset-file.js';
@@ -33,8 +32,7 @@ import {
   PreviewError,
   _lockCountForTests,
 } from '../src/services/preview-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 // ─── Fixture helpers ──────────────────────────────────────────────────────
 
@@ -66,8 +64,7 @@ function makeHarness() {
   fs.mkdirSync(previewRoot, { recursive: true });
 
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = openDatabase(dbPath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(dbPath);
 
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);

@@ -2,25 +2,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
 import { isBookMultipartRequest } from '../src/middleware/book-upload-lifetime.js';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { BOOK_TRANSFER_LIMITS } from '../src/services/book-transfer-limits.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/middleware/book-import-multipart.js', async (importOriginal) => {
   const actual = await importOriginal();
   return { ...actual, parseBookImportUpload: vi.fn(actual.parseBookImportUpload) };
 });
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function deferred() {
   let resolve;
@@ -57,8 +55,7 @@ describe('Book import HTTP contract', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(previewRoot, { recursive: true });
     fs.mkdirSync(exportRoot, { recursive: true });
-    const db = openDatabase(path.join(dir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(dir, 'test.db'));
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       { appDataRoot: dir, authConfig: AUTH_CONFIG, bookExportTempRoot: exportRoot, ...opts },

@@ -6,16 +6,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import {
   attemptRegistration, createRegistrationReceipts, MAX_REGISTRATION_REPLY_BYTES,
 } from '../src/native/registration-receipts.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
 const SRC = fileURLToPath(new URL('../src', import.meta.url));
 const OP = '0123456789abcdef0123456789abcd01';
 const PERMIT = 'aa'.repeat(16);
@@ -69,9 +68,7 @@ const nativeState = () => ({
 });
 
 beforeEach(() => {
-  db = openDatabase(':memory:');
-  runMigrations(db, MIGRATIONS_DIR);
-  db.exec(fs.readFileSync(CANDIDATE, 'utf8'));
+  db = openTestDatabase();
   projectId = createProjectRepository(db).create({
     title: 'Registration', slug: 'registration', description: '', notes: '', status: 'planned', projectType: 'images',
   }).id;

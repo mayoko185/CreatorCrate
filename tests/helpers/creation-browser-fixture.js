@@ -9,14 +9,15 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import nunjucks from 'nunjucks';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
+import { createApp } from './app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { prepareNativeCreationForm, runCreationDelivery } from '../../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../../src/middleware/creation-operation-transport.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from './auth.js';
 import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './creation-fixture-domain.js';
+import { graphCreation, installationAuthentication } from './native-authentication-double.js';
+import { openTestDatabase } from './database.js';
 
 export const PRODUCTION_CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; "
   + "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
@@ -97,7 +98,7 @@ function fixtureRouter(getApp, hooks) {
   router.post('/fixture/shelves/1/widgets', async (req, res) => {
     const native = !req.get('Idempotency-Key') && req.is('application/x-www-form-urlencoded') === 'application/x-www-form-urlencoded';
     await hooks.beforeDelivery?.(req);
-    const result = runCreationDelivery({
+    const result = await runCreationDelivery({
       orchestrator: getApp().locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       input: separateCreationTransport(req.body),
       native: native ? { fallbackLocation: '/fixture/shelves/1' } : null,
@@ -112,9 +113,14 @@ function fixtureRouter(getApp, hooks) {
     if (!widget) return res.status(404).send('missing');
     return res.type('html').send(nunjucks.renderString(`{% extends "layout.njk" %}{% set page_title = "Widget" %}{% block content %}<h2 data-widget-page="{{ id }}">{{ title }}</h2>{% endblock %}`, { ...app.locals, ...res.locals, ...widget }));
   });
-  router.get('/fixture/shelves/1/widgets/new', (req, res) => {
+  // Core issues only to a CSRF-verified request, so a fresh form is prepared by POST.
+  router.get('/fixture/shelves/1/widgets/new', (req, res, next) => {
+    if (typeof req.query.resumeOperation === 'string') return next();
+    return res.type('html').send(nunjucks.renderString(`{% extends "layout.njk" %}{% set page_title = "Native widget" %}{% block content %}<form method="post" action="/fixture/shelves/1/widgets/new"><input type="hidden" name="_csrf" value="{{ _csrf }}"><button class="button button-primary" type="submit">Start</button></form>{% endblock %}`, { ...getApp().locals, ...res.locals }));
+  });
+  router.all('/fixture/shelves/1/widgets/new', async (req, res) => {
     const app = getApp();
-    const prepared = prepareNativeCreationForm({
+    const prepared = await prepareNativeCreationForm({
       orchestrator: app.locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       resumeOperationId: typeof req.query.resumeOperation === 'string' ? req.query.resumeOperation : null,
     });
@@ -175,10 +181,9 @@ export async function withCreationFixture(page, run, { hooks = {}, shots, eviden
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
     installFixtureSchema(db);
     addShelf(db, 1);
     let app;
@@ -187,10 +192,11 @@ export async function withCreationFixture(page, run, { hooks = {}, shots, eviden
       describeScope: () => 'Shelf 1',
       nativeFormLocation: ({ operationId }) => `/fixture/shelves/1/widgets/new?resumeOperation=${operationId}`,
     });
+    const authentication = installationAuthentication('e'.repeat(64));
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: 'e'.repeat(64) },
+      authentication,
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
       creationOperationAdapters: [adapter],
@@ -227,7 +233,7 @@ export async function withCreationFixture(page, run, { hooks = {}, shots, eviden
     const dialog = page.locator('#widget-create-dialog');
     const panel = dialog.locator('[data-creation-recovery]');
     const t = {
-      app, db, origin, page, posts, navigations, errors, consoleErrors, network, dialog, panel,
+      app, db, creation: graphCreation(app, { database: db, installation: authentication }), origin, page, posts, navigations, errors, consoleErrors, network, dialog, panel,
       title: dialog.locator('#widget-title'),
       part1: dialog.locator('#widget-part-1'),
       part2: dialog.locator('#widget-part-2'),

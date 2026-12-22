@@ -3,13 +3,13 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { buildBookPrimaryImageModel, resolveBookPrimaryImageMedia } from '../src/services/primary-image-presenter.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function captureChapterDetailLocals(app) {
   const renders = [];
@@ -28,8 +28,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
   let tmp, db, app, agent, record, book, sourceFile;
   beforeEach(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp7c2-'));
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') }, {
       appDataRoot: tmp, authConfig: AUTH_CONFIG,
     });

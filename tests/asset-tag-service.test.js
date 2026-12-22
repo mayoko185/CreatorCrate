@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import {
@@ -12,8 +11,8 @@ import {
   AssetTagValidationError,
   TagNotFoundError,
 } from '../src/services/asset-tag-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MISSING_ID = 999999;
 const INVALID_IDS = [
   undefined,
@@ -37,8 +36,7 @@ describe('asset tag service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-tag-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     assetRepository = createAssetRepository(db);
     tagRepository = createTagRepository(db);
     service = createAssetTagService({ tagRepository, assetRepository });

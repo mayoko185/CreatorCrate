@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
@@ -18,8 +17,8 @@ import {
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const SIGNING_KEY = Buffer.from('creatorcrate-auto-rename-execution-test-key');
 
 function validProjectInput(overrides = {}) {
@@ -124,8 +123,7 @@ describe('category-scoped Auto Rename execution', () => {
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
 
-    const db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const assetCategoryRepository = createAssetCategoryRepository(db);
     const assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
     const assetCategoryService = createAssetCategoryService(assetCategoryRepository);

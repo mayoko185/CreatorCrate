@@ -6,20 +6,19 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createCreationOperationRepository,
   CreationOperationValidationError,
   CreationOperationIntegrityError,
   readCreationGeneration,
-  rotateCreationGenerationForRestore,
   serializeResultRefs,
   MAX_RESULT_REFS,
 } from '../src/data/creation-operation-repository.js';
+import { rotateRestoredGeneration } from './helpers/native-restore-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WORKER = new URL('./helpers/creation-operation-contention-worker.js', import.meta.url);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -64,8 +63,7 @@ describe('creation-operation repository', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-repo-'));
     dbPath = path.join(tmpDir, 'creatorcrate.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     repo = createCreationOperationRepository(db);
     generation = repo.getCurrentGeneration();
   });
@@ -224,7 +222,7 @@ describe('creation-operation repository', () => {
       const issuedBefore = issue();
       const admittedBefore = issue();
       accept(admittedBefore);
-      rotateCreationGenerationForRestore(db, { randomBytes: crypto.randomBytes });
+      rotateRestoredGeneration(db);
       expect(accept(issuedBefore)).toMatchObject({ status: 'generation-fenced' });
       expect(commit(admittedBefore)).toMatchObject({ transitioned: false, status: 'generation-fenced' });
       expect(repo.close({ ...admittedBefore, expectedState: 'accepted', outcomeCode: 'X', now: T0 + 3 }))

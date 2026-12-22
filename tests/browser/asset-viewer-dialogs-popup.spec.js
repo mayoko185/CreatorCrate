@@ -2,15 +2,13 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../../src/app.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
+import { openTestDatabase } from '../helpers/database.js';
 
 async function openFixture(page, { releaseDropdowns = false, releaseDetails = false, noAssets = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-info-card-browser-'));
@@ -18,14 +16,13 @@ async function openFixture(page, { releaseDropdowns = false, releaseDetails = fa
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper } },
+      { appDataRoot, authentication },
     );
     const project = app.locals.projectService.create({
       title: 'Popup Browser Project',

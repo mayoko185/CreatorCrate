@@ -297,7 +297,7 @@ test.describe('ID-F2 F4 — every unresolved operation is discoverable', () => {
         headers: { Accept: 'application/json', 'X-CSRF-Token': csrf }, data: { operationType: WIDGET_TYPE, scope: shelfScope(1) },
       })).json()).creation;
       const ownerKey = t.db.prepare('SELECT owner_key FROM creation_operations WHERE operation_id = ?').pluck().get(issued.operationId);
-      const orchestrator = t.app.locals.creationOperationOrchestrator;
+      const { orchestrator } = t.creation;
       const admit = (ticket) => orchestrator.admit({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket, input: { title: 'Unresolved', parts: [] } });
       const ids = [issued.operationId];
       expect(admit(issued.ticket).disposition).toBe('admitted');
@@ -385,7 +385,7 @@ test.describe('ID-F2 F4 — every unresolved operation is discoverable', () => {
         headers: { Accept: 'application/json', 'X-CSRF-Token': csrf }, data: { operationType: WIDGET_TYPE, scope: shelfScope(1) },
       })).json()).creation;
       const ownerKey = t.db.prepare('SELECT owner_key FROM creation_operations WHERE operation_id = ?').pluck().get(first.operationId);
-      const orchestrator = t.app.locals.creationOperationOrchestrator;
+      const { orchestrator } = t.creation;
       const admit = (ticket, title) => orchestrator.admit({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket, input: { title, parts: [] } });
       admit(first.ticket, 'Candidate 0');
       const tickets = new Map([[first.operationId, first.ticket]]);

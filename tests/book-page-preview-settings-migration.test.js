@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '030_add_book_page_preview_settings.sql';
@@ -33,9 +34,8 @@ describe('Book Page-preview settings migration (030)', () => {
   });
 
   it('upgrades an existing pre-030 database without backfilling settings', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
     const pre030 = copyPre030Migrations(tmpDir);
-    runMigrations(db, pre030);
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), pre030);
     const bookId = Number(db.prepare(
       'INSERT INTO books (title, sort_order) VALUES (?, ?)'
     ).run('Existing Book', 0).lastInsertRowid);
@@ -45,7 +45,7 @@ describe('Book Page-preview settings migration (030)', () => {
     `).run(bookId).lastInsertRowid);
 
     fs.copyFileSync(path.join(MIGRATIONS_DIR, MIGRATION_FILENAME), path.join(pre030, MIGRATION_FILENAME));
-    runMigrations(db, pre030);
+    db = migrateDatabase(db, pre030);
 
     expect(db.prepare('SELECT * FROM book_page_preview_settings').all()).toEqual([]);
     expect(db.prepare('SELECT * FROM book_page_preview_pages').all()).toEqual([]);
@@ -57,8 +57,7 @@ describe('Book Page-preview settings migration (030)', () => {
   });
 
   it('enforces schema constraints and cascade cleanup', () => {
-    db = openDatabase(path.join(tmpDir, 'constraints.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'constraints.db'));
     const bookId = Number(db.prepare(
       'INSERT INTO books (title, sort_order) VALUES (?, ?)'
     ).run('Book', 0).lastInsertRowid);

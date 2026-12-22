@@ -37,12 +37,3 @@ export function isProjectOptionCatalogueV1DocumentValid(document) {
 
   return true;
 }
-
-export function isProjectOptionCatalogueV1SerializedValid(serialized) {
-  if (typeof serialized !== 'string') return false;
-  try {
-    return isProjectOptionCatalogueV1DocumentValid(JSON.parse(serialized));
-  } catch {
-    return false;
-  }
-}

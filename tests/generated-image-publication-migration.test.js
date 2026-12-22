@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '041_add_generated_image_publications.sql';
@@ -35,8 +36,7 @@ describe('generated-image publication migration', () => {
 
   it('adds empty publication tables to an existing database without touching assets', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-generated-publication-'));
-    db = openDatabase(path.join(tmpDir, 'legacy.sqlite'));
-    runMigrations(db, createPreMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'legacy.sqlite'), createPreMigrationsDir(tmpDir));
 
     const projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status, project_type)
@@ -50,8 +50,8 @@ describe('generated-image publication migration', () => {
     const assetBefore = db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId);
 
     // No preview/project roots exist here: the migration must not need them.
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId)).toEqual(projectBefore);
     expect(db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId)).toEqual(assetBefore);
@@ -64,8 +64,7 @@ describe('generated-image publication migration', () => {
 
   it('creates keys, ownership foreign keys, and value constraints', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-generated-publication-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
 
     const keys = (table) => db.prepare(`PRAGMA table_info(${table})`).all()
       .filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => column.name);

@@ -3,10 +3,9 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
 import { createWatermarkRepository } from '../src/data/watermark-repository.js';
@@ -42,6 +41,7 @@ import { processingRecoveryEvidenceDependencies } from './helpers/processing-rec
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { stagingWorkspaces, stageNames, stageArtifact } from './helpers/processing-staging.js';
 import * as ownedPathContent from '../src/services/owned-path-content.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function createAssetProcessingService(dependencies) {
   const service = createAssetProcessingServiceRaw({
@@ -69,8 +69,6 @@ function createAssetProcessingPlanner(dependencies) {
     },
   };
 }
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function projectInput(title = 'Watermark Project') {
   return {
@@ -644,8 +642,7 @@ describe('watermark asset processing', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-watermark-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     generatedArtifactRepository = createGeneratedArtifactRepository(db);

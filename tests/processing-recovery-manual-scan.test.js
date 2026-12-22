@@ -4,9 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
@@ -21,10 +20,10 @@ import {
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createManualScanAcceptanceAuthority } from '../src/services/manual-scan-acceptance.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TOKEN = '0123456789abcdef';
 const RUN = 'run-wp8b';
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -170,8 +169,7 @@ describe('WP8B manual-scan recovery acceptance', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp8b-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
     repo = createProcessingRecoveryEvidenceRepository(db);
     gate = createProcessingRecoveryGateRepository(db);
     coordinator = createProjectOperationCoordinator();
@@ -301,7 +299,7 @@ describe('WP8B manual-scan recovery acceptance', () => {
       // Reviewer reproduction against the rooted application's own Recovery Evidence service.
       const app = createApp(
         { appName: 'CreatorCrate', db, projectsRoot },
-        { appDataRoot: tmpDir, projectOperationCoordinator: coordinator, authState: { csrfPepper: 'a'.repeat(64) } },
+        { appDataRoot: tmpDir, projectOperationCoordinator: coordinator, authentication: installationAuthentication('a'.repeat(64)) },
       );
       const appService = app.locals.processingRecoveryEvidenceService;
       const backup = addPrivate();
@@ -916,12 +914,12 @@ describe('WP8B manual-scan recovery acceptance', () => {
     async function startApp() {
       app = createApp(
         { appName: 'CreatorCrate', db, projectsRoot },
-        { appDataRoot: tmpDir, projectOperationCoordinator: coordinator, authState: { csrfPepper: 'a'.repeat(64) } },
+        { appDataRoot: tmpDir, projectOperationCoordinator: coordinator, authentication: installationAuthentication('a'.repeat(64)) },
       );
       agent = request.agent(app);
       const response = await agent.get(`/projects/${projectA.id}/assets/processing/recovery`).expect(200);
       const cookie = response.headers['set-cookie'].find((value) => value.startsWith('cc_csrf_anon='));
-      csrf = deriveDisabledModeCsrfToken('a'.repeat(64), decodeURIComponent(cookie.split(';')[0].split('=')[1]));
+      csrf = installationAuthentication('a'.repeat(64)).visitorToken(decodeURIComponent(cookie.split(';')[0].split('=')[1]));
     }
 
     const scan = (suffix, body = {}, project = projectA) => agent.post(`/projects/${project.id}/scan${suffix}`)

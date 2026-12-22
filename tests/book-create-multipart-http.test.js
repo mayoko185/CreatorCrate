@@ -5,21 +5,22 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { admitBookUpload } from '../src/middleware/book-upload-lifetime.js';
-import { createApp } from '../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { issueCreationTicket, keyedBookPost } from './helpers/keyed-creation-post.js';
 import { BookValidationError } from '../src/services/book-service.js';
 import { createBookWithUploadedCover as createBookWithUploadedCoverHandler } from '../src/middleware/book-create-multipart.js';
 import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, setWebpCanvas, webpChunks } from './helpers/animated-webp.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/book-cover-multipart.js', async (original) => {
   const actual = await original();
@@ -40,10 +41,9 @@ describe('WP7D2A New Book multipart HTTP', () => {
   let tmp, db, app, agent, csrfToken, bytes;
   beforeEach(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp7d2a-'));
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') }, {
-      appDataRoot: tmp, authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) },
+      appDataRoot: tmp, authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)),
     });
     ({ agent, csrfToken } = await authenticate(app));
     bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();

@@ -2,16 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
 import {
   createProcessingPresetService,
   ProcessingPresetServiceError,
 } from '../src/services/processing-preset-service.js';
 import { applyPromptRules } from '../src/services/workflow-prompt-editor.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('processing preset service', () => {
   let tmpDir;
@@ -21,8 +19,7 @@ describe('processing preset service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-preset-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createProcessingPresetRepository(db);
     service = createProcessingPresetService({ repository });
   });

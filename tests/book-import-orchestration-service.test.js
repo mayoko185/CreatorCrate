@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
@@ -11,7 +10,7 @@ import {
 } from '../src/data/book-import-association-repository.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import {
   createBookImportAssociationPersistenceService,
@@ -21,8 +20,8 @@ import {
 } from '../src/services/book-import-orchestration-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WHEN = '2026-09-18 12:00:00';
 
 function projectLocator(slug = 'portable-project') {
@@ -104,8 +103,7 @@ describe('Book import orchestration', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-import-orchestration-'));
     managedRoot = path.join(tmpDir, 'managed');
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     managedImages = createManagedImageService({
       managedAssetRoot: managedRoot,
       managedAssetRepository: createManagedAssetRepository(db),

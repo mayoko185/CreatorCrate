@@ -3,13 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import {
   parseBookImportArchive,
   planBookImportTitles,
@@ -23,8 +22,8 @@ import { validateManagedImageBuffer } from '../src/services/managed-image-servic
 import { makeAnimatedWebp, makeSolidAnimatedWebp, setWebpCanvas,
   webpChunks } from './helpers/animated-webp.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WHEN = '2026-09-18 10:00:00';
 
 function associations() {
@@ -158,8 +157,7 @@ describe('Book import parser', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'exports'), { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'previews') },
       { appDataRoot, bookExportTempRoot: path.join(tmpDir, 'exports'), mediaService: {

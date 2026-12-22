@@ -8,13 +8,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
 import {
-  createCreationOperationOrchestrator,
   CreationExecutionScopeError,
   CreationRefusal,
 } from '../src/services/creation-operation-orchestrator.js';
@@ -22,8 +19,9 @@ import { leadingSqlKeyword, openCreationDatabaseScope } from '../src/services/cr
 import {
   addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE,
 } from './helpers/creation-fixture-domain.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '3'.repeat(64);
 const T0 = 1_800_000_000_000;
 const SCOPE = shelfScope(1);
@@ -41,8 +39,8 @@ describe('transaction-scoped adapter access (ID-F1 / F2)', () => {
 
   function build(adapter) {
     const repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => T0 });
-    orchestrator = createCreationOperationOrchestrator({
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => T0 });
+    orchestrator = createIssuingOrchestrator({
       db, repository, service, adapters: [adapter],
       applicationLogger: { error: (r) => logged.push(r), warn: (r) => logged.push(r) },
     });
@@ -78,8 +76,7 @@ describe('transaction-scoped adapter access (ID-F1 / F2)', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-creation-scope-'));
-    db = openDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
     installFixtureSchema(db);
     addShelf(db, 1);
     logged = [];

@@ -3,11 +3,10 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 const DOWNLOAD_PATH = '/downloads/creatorcrate-open-locally-setup.exe';
 const INSTALLER_FILENAME = 'CreatorCrate.OpenLocally-Setup.exe';
@@ -21,8 +20,7 @@ describe('downloads — Open locally installer HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-downloads-'));
     downloadsRoot = path.join(tmpDir, 'downloads');
     fs.mkdirSync(downloadsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
   });
 
   afterEach(() => {

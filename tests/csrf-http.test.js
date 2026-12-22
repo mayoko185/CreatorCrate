@@ -11,19 +11,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { AUTH_CONFIG, TEST_PASSWORD, authenticate, extractCsrfToken, requestLoginPage, countTotalCsrfInputs } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function insertProject(db, title) {
   return db
     .prepare(
-      `INSERT INTO projects (title, slug, description, notes, status, patreon_url)
-       VALUES (?, ?, '', '', 'tbd', NULL)`
+      `INSERT INTO projects (title, slug, description, notes, status, patreon_url, project_type)
+       VALUES (?, ?, '', '', 'tbd', NULL, 'images')`
     )
     .run(title, title.toLowerCase().replace(/\s+/g, '-')).lastInsertRowid;
 }
@@ -39,8 +40,7 @@ describe('CSRF protection — authenticated mutations', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-csrf-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG });
     const result = await authenticate(app);
     agent = result.agent;
@@ -71,7 +71,7 @@ describe('CSRF protection — authenticated mutations', () => {
   it('rejects backup creation POST without CSRF token', async () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const backupService = createBackupService({ appDataRoot, databasePath: path.join(tmpDir, 'test.db'), migrationsDir: MIGRATIONS_DIR });
+    const backupService = createNativeRestoreDouble({ appDataRoot, databasePath: path.join(tmpDir, 'test.db'), migrationsDir: MIGRATIONS_DIR });
     const maintenanceState = { active: false };
     const backupApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
@@ -141,8 +141,7 @@ describe('CSRF — login form has pre-auth CSRF token', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-csrf-login-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG });
   });
 
@@ -207,10 +206,9 @@ describe('CSRF — every mutating form has exactly one token', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     const databasePath = path.join(appDataRoot, 'creatorcrate.db');
 
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     maintenanceState = { active: false };
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
 
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
@@ -274,7 +272,7 @@ describe('CSRF protection — authentication disabled', () => {
   let appDataRoot;
   let db;
   let app;
-  let csrfPepper;
+  let authentication;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-csrf-disabled-'));
@@ -282,10 +280,9 @@ describe('CSRF protection — authentication disabled', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(appDataRoot, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    csrfPepper = ensureAuthEnablement(appDataRoot).csrfPepper;
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authState: { csrfPepper }, appDataRoot });
+    db = openTestDatabase(path.join(appDataRoot, 'test.db'));
+    authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authentication, appDataRoot });
   });
 
   afterEach(() => {
@@ -331,7 +328,7 @@ describe('CSRF protection — authentication disabled', () => {
       .expect(403);
   });
 
-  it('the same token survives a fresh app instance built from the persisted pepper (restart-equivalent)', async () => {
+  it('the same token survives a fresh app instance of the same installation (restart-equivalent)', async () => {
     const agent = request.agent(app);
     // /settings/security is the one page reliably rendering a form (the
     // enable-authentication form) while auth is disabled.
@@ -339,13 +336,11 @@ describe('CSRF protection — authentication disabled', () => {
     const csrfToken = extractCsrfToken(page.text);
     const cookieHeader = page.headers['set-cookie'].find((c) => c.startsWith('cc_csrf_anon='));
 
-    // Simulate a process restart: a brand-new createApp call re-reading the
-    // same persisted pepper from disk, rather than reusing the in-memory one.
-    const restartedPepper = ensureAuthEnablement(appDataRoot).csrfPepper;
-    expect(restartedPepper).toBe(csrfPepper);
+    // Simulate a process restart: a brand-new graph of the same installation.
+    // Core's own persistence of the secret is accepted against real Core.
     const restartedApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { authState: { csrfPepper: restartedPepper }, appDataRoot }
+      { authentication: installationAuthentication(appDataRoot), appDataRoot }
     );
 
     await request(restartedApp)

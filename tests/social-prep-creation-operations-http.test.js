@@ -8,10 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { digestToken } from '../src/services/social-prep-tokens.js';
 import { formatSocialPrepTimestamp } from '../src/data/social-prep-repository.js';
 import {
@@ -19,8 +18,9 @@ import {
   SOCIAL_PREP_REISSUE_OPERATION as REISSUE,
 } from '../src/services/social-prep-creation-operations.js';
 import { AUTH_CONFIG, TEST_USERNAME, authenticate } from './helpers/auth.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '9'.repeat(64);
 const T0 = 1_800_000_000_000;
 const AUTH = { enabled: true, authenticated: true, username: TEST_USERNAME };
@@ -83,14 +83,15 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
     ]);
   }
 
+  const direct = () => graphCreation(app, { database: db, installation: PEPPER, now: () => T0 }).orchestrator;
+
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id11b1-http-'));
     const appDataRoot = path.join(tmpDir, 'app');
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(appDataRoot);
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     const projectId = Number(db.prepare(
       "INSERT INTO projects (title, slug, description, notes, status, project_type, patreon_url) VALUES ('Project', 'project', '', '', 'tbd', 'images', NULL)",
     ).run().lastInsertRowid);
@@ -102,7 +103,7 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: PEPPER },
+      authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
@@ -181,7 +182,7 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
   });
 
   it('serializes concurrent deliveries of one ticket: one execution, its own launch only', async () => {
-    const orchestrator = app.locals.creationOperationOrchestrator;
+    const orchestrator = direct();
     const ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
     const op = await issue();
     const launch = (hash) => ({ intentHash: hash, expiresAt: formatSocialPrepTimestamp(new Date(Date.now() + 15 * 60_000)) });
@@ -254,7 +255,7 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
 
   it('orders redemption against a keyed reissue: whichever commits first wins, nothing is minted twice', async () => {
     // Redemption first: the admitted reissue becomes a definitive refusal.
-    const orchestrator = app.locals.creationOperationOrchestrator;
+    const orchestrator = direct();
     const ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
     const original = await activate((await issue()).ticket).expect(201);
     const op = await issue(REISSUE);

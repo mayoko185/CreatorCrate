@@ -51,7 +51,8 @@ vi.mock('../src/services/cbr-cb7-page-reader.js', async (original) => {
   } };
 });
 
-const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
+const { closeDatabase } = await import('../src/db.js');
+const { openTestDatabase } = await import('./helpers/database.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
 const { createAssetRepository } = await import('../src/data/asset-repository.js');
 const { createPreviewService } = await import('../src/services/preview-service.js');
@@ -63,7 +64,6 @@ const { projectImageGeneratedOutput } = await import('../src/services/project-im
 const { encodeImageDerivative, generateDerivative } = await import('../src/services/image-derivative.js');
 const SevenZip = createRequire(import.meta.url)('7z-wasm');
 const fixtures = fileURLToPath(new URL('./fixtures/comic-archives/', import.meta.url));
-const migrations = fileURLToPath(new URL('../migrations/', import.meta.url));
 const policy = { thumbnail: { format: 'webp', webpQuality: 23, maxDimension: 128 },
   preview: { format: 'png', webpQuality: 91, maxDimension: 1024 } };
 const output = projectImageGeneratedOutput(policy, false);
@@ -90,8 +90,7 @@ beforeEach(() => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-cover-input-'));
   const projectsRoot = path.join(root, 'projects');
   fs.mkdirSync(projectsRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, migrations);
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const projectRepo = createProjectRepository(db);
   let project = projectRepo.create({ title: 'Cover input', projectType: 'images', slug: 'cover-input',
     description: '', notes: '', status: 'tbd', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null });

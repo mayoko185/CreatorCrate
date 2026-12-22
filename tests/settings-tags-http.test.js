@@ -2,14 +2,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { TAG_NAME_MAX } from '../src/services/tag-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
 
 function activeNavKeys(html, expectedCurrentSettingsChild) {
@@ -48,10 +48,9 @@ describe('settings — tags HTTP', () => {
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-tags-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     // Creation operations need the installation secret (Create a tag requires a key).
-    const app = createApp({ appName: APP_NAME, db }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+    const app = createApp({ appName: APP_NAME, db }, { authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
     ({ agent, csrfToken } = await authenticate(app));
   });
 

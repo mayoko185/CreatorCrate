@@ -15,11 +15,11 @@
  * orchestrator (services/creation-operation-orchestrator.js).
  *
  * Every response is `Cache-Control: no-store`. Tickets are never placed in a
- * URL and never logged; owner identity is derived from the request context
- * (operator username or disabled-mode visitor cookie), never from input.
+ * URL and never logged; owner identity is established by the native
+ * authentication owner from the request's own evidence (its session, or the
+ * disabled-mode visitor cookie), never from input.
  */
 import express from 'express';
-import { readDisabledModeVisitorSecret } from '../middleware/csrf.js';
 import {
   CREATION_REPLAYED_HEADER,
   extractCreationTicket,
@@ -28,10 +28,10 @@ import {
 import { decodeRecoveryCursor, DEFAULT_RECOVERY_LIMIT } from '../services/creation-operation-orchestrator.js';
 import { NativeAuthorityUnavailableError } from '../auth/native-authority.js';
 
-// The connected composition's native creation operations
-// (services/native-creation-operations.js), when this graph has them.
+// The graph's native creation operations (services/native-creation-operations.js):
+// the only source of owner keys, ticket verifications, fingerprints and tickets.
 function nativeOperations(req) {
-  return req.app?.locals?.nativeCreationOperations ?? null;
+  return req.app.locals.nativeCreationOperations;
 }
 
 // A native delivery that could not be decided: unavailability is presented
@@ -211,11 +211,6 @@ function presentationFields(presentation, disposition) {
   return Object.fromEntries(Object.entries(extra).filter(([key]) => !RESERVED_BODY_FIELDS.has(key)));
 }
 
-/** The request's pseudonymous owner key, or null. */
-export function requestCreationOwner(orchestrator, req, res) {
-  return orchestrator.resolveOwnerKey({ auth: res.locals.auth, visitorSecret: readDisabledModeVisitorSecret(req) });
-}
-
 /**
  * Shared keyed-delivery flow for a domain creation route (compatibility
  * contract). The route supplies its authoritative canonical `scope`, its
@@ -245,36 +240,22 @@ export function runCreationDelivery({
   if (extracted.error) {
     return sendCreationDisposition(req, res, { disposition: 'ticket-invalid', code: extracted.error }, { native });
   }
-  if (!adapter || !orchestrator.isAvailable()) return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
-  const operations = nativeOperations(req);
-  if (operations) {
-    const fullContext = { ...context, auth: res.locals.auth };
-    return (async () => {
-      const { orchestrator: scoped, ownerKey: owner } = await operations.forRequest(req, {
-        tickets: [extracted.ticket], fallback: { operationType, scope },
-        deliveries: [{ operationType, scope, input, context: fullContext }],
-      });
-      if (!owner) return sendCreationDisposition(req, res, { disposition: 'no-owner' }, { native });
-      const delivered = scoped.deliver({ ticket: extracted.ticket, ownerKey: owner, operationType, scope, input, context: fullContext });
-      if (afterDelivery) {
-        try {
-          afterDelivery(delivered);
-        } catch { /* Best-effort work must never change the delivered outcome. */ }
-      }
-      return sendCreationDisposition(req, res, delivered, { native, presentation });
-    })().catch((error) => nativeFailure(req, res, error, { native }));
-  }
-  const ownerKey = requestCreationOwner(orchestrator, req, res);
-  if (!ownerKey) return sendCreationDisposition(req, res, { disposition: 'no-owner' }, { native });
-  const disposition = orchestrator.deliver({
-    ticket: extracted.ticket, ownerKey, operationType, scope, input, context: { ...context, auth: res.locals.auth },
-  });
-  if (afterDelivery) {
-    try {
-      afterDelivery(disposition);
-    } catch { /* Best-effort work must never change the delivered outcome. */ }
-  }
-  return sendCreationDisposition(req, res, disposition, { native, presentation });
+  if (!adapter) return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
+  const fullContext = { ...context, auth: res.locals.auth };
+  return (async () => {
+    const { orchestrator: scoped, ownerKey } = await nativeOperations(req).forRequest(req, {
+      tickets: [extracted.ticket], fallback: { operationType, scope },
+      deliveries: [{ operationType, scope, input, context: fullContext }],
+    });
+    if (!ownerKey) return sendCreationDisposition(req, res, { disposition: 'no-owner' }, { native });
+    const disposition = scoped.deliver({ ticket: extracted.ticket, ownerKey, operationType, scope, input, context: fullContext });
+    if (afterDelivery) {
+      try {
+        afterDelivery(disposition);
+      } catch { /* Best-effort work must never change the delivered outcome. */ }
+    }
+    return sendCreationDisposition(req, res, disposition, { native, presentation });
+  })().catch((error) => nativeFailure(req, res, error, { native }));
 }
 
 /**
@@ -297,22 +278,17 @@ export async function runNativeCreationDelivery({
     return sendCreationDisposition(req, res, { disposition: adapter ? 'key-required' : 'unavailable' });
   }
   if (extracted.error) return sendCreationDisposition(req, res, { disposition: 'ticket-invalid', code: extracted.error });
-  if (!adapter || !orchestrator.isAvailable()) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+  if (!adapter) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
   const fullContext = { ...context, auth: res.locals.auth };
-  let scoped = orchestrator;
+  let scoped;
   let ownerKey;
-  const operations = nativeOperations(req);
-  if (operations) {
-    try {
-      ({ orchestrator: scoped, ownerKey } = await operations.forRequest(req, {
-        tickets: [extracted.ticket], fallback: { operationType, scope },
-        deliveries: [{ operationType, scope, input, context: fullContext }],
-      }));
-    } catch (error) {
-      return nativeFailure(req, res, error, {});
-    }
-  } else {
-    ownerKey = requestCreationOwner(orchestrator, req, res);
+  try {
+    ({ orchestrator: scoped, ownerKey } = await nativeOperations(req).forRequest(req, {
+      tickets: [extracted.ticket], fallback: { operationType, scope },
+      deliveries: [{ operationType, scope, input, context: fullContext }],
+    }));
+  } catch (error) {
+    return nativeFailure(req, res, error, {});
   }
   if (!ownerKey) return sendCreationDisposition(req, res, { disposition: 'no-owner' });
   const verified = scoped.verifyNativeDelivery({
@@ -335,10 +311,11 @@ export async function runNativeCreationDelivery({
 }
 
 /**
- * ID-03 — native create form integration hook. A future server-rendered
- * create form calls this while rendering, so the page already carries its
- * operation identity (hidden `_creationOperation`) before the browser can
- * dispatch anything.
+ * Native create form integration hook. A server-rendered create form calls
+ * this while rendering, so the page already carries its operation identity
+ * (hidden `_creationOperation`) before the browser can dispatch anything. A
+ * fresh form's ticket is the native `creation_prepare` of a CSRF-protected
+ * POST; a resume (a GET form) is the read-only native `creation_resume`.
  *
  * Without `resumeOperationId` it issues a fresh, deliver-capable ticket: the
  * form's first submission binds and runs normally (fresh issuance).
@@ -360,61 +337,19 @@ export async function runNativeCreationDelivery({
  *
  * WP04A-F1 — with `exclusive` a fresh ticket is issued only when no earlier
  * operation of the same owner, type and scope is admitted and unresolved or
- * issued and still deliverable (orchestrator.issueExclusive): such an
+ * issued and still deliverable (the native job's exclusive check): such an
  * operation's original may still create, so the caller is told
  * `{ ok: false, unresolved: true }` and offers the recovery page instead.
  *
- * @returns {{ ok: true, ticket, operationId, resumed: false, verification: false }
+ * @returns {Promise<{ ok: true, ticket, operationId, resumed: false, verification: false }
  *   | { ok: true, ticket, operationId, resumed: true, verification: true }
- *   | { ok: false, disposition, unverifiable?: true, unresolved?: true }}
+ *   | { ok: false, disposition, unverifiable?: true, unresolved?: true }>}
  */
-export function prepareNativeCreationForm({
+export async function prepareNativeCreationForm({
   orchestrator, req, res, operationType, scope, resumeOperationId = null, exclusive = false, context = {},
 }) {
   const operations = nativeOperations(req);
-  if (operations) {
-    return prepareNativeCreationFormNatively({
-      operations, orchestrator, req, res, operationType, scope, resumeOperationId, exclusive, context,
-    });
-  }
-  if (!orchestrator.isAvailable() || !orchestrator.getAdapter(operationType)) {
-    return { ok: false, disposition: { disposition: 'unavailable' } };
-  }
-  const ownerKey = requestCreationOwner(orchestrator, req, res);
-  if (!ownerKey) return { ok: false, disposition: { disposition: 'no-owner' } };
-  const fullContext = { ...context, auth: res.locals.auth };
-  res.set('Cache-Control', 'no-store');
-  if (resumeOperationId !== null && resumeOperationId !== undefined) {
-    const recovered = orchestrator.recover({ ownerKey, operationType, scope, operationId: resumeOperationId, context: fullContext });
-    const { recoveryTicket, ...disposition } = recovered;
-    if (recoveryTicket && recovered.disposition === 'accepted') {
-      return { ok: true, ticket: recoveryTicket, operationId: recovered.operationId, resumed: true, verification: true };
-    }
-    if (recovered.disposition === 'issued') return { ok: false, disposition, unverifiable: true };
-    return { ok: false, disposition };
-  }
-  // WP04A-F1: `exclusive` issues only while no earlier operation of this
-  // owner, type and scope could still create (orchestrator.issueExclusive,
-  // one writer transaction); otherwise `{ ok: false, unresolved: true }`.
-  const issued = exclusive
-    ? orchestrator.issueExclusive({ ownerKey, operationType, scope, context: fullContext })
-    : orchestrator.issue({ ownerKey, operationType, scope, context: fullContext });
-  if (issued.disposition === 'unresolved') return { ok: false, disposition: issued, unresolved: true };
-  if (issued.disposition !== 'issued') return { ok: false, disposition: issued };
-  return { ok: true, ticket: issued.ticket, operationId: issued.operationId, resumed: false, verification: false };
-}
-
-/**
- * WP04A-F3 — the operation id of a ticket a native form re-renders (verified
- * for this request's owner, the type and scope), or null.
- */
-// `prepareNativeCreationForm` in the connected composition. A resume
-// (a GET form) is the read-only native `creation_resume`; a fresh form's
-// ticket is the native `creation_prepare` of a CSRF-protected POST.
-async function prepareNativeCreationFormNatively({
-  operations, orchestrator, req, res, operationType, scope, resumeOperationId, exclusive, context,
-}) {
-  if (!orchestrator.isAvailable() || !orchestrator.getAdapter(operationType)) {
+  if (!orchestrator.getAdapter(operationType)) {
     return { ok: false, disposition: { disposition: 'unavailable' } };
   }
   res.set('Cache-Control', 'no-store');
@@ -445,19 +380,20 @@ async function prepareNativeCreationFormNatively({
   }
 }
 
-export function nativeCreationTicketOperationId({ orchestrator, req, res, operationType, scope, ticket }) {
-  const operations = nativeOperations(req);
-  if (operations) {
-    if (!orchestrator.isAvailable() || typeof ticket !== 'string') return Promise.resolve(null);
-    return operations.forRequest(req, { tickets: [ticket], fallback: { operationType, scope } }).then(
-      ({ orchestrator: scoped, ownerKey }) => (ownerKey ? scoped.ticketOperationId({ ownerKey, operationType, scope, ticket }) : null),
-      () => null,
-    );
+/**
+ * The operation id of a ticket a native form re-renders (verified for this
+ * request's owner, the type and scope), or null.
+ */
+export async function nativeCreationTicketOperationId({ req, operationType, scope, ticket }) {
+  if (typeof ticket !== 'string') return null;
+  try {
+    const { orchestrator: scoped, ownerKey } = await nativeOperations(req).forRequest(req, {
+      tickets: [ticket], fallback: { operationType, scope },
+    });
+    return ownerKey ? scoped.ticketOperationId({ ownerKey, operationType, scope, ticket }) : null;
+  } catch {
+    return null;
   }
-  if (!orchestrator.isAvailable() || typeof ticket !== 'string') return null;
-  const ownerKey = requestCreationOwner(orchestrator, req, res);
-  if (!ownerKey) return null;
-  return orchestrator.ticketOperationId({ ownerKey, operationType, scope, ticket });
 }
 
 function recoveryPageLocation(operationType, scope, extra = {}) {
@@ -484,31 +420,22 @@ export function createCreationOperationsRouter({ orchestrator }) {
   router.use(async (req, res, next) => {
     res.set('Cache-Control', 'no-store');
     const page = req.path === '/recovery' || req.path === '/recovery/close';
-    if (!orchestrator.isAvailable()) {
-      if (page) return renderRecoveryError(res, 503, DISPOSITION_HTTP.unavailable[2]);
-      return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { purpose: 'issue' });
-    }
+    // This request's own orchestrator, over its natively derived owner and
+    // the verification of the ticket it carries, if any.
+    const extracted = extractCreationTicket(req);
     let ownerKey;
-    const operations = nativeOperations(req);
-    if (operations) {
-      // This request's own orchestrator, over its natively derived
-      // owner and the verification of the ticket it carries, if any.
-      const extracted = extractCreationTicket(req);
-      try {
-        const scoped = await operations.forRequest(req, {
-          tickets: extracted.present && !extracted.error ? [extracted.ticket] : [],
-        });
-        ownerKey = scoped.ownerKey;
-        res.locals.creationOrchestrator = scoped.orchestrator;
-      } catch (error) {
-        if (error instanceof NativeAuthorityUnavailableError) {
-          if (page) return renderRecoveryError(res, 503, DISPOSITION_HTTP.unavailable[2]);
-          return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { purpose: 'issue' });
-        }
-        return next(error);
+    try {
+      const scoped = await nativeOperations(req).forRequest(req, {
+        tickets: extracted.present && !extracted.error ? [extracted.ticket] : [],
+      });
+      ownerKey = scoped.ownerKey;
+      res.locals.creationOrchestrator = scoped.orchestrator;
+    } catch (error) {
+      if (error instanceof NativeAuthorityUnavailableError) {
+        if (page) return renderRecoveryError(res, 503, DISPOSITION_HTTP.unavailable[2]);
+        return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { purpose: 'issue' });
       }
-    } else {
-      ownerKey = requestCreationOwner(orchestrator, req, res);
+      return next(error);
     }
     if (!ownerKey) {
       if (page) return renderRecoveryError(res, 404, DISPOSITION_HTTP['not-found'][2]);
@@ -519,25 +446,19 @@ export function createCreationOperationsRouter({ orchestrator }) {
   });
 
   const context = (res) => ({ auth: res.locals.auth });
-  // The orchestrator of this request: its own in the connected composition.
-  const scopedOf = (res) => res.locals.creationOrchestrator ?? orchestrator;
+  const scopedOf = (res) => res.locals.creationOrchestrator;
 
-  router.post('/', async (req, res, next) => {
+  router.post('/', async (req, res) => {
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)
       || Object.keys(body).some((key) => !ISSUE_FIELDS.has(key))
       || typeof body.operationType !== 'string' || typeof body.scope !== 'string') {
       return sendCreationDisposition(req, res, { disposition: 'input-invalid' }, { purpose: 'issue' });
     }
-    const operations = nativeOperations(req);
     try {
-      const disposition = operations
-        ? await operations.issue(scopedOf(res), res.locals.creationOwnerKey, {
-          operationType: body.operationType, scope: body.scope, context: context(res),
-        })
-        : orchestrator.issue({
-          ownerKey: res.locals.creationOwnerKey, operationType: body.operationType, scope: body.scope, context: context(res),
-        });
+      const disposition = await nativeOperations(req).issue(scopedOf(res), res.locals.creationOwnerKey, {
+        operationType: body.operationType, scope: body.scope, context: context(res),
+      });
       return sendCreationDisposition(req, res, disposition, { purpose: 'issue' });
     } catch (error) {
       return nativeFailure(req, res, error, { purpose: 'issue' });
@@ -576,12 +497,9 @@ export function createCreationOperationsRouter({ orchestrator }) {
       ownerKey: res.locals.creationOwnerKey, operationType: body.operationType, scope: body.scope,
       operationId: body.operationId, context: context(res),
     };
-    const operations = nativeOperations(req);
     try {
       // The verification-only ticket is the native creation_recover's.
-      const disposition = operations
-        ? await operations.recover(scopedOf(res), request.ownerKey, request)
-        : orchestrator.recover(request);
+      const disposition = await nativeOperations(req).recover(scopedOf(res), request.ownerKey, request);
       return sendCreationDisposition(req, res, disposition, { purpose: 'recover' });
     } catch (error) {
       return nativeFailure(req, res, error, { purpose: 'recover' });

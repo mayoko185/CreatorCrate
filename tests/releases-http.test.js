@@ -7,12 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { extractCsrfToken, getDisabledModeCsrf } from './helpers/auth.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
 import Database from 'better-sqlite3';
-import { openDatabase, runMigrations, closeDatabase, registerSqlFunctions } from '../src/db.js';
+import { closeDatabase, registerSqlFunctions } from '../src/db.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
@@ -22,6 +21,7 @@ import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { buildCreateReleaseFormModel } from '../src/routes/release-create-form.js';
+import { createDatabaseFile, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -362,12 +362,11 @@ describe('release HTTP workflow', () => {
     appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     releaseRepository = createReleaseRepository(db);
     recordLookupCounter = installRecordLookupCounter(db);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     recordLookupCounter.restorePrepare();
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
@@ -4412,7 +4411,7 @@ describe('release HTTP workflow', () => {
           },
         },
         appDataRoot,
-        authState: { csrfPepper: ensureAuthEnablement(appDataRoot).csrfPepper },
+        authentication: installationAuthentication(appDataRoot),
       },
     );
     const { agent: stubbedAgent, csrfToken: stubbedCsrfToken } = await getDisabledModeCsrf(stubbedApp, appDataRoot);
@@ -10861,7 +10860,7 @@ describe('release HTTP workflow', () => {
       });
 
       // Re-create app with the stubbed service
-      const stubbedApp = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { releaseService: stubbedService, appDataRoot, authState: { csrfPepper: ensureAuthEnablement(appDataRoot).csrfPepper } });
+      const stubbedApp = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { releaseService: stubbedService, appDataRoot, authentication: installationAuthentication(appDataRoot) });
       const { agent: stubbedAgent, csrfToken: stubbedCsrfToken } = await getDisabledModeCsrf(stubbedApp, appDataRoot);
 
       const res = await stubbedAgent
@@ -14963,9 +14962,9 @@ describe('release HTTP workflow', () => {
       ticketOf(saved, f.releaseId);
       const otherDataRoot = path.join(tmpDir, 'other-app');
       fs.mkdirSync(otherDataRoot, { recursive: true });
-      const { csrfPepper } = ensureAuthEnablement(otherDataRoot);
+      const authentication = installationAuthentication(otherDataRoot);
       // Same database, so the release exists there too, as after a restart.
-      const otherApp = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: otherDataRoot, authState: { csrfPepper } });
+      const otherApp = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: otherDataRoot, authentication });
       expectNotConfirmed(await request(otherApp).get(saved.headers.location), 'other app instance (restart)');
       expectConfirmed(await agent.get(saved.headers.location), 'issuing app instance');
     });
@@ -15020,13 +15019,13 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     tracing = false;
     trace = [];
     rowLog = [];
+    createDatabaseFile(path.join(tmpDir, 'test.db'));
     db = new Database(path.join(tmpDir, 'test.db'), {
       verbose: (sql) => { if (tracing) trace.push(normalize(sql)); },
     });
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     registerSqlFunctions(db);
-    runMigrations(db, MIGRATIONS_DIR);
     const originalPrepare = db.prepare.bind(db);
     db.prepare = (sql, ...args) => {
       const statement = originalPrepare(sql, ...args);
@@ -15045,8 +15044,8 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         },
       });
     };
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
 
     projectId = insertProjectDirect(db, { title: 'B-F3 Project' });
@@ -16734,8 +16733,8 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         const health = await rawRequest('GET', '/health', {});
         const setCookie = health.headers['set-cookie'].find((value) => value.startsWith('cc_csrf_anon='));
         cookie = setCookie.split(';')[0];
-        const { csrfPepper } = ensureAuthEnablement(path.join(tmpDir, 'app'));
-        token = deriveDisabledModeCsrfToken(csrfPepper, decodeURIComponent(cookie.split('=')[1]));
+        const authentication = installationAuthentication(path.join(tmpDir, 'app'));
+        token = authentication.visitorToken(decodeURIComponent(cookie.split('=')[1]));
       });
 
       afterEach(async () => {
@@ -17108,8 +17107,8 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       const health = await exchange(buildRequest({ method: 'GET', target: '/health', headers: [], framing: 'none' }));
       const setCookie = health.headers['set-cookie'].find((value) => value.startsWith('cc_csrf_anon='));
       cookie = setCookie.split(';')[0];
-      const { csrfPepper } = ensureAuthEnablement(path.join(tmpDir, 'app'));
-      token = deriveDisabledModeCsrfToken(csrfPepper, decodeURIComponent(cookie.split('=')[1]));
+      const authentication = installationAuthentication(path.join(tmpDir, 'app'));
+      token = authentication.visitorToken(decodeURIComponent(cookie.split('=')[1]));
     }, C1_TIMEOUT_MS);
 
     afterEach(async () => {

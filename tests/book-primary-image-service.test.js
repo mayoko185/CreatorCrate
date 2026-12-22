@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
@@ -13,8 +12,7 @@ import {
   BOOK_PRIMARY_IMAGE_ERROR_CODES,
   createBookPrimaryImageService,
 } from '../src/services/book-primary-image-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('book primary-image service', () => {
   let db;
@@ -25,8 +23,7 @@ describe('book primary-image service', () => {
   let project;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     assetRepository = createAssetRepository(db);
     bookRepository = createBookRepository(db);
     primaryImageRepository = createBookPrimaryImageRepository(db);

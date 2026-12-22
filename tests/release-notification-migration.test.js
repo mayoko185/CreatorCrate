@@ -1,8 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const IDENTITY = 'a'.repeat(64);
 const FINGERPRINT = 'b'.repeat(64);
 const NOW = '2026-06-01T00:00:00.000Z';
@@ -11,8 +10,7 @@ describe('release notification migration', () => {
   let db;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
   });
 
   afterEach(() => {

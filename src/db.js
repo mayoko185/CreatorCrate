@@ -1,7 +1,5 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import Database from 'better-sqlite3';
-import { isProjectOptionCatalogueV1SerializedValid } from './services/project-option-catalogue-v1.js';
 
 export class DatabaseError extends Error {
   constructor(message, { cause } = {}) {
@@ -14,13 +12,6 @@ function migrationFilenames(migrationsDir) {
   return fs.readdirSync(migrationsDir)
     .filter((name) => name.endsWith('.sql'))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
-}
-
-function readMigrations(migrationsDir) {
-  return migrationFilenames(migrationsDir).map((name) => ({
-    filename: name,
-    sql: fs.readFileSync(path.join(migrationsDir, name), 'utf8'),
-  }));
 }
 
 /**
@@ -79,10 +70,10 @@ function assertDatabaseGeneration(db, generation) {
 }
 
 /**
- * Opens the application database. With `existing`, as a frontend launched by
- * the native host opens it, only an existing file is attached: the host's
- * initializer has already established it, and a missing file is never
- * created here.
+ * Attaches the application database, which must exist: the native host's
+ * initializer is the only authority that creates or migrates it. A missing
+ * file is refused, and so is a name SQLite would answer with a new in-memory
+ * or temporary database.
  *
  * With `generation` (the hosted frontend's attachment), the database actually
  * opened must be the one the host initialized and verified: its recorded
@@ -93,17 +84,18 @@ function assertDatabaseGeneration(db, generation) {
  * generation. An exact copy, a restored snapshot or a coordinated external
  * replacement carries the same generation and is not told apart (D11.6).
  */
-export function openDatabase(databasePath, { existing = false, generation = null } = {}) {
+export function openDatabase(databasePath, { generation = null } = {}) {
   if (generation !== null && (typeof generation !== 'string' || !CANONICAL_GENERATION.test(generation))) {
     throw new DatabaseError('The native host supplied no usable application database generation.');
   }
   let db;
   try {
-    db = new Database(databasePath, { fileMustExist: existing });
+    db = new Database(databasePath, { fileMustExist: true });
   } catch (err) {
     throw new DatabaseError(`Failed to open database at "${databasePath}".`, { cause: err });
   }
   try {
+    if (db.memory) throw new DatabaseError('The application database must be an existing file.');
     if (generation !== null) assertDatabaseGeneration(db, generation);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
@@ -113,56 +105,6 @@ export function openDatabase(databasePath, { existing = false, generation = null
     try { db.close(); } catch { /* the refusal below is the outcome */ }
     if (err instanceof DatabaseError) throw err;
     throw new DatabaseError(`Failed to open database at "${databasePath}".`, { cause: err });
-  }
-}
-
-export function runMigrations(db, migrationsDir) {
-  db.function(
-    'is_project_option_catalogue_v1_valid',
-    { deterministic: true },
-    (serialized) => Number(isProjectOptionCatalogueV1SerializedValid(serialized)),
-  );
-
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      filename TEXT PRIMARY KEY,
-      applied_at TEXT NOT NULL
-    );
-  `);
-
-  const completed = new Set(
-    db.prepare('SELECT filename FROM schema_migrations').pluck().all()
-  );
-
-  const migrations = readMigrations(migrationsDir);
-
-  for (const { filename, sql } of migrations) {
-    if (completed.has(filename)) {
-      continue;
-    }
-
-    // `PRAGMA foreign_keys` cannot be changed inside a transaction, so toggle
-    // it outside the per-migration transaction. Table-rebuild migrations
-    // (e.g. altering a CHECK constraint) require FKs OFF: rebuilding a parent
-    // table with FKs ON would cascade-delete child rows. The result is still
-    // recorded atomically, and FKs are restored immediately after each file.
-    const priorForeignKeys = db.pragma('foreign_keys', { simple: true });
-    db.pragma('foreign_keys = OFF');
-
-    const apply = db.transaction(() => {
-      db.exec(sql);
-      db.prepare(
-        "INSERT INTO schema_migrations (filename, applied_at) VALUES (?, datetime('now'))"
-      ).run(filename);
-    });
-
-    try {
-      apply();
-    } catch (err) {
-      throw new DatabaseError(`Migration "${filename}" failed.`, { cause: err });
-    } finally {
-      db.pragma(`foreign_keys = ${priorForeignKeys ? 'ON' : 'OFF'}`);
-    }
   }
 }
 

@@ -2,14 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
 function createService() {
   return createProcessingJobService({
@@ -327,8 +325,7 @@ describe('processing job service', () => {
 
   it('persists requestedCount while redacting request-body data through the real logger and repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-job-log-'));
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const service = createProcessingJobService({ applicationLogger, projectOperationCoordinator: createProjectOperationCoordinator() });
 

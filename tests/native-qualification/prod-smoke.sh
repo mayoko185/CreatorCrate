@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable production smoke with the native worker unavailable. From the
+# Disposable production smoke of the default Rust-led composition. From the
 # repository root, with Docker (Git Bash on Windows):
 #
 #   bash tests/native-qualification/prod-smoke.sh
@@ -9,15 +9,18 @@
 # list, so test-results/ and native build output are never sent) and checks
 # that its worker build record matches the working tree's native source. In a
 # separate disposable container it runs the documented explicit
-# qualification commands. It then starts the ordinary server
-# (node src/server.js) with tmpfs data and the native worker directory hidden
-# by an empty read-only tmpfs, runs prod-smoke.mjs inside it as the runtime
-# user, checks a successful process listing taken after the smoke shows no
-# native worker process, stops it with SIGTERM
-# and checks the exit. Never touches any existing CreatorCrate container, its
-# image or its data; publishes no port. Every resource is created and removed
-# by this invocation only (see owned-resources.sh). Output goes to a new
-# directory under test-results/native-qualification/ (Git-ignored).
+# qualification commands. It then starts the image's default command with the
+# worker as PID 1 on a disposable application volume and tmpfs project storage,
+# runs prod-smoke.mjs inside it as the runtime user, checks that a successful
+# process listing taken after the smoke shows the worker and the web process
+# it launched, stops it with SIGTERM and checks the exit. Two more disposable
+# containers show that nothing starts without the worker: the web process
+# started directly refuses and writes nothing, and the default command with
+# the worker hidden never runs. Never touches any existing CreatorCrate
+# container, its image or its data; publishes no port. Every resource is
+# created and removed by this invocation only (see owned-resources.sh). Output
+# goes to a new directory under test-results/native-qualification/
+# (Git-ignored).
 #
 # Ends with "PRODUCTION SMOKE: PASS" and exit status 0 only when every check
 # passed and every resource it created was confirmed removed. Every Docker
@@ -37,6 +40,8 @@ IMAGE=cc-qual-prod-app:$QUAL_RUN_ID
 APP=$QUAL_PREFIX-app
 qual_install_exit "PRODUCTION SMOKE"
 status=0
+SERVER_ENV=(-e NODE_ENV=production -e PORT=3000 -e TZ=UTC -e APP_NAME=CreatorCrate
+  -e APP_DATA_ROOT=/data/application/app -e PROJECTS_ROOT=/data/projects -e DATABASE_PATH=/data/application/app/creatorcrate.db)
 
 echo "== production image (runtime target)"
 qual_build_image "$IMAGE" --platform linux/amd64 --target runtime -f Dockerfile - > "$OUT/image-build.log" 2>&1 \
@@ -74,13 +79,34 @@ passes=$(grep -cx 'RESULT: PASS' "$OUT/image-qualification.log" || true)
 echo "documented qualification commands: exit status $qstatus, $passes of 3 RESULT: PASS"
 [ "$qstatus" -eq 0 ] && [ "$passes" -eq 3 ] && grep -qx 'qualification directory entries left: 0' "$OUT/image-qualification.log" || status=1
 
-echo "== ordinary server, native worker hidden"
-qual_create_container "$APP" --network none \
-  -e NODE_ENV=production -e PORT=3000 -e TZ=UTC -e APP_NAME=CreatorCrate \
-  -e APP_DATA_ROOT=/data/app -e PROJECTS_ROOT=/data/projects -e DATABASE_PATH=/data/app/creatorcrate.db \
-  --tmpfs /data:mode=1777,size=512m --tmpfs /app/native/bin:ro,mode=0755,size=1m \
-  -v "$REPO/$QUAL:/probe:ro" \
-  "$IMAGE" sh -c 'mkdir -p /data/app /data/projects && exec node src/server.js' >/dev/null
+echo "== no start without the native worker"
+direct=0
+qual_run_container "$QUAL_PREFIX-direct" --network none "${SERVER_ENV[@]}" \
+  --tmpfs /data/application:mode=1777,size=64m --tmpfs /data/projects:mode=1777,size=64m \
+  --tmpfs /app/native/bin:ro,mode=0755,size=1m --user creatorcrate \
+  "$IMAGE" sh -c 'mkdir /data/application/app && node src/server.js; s=$?; echo "entries left: $(find /data/application/app /data/projects -mindepth 1 | wc -l)"; exit $s' \
+  > "$OUT/direct-start.log" 2>&1 || direct=$?
+cat "$OUT/direct-start.log"
+if [ "$direct" -eq 1 ] && grep -q 'CreatorCrate Core is required' "$OUT/direct-start.log" && grep -qx 'entries left: 0' "$OUT/direct-start.log"; then
+  echo "[PASS] the web process started directly refused (exit 1) and wrote nothing"
+else
+  echo "[FAIL] direct start of the web process: exit $direct"; status=1
+fi
+missing=0
+qual_run_container "$QUAL_PREFIX-missing" --network none "${SERVER_ENV[@]}" \
+  --tmpfs /data/application:mode=1777,size=64m --tmpfs /data/projects:mode=1777,size=64m \
+  --tmpfs /app/native/bin:ro,mode=0755,size=1m "$IMAGE" > "$OUT/missing-worker.log" 2>&1 || missing=$?
+if [ "$missing" -ne 0 ] && ! grep -q 'listening on port' "$OUT/missing-worker.log"; then
+  echo "[PASS] the default command without the worker did not run (exit $missing)"
+else
+  echo "[FAIL] the default command without the worker: exit $missing"; status=1
+fi
+
+echo "== default Rust-led server"
+qual_create_volume "$QUAL_PREFIX-application"
+qual_create_container "$APP" --network none "${SERVER_ENV[@]}" \
+  -v "$QUAL_PREFIX-application:/data/application" --tmpfs /data/projects:mode=1777,size=512m \
+  -v "$REPO/$QUAL:/probe:ro" "$IMAGE" >/dev/null
 qual_docker start "$APP" >/dev/null
 ready=0
 for _ in $(seq 1 150); do
@@ -89,22 +115,24 @@ for _ in $(seq 1 150); do
 done
 [ "$ready" -eq 1 ] || { echo "[FAIL] the server never answered /health successfully; smoke not run"; exit 1; }
 smoke=0
-docker exec "$APP" node /probe/prod-smoke.mjs > "$OUT/smoke.log" 2>&1 || smoke=$?
+docker exec --user creatorcrate "$APP" node /probe/prod-smoke.mjs > "$OUT/smoke.log" 2>&1 || smoke=$?
 cat "$OUT/smoke.log"
 grep -q '^PROD-SMOKE RESULT PASS' "$OUT/smoke.log" && [ "$smoke" -eq 0 ] || status=1
 echo "smoke driver: exit status $smoke" | tee -a "$OUT/smoke.log"
 # `docker top` lists the container's processes from the host, so no per-process
 # read inside the container can silently drop an entry. A listing only counts
-# when it succeeded and shows the server itself, and it covers that moment only.
-if listing=$(qual_docker top "$APP") && grep -q 'node src/server.js' <<<"$listing"; then
-  processes=$(grep -c 'creatorcrate-native-worker' <<<"$listing" || true)
-  echo "native worker processes in the container's process listing after the smoke: $processes" | tee -a "$OUT/smoke.log"
-  [ "$processes" -eq 0 ] || status=1
+# when it succeeded, and it covers that moment only.
+core=$(qual_docker inspect -f '{{.State.Pid}}' "$APP")
+if listing=$(qual_docker top "$APP" -eo pid,ppid,args) \
+  && awk -v core="$core" '
+      $1 == core && $3 == "/app/native/bin/creatorcrate-native-worker" && $4 == "--serve" { owner = 1 }
+      $2 == core && $3 == "/usr/local/bin/node" && $4 == "/app/src/server.js" { web++ }
+      END { exit !(owner && web == 1) }' <<<"$listing"; then
+  echo "[PASS] the container's main process is the worker and launched the one web process" | tee -a "$OUT/smoke.log"
 else
-  echo "[FAIL] the container's process listing failed, timed out or did not show the server; native worker absence not established" | tee -a "$OUT/smoke.log"
+  echo "[FAIL] the container's process listing failed, timed out or did not show the worker and its web process" | tee -a "$OUT/smoke.log"
   status=1
 fi
-echo "application log lines mentioning native: $(qual_docker logs "$APP" 2>&1 | grep -c native || true)" | tee -a "$OUT/smoke.log"
 
 echo "== ordinary shutdown"
 started=$SECONDS
@@ -116,7 +144,7 @@ code=$(qual_docker inspect -f '{{.State.ExitCode}}' "$APP")
 echo "server stopped by SIGTERM after $((SECONDS - started)) s, exit code $code" | tee -a "$OUT/smoke.log"
 qual_docker logs "$APP" > "$OUT/server.log" 2>&1
 tail -n 8 "$OUT/server.log"
-[ "$code" -eq 0 ] || status=1
+[ "$code" -eq 0 ] && grep -q 'installation released' "$OUT/server.log" || status=1
 
 echo "== teardown"
 exit "$status"

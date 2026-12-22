@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createSocialPrepRepository, formatSocialPrepTimestamp } from '../src/data/social-prep-repository.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('social preparation repository', () => {
   let db;
@@ -12,8 +10,7 @@ describe('social preparation repository', () => {
   let releaseId;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     repository = createSocialPrepRepository(db);
     projectId = Number(db.prepare(`
       INSERT INTO projects (title, slug, description, notes, status, project_type, patreon_url)

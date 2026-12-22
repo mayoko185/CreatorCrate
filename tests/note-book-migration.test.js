@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PRE_009_MIGRATION_FILENAMES = [
@@ -81,8 +82,7 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
   });
 
   it('creates the final notes schema and indexes on a fresh database', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.pragma("table_info('notes')")).toEqual([
       { cid: 0, name: 'id', type: 'INTEGER', notnull: 0, dflt_value: null, pk: 1 },
@@ -110,8 +110,7 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
   });
 
   it('backfills each existing Note from its Chapter and preserves data, associations, and sequence history', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, createPre009MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), createPre009MigrationsDir(tmpDir));
 
     const firstBookId = insertBook(db, 'First Book', 0);
     const secondBookId = insertBook(db, 'Second Book', 1);
@@ -164,7 +163,7 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
     `).all();
     const highWaterBefore = sequenceForNotes(db);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     const afterNotes = db.prepare(`
       SELECT id, book_id, chapter_id, title, content, sort_order, created_at, updated_at
@@ -187,11 +186,10 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
   });
 
   it('accepts direct Pages while rejecting NULL and invalid foreign keys', () => {
-    db = openDatabase(path.join(tmpDir, 'constraints.db'));
-    runMigrations(db, createPre009MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'constraints.db'), createPre009MigrationsDir(tmpDir));
     const bookId = insertBook(db, 'Constraint Book', 0);
     const chapterId = insertChapter(db, bookId, 'Constraint Chapter', 0);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     const insert = db.prepare(`
       INSERT INTO notes (book_id, chapter_id, title, content, sort_order, created_at, updated_at)
@@ -209,8 +207,7 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
   });
 
   it('rolls back instead of discarding a Note whose Chapter or Book cannot be backfilled', () => {
-    db = openDatabase(path.join(tmpDir, 'malformed.db'));
-    runMigrations(db, createPre009MigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'malformed.db'), createPre009MigrationsDir(tmpDir));
     const bookId = insertBook(db, 'Malformed Book', 0);
     insertChapter(db, bookId, 'Valid Chapter', 0);
 
@@ -221,7 +218,10 @@ describe('note Book parent migration (009_add_note_book_id)', () => {
     );
     db.pragma('foreign_keys = ON');
 
-    expect(() => runMigrations(db, MIGRATIONS_DIR)).toThrow(/009_add_note_book_id/i);
+    const databasePath = db.name;
+    closeDatabase(db);
+    expect(() => applyMigrations(databasePath, MIGRATIONS_DIR)).toThrow(/009_add_note_book_id/i);
+    db = openDatabase(databasePath);
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     expect(db.prepare('SELECT id, chapter_id, title FROM notes WHERE id = ?').get(malformedNoteId))
       .toEqual({ id: malformedNoteId, chapter_id: 999999, title: 'Malformed Page' });

@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
 import {
   APPLICATION_LOG_EXPORT_MAX_BYTES,
@@ -8,8 +7,8 @@ import {
   buildApplicationLogExport,
 } from '../src/services/application-log-export.js';
 import { createLogTimestampFormatter, formatLogRecord } from '../src/services/application-log-presentation.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const NOW = Date.UTC(2026, 9, 8, 12, 0, 0);
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -18,8 +17,7 @@ describe('application log TXT export', () => {
   let repository;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     repository = createApplicationLogRepository(db);
   });
 

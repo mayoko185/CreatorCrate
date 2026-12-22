@@ -28,9 +28,10 @@ vi.mock('../src/services/comic-media-service.js', async (importOriginal) => {
   };
 });
 
-const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
-const { createApp } = await import('../src/app.js');
-const { createApplicationContext } = await import('../src/app-context.js');
+const { closeDatabase } = await import('../src/db.js');
+const { openTestDatabase } = await import('./helpers/database.js');
+const { createApp } = await import('./helpers/app.js');
+const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
 const { createShutdownHandler } = await import('../src/server.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
 const { createAssetRepository } = await import('../src/data/asset-repository.js');
@@ -56,8 +57,7 @@ function makeHarness() {
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(previewRoot, { recursive: true });
   const databasePath = path.join(appDataRoot, 'creatorcrate.db');
-  const db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(databasePath);
   const runtimes = [];
   const contexts = [];
   const extraDbs = [];
@@ -81,8 +81,7 @@ function makeHarness() {
   }
 
   function freshDatabase() {
-    const other = openDatabase(path.join(tmpDir, `replacement-${extraDbs.length}.db`));
-    runMigrations(other, MIGRATIONS_DIR);
+    const other = openTestDatabase(path.join(tmpDir, `replacement-${extraDbs.length}.db`), { ownGeneration: true });
     extraDbs.push(other);
     return other;
   }
@@ -262,7 +261,7 @@ describe('shared construction and automatic location', () => {
     expect(built.services[0].deps.renditions).toBe(ctx.comicRuntime.renditions);
     expect(built.services[0].deps.preparationCache).toBeUndefined();
     await backgroundIdle(ctx);
-    ctx.replaceAuthConfig(null);
+    expect(await enableAuthentication(ctx)).toEqual({ outcome: 'committed' });
     expect(built.services).toHaveLength(2);
     expect(built.services[1].deps.admission).toBe(ctx.comicRuntime.admission);
     expect(built.services[1].deps.renditions).toBe(ctx.comicRuntime.renditions);
@@ -385,7 +384,7 @@ describe('preloaded rendition spare ownership (F1b)', () => {
 
     // Auth and database replacement build new graphs on the same supervisor: no second spare.
     await backgroundIdle(ctx);
-    ctx.replaceAuthConfig(null);
+    expect(await enableAuthentication(ctx)).toEqual({ outcome: 'committed' });
     // A prepared page is still rendered (by the same rendition step): the replacement spare.
     expect((await ctx.comicMediaService.getComicPage(...comic, { revision, position: 2 })).prepared).toBe(true);
     expect(spareState(runtime)).toMatchObject({ claimed: 2 });
@@ -481,7 +480,7 @@ describe('preparation ownership, replacement and shutdown', () => {
     // service gets the very same admission and cache, and is served from the preparation.
     const before = ctx.comicMediaService;
     await backgroundIdle(ctx);
-    ctx.replaceAuthConfig(null);
+    expect(await enableAuthentication(ctx)).toEqual({ outcome: 'committed' });
     expect(ctx.comicMediaService).not.toBe(before);
     expect(built.services.at(-1).deps.preparationCache).toBe(cache);
     expect(built.services.at(-1).deps.admission).toBe(runtime.admission);

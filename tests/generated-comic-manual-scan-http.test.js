@@ -4,18 +4,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'a'.repeat(64);
 
 describe('generated comic discovery through the manual HTTP scan', () => {
@@ -34,10 +33,9 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-generated-comic-scan-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot: tmpDir, authState: { csrfPepper: PEPPER }, startGeneratedImageRebuild: false,
+      appDataRoot: tmpDir, authentication: installationAuthentication(PEPPER), startGeneratedImageRebuild: false,
     });
     project = app.locals.projectService.create({ title: 'Generated Comics', status: 'tbd', projectType: 'images' });
     projectDir = path.join(projectsRoot, project.project_dir);
@@ -46,7 +44,7 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     agent = request.agent(app);
     const response = await agent.get(`/projects/${project.id}/assets`).expect(200);
     const cookie = response.headers['set-cookie'].find((value) => value.startsWith('cc_csrf_anon='));
-    csrf = deriveDisabledModeCsrfToken(PEPPER, decodeURIComponent(cookie.split(';')[0].split('=')[1]));
+    csrf = installationAuthentication(PEPPER).visitorToken(decodeURIComponent(cookie.split(';')[0].split('=')[1]));
     const page = await sharp({ create: { width: 8, height: 12, channels: 3, background: '#ffffff' } })
       .webp().toBuffer();
     cbz = makeZip([{ name: '01.webp', data: page }, { name: '02.webp', data: page }]);

@@ -2,10 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 const EXPECTED_RELEASE_COLUMNS = [
   { name: 'id', type: 'INTEGER', notnull: 0, dflt_value: null, pk: 1 },
@@ -80,8 +78,7 @@ describe('release schema in the consolidated baseline migration', () => {
   });
 
   it('freshly applies the single migration to the final status-free release schema', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual(['001_initial.sql', '002_add_completed_status.sql', '003_remove_project_priority.sql']);
@@ -117,11 +114,10 @@ describe('release schema in the consolidated baseline migration', () => {
   });
 
   it('is idempotent and preserves the exact release schema signature across repeated runs', () => {
-    db = openDatabase(path.join(tmpDir, 'repeat.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'repeat.db'));
     const firstSignature = releaseSchemaSignature(db);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual(['001_initial.sql', '002_add_completed_status.sql', '003_remove_project_priority.sql']);

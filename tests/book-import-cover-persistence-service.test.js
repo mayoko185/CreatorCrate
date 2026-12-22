@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAssetRepository } from '../src/data/asset-repository.js';
@@ -10,7 +9,7 @@ import { createBookImportPersistenceRepository } from '../src/data/book-import-p
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   BookImportCoverPersistenceError,
   createBookImportCoverPersistenceService,
@@ -18,8 +17,8 @@ import {
 import { createBookImportPersistenceService } from '../src/services/book-import-persistence-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WHEN = '2026-09-18 12:00:00';
 
 function locator(slug = 'cover-project', relativePath = 'art/cover.png') {
@@ -97,8 +96,7 @@ describe('Book import cover persistence', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-import-covers-'));
     managedRoot = path.join(tmpDir, 'managed');
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     managedAssets = createManagedAssetRepository(db);
     managedImages = createManagedImageService({
       managedAssetRoot: managedRoot,

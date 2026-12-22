@@ -37,6 +37,7 @@ import {
   selectInitialViewerItem,
   stepViewerSequence,
 } from '../src/static/client/viewer-sequence.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 
 const REV = '0123456789abcdef0123456789abcdef';
 const OTHER_REV = 'fedcba9876543210fedcba9876543210';
@@ -529,9 +530,9 @@ describe('comic-source: actual manifest endpoint', () => {
   }
 
   beforeAll(async () => {
-    const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
-    const { createApp } = await import('../src/app.js');
-    const { ensureAuthEnablement } = await import('../src/auth/auth-state.js');
+    const { closeDatabase } = await import('../src/db.js');
+    const { openTestDatabase } = await import('./helpers/database.js');
+    const { createApp } = await import('./helpers/app.js');
     const { createProjectRepository } = await import('../src/data/project-repository.js');
     const { createAssetRepository } = await import('../src/data/asset-repository.js');
     const { formatProjectDirName } = await import('../src/storage/project-storage.js');
@@ -545,16 +546,15 @@ describe('comic-source: actual manifest endpoint', () => {
     const previewRoot = path.join(appDataRoot, 'previews');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(previewRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const authentication = installationAuthentication(appDataRoot);
+    const db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     const projectRepo = createProjectRepository(db);
     const assetRepo = createAssetRepository(db);
     const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
     await runtime.start();
     const previewService = createPreviewService({ db, projectsRoot, previewRoot });
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-      appDataRoot, authState: { csrfPepper }, comicRuntime: runtime, previewService,
+      appDataRoot, authentication, comicRuntime: runtime, previewService,
     });
     const requests = [];
     const server = http.createServer((req, res) => {

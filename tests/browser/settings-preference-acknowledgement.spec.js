@@ -3,16 +3,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { createStaticCredentialProvider } from '../../src/auth/credential-provider.js';
-import { createLoginThrottler } from '../../src/auth/login-throttle.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
 import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // WP11C-B: a Defaults preference save is acknowledged only by its redirected
 // Settings answer carrying that preference's own region. Real Chromium, the
@@ -52,15 +51,12 @@ test.beforeAll(async () => {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
+  db = openTestDatabase(path.join(root, 'test.db'));
   categories = createAssetCategoryService(createAssetCategoryRepository(db));
-  const provider = createStaticCredentialProvider({ username: AUTH_CONFIG.username, passwordHash: AUTH_CONFIG.passwordHash });
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
     appDataRoot,
-    authConfig: { ...AUTH_CONFIG, credentialProvider: provider },
-    credentialProvider: provider,
-    loginThrottler: createLoginThrottler({ baseDelayMs: 0, maxDelayMs: 0 }),
+    authConfig: AUTH_CONFIG,
+    authentication: installationAuthentication(appDataRoot),
     useViteAssets: true,
     viteDistRoot,
     assetCategoryService: categories,

@@ -2,13 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createBookExportService } from '../src/services/book-export-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { parseBookImportArchive } from '../src/services/book-import-service.js';
@@ -18,10 +17,9 @@ import {
   MediaUnavailableError,
   MediaUnsupportedError,
 } from '../src/services/media-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { AUTH_CONFIG, getDisabledModeCsrf, requestLoginPage } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function binaryParser(res, callback) {
   const chunks = [];
@@ -106,9 +104,8 @@ describe('Book export HTTP contract', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     fs.mkdirSync(previewRoot, { recursive: true });
     fs.mkdirSync(exportTempRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     mediaBytes = await sharp({
       create: { width: 12, height: 8, channels: 4, background: '#336699' },
     }).webp().toBuffer();
@@ -120,7 +117,7 @@ describe('Book export HTTP contract', () => {
     };
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-      { appDataRoot, authState: { csrfPepper }, mediaService, bookExportTempRoot: exportTempRoot },
+      { appDataRoot, authentication, mediaService, bookExportTempRoot: exportTempRoot },
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
@@ -376,9 +373,8 @@ describe('Book export HTTP contract', () => {
   it('keeps the export endpoint behind the application authentication boundary', async () => {
     const authDir = path.join(tmpDir, 'auth-app');
     fs.mkdirSync(authDir, { recursive: true });
-    const authDb = openDatabase(path.join(authDir, 'test.db'));
+    const authDb = openTestDatabase(path.join(authDir, 'test.db'));
     try {
-      runMigrations(authDb, MIGRATIONS_DIR);
       const authApp = createApp(
         { appName: 'CreatorCrate', db: authDb },
         { authConfig: AUTH_CONFIG, appDataRoot: authDir, bookExportTempRoot: exportTempRoot },
@@ -797,9 +793,8 @@ describe('Book export Project-cover processing admission', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     const previewRoot = path.join(tmpDir, 'previews');
     for (const dir of [projectsRoot, appDataRoot, previewRoot]) fs.mkdirSync(dir, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
 
     // Capacity one: a nested acquisition anywhere on this path would deadlock.
     const pool = createProcessingConcurrencyService({ concurrency: 1 });
@@ -811,7 +806,7 @@ describe('Book export Project-cover processing admission', () => {
     });
     const app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-      { appDataRoot, authState: { csrfPepper }, processingConcurrencyService,
+      { appDataRoot, authentication, processingConcurrencyService,
         bookExportTempRoot: path.join(tmpDir, 'exports') },
     );
     fs.mkdirSync(path.join(tmpDir, 'exports'));

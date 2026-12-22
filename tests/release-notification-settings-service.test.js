@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createReleaseNotificationSettingsService,
@@ -9,8 +8,7 @@ import {
   ReleaseNotificationSettingsValidationError,
   validateReleaseNotificationPreferences,
 } from '../src/services/release-notification-settings-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function prefs(overrides = {}) {
   return { ...defaultReleaseNotificationPreferences(), ...overrides };
@@ -67,8 +65,7 @@ describe('release notification settings activation metadata', () => {
   let service;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     appMeta = createAppMetaRepository(db);
     service = createReleaseNotificationSettingsService({ appMetaRepository: appMeta });
   });

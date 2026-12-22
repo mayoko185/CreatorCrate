@@ -3,9 +3,8 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -17,7 +16,7 @@ import { createProjectImageSettingsService } from '../src/services/project-image
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { ASSET_BROWSER_SORT_VALUES } from '../src/services/workflow-query-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { AssetActionError, UNCATEGORIZED } from '../src/services/asset-action-service.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 
@@ -57,8 +56,7 @@ function listCardHtml(html, assetId) {
 import slugify from '@sindresorhus/slugify';
 import { createPngChunk } from '../src/services/workflow-prompt-editor.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('asset browser HTTP workflow', () => {
   let db;
@@ -425,16 +423,15 @@ describe('asset browser HTTP workflow', () => {
     previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     assetReviewDb = db;
     assetRepo = createAssetRepository(db);
     assetCategoryRepo = createAssetCategoryRepository(db);
     assetBrowserPreferenceRepo = createAssetBrowserPreferenceRepository(db);
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
 
@@ -477,12 +474,12 @@ describe('asset browser HTTP workflow', () => {
     const getImageDimensions = vi.fn(async () => ({ width: 96, height: 64 }));
     const appDataRoot = path.join(tmpDir, 'wp7-dimension-boundary-app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const directApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       {
         appDataRoot,
-        authState: { csrfPepper },
+        authentication,
         assetWorkflowMetadataService: { getImageDimensions },
       },
     );
@@ -520,12 +517,12 @@ describe('asset browser HTTP workflow', () => {
     const getImageDimensions = vi.fn(async () => ({ width: 80, height: 60 }));
     const appDataRoot = path.join(tmpDir, 'direct-rerender-app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const directApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       {
         appDataRoot,
-        authState: { csrfPepper },
+        authentication,
         assetWorkflowMetadataService: { getImageDimensions },
       },
     );
@@ -657,12 +654,12 @@ describe('asset browser HTTP workflow', () => {
     };
     const appDataRoot = path.join(tmpDir, 'auto-rename-render-failure-app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const failingApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
       {
         appDataRoot,
-        authState: { csrfPepper },
+        authentication,
         workflowQueryService,
         applicationLogger,
       },
@@ -6951,10 +6948,10 @@ describe('asset browser HTTP workflow', () => {
   describe('asset viewer rename/move', () => {
     function buildStubActionApp(actionServiceStub) {
       const appDataRootLocal = path.join(tmpDir, 'app');
-      const { csrfPepper } = ensureAuthEnablement(appDataRootLocal);
+      const authentication = installationAuthentication(appDataRootLocal);
       return createApp(
         { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-        { appDataRoot: appDataRootLocal, authState: { csrfPepper }, assetActionService: actionServiceStub }
+        { appDataRoot: appDataRootLocal, authentication, assetActionService: actionServiceStub }
       );
     }
 

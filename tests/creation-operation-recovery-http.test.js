@@ -9,15 +9,15 @@ import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { createBackupService } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { prepareNativeCreationForm, runCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf } from './helpers/auth.js';
 import { addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'd'.repeat(64);
@@ -36,10 +36,11 @@ function fixtureRouter(getApp) {
     });
   });
   // Native create form: the ticket is issued (or the original recovered)
-  // while the page renders, before anything can be dispatched.
-  router.get('/fixture/shelves/:shelfId/widgets/new', (req, res) => {
+  // while the page renders, before anything can be dispatched. Core issues only
+  // to a CSRF-verified request, so a fresh form is prepared by POST.
+  router.all('/fixture/shelves/:shelfId/widgets/new', async (req, res) => {
     const resume = typeof req.query.resumeOperation === 'string' ? req.query.resumeOperation : null;
-    const prepared = prepareNativeCreationForm({
+    const prepared = await prepareNativeCreationForm({
       orchestrator: getApp().locals.creationOperationOrchestrator, req, res,
       operationType: WIDGET_TYPE, scope: shelfScope(Number(req.params.shelfId)), resumeOperationId: resume,
     });
@@ -70,7 +71,7 @@ describe('creation-operation recovery (ID-03)', () => {
     });
     const opts = {
       appDataRoot,
-      authState: { csrfPepper: auth ? PEPPER : ensureAuthEnablement(appDataRoot).csrfPepper },
+      authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
       creationOperationNow: () => clock,
       creationOperationAdapters: [adapter],
       creationOperationIntegrationRouter: fixtureRouter(() => built),
@@ -97,8 +98,7 @@ describe('creation-operation recovery (ID-03)', () => {
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     installFixtureSchema(db);
     addShelf(db, 1);
     addShelf(db, 2, { archived: true });
@@ -202,15 +202,10 @@ describe('creation-operation recovery (ID-03)', () => {
     const session = await authenticate(app);
     const committed = await issue(session);
     await deliver(session, committed.ticket, { title: 'Before' });
-    const backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    const backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     const { filename } = await backupService.createBackup(db);
     const pendingInBackup = await issue(session);
-    const owner = beginReplacementMaintenance(db, () => db.open);
-    try {
-      db = (await backupService.restoreBackup(filename, db, owner)).db;
-    } finally {
-      owner.release();
-    }
+    db = await backupService.restoreInto(filename, db);
     const restored = makeApp({ connection: db });
     const s = await authenticate(restored);
     const historical = await recover(s, committed.operationId);
@@ -288,7 +283,7 @@ describe('creation-operation recovery (ID-03)', () => {
   it('native create form hook: issues before dispatch, resumes the original by id, refuses resuming a terminal one', async () => {
     const failing = makeApp({ hooks: { failures: { remaining: 1 } } });
     const session = await authenticate(failing);
-    const form = await session.agent.get('/fixture/shelves/1/widgets/new');
+    const form = await session.agent.post('/fixture/shelves/1/widgets/new').set('X-CSRF-Token', session.csrfToken);
     expect(form.headers['cache-control']).toBe('no-store');
     const [, ticket] = form.text.match(/name="_creationOperation" value="([^"]+)"/);
     const [, operationId] = form.text.match(/data-operation="([0-9a-f]{32})"/);

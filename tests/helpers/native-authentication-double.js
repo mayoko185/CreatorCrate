@@ -1,0 +1,527 @@
+/**
+ * In-memory stand-ins for the native authentication owner and the host
+ * connection, for ordinary application-graph tests. The production frontend
+ * side (src/auth/native-authority.js, src/native/job-delivery.js,
+ * src/services/native-creation-operations.js) runs unchanged over them; only
+ * what Core answers is simulated.
+ *
+ * They are never evidence of Core's own behavior: credential verification,
+ * throttling, session storage, derivations and ticket issuance are accepted
+ * against the real worker (native/, tests/native-qualification/).
+ */
+import crypto from 'node:crypto';
+import { createNativeAuthority } from '../../src/auth/native-authority.js';
+import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
+import { createCreationOperationOrchestrator } from '../../src/services/creation-operation-orchestrator.js';
+import {
+  createNativeRequestCreationService,
+  creationOwnerSubject,
+  CURRENT_FINGERPRINT_VERSION,
+} from '../../src/services/creation-operation-service.js';
+import { WorkerErrorResponse } from '../../src/native/worker-protocol.js';
+
+export const TEST_USERNAME = 'admin';
+export const TEST_PASSWORD = 'CorrectHorseBatteryStaple';
+export const ADMISSION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const USERNAME = /^[a-z0-9](?:[a-z0-9_.-]{1,62})[a-z0-9]$/;
+// Protected actions a plain GET may take without a submitted token.
+const READ_ACTIONS = new Set([
+  'job_query', 'job_status', 'result_read', 'report_read', 'recovery_view', 'recovery_obligations',
+  'recovery_result', 'backup_list', 'backup_validate', 'creation_resume',
+]);
+
+const present = (value) => typeof value === 'string' && value.length > 0;
+const normalized = (username) => (typeof username === 'string' ? username.trim().toLowerCase() : '');
+
+function credentialRefusal({ username, password, confirmation }, { named = true } = {}) {
+  const problems = [];
+  if (typeof password !== 'string' || password.length < 12) problems.push('too_short');
+  if (typeof password === 'string' && password !== password.trim()) problems.push('edge_whitespace');
+  if (password !== confirmation) problems.push('mismatch');
+  const invalidName = named && !USERNAME.test(normalized(username));
+  if (!invalidName && problems.length === 0) return null;
+  return {
+    outcome: 'refused',
+    refusal: { code: 'invalid_new_credentials', ...(invalidName ? { username_invalid: true } : {}), password: problems },
+  };
+}
+
+const installations = new Map();
+
+/**
+ * The stand-in owner of one installation. The same `key` (an application data
+ * root, or any name) is the same installation for the life of the test
+ * process, so a rebuilt or "restarted" graph keeps its sessions and secrets.
+ */
+export function installationAuthentication(key) {
+  const name = String(key);
+  if (!installations.has(name)) installations.set(name, createInstallation(name));
+  return installations.get(name);
+}
+
+function createInstallation(name) {
+  const root = crypto.createHash('sha256').update(`creatorcrate-test-installation\0${name}`).digest();
+  const derive = (purpose, ...parts) => crypto.createHmac('sha256', root)
+    .update(JSON.stringify([purpose, ...parts])).digest('hex');
+  const installationId = derive('installation').slice(0, 32);
+  const sessions = new Map();
+  const scripted = new Map();
+  const calls = [];
+  let enabled = false;
+  let operator = { username: TEST_USERNAME, password: TEST_PASSWORD };
+
+  const visitorToken = (visitor) => derive('visitor-csrf', visitor);
+  const preLoginToken = (secret) => derive('pre-login-csrf', secret);
+  /** The owner key of `{ kind: 'operator' | 'browser', identity }`. */
+  const creationOwnerKey = ({ kind, identity }) => derive('creation-owner', kind, identity);
+  const undoOwnerKey = (kind, identity) => derive('undo-owner', kind, identity);
+  const undoToken = (receipt) => derive('undo-token', receipt.deletionId, receipt.ownerKey, receipt.noteId, receipt.expiresAt);
+  const fingerprint = (operationType, canonical) => derive('fingerprint', operationType, Buffer.from(canonical).toString('base64'));
+
+  function sessionOf(token) {
+    const session = present(token) ? sessions.get(token) : undefined;
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
+      sessions.delete(token);
+      return null;
+    }
+    return session;
+  }
+
+  // Who `evidence` proves the requester is, in the installation's mode.
+  function requester(evidence) {
+    if (enabled) {
+      const session = sessionOf(evidence.session);
+      return session && { kind: 'operator', identity: session.username, undo: ['session', session.undoIdentity] };
+    }
+    return present(evidence.visitor)
+      ? { kind: 'browser', identity: evidence.visitor, undo: ['browser', evidence.visitor] }
+      : null;
+  }
+
+  function csrfVerified(evidence) {
+    if (enabled) return evidence.csrf === sessionOf(evidence.session)?.csrfToken;
+    return present(evidence.visitor) && evidence.csrf === visitorToken(evidence.visitor);
+  }
+
+  function signTicket(claims, ownerKey, capability) {
+    const payload = Buffer.from(JSON.stringify([
+      1, installationId, claims.generation, claims.operationId, claims.operationType, claims.targetScope, claims.admissionDeadline,
+    ])).toString('base64url');
+    return `${capability === 'verify' ? 'ccr1' : 'cco1'}.${payload}.${derive('ticket', capability, payload, ownerKey)}`;
+  }
+
+  /** The recover-purpose verification of `ticket` for `ownerKey`. */
+  function verifyTicket(ticket, ownerKey) {
+    const refused = (code) => ({ ok: false, code });
+    const parts = typeof ticket === 'string' ? ticket.split('.') : [];
+    if (parts.length !== 3) return refused('TICKET_MALFORMED');
+    const capability = { cco1: 'deliver', ccr1: 'verify' }[parts[0]];
+    if (capability === undefined) return refused(/^cc[or]\d+$/.test(parts[0]) ? 'TICKET_UNSUPPORTED_VERSION' : 'TICKET_MALFORMED');
+    let claims;
+    try {
+      claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    } catch {
+      return refused('TICKET_MALFORMED');
+    }
+    if (!Array.isArray(claims) || claims.length !== 7) return refused('TICKET_MALFORMED');
+    const [version, installation, generation, operationId, operationType, targetScope, admissionDeadline] = claims;
+    if (installation !== installationId) return refused('TICKET_FOREIGN_INSTALLATION');
+    const expected = signTicket({ generation, operationId, operationType, targetScope, admissionDeadline }, ownerKey, capability);
+    if (expected !== ticket) return refused('TICKET_INVALID');
+    return {
+      ok: true,
+      claims: Object.freeze({
+        version, installationId, generation, operationId, operationType, targetScope, admissionDeadline, ownerKey, capability,
+      }),
+    };
+  }
+
+  function issueSession(username) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const session = {
+      username, csrfToken: crypto.randomBytes(32).toString('hex'), undoIdentity: crypto.randomUUID(), expiresAt: Date.now() + SESSION_TTL_MS,
+    };
+    sessions.set(token, session);
+    return { token, session };
+  }
+
+  const passwordChecks = (current) => (current === operator.password
+    ? null : { outcome: 'refused', refusal: { code: 'current_password_incorrect' } });
+
+  const answers = {
+    standing: () => ({ outcome: 'standing', enabled, operational: true }),
+    login({ username, password }) {
+      if (!enabled || normalized(username) !== operator.username || password !== operator.password) {
+        return { outcome: 'refused', refusal: { code: 'login_failed' } };
+      }
+      const { token, session } = issueSession(operator.username);
+      return { outcome: 'session_issued', token, expires_at: session.expiresAt };
+    },
+    lookup({ token }) {
+      const session = enabled ? sessionOf(token) : null;
+      return session
+        ? { outcome: 'session', operator: session.username, csrf_token: session.csrfToken, expires_at: session.expiresAt }
+        : { outcome: 'no_session' };
+    },
+    logout: ({ token }) => ({ outcome: 'logged_out', revoked: sessions.delete(token) }),
+    changePassword({ current, new: next, confirmation }) {
+      const refused = passwordChecks(current) ?? credentialRefusal({ password: next, confirmation }, { named: false });
+      if (refused) return refused;
+      operator = { ...operator, password: next };
+      sessions.clear();
+      return { outcome: 'password_changed' };
+    },
+    disable({ current }) {
+      const refused = passwordChecks(current);
+      if (refused) return refused;
+      enabled = false;
+      sessions.clear();
+      return { outcome: 'disabled' };
+    },
+    enable({ username, password, confirmation }) {
+      if (enabled) return { outcome: 'refused', refusal: { code: 'already_enabled' } };
+      const refused = credentialRefusal({ username, password, confirmation });
+      if (refused) return refused;
+      operator = { username: normalized(username), password };
+      enabled = true;
+      sessions.clear();
+      return { outcome: 'enabled' };
+    },
+    invalidate() {
+      sessions.clear();
+      return { outcome: 'invalidated' };
+    },
+    preLoginCsrf({ cookie, submitted }) {
+      const secret = cookie ?? crypto.randomBytes(32).toString('base64url');
+      return {
+        outcome: 'csrf', token: preLoginToken(secret), ...(cookie === undefined ? { secret } : {}),
+        ...(submitted === undefined ? {} : { verified: submitted === preLoginToken(secret) }),
+      };
+    },
+    visitorCsrf({ visitor, submitted }) {
+      if (enabled) return { outcome: 'denied', code: 'mode_mismatch' };
+      const secret = visitor ?? crypto.randomBytes(32).toString('base64url');
+      return {
+        outcome: 'csrf', token: visitorToken(secret), ...(visitor === undefined ? { secret } : {}),
+        ...(submitted === undefined ? {} : { verified: submitted === visitorToken(secret) }),
+      };
+    },
+    pageUndo({ step, receipt, submitted, ...evidence }) {
+      const who = requester(evidence);
+      if (!who) return { outcome: 'denied', code: 'unauthenticated' };
+      const ownerKey = undoOwnerKey(...who.undo);
+      if (step === 'owner') return { outcome: 'page_undo_owner', owner_key: ownerKey };
+      if (receipt.ownerKey !== ownerKey) return { outcome: 'denied', code: 'authority_mismatch' };
+      if (step === 'token') return { outcome: 'page_undo_token', token: undoToken(receipt) };
+      return submitted === undoToken(receipt) ? { outcome: 'page_undo_verified' } : { outcome: 'denied', code: 'undo_token_invalid' };
+    },
+    creationOwner(evidence) {
+      const who = requester(evidence);
+      if (!who) return { outcome: 'denied', code: 'creation_owner_unresolved' };
+      return { outcome: 'creation_owner', owner_key: creationOwnerKey(who), installation_id: installationId };
+    },
+    verifyCreationTicket({ ticket, operationType, targetScope, ...evidence }) {
+      const who = requester(evidence);
+      if (!who) return { outcome: 'denied', code: 'creation_owner_unresolved' };
+      const verified = verifyTicket(ticket, creationOwnerKey(who));
+      if (!verified.ok) return { outcome: 'denied', code: verified.code };
+      const { claims } = verified;
+      if (claims.operationType !== operationType) return { outcome: 'denied', code: 'TICKET_TYPE_MISMATCH' };
+      if (claims.targetScope !== targetScope) return { outcome: 'denied', code: 'TICKET_SCOPE_MISMATCH' };
+      return {
+        outcome: 'ticket_verified', installation_id: claims.installationId, generation: claims.generation,
+        operation_id: claims.operationId, operation_type: claims.operationType, target_scope: claims.targetScope,
+        admission_deadline: claims.admissionDeadline, owner_key: claims.ownerKey, capability: claims.capability,
+      };
+    },
+    creationFingerprint({ operationType, canonical, stored }) {
+      const digest = fingerprint(operationType, canonical);
+      return stored === undefined
+        ? { outcome: 'fingerprint', version: CURRENT_FINGERPRINT_VERSION, digest }
+        : { outcome: 'fingerprint_match', matches: stored.digest === digest };
+    },
+    authorize({ action, ...evidence }) {
+      const who = requester(evidence);
+      if (!who) return { outcome: 'denied', code: 'unauthenticated' };
+      if (!READ_ACTIONS.has(action) && !csrfVerified(evidence)) return { outcome: 'denied', code: 'csrf_invalid' };
+      return { outcome: 'authorized' };
+    },
+  };
+
+  async function answer(method, request) {
+    calls.push(method);
+    const planned = scripted.get(method)?.shift();
+    if (planned === undefined) return answers[method](request ?? {});
+    const outcome = typeof planned === 'function' ? await planned(request, answers[method]) : planned;
+    if (outcome instanceof Error) throw outcome;
+    return outcome;
+  }
+
+  // Whom each authority resolved for a protected job request, as Core binds it.
+  const authorities = new Map();
+  const client = {
+    usage: () => ({ retained: 0, retainedCredential: 0 }),
+    async withSession({ token }, use) {
+      const resolved = await answer('lookup', { token });
+      return use(resolved, resolved.outcome === 'session' ? {
+        changePassword: (inputs) => answer('changePassword', inputs),
+        disable: (inputs) => answer('disable', inputs),
+      } : null);
+    },
+    async withAuthority({ target: _target, creation: _creation, ...request }, use) {
+      const outcome = await answer('authorize', request);
+      if (outcome.outcome !== 'authorized') return use(outcome, null);
+      const authority = crypto.randomUUID();
+      authorities.set(authority, creationOwnerKey(requester(request)));
+      try {
+        return await use(outcome, { authority, authority_owner: 'test' });
+      } finally {
+        authorities.delete(authority);
+      }
+    },
+  };
+  for (const method of Object.keys(answers)) client[method] ??= (request) => answer(method, request);
+
+  const installation = {
+    name,
+    installationId,
+    client,
+    /** Every request the owner was sent, by method name, in order. */
+    calls,
+    get enabled() { return enabled; },
+    get sessionCount() { return sessions.size; },
+    visitorToken,
+    creationOwnerKey,
+    signTicket,
+    verifyTicket,
+    fingerprint,
+    ownerOfAuthority: (authority) => authorities.get(authority) ?? null,
+    /** Answers the next `method` request with `outcome` (a value, an Error or a function). */
+    answerNext(method, outcome) {
+      if (!answers[method]) throw new TypeError(`unknown owner request "${method}"`);
+      scripted.set(method, [...(scripted.get(method) ?? []), outcome]);
+    },
+    /** Sets the installation's standing (and operator) as an earlier transition would have. */
+    establish({ enabled: mode, username = TEST_USERNAME, password = TEST_PASSWORD }) {
+      if (mode && !enabled) operator = { username, password };
+      enabled = mode;
+      return installation;
+    },
+    issueSession,
+    /** The `createApp` options of a graph of this installation. */
+    composition({ database, now, connection } = {}) {
+      const nativeConnection = connection ?? issuingConnection(installation, { database, now });
+      return {
+        nativeAuthority: createNativeAuthority({ connection: nativeConnection, client }),
+        nativeConnection,
+        nativeAuthEnabled: enabled,
+      };
+    },
+  };
+  return installation;
+}
+
+const refusal = (code) => new WorkerErrorResponse({ code, message: `the test connection does not serve this (${code})`, id: null });
+
+/**
+ * A host connection that serves creation-ticket issuance against `database()`
+ * and refuses every other native request, so a graph over it reads Backups
+ * and native processing as unavailable.
+ */
+export function issuingConnection(installation, { database = () => null, now = () => Date.now() } = {}) {
+  const jobs = new Map();
+  let nextJob = 0;
+
+  function decide(type, fields, ownerKey) {
+    const db = database();
+    const ledger = createCreationOperationRepository(db);
+    const claimsOf = (row) => ({
+      generation: row.generation, operationId: row.operationId, operationType: row.operationType,
+      targetScope: row.targetScope, admissionDeadline: row.admissionDeadline,
+    });
+    const issued = (row, capability) => ({
+      disposition: 'issued', operation_id: row.operationId, ticket: installation.signTicket(claimsOf(row), ownerKey, capability),
+      issued_at: row.issuedAt, admission_deadline: row.admissionDeadline, capability,
+    });
+    if (type === 'creation_recover' || type === 'creation_resume') {
+      const row = ledger.findOwnedOperationById({ operationId: fields.operation_id, ownerKey });
+      return row ? issued(row, 'verify') : { disposition: 'not-found' };
+    }
+    return db.transaction(() => {
+      const at = now();
+      const scope = { ownerKey, operationType: fields.operation_type, targetScope: fields.scope };
+      if (fields.issuance === 'exclusive') {
+        const counts = ledger.countOwnerScopeAttention({ ...scope, now: at });
+        if (counts.accepted > 0 || counts.unused > 0) return { disposition: 'unresolved', counts: { ...counts } };
+      }
+      const row = {
+        ...scope, operationId: crypto.randomBytes(16).toString('hex'), generation: ledger.getCurrentGeneration(),
+        issuedAt: at, admissionDeadline: at + ADMISSION_WINDOW_MS,
+      };
+      ledger.insertIssued(row);
+      return issued(row, 'deliver');
+    }).immediate();
+  }
+
+  function respond(type, fields) {
+    if (type === 'creation_issue' || type === 'creation_prepare' || type === 'creation_recover' || type === 'creation_resume') {
+      const ownerKey = installation.ownerOfAuthority(fields.authority);
+      if (ownerKey === null) throw refusal('authority_required');
+      nextJob += 1;
+      let summary;
+      try {
+        summary = decide(type, fields, ownerKey);
+      } catch (error) {
+        if (/SQLITE_BUSY/.test(error?.code ?? '')) throw refusal('busy');
+        throw error;
+      }
+      jobs.set(nextJob, summary);
+      return { job_id: nextJob, state: 'queued', owner: String(900 + nextJob) };
+    }
+    if (type === 'job_query' && jobs.has(fields.job_id)) {
+      return { job_id: fields.job_id, state: 'succeeded', result: { creation_ticket: jobs.get(fields.job_id) } };
+    }
+    if (type === 'job_release' && jobs.delete(fields.job_id)) return { job_id: fields.job_id, state: 'succeeded' };
+    throw refusal('unavailable');
+  }
+
+  let ended;
+  const exited = new Promise((resolve) => { ended = resolve; });
+  const connection = {
+    state: 'ready',
+    jobs: true,
+    recovery: true,
+    correlated: true,
+    session: '1',
+    exited,
+    fence() {},
+    async close() {
+      connection.state = 'closed';
+      ended({ code: 0 });
+      return exited;
+    },
+    async jobRequest(type, fields, options = {}) {
+      const refused = options.beforeWrite?.();
+      if (refused) throw Object.assign(refused, { sent: false });
+      options.onWrite?.();
+      await null;
+      const reply = respond(type, fields);
+      return options.consume ? options.consume(reply) : reply;
+    },
+  };
+  return connection;
+}
+
+/**
+ * The synchronous creation service of any number of owners, for tests that
+ * drive the orchestrator directly. The admission and ledger rules are
+ * production's (`createNativeRequestCreationService`); owner keys, ticket
+ * verifications and fingerprints come from the stand-in owner of
+ * `installation` (one, or its key). `issue`, `reconstructTicket` and
+ * `recoveryTicket` stand in for Core's ticket jobs.
+ */
+export function createCreationServiceDouble({
+  installation, repository = null, now = () => Date.now(), admissionWindowMs = ADMISSION_WINDOW_MS,
+}) {
+  const owner = typeof installation === 'object' ? installation : installationAuthentication(installation);
+  const boundTo = (ownerKey) => createNativeRequestCreationService({
+    repository,
+    ownerKey,
+    now,
+    verifications: { get: (ticket) => owner.verifyTicket(ticket, ownerKey) },
+    fingerprints: {
+      get(key) {
+        const split = key.indexOf('\n');
+        return {
+          fingerprintVersion: CURRENT_FINGERPRINT_VERSION,
+          payloadFingerprint: owner.fingerprint(key.slice(0, split), Buffer.from(key.slice(split + 1), 'base64')),
+        };
+      },
+    },
+  });
+  const unowned = boundTo(null);
+  return {
+    installationId: owner.installationId,
+    now: () => unowned.now(),
+    deriveOwnerKey: (subject) => boundTo(owner.creationOwnerKey(subject)).deriveOwnerKey(subject),
+    verifyTicket: (ticket, request) => boundTo(request?.ownerKey ?? null).verifyTicket(ticket, request),
+    assess: (claims) => unowned.assess(claims),
+    computeFingerprint: (operationType, bytes) => unowned.computeFingerprint(operationType, bytes),
+    fingerprintMatches: (stored, operationType, bytes) => unowned.fingerprintMatches(stored, operationType, bytes),
+    issue({ ownerKey, operationType, targetScope }) {
+      const issuedAt = now();
+      const row = {
+        operationId: crypto.randomBytes(16).toString('hex'), generation: repository.getCurrentGeneration(),
+        ownerKey, operationType, targetScope, issuedAt, admissionDeadline: issuedAt + admissionWindowMs,
+      };
+      const inserted = repository.insertIssued(row);
+      if (inserted.status !== 'issued') throw new Error(`the test operation was not issued (${inserted.status})`);
+      return {
+        ticket: owner.signTicket(row, ownerKey, 'deliver'), operationId: row.operationId,
+        generation: row.generation, admissionDeadline: row.admissionDeadline, issuedAt,
+      };
+    },
+    reconstructTicket: (row) => owner.signTicket(row, row.ownerKey, 'deliver'),
+    recoveryTicket: (row) => owner.signTicket(row, row.ownerKey, 'verify'),
+  };
+}
+
+/**
+ * The production orchestrator over a service double, plus owner keys and
+ * `issue` and `recover` answered as services/native-creation-operations.js
+ * answers them from Core's ticket jobs, for tests without HTTP or a connection.
+ */
+export function createIssuingOrchestrator(deps) {
+  return issuingOver(createCreationOperationOrchestrator(deps), deps);
+}
+
+/**
+ * An application graph's own orchestrator, driven without HTTP: any owner of
+ * the graph's `installation` may act, over the graph's database and adapters.
+ */
+export function graphCreation(app, { database, installation, now }) {
+  const repository = createCreationOperationRepository(database);
+  const service = createCreationServiceDouble({ installation, repository, now });
+  return {
+    service,
+    orchestrator: issuingOver(app.locals.creationOperationOrchestrator.forRequest(service), { repository, service }),
+  };
+}
+
+function issuingOver(orchestrator, { repository, service }) {
+  return {
+    ...orchestrator,
+    /** The owner key of a request identity, or null when it has no owner. */
+    resolveOwnerKey(identity) {
+      const subject = creationOwnerSubject(identity);
+      return subject && service.deriveOwnerKey(subject);
+    },
+    issue(request) {
+      const checked = orchestrator.issuancePreflight(request);
+      if (!checked.ok) return checked;
+      const { operationType } = request;
+      const target = { ownerKey: request.ownerKey, operationType, targetScope: checked.scope };
+      if (checked.exclusive) {
+        const counts = repository.countOwnerScopeAttention({ ...target, now: service.now() });
+        if (counts.accepted > 0 || counts.unused > 0) {
+          return { disposition: 'unresolved', operationType, scope: checked.scope, counts };
+        }
+      }
+      return orchestrator.issuedDisposition({
+        adapter: checked.adapter, operationType, scope: checked.scope, issued: service.issue(target),
+      });
+    },
+    recover(request) {
+      const status = orchestrator.recoveryStatus(request);
+      if (typeof status.disposition === 'string') return status;
+      if (!status.deliverable) return status.disposition;
+      const row = repository.findOwnedOperationById({ operationId: request.operationId, ownerKey: request.ownerKey });
+      return {
+        ...status.disposition, bound: status.disposition.disposition === 'accepted', recoveryTicket: service.recoveryTicket(row),
+      };
+    },
+  };
+}

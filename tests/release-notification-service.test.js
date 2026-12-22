@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { defaultReleaseNotificationPreferences } from '../src/services/release-notification-settings-service.js';
 import {
   computeDestinationIdentity,
@@ -11,8 +10,8 @@ import {
   TIME_CRITICAL_CANDIDATE_LIMIT,
   resolveReleaseSchedule,
 } from '../src/services/release-notification-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const ALL_CHANNELS = ['email', 'ntfy', 'gotify', 'webhook'];
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
@@ -42,8 +41,7 @@ describe('release notification core service', () => {
   let service;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     clock = local(6, 1, 8);
     service = createReleaseNotificationService({
       db,

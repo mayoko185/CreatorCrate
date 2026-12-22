@@ -9,16 +9,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createOpenLocallySettingsService,
   OpenLocallySettingsValidationError,
   OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY,
 } from '../src/services/open-locally-settings-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('open locally settings service', () => {
   let tmpDir;
@@ -28,8 +26,7 @@ describe('open locally settings service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-open-locally-settings-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createAppMetaRepository(db);
     service = createOpenLocallySettingsService({ appMetaRepository: repository });
   });

@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const nunjucksInstrumentation = vi.hoisted(() => ({
   configure: vi.fn(),
@@ -18,11 +17,10 @@ vi.mock('nunjucks', () => ({
   },
 }));
 
-import { ASSET_MODES, createApp } from '../src/app.js';
+import { ASSET_MODES, createApp } from './helpers/app.js';
 import { VITE_DEV_ASSETS } from '../src/asset-manifest.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Vite asset resolver app construction', () => {
   let tmpDir;
@@ -30,8 +28,7 @@ describe('Vite asset resolver app construction', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-vite-construction-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     nunjucksInstrumentation.configure.mockClear();
     nunjucksInstrumentation.addGlobal.mockClear();
   });

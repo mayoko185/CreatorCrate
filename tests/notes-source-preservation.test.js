@@ -2,11 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { EditorState } from '@codemirror/state';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { enhanceNotesEditor } from '../src/static/client/notes-editor.js';
 import {
@@ -27,6 +26,7 @@ import {
   readAuthoritativeMarkdown,
   textareaRenderOf,
 } from '../src/static/client/notes-markdown-source.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // Notes Editor WP02: Markdown source preservation. Each fixture has line
 // endings and whitespace an accidental normalization would change; every
@@ -586,8 +586,6 @@ describe('WP02-F3 B: a source-preserving editor is never submitted natively', ()
 
 const lfEqual = (a, b) => normalizeMarkdownLineEndings(a) === normalizeMarkdownLineEndings(b);
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-
 describe('WP02 POST /notes/:id persists exact source through the real HTTP path', () => {
   let tmpDir;
   let db;
@@ -602,10 +600,9 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(appDataRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
     const book = app.locals.bookService.createBook({ title: 'Source Book' });
     chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Source Chapter' });

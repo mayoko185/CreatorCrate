@@ -20,10 +20,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-import { runMigrations, closeDatabase, registerSqlFunctions } from '../src/db.js';
+import { createDatabaseFile } from './helpers/database.js';
+import { closeDatabase, registerSqlFunctions } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createReleaseService } from '../src/services/release-service.js';
 
@@ -422,6 +423,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
     fixture.dbPath = path.join(fixture.tmpDir, 'test.db');
+    createDatabaseFile(fixture.dbPath);
     const raw = new Database(fixture.dbPath, {
       verbose: (sql) => { if (fixture.verboseOn) fixture.verboseLog.push(normalizeSql(sql)); },
     });
@@ -429,9 +431,8 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     raw.pragma('journal_mode = WAL');
     raw.pragma('foreign_keys = ON');
     registerSqlFunctions(raw);
-    runMigrations(raw, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    fixture.app = createApp({ appName: 'CreatorCrate', db: raw, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    fixture.app = createApp({ appName: 'CreatorCrate', db: raw, projectsRoot }, { appDataRoot, authentication });
     fixture.server = http.createServer((req, res) => serveFixture(fixture, req, res));
     await new Promise((resolve, reject) => {
       fixture.server.once('error', reject);

@@ -3,8 +3,8 @@ import { Readable, PassThrough } from 'node:stream';
 import express from 'express';
 import request from 'supertest';
 import { parseBookCoverMultipart, BOOK_COVER_MULTIPART_LIMITS as L } from '../src/services/book-cover-multipart.js';
-import { createCsrfMiddleware, createDisabledModeCsrfMiddleware, deriveCsrfToken,
-  deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
+import { createNativeAuthMiddleware } from '../src/middleware/native-auth.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 
 const type = 'multipart/form-data; boundary=wp7d1';
 function body(parts, end = true) {
@@ -137,21 +137,24 @@ describe('Book-cover multipart foundation', () => {
 });
 
 describe.each(['authenticated', 'disabled'])('multipart CSRF composition: %s', mode => {
+  const authentication = installationAuthentication('multipart-csrf');
   function app() {
     const app = express();
     app.use(express.urlencoded({ extended: true }));
-    app.use((_req, res, next) => { res.locals.auth = { authenticated: true, csrfSecret: 'secret' }; next(); });
+    app.use((_req, res, next) => { res.locals.auth = { authenticated: true, csrfToken: 'session-token' }; next(); });
     app.use((req, res, next) => {
       if (!req.is('multipart/form-data')) return next();
       parseBookCoverMultipart(req).then(({ fields }) => { req.body = fields; next(); }, next);
     });
-    app.use((mode === 'authenticated' ? createCsrfMiddleware()
-      : createDisabledModeCsrfMiddleware({ csrfPepper: 'pepper' })).requireCsrf);
+    app.use(createNativeAuthMiddleware({
+      authority: authentication.composition().nativeAuthority, cookieOptions: { name: 'cc_session' },
+      enabled: mode === 'authenticated',
+    }).requireCsrf);
     app.post('/book-fixture', (req, res) => res.json({ title: req.body.title }));
     app.use((err, req, res, next) => res.status(err.status || 500).json({ code: err.code, message: err.message }));
     return app;
   }
-  const token = mode === 'authenticated' ? deriveCsrfToken('secret') : deriveDisabledModeCsrfToken('pepper', 'visitor');
+  const token = mode === 'authenticated' ? 'session-token' : authentication.visitorToken('visitor');
   it('validates extracted _csrf and rejects missing/invalid tokens without an exemption', async () => {
     for (const submitted of [token, 'bad', null]) {
       const parts = [{ name: 'title', value: 'Book' }];

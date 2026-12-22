@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createNoteRepository, NoteError } from '../src/data/note-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createBookContentRepository } from '../src/data/book-content-repository.js';
@@ -25,8 +24,8 @@ import {
 import { BookNotFoundError } from '../src/services/book-service.js';
 import { ChapterNotFoundError } from '../src/services/chapter-service.js';
 import { ProjectNotFoundError } from '../src/services/project-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MISSING_ID = 999999;
 
 describe('note service', () => {
@@ -47,8 +46,7 @@ describe('note service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-service-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     bookRepository = createBookRepository(db);
     bookContentRepository = createBookContentRepository(db);
     noteRepository = createNoteRepository(db);

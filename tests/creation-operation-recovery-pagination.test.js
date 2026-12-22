@@ -6,14 +6,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import { decodeRecoveryCursor, encodeRecoveryCursor } from '../src/services/creation-operation-orchestrator.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'a'.repeat(64);
 const T0 = 1_800_000_000_000;
 const SCOPE = shelfScope(1);
@@ -29,8 +29,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     fs.mkdirSync(path.join(tmpDir, 'app'));
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
-    db = openDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
     installFixtureSchema(db);
     addShelf(db, 1);
     addShelf(db, 2);
@@ -38,7 +37,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
       appDataRoot: path.join(tmpDir, 'app'),
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: PEPPER },
+      authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => clock,
       creationOperationAdapters: [createWidgetAdapter({}, { label: 'Fixture widget' })],
     });
@@ -49,7 +48,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const orchestrator = () => app.locals.creationOperationOrchestrator;
+  const orchestrator = () => graphCreation(app, { database: db, installation: PEPPER, now: () => clock }).orchestrator;
   const ownerOf = async (s) => {
     const issued = (await s.agent.post('/creation-operations').set('X-CSRF-Token', s.csrfToken)
       .send({ operationType: WIDGET_TYPE, scope: SCOPE })).body.creation;

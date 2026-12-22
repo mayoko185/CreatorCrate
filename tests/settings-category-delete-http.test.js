@@ -2,14 +2,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { PREVIEW_CATEGORY_KEY } from '../src/services/preview-category-settings-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP11C: the existing Settings asset-category default Delete route answers the
 // in-place Settings Delete (Accept: application/json) as JSON with the real
@@ -18,7 +18,6 @@ import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 // the database. A default is a global template only: deleting it never
 // reaches categories already copied into projects.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const LEAK = /SQLITE|sqlite|constraint|stack|at \w+ \(|[A-Z]:\\|\/tmp\/|node_modules|asset_category_defaults/;
 
 describe('Settings category default Delete — enhanced JSON and native', () => {
@@ -35,8 +34,7 @@ describe('Settings category default Delete — enhanced JSON and native', () => 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-category-delete-http-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const real = createAssetCategoryService(createAssetCategoryRepository(db));
     fault = { deleteDefault: null, listDefaults: null };
     // The real service, with optional faults injected around its own calls.

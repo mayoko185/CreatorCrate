@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -28,8 +27,8 @@ import {
   createProjectCategoryDirs,
   verifyProjectDirOwnership,
 } from '../src/storage/project-storage.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const BUILT_IN_PROJECT_TYPES = ['images', 'comic', 'animation', 'wallpaper'];
 
 describe('project service', () => {
@@ -46,8 +45,7 @@ describe('project service', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
     projectOptionCatalogueService = createTestProjectOptionCatalogueService(db);

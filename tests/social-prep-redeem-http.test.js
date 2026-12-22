@@ -5,12 +5,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createReleaseService } from '../src/services/release-service.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const SESSION_ID = '00000000-0000-0000-0000-000000000001';
 
 function failureReport(platform = 'x') {
@@ -46,8 +46,7 @@ describe('Social Preparation redemption HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-redeem-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectId = Number(db.prepare(
       "INSERT INTO projects (title, slug, project_dir, description, notes, status, project_type, patreon_url) VALUES ('Project', 'project', 'project-dir', '', '', 'tbd', 'images', NULL)"
     ).run().lastInsertRowid);

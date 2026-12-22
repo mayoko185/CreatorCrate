@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
 const LEGACY_MIGRATION_FILENAMES = [
@@ -62,8 +63,7 @@ describe('project primary-image baseline schema', () => {
   });
 
   it('preserves an existing selection and asset relationship while backfilling manual provenance', () => {
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, createLegacyMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'test.db'), createLegacyMigrationsDir(tmpDir));
     const projectRepository = createProjectRepository(db);
     const project = createProject(projectRepository, 'Legacy Primary Project');
     const assetId = insertAsset(db, project.id, 'legacy.png');
@@ -71,7 +71,7 @@ describe('project primary-image baseline schema', () => {
       'INSERT INTO project_primary_images (project_id, asset_id) VALUES (?, ?)'
     ).run(project.id, assetId);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare(
       'SELECT project_id, asset_id, provenance FROM project_primary_images WHERE project_id = ?'
@@ -85,8 +85,7 @@ describe('project primary-image baseline schema', () => {
   });
 
   it('defaults fresh rows to manual and rejects unsupported provenance values', () => {
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectRepository = createProjectRepository(db);
     const project = createProject(projectRepository, 'Provenance Constraint Project');
     const assetId = insertAsset(db, project.id, 'constraint.png');
@@ -112,8 +111,7 @@ describe('project primary-image baseline schema', () => {
   });
 
   it('enforces one selection per project and rejects cross-project references', () => {
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectRepository = createProjectRepository(db);
     const firstProject = createProject(projectRepository, 'First Project');
     const secondProject = createProject(projectRepository, 'Second Project');
@@ -130,8 +128,7 @@ describe('project primary-image baseline schema', () => {
   });
 
   it('cascades project and hard-asset deletion', () => {
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectRepository = createProjectRepository(db);
     const projectForCascade = createProject(projectRepository, 'Project Cascade');
     const projectAssetId = insertAsset(db, projectForCascade.id, 'project.png');
@@ -157,8 +154,7 @@ describe('project primary-image baseline schema', () => {
   });
 
   it('creates the composite parent and child-side indexes', () => {
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
     const assetsIndexes = db.pragma("index_list('assets')");
     const primaryImageIndexes = db.pragma("index_list('project_primary_images')");

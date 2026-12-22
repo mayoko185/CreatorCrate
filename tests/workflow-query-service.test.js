@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createWorkflowQueryService,
   buildAssetBrowserQueryString,
@@ -30,8 +29,8 @@ import {
   createSlideshowSource,
 } from '../src/static/client/viewer-sequence.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const imageFingerprint = (db) => projectImagePolicyFingerprint(
   createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(db) }).getPolicy(),
 );
@@ -165,8 +164,7 @@ describe('workflow query service', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wqs-'));
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     primaryImageRepository = createProjectPrimaryImageRepository(db);
     preferenceRepository = createAssetBrowserPreferenceRepository(db);
     tagRepository = createTagRepository(db);

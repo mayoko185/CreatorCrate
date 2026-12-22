@@ -16,20 +16,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
 import {
   createGeneratedImagePublicationLifecycleRepository,
-  resetGeneratedImagePublicationsForRestore,
   GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
 } from '../src/data/generated-image-publication-lifecycle-repository.js';
+import { resetRestoredPublications } from './helpers/native-restore-double.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
@@ -48,8 +47,8 @@ import {
   readCurrentPointer,
   buildRevisionDirName,
 } from '../src/storage/preview-cache.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PUBLICATION_JSON = new Set([CURRENT_POINTER_FILENAME, META_FILENAME]);
 
 async function makePng(width, height, { r = 80, g = 120, b = 200 } = {}) {
@@ -145,8 +144,7 @@ function makeHarness() {
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(previewRoot, { recursive: true });
   const databasePath = path.join(tmpDir, 'app', 'creatorcrate.db');
-  let db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  let db = openTestDatabase(databasePath);
 
   const h = {
     tmpDir, projectsRoot, previewRoot, databasePath,
@@ -415,9 +413,9 @@ describe('GI-4 runtime publication authority — normal serving', () => {
 
   it('A (HTTP): the first media request after an application restart touches no publication JSON', async () => {
     const appDataRoot = path.join(h.tmpDir, 'app');
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const build = () => createApp({ appName: 'CreatorCrate', db: h.db, projectsRoot: h.projectsRoot,
-      previewRoot: h.previewRoot }, { appDataRoot, authState: { csrfPepper } });
+      previewRoot: h.previewRoot }, { appDataRoot, authentication });
     const stop = async (app) => {
       app.locals.generatedImageRebuildService?.stop();
       app.locals.generatedImagePublicationLifecycle?.stop();
@@ -625,7 +623,7 @@ describe('GI-4 runtime publication authority — missing or damaged publication 
 
   it('O: after a restore reset, surviving host-cache JSON is never read or served by a request', async () => {
     const state = await published(h);
-    resetGeneratedImagePublicationsForRestore(h.db);
+    resetRestoredPublications(h.db);
     h.restart();
     expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed', repairRequired: true });
 

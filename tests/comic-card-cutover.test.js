@@ -2,17 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createComicAdmission } from '../src/services/comic-admission.js';
 import { createComicRenditionSupervisor } from '../src/services/comic-rendition-process.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 let h;
 const binary = (res, done) => { const chunks = []; res.on('data', chunk => chunks.push(chunk)); res.on('end', () => done(null, Buffer.concat(chunks))); };
@@ -20,12 +21,11 @@ beforeEach(async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-r3-cutover-'));
   const projectsRoot = path.join(root, 'projects'), appDataRoot = path.join(root, 'app'), previewRoot = path.join(root, 'previews');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const native = createComicRenditionSupervisor();
   const renditions = { ...native, run: vi.fn(native.run) }, admission = createComicAdmission();
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-    appDataRoot, authState: { csrfPepper: '1'.repeat(64) }, comicRuntime: { admission, renditions },
+    appDataRoot, authentication: installationAuthentication('1'.repeat(64)), comicRuntime: { admission, renditions },
   });
   await app.locals.generatedImagePublicationLifecycle.waitForIdle();
   const project = app.locals.projectService.create({ title: 'Cutover', status: 'tbd', projectType: 'images' });

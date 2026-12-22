@@ -7,14 +7,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetRepository } from '../../src/data/asset-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { closeDatabase } from '../../src/db.js';
 import { createReleaseService } from '../../src/services/release-service.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 const DIALOG = '#unified-viewer-dialog';
 const evidence = process.env.CC_B_EVIDENCE;
@@ -74,13 +75,12 @@ test.beforeAll(async () => {
   }
   fs.writeFileSync(path.join(viteDistRoot, '.vite/manifest.json'), JSON.stringify(normalized));
   const bridgeURL = '/vite/' + Object.values(built).find(entry => entry.isEntry && entry.name === 'bridge').file;
-  db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+  db = openTestDatabase(path.join(root, 'test.db'));
+  const authentication = installationAuthentication(appDataRoot);
   runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
   await runtime.start();
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-    appDataRoot, authState: { csrfPepper }, comicRuntime: runtime,
+    appDataRoot, authentication, comicRuntime: runtime,
     startGeneratedImageRebuild: false, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite/manifest.json') }),
   });

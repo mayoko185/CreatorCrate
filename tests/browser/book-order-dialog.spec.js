@@ -2,10 +2,10 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../../src/app.js';
-import { openDatabase, closeDatabase, runMigrations } from '../../src/db.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
+import { createApp } from '../helpers/app.js';
+import { closeDatabase } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 for (const kind of ['books', 'contents', 'pages']) {
  test(`${kind}: hosted order lifecycle, native persistence and validation`, async ({ page }) => {
@@ -13,12 +13,11 @@ for (const kind of ['books', 'contents', 'pages']) {
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
@@ -604,12 +603,11 @@ test('books: changed membership installs one fresh shelf and reorder controller'
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -691,12 +689,11 @@ test('books: failed membership recovery keeps Retry through close and reopen, th
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -782,12 +779,11 @@ test('books: successful save publishes one complete snapshot after concurrent me
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -850,12 +846,11 @@ test('books: controlled rejection publishes one complete snapshot after concurre
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -917,12 +912,11 @@ test('books: controlled rejection canonicalizes before queued intent while close
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     app.locals.bookService.createBook({ title: 'Book Gamma' });
@@ -1041,12 +1035,11 @@ test('books: post-save synchronization failure publishes neither region and Retr
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1112,12 +1105,11 @@ test('books: successful save reconciles atomically to empty authority', async ({
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1161,12 +1153,11 @@ test('books: a save completed after dialog close synchronizes hosted editor auth
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1258,12 +1249,11 @@ test('books: a save completed after dialog close installs empty hosted authority
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1327,12 +1317,11 @@ test('books: closed post-save synchronization failure blocks stale authority unt
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1419,12 +1408,11 @@ test('books: empty membership is canonical, while missing non-empty editor still
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.locals.bookService.createBook({ title: 'Book Alpha' });
     app.locals.bookService.createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
@@ -1521,12 +1509,11 @@ test('contents: empty hierarchy is canonical, while missing non-empty editor sti
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
     let chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
     let pageItem = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
@@ -1617,12 +1604,11 @@ test('contents: successful reorder synchronizes concurrent membership before ano
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
     app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Page' });
@@ -1698,12 +1684,11 @@ test('contents: controlled rejection installs one canonical snapshot after concu
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
     app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Page' });
@@ -1820,12 +1805,11 @@ test('contents: closed dialog installs canonical empty authority after a success
   const projectsRoot = path.join(root, 'projects');
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot); fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    runMigrations(db, fileURLToPath(new URL('../../migrations', import.meta.url)));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
     const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
     const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });

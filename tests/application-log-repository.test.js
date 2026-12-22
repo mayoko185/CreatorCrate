@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import {
   APPLICATION_LOG_DEFAULT_PAGE_SIZE,
   APPLICATION_LOG_EXPORT_MAX_RECORDS,
@@ -13,8 +12,8 @@ import {
   createApplicationLogRepository,
 } from '../src/data/application-log-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe('application log repository', () => {
@@ -22,8 +21,7 @@ describe('application log repository', () => {
   let repository;
 
   beforeEach(() => {
-    db = openDatabase(':memory:');
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase();
     repository = createApplicationLogRepository(db);
   });
 
@@ -284,10 +282,9 @@ describe('application log repository', () => {
   it('reads one snapshot while another connection inserts during the export', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-log-export-'));
     const databasePath = path.join(tmpDir, 'logs.sqlite');
-    const reader = openDatabase(databasePath);
+    const reader = openTestDatabase(databasePath);
     let writer;
     try {
-      runMigrations(reader, MIGRATIONS_DIR);
       writer = openDatabase(databasePath);
       const readerRepository = createApplicationLogRepository(reader);
       const writerRepository = createApplicationLogRepository(writer);

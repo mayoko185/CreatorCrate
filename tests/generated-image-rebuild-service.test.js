@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { GENERATED_IMAGE_REBUILD_KEY, InvalidGeneratedImageRebuildRecordError } from '../src/data/generated-image-rebuild-repository.js';
@@ -8,9 +7,9 @@ import {
   backgroundRebuildWindow, createGeneratedImageRebuildService, effectiveProjectImagePolicyChanged,
 } from '../src/services/generated-image-rebuild-service.js';
 import { createManagedUploadTracker, managedUploadTracker } from '../src/services/managed-upload-tracker.js';
-import { createApplicationContext } from '../src/app-context.js';
+import { createApplicationContext } from './helpers/app.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const base = {
   thumbnail: { format: 'webp', webpQuality: 80, maxDimension: 256 },
   preview: { format: 'webp', webpQuality: 90, maxDimension: 1600 },
@@ -20,9 +19,8 @@ const latest = { ...base, preview: { ...base.preview, webpQuality: 85 } };
 const opened = [];
 
 function fixture(preview, options = {}) {
-  const db = openDatabase(':memory:');
+  const db = openTestDatabase();
   opened.push(db);
-  runMigrations(db, MIGRATIONS_DIR);
   db.prepare("INSERT INTO projects (id, title, slug, project_dir, status, project_type) VALUES (1, 'One', 'one', 'one', 'ready', 'images')").run();
   db.prepare("INSERT INTO projects (id, title, slug, project_dir, status, project_type, archived_at) VALUES (2, 'Old', 'old', 'old', 'archived', 'images', datetime('now'))").run();
   const insert = db.prepare(`INSERT INTO assets
@@ -1350,7 +1348,7 @@ describe('generated-image rebuild runner lifetime', () => {
         return original(record);
       },
     });
-    const newDb = openDatabase(':memory:');
+    const newDb = openTestDatabase();
     opened.push(newDb);
     const app = Object.assign(() => {}, { locals: { generatedImageRebuildService: service } });
     context = createApplicationContext({ appName: 'test', appOpts: { applicationLogger: quietLogger } }, db,

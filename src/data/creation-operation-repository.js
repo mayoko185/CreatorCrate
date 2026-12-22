@@ -209,35 +209,6 @@ export function readCreationGeneration(db) {
 }
 
 /**
- * Managed-restore boundary (backup-service prepareStagedRestore): give the
- * staged replacement database a fresh, never-before-used generation before it
- * is published. Run on the staged connection after its migrations, so a
- * pre-ledger backup is migrated first and then rotated like any other.
- * Receipts in the snapshot are kept and become historical evidence of the
- * generation they were issued in; none of them can authorize a write again.
- *
- * @param {import('better-sqlite3').Database} db - staged connection
- * @param {{ randomBytes: (size: number) => Buffer }} deps
- * @returns {{ previous: string, generation: string }}
- */
-export function rotateCreationGenerationForRestore(db, { randomBytes }) {
-  const previous = readCreationGeneration(db);
-  let generation;
-  do {
-    generation = randomBytes(16).toString('hex');
-  } while (generation === previous);
-  if (!isCreationGeneration(generation)) {
-    throw new CreationOperationIntegrityError('The generated creation generation is invalid.');
-  }
-  const changes = db.prepare('UPDATE app_meta SET value = ? WHERE key = ? AND value = ?')
-    .run(generation, CREATION_GENERATION_META_KEY, previous).changes;
-  if (changes !== 1) {
-    throw new CreationOperationIntegrityError('The creation generation could not be rotated.');
-  }
-  return { previous, generation };
-}
-
-/**
  * @param {import('better-sqlite3').Database} db
  */
 export function createCreationOperationRepository(db) {

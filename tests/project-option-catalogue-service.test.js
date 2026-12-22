@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectPageDefaultRepository } from '../src/data/project-page-default-repository.js';
@@ -15,8 +14,7 @@ import {
   ProjectOptionCatalogueIntegrityError,
   ProjectOptionCatalogueValidationError,
 } from '../src/services/project-option-catalogue-service.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function buildService(db, overrides = {}) {
   const appMetaRepository = overrides.appMetaRepository ?? createAppMetaRepository(db);
@@ -55,8 +53,7 @@ describe('Project option catalogue service', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-project-option-catalogue-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     ({ appMetaRepository: repository, service } = buildService(db));
   });
 
@@ -557,7 +554,6 @@ describe('Project option catalogue service', () => {
 
     closeDatabase(db);
     db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
     service = buildService(db).service;
 
     expect(service.getProjectTypeCatalogue().some((entry) => entry.value === value)).toBe(false);

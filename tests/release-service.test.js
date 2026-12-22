@@ -2,9 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import { createReleaseService, ReleaseValidationError, ReleaseNotFoundError, ReleaseArchivedError, ReleaseParentArchivedError, ReleasePublishedError, AssetNotFoundError } from '../src/services/release-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createReleaseRepository } from '../src/data/release-repository.js';
@@ -20,8 +19,7 @@ import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePresentationPolicy } from '../src/services/project-image-policy.js';
 import { buildReleaseAssetPagePresentation } from '../src/services/release-asset-presenter.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function sampleProject(overrides = {}) {
   const title = overrides.title ?? 'Test Project';
@@ -90,8 +88,7 @@ describe('release service', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-svc-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     service = createReleaseService({ db });
     projectRepo = createProjectRepository(db);
     assetRepo = createAssetRepository(db);
@@ -3965,8 +3962,7 @@ describe('release activity logging', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-activity-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const project = createProjectRepository(db).create(sampleProject({ title: 'Release Activity Project' }));
     projectId = project.id;
     assetRepo = createAssetRepository(db);
@@ -4169,8 +4165,7 @@ describe('scheduleRelease', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-schedule-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepo = createProjectRepository(db);
     assetRepo = createAssetRepository(db);
     socialPrepRepo = createSocialPrepRepository(db);
@@ -4554,8 +4549,7 @@ describe('Manage Assets bounded SQL integration (Package B)', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-pkgb-'));
     dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     service = createReleaseService({ db });
     projectRepo = createProjectRepository(db);
     assetRepo = createAssetRepository(db);

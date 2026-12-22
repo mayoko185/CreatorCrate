@@ -11,7 +11,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const dependencyInstrumentation = vi.hoisted(() => ({
   appMetaRepositories: [],
@@ -406,12 +405,12 @@ vi.mock('../src/routes/settings.js', async (importOriginal) => {
   };
 });
 
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createAssetsRouter } from '../src/routes/assets.js';
 import { createProjectAssetCategoryManagementRouter } from '../src/routes/project-asset-category-management.js';
 import { createProjectAssetCategoriesRouter } from '../src/routes/project-asset-categories.js';
 import { createSettingsRouter } from '../src/routes/settings.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
@@ -420,19 +419,18 @@ import { createProjectService } from '../src/services/project-service.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
 import { createProjectOperationCoordinator, ProjectOperationError } from '../src/services/project-operation-coordinator.js';
 import { AssetActionError } from '../src/services/asset-action-service.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { NOTE_REVISION_RETENTION_KEY } from '../src/services/note-revision-settings-service.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 describe('app construction — asset actions chunk 3 wiring', () => {
   let tmpDir;
   let appDataRoot;
   let projectsRoot;
   let db;
-  let csrfPepper;
+  let authentication;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-app-construction-'));
@@ -440,9 +438,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(appDataRoot, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    csrfPepper = ensureAuthEnablement(appDataRoot).csrfPepper;
+    db = openTestDatabase(path.join(appDataRoot, 'test.db'));
+    authentication = installationAuthentication(appDataRoot);
     for (const calls of Object.values(dependencyInstrumentation)) calls.length = 0;
   });
 
@@ -454,7 +451,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
   function buildApp(opts = {}) {
     return createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { authState: { csrfPepper }, appDataRoot, ...opts }
+      { authentication, appDataRoot, ...opts }
     );
   }
 
@@ -936,24 +933,17 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(repository.findEvidence(projectId, row.evidenceId)).toEqual(row);
   });
 
-  it('wires Page deletion Undo to the persistent pepper and its snapshot repository', () => {
+  it('wires Page deletion Undo to its snapshot repository, without any secret', () => {
     buildApp();
     const [serviceOpts] = dependencyInstrumentation.noteServices[0].args;
-    expect(serviceOpts.noteDeletionUndoSecret).toBe(csrfPepper);
-    expect(serviceOpts.noteDeletionUndoSecret).toBe(ensureAuthEnablement(appDataRoot).csrfPepper);
+    expect(serviceOpts).not.toHaveProperty('noteDeletionUndoSecret');
     expect(typeof serviceOpts.noteDeletionSnapshotRepository.findReceipt).toBe('function');
-  });
-
-  it('leaves Page deletion Undo without a secret when no pepper is supplied', () => {
-    createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot });
-    const [serviceOpts] = dependencyInstrumentation.noteServices[0].args;
-    expect(serviceOpts.noteDeletionUndoSecret).toBeUndefined();
   });
 
   it('omits the Assets router when filesystem roots are unavailable', () => {
     const app = createApp(
       { appName: 'CreatorCrate', db },
-      { authState: { csrfPepper }, appDataRoot }
+      { authentication, appDataRoot }
     );
 
     expect(dependencyInstrumentation.assetRouters).toHaveLength(0);
@@ -1021,7 +1011,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(() => createProjectAssetCategoriesRouter({})).toThrow(
       'createProjectAssetCategoriesRouter requires an assetBrowserPreferenceService dependency.'
     );
-    expect(() => createSettingsRouter({})).toThrow(
+    expect(() => createSettingsRouter({ nativeSecurity: {} })).toThrow(
       'createSettingsRouter requires an assetBrowserPreferenceService dependency.'
     );
   });

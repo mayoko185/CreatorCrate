@@ -1,5 +1,4 @@
-// Creation operations of the Rust-led connected composition
-// (NAA-TKT-D01 to D06). The ledger, adapters and transactions stay the
+// Native creation operations (NAA-TKT-D01 to D06). The ledger, adapters and transactions stay the
 // orchestrator's (services/creation-operation-orchestrator.js); every keyed
 // value is the native authentication owner's:
 //
@@ -117,7 +116,7 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
    * the orchestrator's own checks: `prepare` for a native form's page
    * (`creation_prepare`), otherwise `creation_issue`; `exclusive` (or the
    * type's own policy) withholds issuance while an earlier operation here may
-   * still create. Resolves with `issue`'s dispositions.
+   * still create. Resolves with a typed disposition.
    */
   async function issue(scoped, ownerKey, { operationType, scope, context, exclusive = false, prepare = false }) {
     const checked = scoped.issuancePreflight({ ownerKey, operationType, scope, context, exclusive });
@@ -164,7 +163,7 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
   }
 
   /**
-   * `recover` (or, with `resume`, a GET form's read-only resumption): the
+   * Recovery (or, with `resume`, a GET form's read-only resumption): the
    * owned operation's authoritative status, with a verification-only ticket
    * issued natively while it is deliverable. A resumed form gets one only for
    * an admitted operation (an unused one cannot be verified).

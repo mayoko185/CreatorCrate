@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import express from 'express';
 import Database from 'better-sqlite3';
 import request from 'supertest';
@@ -17,7 +16,7 @@ import { createProcessingJobService } from '../src/services/processing-job-servi
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
 import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
 import { createWatermarkDefaultService } from '../src/services/watermark-default-service.js';
@@ -27,8 +26,7 @@ import {
 import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '../src/storage/project-ownership-marker.js';
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
 import { NativeProcessingError } from '../src/native/processing-client.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 async function settle() {
   for (let index = 0; index < 6; index += 1) await Promise.resolve();
@@ -676,8 +674,7 @@ describe('processing HTTP routes', () => {
 
   it('persists a processing resource action through the real logger and application-log repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-resource-log-'));
-    const db = openDatabase(path.join(directory, 'logs.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'logs.db'));
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
 
     try {
@@ -694,8 +691,7 @@ describe('processing HTTP routes', () => {
 
   it('persists a changed Watermark default ID once through the real logger and application-log repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-log-'));
-    const db = openDatabase(path.join(directory, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    const db = openTestDatabase(path.join(directory, 'creatorcrate.db'));
     const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
     const defaultWatermarkResourceService = {
       readCurrent: vi.fn((watermarkId) => ({ watermark: { id: watermarkId } })),

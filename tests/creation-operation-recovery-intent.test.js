@@ -9,15 +9,15 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import { prepareNativeCreationForm, runCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'f'.repeat(64);
 const T0 = 1_800_000_000_000;
 const A = { title: 'Original A', parts: ['part A', ''] };
@@ -36,8 +36,10 @@ function fixtureRouter(getApp, barrier) {
       legacy: () => res.status(400).json({ status: 'error', legacy: true }),
     });
   });
-  router.get('/fixture/shelves/1/widgets/new', (req, res) => {
-    const prepared = prepareNativeCreationForm({
+  // Core issues a prepared form's ticket only to a CSRF-verified request, so a
+  // fresh form is prepared by POST and an earlier one resumed by GET.
+  router.all('/fixture/shelves/1/widgets/new', async (req, res) => {
+    const prepared = await prepareNativeCreationForm({
       orchestrator: getApp().locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       resumeOperationId: typeof req.query.resumeOperation === 'string' ? req.query.resumeOperation : null,
     });
@@ -64,8 +66,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     fs.mkdirSync(path.join(tmpDir, 'app'));
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
-    db = openDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
     installFixtureSchema(db);
     addShelf(db, 1);
     barrier = {};
@@ -78,7 +79,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     built = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
       appDataRoot: path.join(tmpDir, 'app'),
       authConfig: AUTH_CONFIG,
-      authState: { csrfPepper: PEPPER },
+      authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => T0,
       creationOperationAdapters: [adapter],
       creationOperationIntegrationRouter: fixtureRouter(() => built, barrier),
@@ -238,14 +239,14 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
   });
 
   it('the admitted fingerprint stays immutable under the execution transaction while a verification races it', () => {
-    const orchestrator = app.locals.creationOperationOrchestrator;
+    const { orchestrator, service } = graphCreation(app, { database: db, installation: PEPPER, now: () => T0 });
     const ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'race-owner' } });
     const k = orchestrator.issue({ ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1) });
     const admitted = orchestrator.admit({ ticket: k.ticket, ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: A });
     expect(admitted.disposition).toBe('admitted');
     const bound = rows()[0].payload_fingerprint;
     const row = db.prepare('SELECT * FROM creation_operations WHERE operation_id = ?').get(k.operationId);
-    const recoveryTicket = app.locals.creationOperationService.recoveryTicket({
+    const recoveryTicket = service.recoveryTicket({
       operationId: row.operation_id, generation: row.generation, ownerKey: row.owner_key,
       operationType: row.operation_type, targetScope: row.target_scope, admissionDeadline: row.admission_deadline,
     });
@@ -272,8 +273,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
   });
 
   it('a verification-only ticket cannot be escalated or used for first admission', () => {
-    const service = app.locals.creationOperationService;
-    const orchestrator = app.locals.creationOperationOrchestrator;
+    const { orchestrator, service } = graphCreation(app, { database: db, installation: PEPPER, now: () => T0 });
     const ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'escalation' } });
     const k = orchestrator.issue({ ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1) });
     const row = db.prepare('SELECT * FROM creation_operations WHERE operation_id = ?').get(k.operationId);
@@ -298,7 +298,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
   it('native (G): fresh forms still bind on first submission; resume only verifies an admitted original', async () => {
     const s = await authenticate(app);
     // Fresh issuance: deliver-capable, binds and commits normally.
-    const fresh = await s.agent.get('/fixture/shelves/1/widgets/new');
+    const fresh = await s.agent.post('/fixture/shelves/1/widgets/new').set('X-CSRF-Token', s.csrfToken);
     const [, freshTicket] = fresh.text.match(/name="_creationOperation" value="([^"]+)"/);
     expect(freshTicket).toMatch(/^cco1\./);
     expect(fresh.text).toContain('data-resumed="false" data-verification="false"');

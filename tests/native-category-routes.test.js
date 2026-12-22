@@ -8,15 +8,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import { NativeProcessingError } from '../src/native/processing-client.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('category management routes in the native composition', () => {
   let tmpDir;
@@ -42,9 +40,7 @@ describe('category management routes in the native composition', () => {
     fs.mkdirSync(appDataRoot);
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(path.join(tmpDir, 'preview'));
-    db = openDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    db.exec(fs.readFileSync(CANDIDATE, 'utf8'));
+    db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
     answers = { catalogue: [], create: [] };
     delivered = [];
     const processing = {
@@ -62,7 +58,7 @@ describe('category management routes in the native composition', () => {
       createProcessing: () => processing,
     };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(tmpDir, 'preview') }, {
-      appDataRoot, authConfig: AUTH_CONFIG, authState: { csrfPepper: '9'.repeat(64) }, nativeRecoveryComposition: composition,
+      appDataRoot, authConfig: AUTH_CONFIG, authentication: installationAuthentication('9'.repeat(64)), nativeRecoveryComposition: composition,
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
     const created = await agent.post('/projects').type('form').send({ title: 'Native Host', status: 'tbd', priority: 'normal', _csrf: csrf }).expect(302);

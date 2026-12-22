@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createBookImportPersistenceRepository } from '../src/data/book-import-persistence-repository.js';
 import {
   BookImportPersistenceError,
@@ -11,8 +10,8 @@ import {
 } from '../src/services/book-import-persistence-service.js';
 import { parseBookImportArchive } from '../src/services/book-import-service.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const TS = Object.freeze({
   bookCreated: '2025-01-01 01:02:03',
   bookUpdated: '2025-01-02 02:03:04',
@@ -250,8 +249,7 @@ describe('Book import persistence service', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-import-persistence-'));
     databasePath = path.join(tmpDir, 'test.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
   });
 
   afterEach(() => {

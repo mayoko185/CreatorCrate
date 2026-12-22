@@ -8,9 +8,8 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../../src/services/creation-operation-orchestrator.js';
 import { createReleaseCreationAdapters } from '../../src/services/release-creation-operations.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './native-authentication-double.js';
 
 const { dbPath, pepper, now, ownerKey, operationType, scope, ticket, input, mode, parties, barrier } = workerData;
 const gate = new Int32Array(barrier);
@@ -20,8 +19,8 @@ db.pragma('busy_timeout = 20000');
 db.pragma('foreign_keys = ON');
 
 const repository = createCreationOperationRepository(db);
-const service = createCreationOperationService({ installationSecret: pepper, repository, now: () => now });
-const orchestrator = createCreationOperationOrchestrator({ db, repository, service, adapters: createReleaseCreationAdapters() });
+const service = createCreationServiceDouble({ installation: pepper, repository, now: () => now });
+const orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: createReleaseCreationAdapters() });
 const request = { ticket, ownerKey, operationType, scope, input, context: { auth: { enabled: true, authenticated: true, username: 'admin' } } };
 const strip = (d) => ({
   disposition: d.disposition, replayed: d.replayed, newlyBound: d.newlyBound,

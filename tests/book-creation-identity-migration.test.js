@@ -7,10 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createBookCreationIdentityRecorder, createBookCreationResultReader,
 } from '../src/data/book-creation-identity.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '052_add_book_creation_operations.sql';
@@ -44,12 +45,11 @@ describe('migration 052 — book creation identity', () => {
     const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
     // ID-07.1b's Chapter (053) and ID-07.2a's Release signature (054) identity migrations are the only later ones.
     expect(files.slice(files.indexOf(MIGRATION) + 1)).toEqual(['053_add_chapter_creation_operations.sql', '054_add_release_signature_creation_operations.sql', '055_add_settings_creation_operations.sql', '056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-052')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-052')));
     seedBooks();
     const before = db.prepare('SELECT * FROM books ORDER BY id').all();
     const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'books'").pluck().get();
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT * FROM books ORDER BY id').all()).toEqual(before);
     expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'books'").pluck().get()).toBe(sequence);
     expect(db.prepare('SELECT COUNT(*) FROM book_creation_operations').pluck().get()).toBe(0);
@@ -59,8 +59,7 @@ describe('migration 052 — book creation identity', () => {
   });
 
   it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const [first, second] = seedBooks();
     const recorder = createBookCreationIdentityRecorder(db);
     const reader = createBookCreationResultReader(db);

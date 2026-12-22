@@ -11,8 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -35,8 +34,7 @@ import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { getCacheDir } from '../src/storage/preview-cache.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function symlinksSupported() {
   try {
@@ -150,8 +148,7 @@ describe('asset action service', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
 
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
 
     projectRepository = createProjectRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);

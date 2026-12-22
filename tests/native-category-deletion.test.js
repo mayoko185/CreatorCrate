@@ -9,8 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -27,9 +26,8 @@ import {
   createProjectAssetCategoryService,
 } from '../src/services/project-asset-category-service.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
-const CANDIDATE = fileURLToPath(new URL('../native/creatorcrate-native/schema/effects.sql', import.meta.url));
 const PERMIT = 'aa'.repeat(16);
 
 let tmpDir;
@@ -86,9 +84,7 @@ const deletionContext = (category) => JSON.stringify({
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-native-category-'));
   fs.mkdirSync(path.join(tmpDir, 'projects'));
-  db = openDatabase(path.join(tmpDir, 'test.db'));
-  runMigrations(db, MIGRATIONS_DIR);
-  db.exec(fs.readFileSync(CANDIDATE, 'utf8'));
+  db = openTestDatabase(path.join(tmpDir, 'test.db'));
   categories = createAssetCategoryRepository(db);
   preferences = createAssetBrowserPreferenceRepository(db);
   assets = createAssetRepository(db);

@@ -2,19 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP10A2: the four existing Project/Book primary-image routes answer the Edit
 // Asset dialog's enhanced submission (Accept: application/json) as JSON, with
 // the real services, repositories and rules, while the native form contract
 // (redirects and re-rendered viewer pages) stays as it was.
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 describe('asset primary-image actions — enhanced JSON', () => {
   let tmpDir;
@@ -31,8 +29,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { authConfig: AUTH_CONFIG });
     ({ agent, csrfToken } = await authenticate(app));
   });

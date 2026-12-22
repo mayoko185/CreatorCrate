@@ -3,14 +3,11 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { hashPassword } from '../src/auth/password-hash.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { isExemptPath, isSafeRedirectTarget } from '../src/middleware/auth.js';
-import { extractCsrfToken } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { AUTH_CONFIG, extractCsrfToken, TEST_PASSWORD as PASSWORD } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 /**
  * Helper: GET /login, extract the pre-auth CSRF token and cookie,
@@ -92,19 +89,10 @@ describe('authenticated app integration', () => {
   let tmpDir;
   let db;
   let app;
-  const PASSWORD = 'CorrectHorseBatteryStaple';
-  const AUTH_CONFIG = {
-    username: 'admin',
-    passwordHash: hashPassword(PASSWORD),
-    sessionSecret: 'a'.repeat(32),
-    sessionTtlHours: 24,
-    cookieSecure: false,
-  };
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-auth-mw-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG });
   });
 
@@ -279,17 +267,6 @@ describe('authenticated app integration', () => {
     expect(clearing).toMatch(/Expires=Thu, 01 Jan 1970/i);
   });
 
-  it('does not leak the session secret or password hash in a rendered error page', async () => {
-    const res = await request(app).get('/does-not-exist');
-    expect(res.text).not.toContain(AUTH_CONFIG.sessionSecret);
-    expect(res.text).not.toContain(AUTH_CONFIG.passwordHash);
-  });
-
-  it('does not leak secrets in the health response', async () => {
-    const res = await request(app).get('/health');
-    expect(JSON.stringify(res.body)).not.toContain(AUTH_CONFIG.sessionSecret);
-    expect(JSON.stringify(res.body)).not.toContain(AUTH_CONFIG.passwordHash);
-  });
 });
 
 describe('unauthenticated app (no authConfig) — Phase 12.1 backward compatibility', () => {
@@ -299,8 +276,7 @@ describe('unauthenticated app (no authConfig) — Phase 12.1 backward compatibil
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-noauth-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db });
   });
 

@@ -2,14 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP10A3-B: the existing single-asset Delete route answers the Edit Asset
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -18,7 +18,6 @@ import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 // Faults are injected into the real service's filesystem and database calls;
 // every reported outcome is checked against the database and the disk.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const STAGING_PREFIX = '.creatorcrate-delete-';
 
 describe('asset Delete — enhanced JSON', () => {
@@ -37,8 +36,7 @@ describe('asset Delete — enhanced JSON', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     coordinator = createProjectOperationCoordinator();
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator,

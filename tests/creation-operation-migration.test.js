@@ -5,12 +5,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations, DatabaseError } from '../src/db.js';
+import { openDatabase, closeDatabase } from '../src/db.js';
 import {
   createCreationOperationRepository,
   readCreationGeneration,
   CREATION_GENERATION_META_KEY,
 } from '../src/data/creation-operation-repository.js';
+import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '049_add_creation_operations.sql';
@@ -106,8 +107,7 @@ describe('migration 049 — creation operations', () => {
   });
 
   it('clean install: ledger, constraints, indexes, triggers and generation exist', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const columns = db.prepare('PRAGMA table_info(creation_operations)').all();
     expect(columns.map((c) => c.name)).toEqual([
       'operation_id', 'generation', 'owner_key', 'operation_type', 'target_scope', 'state', 'fingerprint_version',
@@ -137,11 +137,9 @@ describe('migration 049 — creation operations', () => {
   });
 
   it('gives separate installations distinct generations', () => {
-    const a = openDatabase(path.join(tmpDir, 'a.db'));
-    const b = openDatabase(path.join(tmpDir, 'b.db'));
+    const a = openTestDatabase(path.join(tmpDir, 'a.db'), { ownGeneration: true });
+    const b = openTestDatabase(path.join(tmpDir, 'b.db'), { ownGeneration: true });
     try {
-      runMigrations(a, MIGRATIONS_DIR);
-      runMigrations(b, MIGRATIONS_DIR);
       expect(readCreationGeneration(a)).not.toBe(readCreationGeneration(b));
     } finally {
       a.close();
@@ -152,14 +150,13 @@ describe('migration 049 — creation operations', () => {
   it('upgrades a populated database without modifying existing records', () => {
     const legacy = copyMigrations(path.join(tmpDir, 'pre-049'));
     const dbPath = path.join(tmpDir, 'populated.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, legacy);
+    db = openMigratedDatabase(dbPath, legacy);
     seed(db);
     const before = snapshotUserData(db);
     const historyBefore = db.prepare('SELECT filename, applied_at FROM schema_migrations ORDER BY filename').all();
     expect(historyBefore.at(-1).filename).toBe('048_add_project_related_note_order.sql');
 
-    runMigrations(db, copyMigrations(path.join(tmpDir, 'through-049'), { before: '050' }));
+    db = migrateDatabase(db, copyMigrations(path.join(tmpDir, 'through-049'), { before: '050' }));
 
     const after = snapshotUserData(db);
     const historyAfter = db.prepare('SELECT filename, applied_at FROM schema_migrations ORDER BY filename').all();
@@ -179,28 +176,26 @@ describe('migration 049 — creation operations', () => {
   });
 
   for (const [label, injection] of [
-    ['a failure inside the migration body', { transform: (sql) => `${sql}\nINSERT INTO creation_operations_missing_table VALUES (1);\n` }],
-    ['a failure recording the migration history entry', { historyTrigger: true }],
+    ['a failure inside the migration body', { transform: (sql) => `${sql}\nINSERT INTO creation_operations_missing_table VALUES (1);\n`, failure: new RegExp(`Migration "${MIGRATION}" failed.*creation_operations_missing_table`) }],
+    ['a failure recording the migration history entry', {
+      transform: (sql) => `${sql}\nCREATE TRIGGER fail_049_history BEFORE INSERT ON schema_migrations
+        WHEN NEW.filename = '${MIGRATION}' BEGIN SELECT RAISE(ABORT, 'injected history failure'); END;\n`,
+      failure: new RegExp(`Migration "${MIGRATION}" failed.*injected history failure`),
+    }],
   ]) {
     it(`rolls back atomically on ${label}, then retries successfully`, () => {
       const legacy = copyMigrations(path.join(tmpDir, 'pre-049'));
       const dbPath = path.join(tmpDir, 'rollback.db');
-      db = openDatabase(dbPath);
-      runMigrations(db, legacy);
+      db = openMigratedDatabase(dbPath, legacy);
       seed(db);
       const before = snapshotUserData(db);
       const historyBefore = db.prepare('SELECT * FROM schema_migrations ORDER BY filename').all();
 
       const through049 = copyMigrations(path.join(tmpDir, 'through-049'), { before: '050' });
-      let migrationsForAttempt = through049;
-      if (injection.transform) {
-        migrationsForAttempt = copyMigrations(path.join(tmpDir, 'faulty'), { transform: injection.transform });
-      }
-      if (injection.historyTrigger) {
-        db.exec(`CREATE TEMP TRIGGER fail_049_history BEFORE INSERT ON schema_migrations
-          WHEN NEW.filename = '${MIGRATION}' BEGIN SELECT RAISE(ABORT, 'injected history failure'); END;`);
-      }
-      expect(() => runMigrations(db, migrationsForAttempt)).toThrow(DatabaseError);
+      const faulty = copyMigrations(path.join(tmpDir, 'faulty'), { transform: injection.transform });
+      closeDatabase(db);
+      expect(() => applyMigrations(dbPath, faulty)).toThrow(injection.failure);
+      db = openDatabase(dbPath);
 
       expect(db.prepare("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'creation_operations%' OR name LIKE 'app_meta_creation%'").pluck().get()).toBe(0);
       expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(CREATION_GENERATION_META_KEY)).toBeUndefined();
@@ -208,8 +203,7 @@ describe('migration 049 — creation operations', () => {
       expect(snapshotUserData(db)).toEqual(before);
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
 
-      if (injection.historyTrigger) db.exec('DROP TRIGGER temp.fail_049_history');
-      runMigrations(db, through049);
+      db = migrateDatabase(db, through049);
       expect(readCreationGeneration(db)).toMatch(/^[0-9a-f]{32}$/);
       expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename = ?').pluck().get(MIGRATION)).toBe(MIGRATION);
       expect({ ...snapshotUserData(db), schema_migrations: undefined }).toEqual({ ...before, schema_migrations: undefined });
@@ -218,8 +212,7 @@ describe('migration 049 — creation operations', () => {
 
   it('restart: reopening keeps receipts and the generation; migrations are not re-run', () => {
     const dbPath = path.join(tmpDir, 'restart.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const repo = createCreationOperationRepository(db);
     const generation = repo.getCurrentGeneration();
     const identity = {
@@ -232,8 +225,7 @@ describe('migration 049 — creation operations', () => {
     closeDatabase(db);
 
     for (let restart = 0; restart < 3; restart += 1) {
-      db = openDatabase(dbPath);
-      runMigrations(db, MIGRATIONS_DIR);
+      db = openMigratedDatabase(dbPath);
       const reopened = createCreationOperationRepository(db);
       expect(reopened.getCurrentGeneration()).toBe(generation);
       expect(reopened.findOwnedOperation(identity)).toMatchObject({ state: 'committed', resultRefs: [{ kind: 'note', id: 1 }] });

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION_FILENAME = '025_add_book_primary_images.sql';
@@ -53,8 +54,7 @@ describe('book primary-image migration (025_add_book_primary_images)', () => {
   });
 
   it('adds an empty reference-only table after migrations 001–024 without changing existing books or assets', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, createPrePrimaryImageMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), createPrePrimaryImageMigrationsDir(tmpDir));
     const firstBookId = insertBook(db, 'Existing First Book', 0);
     const secondBookId = insertBook(db, 'Existing Second Book', 1);
     const firstAssetId = insertAsset(db, 'existing/first.png');
@@ -67,7 +67,7 @@ describe('book primary-image migration (025_add_book_primary_images)', () => {
     // Test migration 025's historical schema, not later table rebuilds.
     fs.copyFileSync(path.join(MIGRATIONS_DIR, MIGRATION_FILENAME),
       path.join(tmpDir, 'pre-book-primary-image-migrations', MIGRATION_FILENAME));
-    runMigrations(db, path.join(tmpDir, 'pre-book-primary-image-migrations'));
+    db = migrateDatabase(db, path.join(tmpDir, 'pre-book-primary-image-migrations'));
 
     expect(db.pragma("table_info('book_primary_images')")).toEqual([
       { cid: 0, name: 'book_id', type: 'INTEGER', notnull: 0, dflt_value: null, pk: 1 },
@@ -97,8 +97,7 @@ describe('book primary-image migration (025_add_book_primary_images)', () => {
   });
 
   it('cascades hard deletes and the migration runner records 025 only once', () => {
-    db = openDatabase(path.join(tmpDir, 'cascade.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'cascade.db'));
     const firstBookId = insertBook(db, 'First Book', 0);
     const secondBookId = insertBook(db, 'Second Book', 1);
     const firstAssetId = insertAsset(db, 'covers/first.png');
@@ -131,7 +130,7 @@ describe('book primary-image migration (025_add_book_primary_images)', () => {
       FROM schema_migrations
       WHERE filename = ?
     `).all(MIGRATION_FILENAME);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare(`
       SELECT filename, applied_at
       FROM schema_migrations

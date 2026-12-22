@@ -5,7 +5,7 @@
 // built per graph against that graph's database, real CBZ/CBR fixtures and readers. Only the
 // narrow boundaries needed for deterministic timing are touched: descriptor open/close are
 // counted, the services' own test-only timing hooks hold an operation at a known point, and the
-// backup service's restoreBackup is wrapped to observe the retirement boundary (the moment it
+// Settings Restore's database closure is wrapped to observe the retirement boundary (the moment it
 // is called, maintenance owns the live database it is about to close).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
@@ -39,10 +39,12 @@ vi.mock('../src/storage/asset-file.js', async (importOriginal) => {
   };
 });
 
-const { openDatabase, runMigrations, closeDatabase } = await import('../src/db.js');
-const { createApp } = await import('../src/app.js');
-const { createApplicationContext } = await import('../src/app-context.js');
-const { createBackupService, BackupError } = await import('../src/services/backup-service.js');
+const { closeDatabase } = await import('../src/db.js');
+const { openTestDatabase } = await import('./helpers/database.js');
+const { createApp } = await import('./helpers/app.js');
+const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
+const { createNativeRestoreDouble } = await import('./helpers/native-restore-double.js');
+const { readCreationGeneration } = await import('../src/data/creation-operation-repository.js');
 const { managedUploadTracker: tracker } = await import('../src/services/managed-upload-tracker.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
 const { createAssetRepository } = await import('../src/data/asset-repository.js');
@@ -127,18 +129,23 @@ beforeEach(() => {
   seq += 1;
   databasePath = path.join(appDataRoot, `restore-${seq}.db`);
   lastOwner = null;
-  db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  db = openTestDatabase(databasePath);
   connections = new Set([db]);
-  backup = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+  backup = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
   hooks = {};
   graphs = [];
   restoreGate = null;
   atRetire = [];
-  // The retirement boundary: restoreBackup checkpoints and closes the live database it is given.
   const service = {
     ...backup,
-    restoreBackup: async (filename, liveDb, owner) => {
+    installRestore: async (token) => {
+      await restoreGate?.();
+      return backup.installRestore(token);
+    },
+  };
+  // The retirement boundary: Settings closes the live database before the worker replaces it.
+  const hostedDatabase = {
+    close(liveDb) {
       atRetire.push({
         dbOpen: liveDb.open,
         admission: runtime.admission.snapshot(),
@@ -146,10 +153,12 @@ beforeEach(() => {
         handlesBalanced: handles.closed === handles.opened,
         uploadAdmissionClosed: tracker.begin() === null,
       });
-      await restoreGate?.();
-      const result = await backup.restoreBackup(filename, liveDb, owner);
-      connections.add(result.db);
-      return result;
+      backup.hostedDatabase.close(liveDb);
+    },
+    open(generation) {
+      const attached = backup.hostedDatabase.open(generation);
+      connections.add(attached);
+      return attached;
     },
   };
   // Each graph gets the real comic media service createApp would build (this graph's preview
@@ -189,7 +198,7 @@ beforeEach(() => {
   context = createApplicationContext({
     appName: 'CreatorCrate', projectsRoot, previewRoot,
     appOpts: {
-      appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService: service,
+      appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR, backupService: service, hostedDatabase,
       maintenanceState: { active: false }, comicRuntime: runtime,
     },
   }, db, factory);
@@ -510,13 +519,20 @@ describe('restore failure keeps comics available', () => {
     return { comic, pages, outcome };
   }
 
-  it('validation failure resumes the same graph', async () => {
+  it('a refused preparation never pauses the graph: queued comic work continues', async () => {
     const app = context.app;
-    const { pages, outcome } = await queuedDuring(() => restore('missing.sqlite'));
-    expect(outcome.headers.location).toBe('/settings/backups?notice=restore_failed');
+    const comic = addComic(`Refused ${seq}`, 'book.cbz', makeZip([{ name: 'p1.jpg', data: img.jpeg }]), CBZ_MIME);
+    const { pages } = await manifestOf(comic.base);
+    const held = holdAdmission();
+    const queued = request(handler).get(pages[0].url).then((res) => res);
+    await vi.waitFor(() => expect(runtime.admission.snapshot().queued).toBe(1));
+    expect((await restore('missing.sqlite')).headers.location).toBe('/settings/backups?notice=restore_failed');
+    expect(runtime.admission.snapshot().queued).toBe(1);
+    await held.release();
+    expect((await queued).status).toBe(200);
     expect(context.app).toBe(app);
     expect(db.open).toBe(true);
-    expect((await getPage(pages[0].url)).status).toBe(200);
+    expect(atRetire).toEqual([]);
   });
 
   it('a refused restore (upload active) resumes the same graph', async () => {
@@ -535,22 +551,18 @@ describe('restore failure keeps comics available', () => {
     expect((await getPage(result.pages[0].url)).status).toBe(200);
   });
 
-  it('a failure before replacement rolls back to the reopened original, served by a new graph', async () => {
+  it('a recovered original is reopened and served by a new graph', async () => {
     const saved = await backup.createBackup(db);
     const app = context.app;
-    // Fail inside the real service after the live database was closed: it rolls back and hands
-    // back a recovered connection, which the route adopts.
-    const original = backup.restoreBackup;
-    const failing = createBackupService({
-      appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR,
-      _hooks: { afterStagedRestorePrepared: () => { throw new Error('injected failure during replacement'); } },
-    });
-    backup.restoreBackup = failing.restoreBackup;
+    // The worker could not install the prepared database and serves the original again.
+    const generation = readCreationGeneration(db);
+    const original = backup.installRestore;
+    backup.installRestore = async (token) => ({ operation: 'restore_install', outcome: 'recovered', token, generation });
     let result;
     try {
       result = await queuedDuring(() => restore(saved.filename));
     } finally {
-      backup.restoreBackup = original;
+      backup.installRestore = original;
     }
     expect(result.outcome.headers.location).toBe('/settings/backups?notice=restore_failed');
     expect(db.open).toBe(false);
@@ -562,17 +574,13 @@ describe('restore failure keeps comics available', () => {
   it('a fatal failure after retirement keeps maintenance closed without a comic 500', async () => {
     const comic = addComic('Fatal', 'book.cbz', makeZip([{ name: 'p1.jpg', data: img.jpeg }]), CBZ_MIME);
     const { pages } = await manifestOf(comic.base);
-    const original = backup.restoreBackup;
-    backup.restoreBackup = async (_filename, liveDb, owner) => {
-      tracker.assertMaintenanceOwner(owner, liveDb);
-      liveDb.close();
-      throw new Error('injected fatal restore failure');
-    };
+    const saved = await backup.createBackup();
+    const original = backup.installRestore;
+    backup.installRestore = async () => { throw new Error('injected fatal restore failure'); };
     try {
-      // The restore route itself fails closed exactly as before (unchanged behavior).
-      expect((await restore('any.sqlite')).status).toBe(500);
+      expect((await restore(saved.filename)).status).toBe(503);
     } finally {
-      backup.restoreBackup = original;
+      backup.installRestore = original;
     }
     expect(db.open).toBe(false);
     expect(lastOwner).toBeTruthy();
@@ -649,13 +657,11 @@ describe('synchronous replacement acquisition', () => {
 
     // 3-4. Synchronous acquisition is refused: no owner, so nothing can retire the database.
     expect(() => context.beginReplacement()).toThrow(COMIC_REFUSAL);
-    // 5. The owner-less retirement entry points refuse too, leaving the live graph in place.
-    await expect(backup.restoreBackup(saved.filename, db)).rejects.toThrow(/ownership is required/);
-    const candidate = openDatabase(path.join(appDataRoot, `candidate-${seq}.db`));
+    // 5. The owner-less database replacement refuses too, leaving the live graph in place.
+    const candidate = openTestDatabase(path.join(appDataRoot, `candidate-${seq}.db`));
     connections.add(candidate);
     expect(() => context.replaceDatabase(candidate)).toThrow(COMIC_REFUSAL);
     expect(candidate.open).toBe(false);
-    expect(() => context.replaceAuthConfig(null)).toThrow(COMIC_REFUSAL);
     // 6. The old database is untouched and the graph is neither paused nor in maintenance.
     expect(context.app).toBe(oldApp);
     expect(context.db).toBe(db);
@@ -676,7 +682,7 @@ describe('synchronous replacement acquisition', () => {
     let restored;
     try {
       expectMaintenanceHeld(await request(handler).get(comic.base + '/comic'));
-      restored = await backup.restoreBackup(saved.filename, db, owner);
+      restored = { db: await backup.restoreInto(saved.filename, db) };
       connections.add(restored.db);
       context.replaceDatabase(restored.db, owner);
     } finally {
@@ -738,10 +744,10 @@ describe('synchronous replacement acquisition', () => {
     expectMaintenanceHeld(await request(handler).get(comic.base + '/comic'));
     second.release();
     expect((await getPage(pages[0].url)).status).toBe(200);
-    // Auth replacement through the synchronous path, now idle, still works.
+    // An authentication transition still replaces the graph afterwards.
     const app = context.app;
     await settleBackgroundWork();
-    context.replaceAuthConfig(null);
+    expect(await enableAuthentication(context)).toEqual({ outcome: 'committed' });
     expect(context.app).not.toBe(app);
     expect(context.db).toBe(db);
     expect((await getPage(pages[0].url)).status).toBe(200);
@@ -824,19 +830,14 @@ describe('auth configuration replacement', () => {
     const queued = request(handler).get(pages[1].url).then((res) => res);
     await vi.waitFor(() => expect(runtime.admission.snapshot().queued).toBe(1));
 
-    // The auth-transition service's sequence: owner after rebuild, replace, release.
+    // A live authentication transition: owner after rebuild, commit, replace, release.
     let settled = false;
-    const owning = context.beginReplacementAfterRebuild().then((owner) => { settled = true; return owner; });
+    const transition = enableAuthentication(context).then((outcome) => { settled = true; return outcome; });
     expectMaintenanceRefusal(await queued);
     expect(settled).toBe(false);
     gate.resolve();
     expectMaintenanceRefusal(await active);
-    const owner = await owning;
-    try {
-      context.replaceAuthConfig(null, owner);
-    } finally {
-      owner.release();
-    }
+    expect(await transition).toEqual({ outcome: 'committed' });
     await held.release();
     hooks.afterRead = undefined;
     expect(context.app).not.toBe(oldApp);

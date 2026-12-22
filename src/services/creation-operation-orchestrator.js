@@ -1,9 +1,11 @@
 /**
- * ID-02 — transactional orchestration of idempotent creation operations.
+ * Transactional orchestration of idempotent creation operations.
  *
- * Builds on the ID-01 ledger (creation-operation-repository.js) and identity
- * service (creation-operation-service.js); it adds no ledger, ticket or
- * fingerprint mechanism of its own. Transport (HTTP) presentation lives in
+ * Builds on the ledger (creation-operation-repository.js) and the request's
+ * identity service (creation-operation-service.js), whose owner key, ticket
+ * verifications and fingerprints the native authentication owner established;
+ * it adds no ledger, ticket or fingerprint mechanism of its own. Tickets are
+ * issued only by native jobs (services/native-creation-operations.js). Transport (HTTP) presentation lives in
  * routes/creation-operations.js; this module returns typed dispositions only.
  *
  * A keyed creation delivery is two durable steps on the graph's one SQLite
@@ -364,8 +366,9 @@ export function defineCreationAdapter(adapter) {
   if (!CREATION_KEY_ENFORCEMENT.includes(keyEnforcement)) throw new CreationAdapterContractError('Adapter keyEnforcement is invalid.');
   // WP04A-F3: `issuance: 'exclusive'` makes every ordinary issuance of this
   // type (shared POST /creation-operations and native preparation alike) the
-  // scoped check-and-issue of `issueExclusive`. Default 'open' keeps a type's
-  // existing unrestricted issuance.
+  // native job's scoped check-and-issue: withheld while an earlier operation of
+  // the same owner, type and scope may still create. Default 'open' keeps a
+  // type's unrestricted issuance.
   const issuance = adapter.issuance ?? 'open';
   if (!CREATION_ISSUANCE_POLICIES.includes(issuance)) throw new CreationAdapterContractError('Adapter issuance policy is invalid.');
   const refusalCodes = new Set(adapter.refusalCodes ?? []);
@@ -495,7 +498,7 @@ function describeOperation(operation, currentGeneration) {
  * @param {import('better-sqlite3').Database} deps.db - the graph's connection
  *   (the same one the repository and every adapter write through)
  * @param {ReturnType<import('../data/creation-operation-repository.js').createCreationOperationRepository>} deps.repository
- * @param {ReturnType<import('./creation-operation-service.js').createCreationOperationService>} deps.service
+ * @param {ReturnType<import('./creation-operation-service.js').createNativeRequestCreationService>} deps.service
  * @param {object[]} [deps.adapters] - registered domain adapters (none in
  *   production until a domain integration package registers one)
  * @param {object} [deps.applicationLogger]
@@ -512,8 +515,8 @@ export function createCreationOperationOrchestrator({ db, repository, service, a
 }
 
 // One orchestrator over `service`. `forRequest` binds the same
-// adapters, database and ledger to the service of one web request in the
-// connected composition (createNativeRequestCreationService), whose owner,
+// adapters, database and ledger to the service of one web request
+// (createNativeRequestCreationService), whose owner,
 // ticket verifications and fingerprints the native owner established first.
 function buildOrchestrator({ db, repository, service, registry, applicationLogger }) {
   function log(level, event, context) {
@@ -525,10 +528,6 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
         context,
       });
     } catch { /* Logging must not change the operation outcome. */ }
-  }
-
-  function available() {
-    return service.isConfigured();
   }
 
   // Every adapter hook other than `create` gets read-only access leased for
@@ -556,7 +555,7 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     const snapshot = snapshotContext(context);
     if (snapshot.auth?.enabled !== true) return snapshot;
     const subject = creationOwnerSubject({ auth: snapshot.auth });
-    if (!subject || !available()) return null;
+    if (!subject) return null;
     try {
       return service.deriveOwnerKey(subject) === ownerKey ? snapshot : null;
     } catch (error) {
@@ -855,8 +854,6 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
   }
 
   const orchestrator = {
-    isAvailable: available,
-
     /** This orchestrator over another request's service. */
     forRequest(requestService) {
       return buildOrchestrator({ db, repository, service: requestService, registry, applicationLogger });
@@ -881,8 +878,9 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /**
-     * The issued disposition of a native original issuance outcome,
-     * after the expired-ticket cleanup `issue` performs.
+     * The issued disposition of a native original issuance outcome. Also
+     * removes a bounded batch of expired unused tickets (never admitted or
+     * terminal rows).
      */
     issuedDisposition({ adapter, operationType, scope, issued }) {
       try {
@@ -921,10 +919,20 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /**
-     * `recover`'s read without a reconstructed ticket: the owned
-     * row's authoritative status, and whether it is deliverable. The
-     * verification-only ticket comes from a native `creation_recover` (or
-     * `creation_resume`) issuance.
+     * Server-backed recovery of an existing operation's identity, for a client
+     * that kept no ticket (storage disabled or cleared, native navigation,
+     * reload or restart, the same operator signing in again): the owned row's
+     * authoritative status, and whether it is deliverable.
+     *
+     * The caller names an operation id it learned from the owner-scoped
+     * listing or its own minimal browser metadata. The row must belong to the
+     * request's owner (any other owner's id is concealed as not-found) and to
+     * the named registered type and authorized scope. Nothing is issued,
+     * extended or changed. Only a deliverable operation then gets a ticket, a
+     * verification-only one from a native `creation_recover` (or
+     * `creation_resume`) issuance: a recovering client no longer holds the
+     * original submission, so it must not be able to bind content to an
+     * operation the original request may still reach first.
      */
     recoveryStatus(request) {
       const found = ownedRow(request);
@@ -943,114 +951,13 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /**
-     * Pseudonymous owner key of a request (ID-01 creationOwnerSubject), or
-     * null when the request has no owner. Never taken from client input.
-     */
-    resolveOwnerKey({ auth, visitorSecret }) {
-      if (!available()) return null;
-      const subject = creationOwnerSubject({ auth, visitorSecret });
-      if (!subject) return null;
-      try {
-        return service.deriveOwnerKey(subject);
-      } catch (error) {
-        if (error instanceof CreationOperationInputError) return null;
-        throw error;
-      }
-    },
-
-    /**
-     * Issue a ticket for a registered type and an authorized canonical scope.
-     * Never creates a domain entity. Also removes a bounded batch of expired
-     * unused tickets (never admitted or terminal rows).
-     */
-    issue({ ownerKey, operationType, scope: rawScope, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const adapter = registry.get(operationType);
-      if (!adapter) return { disposition: 'unsupported-type' };
-      // WP04A-F3: a type whose adapter declares exclusive issuance is never
-      // issued unrestricted, whichever entry point asks (enhanced or native).
-      // Cached client discovery is no clearance: only this transaction is.
-      if (adapter.issuance === 'exclusive') {
-        return orchestrator.issueExclusive({ ownerKey, operationType, scope: rawScope, context: rawContext });
-      }
-      const scope = adapter.parseScope(rawScope);
-      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-      if (authorize(adapter, scope, context, 'issue') !== true) return { disposition: 'scope-not-found' };
-      const issued = service.issue({ ownerKey, operationType, targetScope: scope });
-      try {
-        repository.deleteExpiredUnadmitted({ now: service.now(), limit: ISSUE_CLEANUP_BATCH });
-      } catch (error) {
-        log('warn', 'creation.cleanup.failed', { errorName: error?.name });
-      }
-      return {
-        disposition: 'issued', operationId: issued.operationId, operationType, scope,
-        ticket: issued.ticket, issuedAt: issued.issuedAt, admissionDeadline: issued.admissionDeadline,
-        keyEnforcement: adapter.keyEnforcement,
-      };
-    },
-
-    /**
-     * WP04A-F1 — issue only when nothing earlier could still create here.
-     * For one owner, registered type and authorized scope, an operation that
-     * is admitted and unresolved (`accepted`, current timeline — beyond its
-     * unused-ticket deadline too), or issued, unexpired and current (its
-     * original request may still be travelling: an unused row is no proof
-     * that its form was never sent), withholds issuance:
-     * `{ disposition: 'unresolved', counts }`, nothing written. Only when
-     * neither exists is a ticket issued, as `issue` does.
-     *
-     * The check and the insert are one writer (`BEGIN IMMEDIATE`)
-     * transaction, so two competing preparations cannot both read the same
-     * empty state and both be issued; the second sees the first's row. A
-     * busy writer lock is `contention` and any other failure `outcome-unknown`:
-     * a failed or incomplete look never clears issuance. WP04A-F3: `issue`
-     * delegates here for every adapter with `issuance: 'exclusive'`
-     * (notes.page.create), so native and enhanced issuance share this one
-     * boundary; other types keep unrestricted `issue`.
-     */
-    issueExclusive({ ownerKey, operationType, scope: rawScope, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const adapter = registry.get(operationType);
-      if (!adapter) return { disposition: 'unsupported-type' };
-      const scope = adapter.parseScope(rawScope);
-      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-      if (authorize(adapter, scope, context, 'issue') !== true) return { disposition: 'scope-not-found' };
-      let step;
-      try {
-        step = db.transaction(() => {
-          const counts = repository.countOwnerScopeAttention({ ownerKey, operationType, targetScope: scope, now: service.now() });
-          if (counts.accepted > 0 || counts.unused > 0) return { fenced: true, counts };
-          return { fenced: false, issued: service.issue({ ownerKey, operationType, targetScope: scope }) };
-        }).immediate();
-      } catch (error) {
-        if (isBusyError(error)) return { disposition: 'contention', retryable: true, retryAfterSeconds: 1 };
-        log('error', 'creation.issue.exclusive_failed', { operationType, errorName: error?.name });
-        return { disposition: 'outcome-unknown', retryable: true };
-      }
-      if (step.fenced) return { disposition: 'unresolved', operationType, scope, counts: { ...step.counts } };
-      try {
-        repository.deleteExpiredUnadmitted({ now: service.now(), limit: ISSUE_CLEANUP_BATCH });
-      } catch (error) {
-        log('warn', 'creation.cleanup.failed', { errorName: error?.name });
-      }
-      const { issued } = step;
-      return {
-        disposition: 'issued', operationId: issued.operationId, operationType, scope,
-        ticket: issued.ticket, issuedAt: issued.issuedAt, admissionDeadline: issued.admissionDeadline,
-        keyEnforcement: adapter.keyEnforcement,
-      };
-    },
-
-    /**
      * WP04A-F3 — the operation id a ticket names, only once the ticket fully
      * verifies for this owner, type and scope (either capability, any
      * generation); otherwise null. Lets a native form render a non-secret
      * operation association beside a ticket it carries; never authorizes.
      */
     ticketOperationId({ ticket, ownerKey, operationType, scope }) {
-      if (!available() || typeof ticket !== 'string') return null;
+      if (typeof ticket !== 'string') return null;
       try {
         const verified = service.verifyTicket(ticket, { ownerKey, operationType, targetScope: scope, purpose: 'recover' });
         return verified.ok ? verified.claims.operationId : null;
@@ -1346,55 +1253,8 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /**
-     * ID-03 — server-backed recovery of an existing operation's identity, for
-     * a client that kept no ticket (storage disabled or cleared, native
-     * navigation, reload or restart, the same operator signing in again).
-     *
-     * The caller names an operation id it learned from the owner-scoped
-     * listing or its own minimal browser metadata. The row must belong to the
-     * request's owner (any other owner's id is concealed as not-found) and to
-     * the named registered type and authorized scope. The answer is the same
-     * read-only authoritative status `status` gives, and — only while the
-     * operation can still legitimately be checked, completed or closed in
-     * this timeline (an unexpired unused ticket, or an admitted unresolved
-     * one) — a `recoveryTicket`. Expired unused, terminal and
-     * earlier-generation operations never receive a ticket: their status is
-     * evidence only. Nothing is issued, extended or changed.
-     *
-     * ID-F2: the recovery ticket is verification-only (`ccr1`), never the
-     * deliver-capable original. A recovering client no longer holds the
-     * original submission, so it must not be able to bind content to an
-     * operation the original request may still reach first. With it the
-     * client can read status, Close, and — only once a fingerprint is bound —
-     * send re-entered content that the server verifies (match: the original
-     * is completed or replayed; otherwise payload-mismatch, nothing changes).
-     */
-    recover({ ownerKey, operationType, scope: rawScope, operationId, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const adapter = registry.get(operationType);
-      if (!adapter) return { disposition: 'unsupported-type' };
-      const scope = adapter.parseScope(rawScope);
-      if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-      if (typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)) return { disposition: 'input-invalid' };
-      if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
-      const row = db.transaction(() => repository.findOwnedOperationById({ operationId, ownerKey }))();
-      if (!row || row.operationType !== operationType || row.targetScope !== scope) return { disposition: 'not-found' };
-      const ticket = service.recoveryTicket(row);
-      const verified = verify(ticket, ownerKey, operationType, scope);
-      if (!verified.ok) return { disposition: 'not-found' };
-      const disposition = statusOfClaims(adapter, verified.claims, context);
-      const deliverable = disposition.disposition === 'issued' || disposition.disposition === 'accepted';
-      // `bound` states what this read proves about the payload identity: an
-      // accepted row has one (immutable); an issued row has none *yet*.
-      return deliverable
-        ? { ...disposition, bound: disposition.disposition === 'accepted', recoveryTicket: ticket }
-        : disposition;
-    },
-
-    /**
      * ID-03 — native recovery Close by operation id (no ticket in the page or
-     * URL): ownership is proven from the session exactly as in `recover`,
+     * URL): ownership is proven exactly as in `recoveryStatus`,
      * then the ordinary atomic Close runs with the reconstructed ticket, so
      * every Close rule (committed wins, terminal unchanged, external
      * execution models need recovery) applies unchanged.

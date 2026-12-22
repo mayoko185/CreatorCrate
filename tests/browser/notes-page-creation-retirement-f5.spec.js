@@ -20,10 +20,11 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { createApplicationContext } from '../../src/app-context.js';
+import { createApplicationContext } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 test.beforeAll(() => {
   execFileSync(process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : 'pnpm',
@@ -50,17 +51,16 @@ async function withStandalone(page, run) {
   fs.mkdirSync(appDataRoot);
   const databasePath = path.join(root, 'test.db');
   const migrationsDir = fileURLToPath(new URL('../../migrations', import.meta.url));
-  const initial = openDatabase(databasePath);
+  const initial = openTestDatabase(databasePath);
   let server;
   let ctx;
   try {
-    runMigrations(initial, migrationsDir);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     ctx = createApplicationContext({ appName: 'CreatorCrate', projectsRoot, appOpts: {
       appDataRoot,
       databasePath,
       migrationsDir,
-      authState: { csrfPepper },
+      authentication,
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
     } }, initial);

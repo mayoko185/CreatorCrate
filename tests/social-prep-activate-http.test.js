@@ -2,13 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('Social Preparation activation HTTP', () => {
   let app;
@@ -22,15 +21,14 @@ describe('Social Preparation activation HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-activate-'));
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectId = Number(db.prepare(
       "INSERT INTO projects (title, slug, description, notes, status, project_type, patreon_url) VALUES ('Project', 'project', '', '', 'tbd', 'images', NULL)"
     ).run().lastInsertRowid);
     releaseId = Number(db.prepare(
       "INSERT INTO releases (project_id, title, description, notes, planned_date, published_date) VALUES (?, 'Release title', 'Release body', 'Private release Notes', '2026-07-15', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG, authState: { csrfPepper: '7'.repeat(64) } });
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
     app.locals.socialPrepSettingsService.setEnabled(true);
     app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     app.locals.socialPrepRepository.ensurePlatforms(releaseId, ['x', 'bluesky']);

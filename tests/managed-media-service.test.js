@@ -4,17 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import sharp from 'sharp';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { createManagedMediaService, MANAGED_DERIVATIVE_CACHE_AUTHORITY_VERSION,
   MANAGED_DERIVATIVE_METADATA_MAX_BYTES } from '../src/services/managed-media-service.js';
 import { DERIVATIVE_CONFIG_VERSION } from '../src/storage/preview-cache.js';
 import { buildDerivativePipeline, IMAGE_DERIVATIVE_CONFIG } from '../src/services/preview-service.js';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, webpChunks } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('managed media foundation', () => {
   let tmp, root, previewRoot, db, repository, ingest, media;
@@ -22,8 +22,7 @@ describe('managed media foundation', () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-media-'));
     root = path.join(tmp, 'assets');
     previewRoot = path.join(tmp, 'previews');
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     repository = createManagedAssetRepository(db);
     ingest = createManagedImageService({ managedAssetRoot: root, managedAssetRepository: repository });
     media = createManagedMediaService({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });

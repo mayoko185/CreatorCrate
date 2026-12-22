@@ -7,11 +7,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createProcessingPresetCreationIdentityRecorder,
   createProcessingPresetCreationResultReader,
 } from '../src/data/processing-preset-creation-identity.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '058_add_processing_preset_creation_operations.sql';
@@ -48,11 +49,10 @@ describe('migration 058 — processing preset creation identity', () => {
     expect(files.at(-2)).toBe('059_add_processing_preset_import_batches.sql');
     expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
     expect(files.at(-4)).toBe('057_add_project_option_creation_operations.sql');
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-058')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-058')));
     insertPreset(db, 'Kept');
     const before = db.prepare('SELECT * FROM processing_presets ORDER BY id').all();
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT * FROM processing_presets ORDER BY id').all()).toEqual(before);
     expect(rows()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
@@ -61,8 +61,7 @@ describe('migration 058 — processing preset creation identity', () => {
   });
 
   it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const recorder = createProcessingPresetCreationIdentityRecorder(db);
     const reader = createProcessingPresetCreationResultReader(db);
     const id = Number(insertPreset(db, 'Keyed'));

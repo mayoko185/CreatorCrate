@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import * as socialTokens from '../src/services/social-prep-tokens.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
+import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   const original = await importOriginal();
@@ -17,7 +17,6 @@ vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   ]));
 });
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const FIRST = '2026-07-01 01:02:03';
 const UPDATED = '2026-08-02 04:05:06';
 
@@ -30,11 +29,10 @@ describe('release Social Preparation detail display', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(appDataRoot);
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot, authState: { csrfPepper },
+      appDataRoot, authentication,
     });
     const auth = await getDisabledModeCsrf(app, appDataRoot);
     agent = auth.agent;

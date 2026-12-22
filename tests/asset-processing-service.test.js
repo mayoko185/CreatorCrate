@@ -3,10 +3,9 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { decode as decodeBmp, encode as encodeBmp } from '@nktkas/bmp';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
@@ -53,8 +52,7 @@ import {
 } from './helpers/processing-fs-races.js';
 import { stagingWorkspaces, stageArtifact, stageNames } from './helpers/processing-staging.js';
 import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 // Live SMB timeline (as modelled for Watermark and archives): a file's creating descriptor
 // reports its write times T1; once that descriptor closes, the pathname reports later mtime/ctime
@@ -159,8 +157,7 @@ describe('asset processing service', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);

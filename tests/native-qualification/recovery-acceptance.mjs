@@ -3,7 +3,7 @@
 // a disposable container of the production `runtime` image as its runtime
 // user:
 //
-//   node /probe/recovery-acceptance.mjs /schema/effects.sql
+//   node /probe/recovery-acceptance.mjs
 //
 // On a fresh data directory (the run's ext4 image) it creates a disposable
 // database with the candidate native schema and a few representative
@@ -19,7 +19,13 @@
 // processing routes submit to the worker: Archive natively, Conversion and
 // Workflow Prompt as legacy-body jobs, and a project category's deletion
 // natively, registered by the worker itself (L2); Watermark and Rename are not
-// offered. Ordinary startup (src/server.js) never composes it.
+// offered. Its graph has no Backup authority, which is Core's and needs a
+// hosted connection: Settings reports Backups as unavailable and refuses a
+// Restore before the database is touched. Its authentication authority, with
+// authentication disabled, is the tests' in-memory stand-in
+// (tests/helpers/native-authentication-double.js): this session establishes no
+// authentication owner, so nothing here is evidence of Core's authentication.
+// Ordinary startup (src/server.js) never composes it.
 //
 // Setup also runs the automatic part of an upgrade where the brief calls for
 // it: the recovery pass of the "Upgraded history" project, so its adopted
@@ -34,13 +40,11 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createConfig } from '/app/src/config.js';
-import { openDatabase, closeDatabase, runMigrations } from '/app/src/db.js';
+import { openDatabase, closeDatabase } from '/app/src/db.js';
 import { ensurePreviewRoot } from '/app/src/storage/path-manager.js';
-import { ensureAuthEnablement } from '/app/src/auth/auth-state.js';
 import { createApplicationContext } from '/app/src/app-context.js';
 import { createApplicationRequestHandler, loadProductionAssetManifest } from '/app/src/server.js';
 import { resolveAssetMode } from '/app/src/app.js';
-import { BackupError, createBackupService } from '/app/src/services/backup-service.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
@@ -51,8 +55,9 @@ import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeProcessingClient } from '/app/src/native/processing-client.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
+import { installationAuthentication } from '/app/tests/helpers/native-authentication-double.js';
+import { initializeApplicationDatabase } from './core-database.mjs';
 
-const [candidateSql] = process.argv.slice(2);
 const config = createConfig();
 const DATA = path.dirname(config.appDataRoot);
 // Where the "Storage unavailable" project's folder is moved: outside the
@@ -374,15 +379,14 @@ async function main() {
   }
   ensurePreviewRoot(config.previewRoot);
   const fresh = !fs.existsSync(config.databasePath);
-  const db = openDatabase(config.databasePath);
   const migrationsDir = '/app/migrations';
-  runMigrations(db, migrationsDir);
+  initializeApplicationDatabase(WORKER, config.databasePath, { migrations: migrationsDir, existing: !fresh });
+  const db = openDatabase(config.databasePath);
   let projects = null;
   const production = (generation) => ({
     database: { path: config.databasePath, generation }, projectsRoot: config.projectsRoot,
   });
   if (fresh) {
-    db.exec(fs.readFileSync(candidateSql, 'utf8'));
     // The production composition binds its reserved workspace only for a
     // database without native operations, so one session binds it before the
     // legacy transfer and the seeded hold create any; later sessions reopen it
@@ -404,21 +408,9 @@ async function main() {
   void worker.exited.then((exit) => console.log(`native worker exited: ${json(exit)}`));
   const composition = acceptanceComposition(db, worker, generation);
 
-  // Restore checks only the legacy processing queue, which stays empty here
-  // while the native worker holds this database: it is refused before it
-  // touches the database, and the route keeps its failure handling.
-  const backupService = {
-    ...createBackupService({
-      appDataRoot: config.appDataRoot, databasePath: config.databasePath, migrationsDir, retentionCount: config.backupRetentionCount,
-    }),
-    restoreBackup: async () => {
-      throw new BackupError('Restore is unavailable in the native acceptance environment.');
-    },
-  };
-
-  const { enabled, csrfPepper } = ensureAuthEnablement(config.appDataRoot);
-  if (enabled) throw new Error('The recovery acceptance environment runs with authentication disabled.');
-  const appContext = createApplicationContext({
+  let appContext = null;
+  const authentication = installationAuthentication(config.appDataRoot).composition({ database: () => appContext?.db ?? db });
+  appContext = createApplicationContext({
     appName: config.appName,
     projectsRoot: config.projectsRoot,
     previewRoot: config.previewRoot,
@@ -427,12 +419,11 @@ async function main() {
       managedAssetRoot: config.managedAssetRoot,
       databasePath: config.databasePath,
       migrationsDir,
-      backupService,
       backupRetentionCount: config.backupRetentionCount,
       maintenanceState: { active: false },
       authConfig: null,
       authSettings: config.auth,
-      authState: { csrfPepper },
+      ...authentication,
       assetManifest: config.nodeEnv === 'production' ? loadProductionAssetManifest() : undefined,
       assetMode: resolveAssetMode(config.nodeEnv),
       nativeRecoveryComposition: composition,

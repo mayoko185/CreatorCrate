@@ -11,16 +11,16 @@ import http from 'node:http';
 import express from 'express';
 import request from 'supertest';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
-import { beginReplacementMaintenance } from '../src/services/managed-upload-tracker.js';
+import { closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import {
   NOTE_PAGE_CREATE_OPERATION as PAGE, PROJECT_NOTE_CREATE_OPERATION as PROJECT_NOTE,
 } from '../src/services/note-creation-operations.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '7'.repeat(64);
@@ -87,7 +87,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
   function makeApp({ connection = db, auth = true } = {}) {
     const opts = {
       appDataRoot,
-      authState: { csrfPepper: auth ? PEPPER : ensureAuthEnablement(appDataRoot).csrfPepper },
+      authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
       creationOperationNow: () => clock,
       creationOperationIntegrationRouter: responseDropper(control),
     };
@@ -144,8 +144,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(databasePath);
     clock = T0;
     control = { dropNext: null };
     app = makeApp();
@@ -651,12 +650,12 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const created = await postPage(op.ticket, body).expect(201);
       const pageId = created.body.page.id;
       const noteService = app.locals.noteService;
-      const ownerKey = noteService.deriveNoteDeletionOwnerKey({ kind: 'session', identity: 'id04-test-session' });
+      const ownerKey = 'b'.repeat(64);
       const deletionId = 'a'.repeat(64);
       noteService.deleteNoteWithUndo(pageId, { deletionId, ownerKey });
       expect((await postPage(op.ticket, body).expect(200)).body.creation.result).toEqual({ state: 'deleted' });
-      const { undoToken } = noteService.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      noteService.restoreDeletedNote(deletionId, { ownerKey, undoToken });
+      const verifiedReceipt = noteService.issueNoteDeletionUndoAction(deletionId, { ownerKey });
+      noteService.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt });
       expect(db.prepare('SELECT note_id, operation_id FROM note_creation_operations').all()).toEqual([{ note_id: pageId, operation_id: op.operationId }]);
       const replay = await postPage(op.ticket, body).expect(200);
       expect(replay.body.page).toMatchObject({ id: pageId, title: 'Undone' });
@@ -675,7 +674,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       await postPage(op.ticket, body).expect(201);
       const before = graph();
       // Another operator (same installation): the ticket and its receipt are concealed.
-      const orchestrator = app.locals.creationOperationOrchestrator;
+      const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => clock });
       const otherOwner = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'someone-else' } });
       expect(orchestrator.status({ ticket: op.ticket, ownerKey: otherOwner })).toEqual({ disposition: 'not-found' });
       expect(orchestrator.deliver({ ticket: op.ticket, ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, input: body }))
@@ -749,7 +748,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     });
 
     it('managed restore: historical results resolve, missing ones are unavailable, old-generation writes are refused', async () => {
-      const backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+      const backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
       const kept = await issue(PAGE, `book:${book.id}`);
       const keptPage = await postPage(kept.ticket, { bookId: String(book.id), title: 'Kept' }).expect(201);
       const deleted = await issue(PAGE, `book:${book.id}`);
@@ -766,16 +765,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const afterBackup = await issue(PAGE, `chapter:${chapter.id}`);
       await postPage(afterBackup.ticket, { chapterId: String(chapter.id), title: 'After backup' }).expect(201);
 
-      const connection = db;
-      const owner = beginReplacementMaintenance(connection, () => db === connection && connection.open);
-      try {
-        db = (await backupService.restoreBackup(filename, connection, owner)).db;
-      } catch (error) {
-        if (error instanceof BackupError && error.db) db = error.db;
-        throw error;
-      } finally {
-        owner.release();
-      }
+      db = await backupService.restoreInto(filename, db);
       expect(readCreationGeneration(db)).not.toBe(generation);
       app = makeApp({ connection: db });
       ({ agent, csrfToken: csrf } = await authenticate(app));

@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ASSET_MODES, createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { ASSET_MODES, createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const resources = [];
 
 function createTemplateApp(assetMode, source = 'Hello {{ name }}') {
@@ -16,8 +15,7 @@ function createTemplateApp(assetMode, source = 'Hello {{ name }}') {
   fs.mkdirSync(viewsRoot);
   fs.writeFileSync(templatePath, source);
 
-  const db = openDatabase(path.join(root, 'test.db'));
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const app = createApp(
     { appName: 'CreatorCrate', db },
     {

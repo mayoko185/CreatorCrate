@@ -19,12 +19,7 @@ vi.mock('sharp', async (importOriginal) => {
 
 import sharp from 'sharp';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import {
-  closeDatabase,
-  openDatabase,
-  runMigrations,
-} from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { StorageError } from '../src/storage/path-manager.js';
@@ -38,8 +33,7 @@ import {
   WorkflowPromptMetadataError,
   createPngChunk,
 } from '../src/services/workflow-prompt-editor.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function makePng(chunks) {
   return Buffer.concat([
@@ -166,8 +160,7 @@ function makeHarness() {
   const projectsRoot = path.join(tmpDir, 'projects');
   fs.mkdirSync(projectsRoot);
 
-  const db = openDatabase(path.join(tmpDir, 'test.db'));
-  runMigrations(db, MIGRATIONS_DIR);
+  const db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
   const projectRepository = createProjectRepository(db);
   const assetRepository = createAssetRepository(db);

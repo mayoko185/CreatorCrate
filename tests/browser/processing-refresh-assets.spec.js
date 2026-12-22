@@ -2,16 +2,16 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createProcessingJobService } from '../../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
+import { openTestDatabase } from '../helpers/database.js';
 
 // WP12B: a Processing result's Refresh assets re-reads Project Assets through
 // the WP09A GET-only refresh. It never reloads the document, repeats Apply,
@@ -19,7 +19,6 @@ import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
 // service into a recording executor, so no file is processed; all data lives
 // in a temporary root removed afterward.
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
 const FILES = ['01-draft.png', '02-ref.png', '03-draft.png', '04-ref.png', '05-draft.png'];
 
 let buildRoot;
@@ -65,7 +64,7 @@ async function createFixture(page) {
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const projectOperationCoordinator = createProjectOperationCoordinator();
   const processingJobService = createProcessingJobService({ projectOperationCoordinator });
   const executions = [];
@@ -77,14 +76,13 @@ async function createFixture(page) {
   let server;
 
   try {
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot,
       assetManifest,
       useViteAssets: true,
       viteDistRoot,
-      authState: { csrfPepper },
+      authentication,
       projectOperationCoordinator,
       processingJobService,
       alreadyCoordinatedProcessingExecutor: {

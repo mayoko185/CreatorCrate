@@ -5,16 +5,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createManagedImageService, MANAGED_IMAGE_LIMITS,
   revalidateCommittedManagedImageBuffer, validateManagedImageBuffer } from '../src/services/managed-image-service.js';
 import { createManagedAssetStorage } from '../src/storage/managed-asset-storage.js';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { buildDerivativePipeline } from '../src/services/preview-service.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, rebuildWebp, setWebpCanvas,
   webpChunks as inspectWebpChunks } from './helpers/animated-webp.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const id = '01234567-0123-4123-8123-0123456789ab';
 const image = (format = 'png', width = 8, height = 6) => sharp({ create: {
@@ -26,8 +26,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-ingest-'));
     root = path.join(tmp, 'assets');
-    db = openDatabase(':memory:');
-    runMigrations(db, fileURLToPath(new URL('../migrations', import.meta.url)));
+    db = openTestDatabase();
     repository = createManagedAssetRepository(db);
     service = createManagedImageService({ managedAssetRoot: root, managedAssetRepository: repository });
     if (birthTime !== 'native') {

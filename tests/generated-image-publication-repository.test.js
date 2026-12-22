@@ -2,14 +2,13 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createGeneratedImagePublicationRepository,
   InvalidGeneratedImagePublicationError,
 } from '../src/data/generated-image-publication-repository.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const REVISION_A = '0123456789abcdef';
 const REVISION_B = 'fedcba9876543210';
 
@@ -23,8 +22,7 @@ describe('generated-image publication repository', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-generated-publication-repository-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createGeneratedImagePublicationRepository(db);
     projectId = insertProject('publication-project');
     otherProjectId = insertProject('other-project');

@@ -7,16 +7,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createCreationOperationService } from '../src/services/creation-operation-service.js';
-import { createCreationOperationOrchestrator } from '../src/services/creation-operation-orchestrator.js';
 import {
   createNoteCreationAdapters, NOTE_PAGE_CREATE_OPERATION, PROJECT_NOTE_CREATE_OPERATION,
 } from '../src/services/note-creation-operations.js';
+import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const WORKER = new URL('./helpers/note-creation-worker.js', import.meta.url);
 const PEPPER = '5'.repeat(64);
 const T0 = 1_800_000_000_000;
@@ -36,16 +34,15 @@ describe('production Notes creation under real contention (ID-04)', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id04-conc-'));
     dbPath = path.join(tmpDir, 'creatorcrate.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     bookId = Number(db.prepare("INSERT INTO books (title, sort_order) VALUES ('Book', 0)").run().lastInsertRowid);
     chapterId = Number(db.prepare('INSERT INTO chapters (book_id, title, sort_order) VALUES (?, ?, 0)').run(bookId, 'Chapter').lastInsertRowid);
     db.prepare("INSERT INTO book_contents (book_id, item_type, item_id, sort_order) VALUES (?, 'chapter', ?, 0)").run(bookId, chapterId);
     projectId = Number(db.prepare(`INSERT INTO projects (title, slug, description, notes, status, patreon_url, project_type)
       VALUES ('Host', 'host', '', '', 'tbd', NULL, 'images')`).run().lastInsertRowid);
     const repository = createCreationOperationRepository(db);
-    const service = createCreationOperationService({ installationSecret: PEPPER, repository, now: () => T0 });
-    orchestrator = createCreationOperationOrchestrator({ db, repository, service, adapters: createNoteCreationAdapters() });
+    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => T0 });
+    orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: createNoteCreationAdapters() });
     ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
   });
 

@@ -8,10 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import { issueNotesPageTicket, keyedNotesPost, NotesPageIssuanceRefused } from './helpers/keyed-notes-post.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('WP04A-F4 — keyedNotesPost surfaces issuance refusals', () => {
   let root;
@@ -27,10 +28,9 @@ describe('WP04A-F4 — keyedNotesPost surfaces issuance refusals', () => {
     const projectsRoot = path.join(root, 'projects');
     fs.mkdirSync(appDataRoot);
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(root, 'db.sqlite'));
-    runMigrations(db, path.resolve('migrations'));
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(root, 'db.sqlite'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ db, projectsRoot }, { appDataRoot, authentication });
     agent = request.agent(app);
     book = app.locals.bookService.createBook({ title: 'Helper' }).id;
     const render = await agent.get('/notes/new').query({ bookId: book }).expect(200);

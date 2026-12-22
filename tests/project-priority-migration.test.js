@@ -2,10 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import Database from 'better-sqlite3';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 const OLD_PROJECTS_DDL = `
   CREATE TABLE projects (
@@ -101,8 +100,7 @@ describe('projects priority migration (003_remove_project_priority)', () => {
   });
 
   it('removes priority from fresh-install projects while retaining ready and project indexes', () => {
-    db = openDatabase(path.join(tmpDir, 'fresh.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'fresh.db'));
 
     expect(db.prepare('SELECT filename FROM schema_migrations ORDER BY rowid').pluck().all())
       .toEqual([
@@ -123,7 +121,7 @@ describe('projects priority migration (003_remove_project_priority)', () => {
   });
 
   it('rebuilds an existing projects table without losing retained data, IDs, children, or the autoincrement sequence', () => {
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
+    db = new Database(path.join(tmpDir, 'upgrade.db'));
     db.exec(`
       CREATE TABLE schema_migrations (filename TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
       INSERT INTO schema_migrations (filename, applied_at) VALUES
@@ -183,7 +181,7 @@ describe('projects priority migration (003_remove_project_priority)', () => {
     db.prepare('INSERT INTO assets (id, project_id, relative_path) VALUES (?, ?, ?)')
       .run(5, 7, 'cover.png');
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(projectColumns(db)).toEqual(PROJECT_COLUMNS);
     expect(db.prepare(`
@@ -235,13 +233,12 @@ describe('projects priority migration (003_remove_project_priority)', () => {
   });
 
   it('does not reapply the forward migration on repeated runs', () => {
-    db = openDatabase(path.join(tmpDir, 'repeat.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'repeat.db'));
     const firstDdl = projectTableDdl(db);
     const firstColumns = projectColumns(db);
     const firstIndexes = projectIndexes(db);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(projectTableDdl(db)).toBe(firstDdl);
     expect(projectColumns(db)).toEqual(firstColumns);

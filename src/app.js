@@ -83,7 +83,7 @@ import { createProjectOptionCreationAdapters } from './services/project-option-c
 import { createProcessingPresetCreationAdapters } from './services/processing-preset-creation-operations.js';
 import { createSocialPrepCreationAdapters } from './services/social-prep-creation-operations.js';
 import { createCreationOperationRepository } from './data/creation-operation-repository.js';
-import { createCreationOperationService, createNativeRequestCreationService } from './services/creation-operation-service.js';
+import { createNativeRequestCreationService } from './services/creation-operation-service.js';
 import { createNativeCreationOperations } from './services/native-creation-operations.js';
 import { nativeJobChannel } from './native/job-delivery.js';
 import { createNativeBackupService } from './native/backup-client.js';
@@ -147,20 +147,14 @@ import { createManagedMediaService } from './services/managed-media-service.js';
 import { createMediaService } from './services/media-service.js';
 import { createBookExportService } from './services/book-export-service.js';
 import { createBookImportOrchestrationService } from './services/book-import-orchestration-service.js';
-import { createBackupService } from './services/backup-service.js';
-import { createAuthService } from './services/auth-service.js';
 import { createTagService } from './services/tag-service.js';
 import { createProjectTagService } from './services/project-tag-service.js';
 import { createAssetTagService } from './services/asset-tag-service.js';
-import { createAuthMiddleware } from './middleware/auth.js';
-import { createCsrfMiddleware, createDisabledModeCsrfMiddleware } from './middleware/csrf.js';
 import { createNativeAuthMiddleware, nativeRequestEvidence, sendAuthenticationUnavailable } from './middleware/native-auth.js';
 import { createNativeAuthRouter } from './routes/native-auth.js';
 import { createSecurityHeadersMiddleware, createCachePolicyMiddleware } from './middleware/security-headers.js';
-import { createAuthRouter } from './routes/auth.js';
 import { createSocialPrepActivationRouter, createSocialPrepCapabilityRouter } from './routes/social-prep.js';
-import { createLoginThrottler } from './auth/login-throttle.js';
-import { createAuthTransitionService } from './auth/auth-transition-service.js';
+import { requireCoreAuthentication } from './auth/native-authority.js';
 import { buildShellModel } from './shell/navigation.js';
 import {
   createUnavailableAssetManifest,
@@ -223,14 +217,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.managedMediaService = opts.managedMediaService || createManagedMediaService({
     managedAssetRoot, managedAssetRepository, previewRoot: previewRoot || path.join(appDataRoot, 'previews'),
   });
-  // Phase 12.1: forwarded via `opts` (like databasePath/backupService/etc.)
-  // rather than the first positional arg, so app-context.js's replaceDatabase
-  // rebuild path (which threads appOpts straight through) carries it too.
-  const authConfig = opts.authConfig;
-  // The native authentication owner of the Rust-led connected
-  // composition, when this graph belongs to one (see the authentication
-  // section below).
-  const nativeAuthority = opts.nativeAuthority || null;
+  // Core owns authentication in both modes. This graph holds its authority,
+  // the host connection and the standing it was built for; `authConfig` is
+  // only the browser settings (cookies, proxy, HSTS) of the enabled mode.
+  // Forwarded via `opts` so app-context.js's rebuilds carry them.
+  const { nativeAuthority, nativeConnection, nativeAuthEnabled } = requireCoreAuthentication(opts, 'createApp');
+  const { authConfig } = opts;
   if (authConfig && authConfig.trustProxy) {
     app.set('trust proxy', true);
   }
@@ -587,9 +579,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     bookPagePreviewSettingsRepository,
     noteDeletionSnapshotRepository: opts.noteDeletionSnapshotRepository
       || createNoteDeletionSnapshotRepository(db),
-    ...(nativeAuthority
-      ? { noteDeletionUndoNative: true }
-      : { noteDeletionUndoSecret: opts.authState?.csrfPepper }),
   });
   const chapterService = opts.chapterService || createChapterService({
     db,
@@ -610,20 +599,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // every use, so a graph rebuilt around a restored database uses that
   // database's rotated generation.
   const creationOperationRepository = createCreationOperationRepository(db);
-  // In the connected composition no key exists here; each request's
-  // orchestrator is bound to its natively established values
-  // (services/native-creation-operations.js), and this graph-level service
-  // answers only the unkeyed ledger reads.
-  app.locals.creationOperationService = opts.creationOperationService || (nativeAuthority
-    ? createNativeRequestCreationService({
-      repository: creationOperationRepository,
-      ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
-    })
-    : createCreationOperationService({
-      installationSecret: opts.authState?.csrfPepper,
-      repository: creationOperationRepository,
-      ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
-    }));
+  // No key exists here: each request's orchestrator is bound to its natively
+  // established values (services/native-creation-operations.js), and this
+  // graph-level service answers only the unkeyed ledger reads.
+  app.locals.creationOperationService = opts.creationOperationService || createNativeRequestCreationService({
+    repository: creationOperationRepository,
+    ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
+  });
   // Transactional orchestration over the same connection, with every
   // production creation adapter (ARCHITECTURE.md, "Creation enforcement
   // inventory"). Every registered type requires a key except Release
@@ -658,18 +640,16 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     ],
     applicationLogger,
   });
-  // Ownership, ticket verification, fingerprints, issuance and
-  // recovery tickets of the connected composition come from the native owner.
-  app.locals.nativeCreationOperations = nativeAuthority
-    ? createNativeCreationOperations({
-      authority: nativeAuthority,
-      orchestrator: app.locals.creationOperationOrchestrator,
-      repository: creationOperationRepository,
-      channel: () => nativeJobChannel(opts.nativeConnection),
-      evidenceOf: (req) => nativeRequestEvidence(req, cookieOptions),
-      ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
-    })
-    : null;
+  // Ownership, ticket verification, fingerprints, issuance and recovery
+  // tickets come from the native owner.
+  app.locals.nativeCreationOperations = createNativeCreationOperations({
+    authority: nativeAuthority,
+    orchestrator: app.locals.creationOperationOrchestrator,
+    repository: creationOperationRepository,
+    channel: () => nativeJobChannel(nativeConnection),
+    evidenceOf: (req) => nativeRequestEvidence(req, cookieOptions),
+    ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
+  });
 
   const tagService = opts.tagService || createTagService({ tagRepository, applicationLogger });
   const projectTagService = opts.projectTagService || createProjectTagService({
@@ -1108,26 +1088,23 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     });
   app.locals.bookImportOrchestrationService = bookImportOrchestrationService;
 
-  // Phase 11.2: backup/restore. `databasePath`/`appDataRoot` default to the
-  // live connection's own file path (better-sqlite3 exposes it as `db.name`)
-  // so callers that already have an open `db` never need to repeat the path.
-  // migrationsDir defaults to the application's real migrations directory.
-  // In the connected composition the native worker owns the managed Backups
-  // (DBF-L4-WP3); its client is the only Backup service there.
+  // `databasePath`/`appDataRoot` default to the live connection's own file
+  // path (better-sqlite3 exposes it as `db.name`), so callers that already
+  // have an open `db` never need to repeat the path. migrationsDir defaults to
+  // the application's real migrations directory.
+  // The native worker is the only authority over managed Backups and Restore,
+  // and this graph holds its client. While the worker cannot answer, Settings
+  // reports Backups as unavailable, and nothing in Node.js stands in.
   const migrationsDir = opts.migrationsDir || path.join(__dirname, '..', 'migrations');
-  const backupService =
-    opts.backupService
-    || (opts.nativeConnection
-      ? createNativeBackupService({ connection: opts.nativeConnection })
-      : createBackupService({ appDataRoot, databasePath, migrationsDir, retentionCount: opts.backupRetentionCount }));
-  // Under the native host a Restore closes this graph's connection before the
+  const backupService = opts.backupService || createNativeBackupService({ connection: nativeConnection });
+  // A Restore closes this graph's connection before the
   // worker replaces the database, and attaches only the database of the
   // generation the worker then reports serving, as startup attaches it
   // (server.js): never created, generation confirmed, migrations confirmed.
-  const hostedDatabase = opts.hostedDatabase || (opts.nativeConnection ? {
+  const hostedDatabase = opts.hostedDatabase || {
     close: closeDatabase,
     open(generation) {
-      const opened = openDatabase(databasePath, { existing: true, generation });
+      const opened = openDatabase(databasePath, { generation });
       try {
         assertMigrationsApplied(opened, migrationsDir);
         return opened;
@@ -1136,26 +1113,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
         throw err;
       }
     },
-  } : null);
+  };
 
-  // Phase 12.1: single-operator authentication foundation. Deliberately
-  // opt-in via `authConfig` — omitting it (as every pre-Phase-12.1 test and
-  // caller does) reproduces the exact prior behavior with no login wall and
-  // no cookies set, so this never changes project/release/asset/media/backup
-  // domain behavior on its own. Real startup (server.js) always supplies
-  // `authConfig` from validated env, where missing configuration already
-  // fails at createConfig() time.
-  // In the Rust-led connected composition the native authentication
-  // owner is the only authority. No outgoing service, credential provider,
-  // throttle, pepper or transition writer is constructed for such a graph,
-  // and `authConfig` carries only the browser settings of its mode.
-  const nativeAuthEnabled = nativeAuthority !== null && opts.nativeAuthEnabled === true;
-  const credentialProvider = nativeAuthority ? null : (opts.credentialProvider || authConfig?.credentialProvider);
-  const authService = nativeAuthority
-    ? null
-    : (opts.authService || (authConfig ? createAuthService({ db, ...authConfig, credentialProvider }) : null));
-  const loginThrottler = nativeAuthority ? null : (opts.loginThrottler || createLoginThrottler({ now: opts.now || Date.now }));
-
+  // The native authentication owner is the only authority: no credential,
+  // session, throttle, secret or transition writer exists in this process.
   const cookieOptions = {
     name: SESSION_COOKIE_NAME,
     path: '/',
@@ -1163,50 +1124,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     maxAgeMs: authConfig ? authConfig.sessionTtlHours * 60 * 60 * 1000 : undefined,
   };
 
-  let resolveSession = (_req, res, next) => {
-    res.locals.auth = { enabled: false, authenticated: false };
-    next();
-  };
-  let requireAuth = (_req, _res, next) => next();
-  let exposeCsrfToken = (_req, _res, next) => next();
-  let requireCsrf = (_req, _res, next) => next();
+  const {
+    resolveSession, requireAuth, exposeCsrfToken, requireCsrf,
+  } = createNativeAuthMiddleware({
+    authority: nativeAuthority, cookieOptions, enabled: nativeAuthEnabled,
+    cookieSecure: authConfig ? authConfig.cookieSecure : false,
+  });
 
-  if (nativeAuthority) {
-    const nativeMiddleware = createNativeAuthMiddleware({
-      authority: nativeAuthority, cookieOptions, enabled: nativeAuthEnabled,
-      cookieSecure: authConfig ? authConfig.cookieSecure : false,
-    });
-    resolveSession = nativeMiddleware.resolveSession;
-    requireAuth = nativeMiddleware.requireAuth;
-    exposeCsrfToken = nativeMiddleware.exposeCsrfToken;
-    requireCsrf = nativeMiddleware.requireCsrf;
-  } else if (authService) {
-    const authMiddleware = createAuthMiddleware({ authService, cookieOptions });
-    resolveSession = authMiddleware.resolveSession;
-    requireAuth = authMiddleware.requireAuth;
-    const csrfMiddleware = createCsrfMiddleware();
-    exposeCsrfToken = csrfMiddleware.exposeCsrfToken;
-    requireCsrf = csrfMiddleware.requireCsrf;
-  } else if (opts.authState?.csrfPepper) {
-    // Phase 13: CSRF still protects state-changing forms while authentication
-    // is disabled — see middleware/csrf.js for why this needs a persistent,
-    // server-only pepper rather than a plain double-submit cookie. Tests that
-    // build createApp with neither authConfig nor authState (the vast
-    // majority of pre-Phase-13 fixtures) keep today's no-op behavior, which
-    // is intentional — see createAuthTransitionService below for the one
-    // place production code always supplies a pepper.
-    const disabledCsrf = createDisabledModeCsrfMiddleware({
-      cookieSecure: authConfig ? authConfig.cookieSecure : false,
-      csrfPepper: opts.authState.csrfPepper,
-    });
-    exposeCsrfToken = disabledCsrf.exposeCsrfToken;
-    requireCsrf = disabledCsrf.requireCsrf;
-  }
-
-  // Phase 13: coordinates every enable/disable transition (see
-  // auth-transition-service.js for the staged-write/rollback contract). Built
-  // fresh per createApp call so it always closes over the current `db` and
-  // the current `onAuthConfigReplaced` rebuild hook.
   const beginReplacement = opts.beginReplacement || (() => beginReplacementMaintenance(
     db,
     () => db.open,
@@ -1214,25 +1138,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       if (processingJobService.hasActiveJobs()) throw new Error('Processing jobs are active.');
     }),
   ));
-  const authTransitionService = nativeAuthority ? null : createAuthTransitionService({
-    appDataRoot,
-    db,
-    replaceAuthConfig: opts.onAuthConfigReplaced || (() => {}),
-    assertNoActiveProcessingJobs: opts.assertNoActiveProcessingJobs,
-    beginReplacement,
-    beginReplacementAfterRebuild: opts.beginReplacementAfterRebuild,
-    authSettings: opts.authSettings || {},
-    csrfPepper: opts.authState?.csrfPepper,
-    authService,
-  });
-  const nativeSecurity = nativeAuthority
-    ? {
-      enabled: nativeAuthEnabled,
-      transitions: opts.nativeSecurityTransitions,
-      unavailable: sendAuthenticationUnavailable,
-      invalidateSessions: () => nativeAuthority.invalidateSessions(),
-    }
-    : null;
+  const nativeSecurity = {
+    enabled: nativeAuthEnabled,
+    transitions: opts.nativeSecurityTransitions,
+    unavailable: sendAuthenticationUnavailable,
+    invalidateSessions: () => nativeAuthority.invalidateSessions(),
+  };
 
   // Native-helper redemption uses its short-lived capability instead of browser cookies/CSRF.
   // Keep this after maintenance, security headers, and body parsing, but before browser auth.
@@ -1251,18 +1162,16 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // Every native request this web request causes is authorized from
   // this request's own evidence, resolved when it is sent
   // (native/request-authority.js).
-  if (nativeAuthority) {
-    app.use((req, _res, next) => runWithRequestAuthority(
-      requestAuthorizer(nativeAuthority, () => nativeRequestEvidence(req, cookieOptions)),
-      next,
-    ));
-  }
+  app.use((req, _res, next) => runWithRequestAuthority(
+    requestAuthorizer(nativeAuthority, () => nativeRequestEvidence(req, cookieOptions)),
+    next,
+  ));
   app.use(resolveSession);
   app.use(createCachePolicyMiddleware());
 
-  // Phase 12.2: expose CSRF token for template rendering on every request.
-  // This must run after resolveSession (so auth.csrfSecret is available) but
-  // before any route handler that renders a form.
+  // Expose the CSRF token for template rendering on every request. This must
+  // run after resolveSession (which resolves the session's token) but before
+  // any route handler that renders a form.
   app.use(exposeCsrfToken);
 
   // Phase 12.2: CSRF protection for all state-changing requests. This must
@@ -1284,20 +1193,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       trustProxy: !!authConfig?.trustProxy,
       applicationLogger,
     }));
-  } else if (authService) {
-    app.use(createAuthRouter({
-      appName,
-      authService,
-      cookieOptions,
-      loginThrottler,
-      trustProxy: !!authConfig?.trustProxy,
-      applicationLogger,
-    }));
   } else {
-    // Phase 13: authentication is disabled, so there is no session/CSRF
-    // machinery for a real login form. Point visitors at the one place they
-    // can actually do something: Settings > Security's enable-authentication
-    // workflow.
+    // Authentication is disabled, so there is no real login form. Point
+    // visitors at the one place they can actually do something: Settings >
+    // Security's enable-authentication workflow.
     app.get('/login', (_req, res) => res.redirect('/settings/security'));
   }
 
@@ -1491,13 +1390,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     nsfwFilterSettingsService,
     projectImageSettingsService: app.locals.projectImageSettingsService,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
-    nativePageUndo: nativeAuthority ? {
+    nativePageUndo: {
       ownerKey: (req) => nativeAuthority.pageUndoOwner(nativeRequestEvidence(req, cookieOptions)),
       token: (req, receipt) => nativeAuthority.pageUndoToken(nativeRequestEvidence(req, cookieOptions), receipt),
       verify: (req, receipt, submitted) => nativeAuthority.pageUndoVerify(
         nativeRequestEvidence(req, cookieOptions), receipt, submitted,
       ),
-    } : null,
+    },
   }));
 
   app.use(RELEASE_NOTIFICATION_SETTINGS_PATH, createReleaseNotificationSettingsRouter({
@@ -1532,10 +1431,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     // The version Core reported in its protocol handshake, only while that
     // connection is ready: a closing, closed or failed connection keeps its
     // handshake identity, but that Core is no longer the running one.
-    runningCoreVersion: () => {
-      const connection = opts.nativeConnection;
-      return connection?.state === 'ready' ? connection.identity?.version ?? null : null;
-    },
+    runningCoreVersion: () => (nativeConnection.state === 'ready' ? nativeConnection.identity?.version ?? null : null),
     db,
     assetCategoryService,
     backupService,
@@ -1544,10 +1440,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     generatedImageRebuildService,
     beginReplacement,
     beginReplacementAfterRebuild: opts.beginReplacementAfterRebuild,
-    authService,
     cookieOptions,
     onDatabaseReplaced: opts.onDatabaseReplaced,
-    authTransitionService,
     // Phase 13.4: read-only overview values — deployment-controlled, never
     // user-editable from the Settings UI.
     projectsRoot,

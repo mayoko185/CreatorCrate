@@ -2,20 +2,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createReleaseService } from '../src/services/release-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP11B-2: the existing Release Delete route answers the Edit Release
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
 // real release service, repository and rules, while the native form contract
 // (redirect to /releases, error pages) is unchanged. Every reported outcome is
 // checked against the database.
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 describe('Release Delete — enhanced JSON and native', () => {
   let tmpDir;
@@ -35,8 +33,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     activity = [];
     releaseService = createReleaseService({
       db,

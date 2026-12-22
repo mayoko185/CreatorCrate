@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '042_add_project_directory_ownership.sql';
@@ -38,16 +39,15 @@ describe('project directory ownership migration', () => {
 
   it('adds an empty table to an existing database without filesystem work or backfill', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-ownership-migration-'));
-    db = openDatabase(path.join(tmpDir, 'legacy.sqlite'));
-    runMigrations(db, createPreMigrationsDir(tmpDir));
+    db = openMigratedDatabase(path.join(tmpDir, 'legacy.sqlite'), createPreMigrationsDir(tmpDir));
 
     const projectId = insertProject(db, 'existing-project');
     // A project_dir that does not exist: the migration must not touch it.
     db.prepare('UPDATE projects SET project_dir = ? WHERE id = ?').run('000001-existing-project', projectId);
     const projectBefore = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
 
-    runMigrations(db, MIGRATIONS_DIR);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId)).toEqual(projectBefore);
     expect(db.prepare('SELECT COUNT(*) FROM project_directory_ownership').pluck().get()).toBe(0);
@@ -59,8 +59,7 @@ describe('project directory ownership migration', () => {
 
   it('creates the key, cascading foreign key, and value constraints', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-ownership-migration-'));
-    db = openDatabase(path.join(tmpDir, 'test.sqlite'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.sqlite'));
 
     const columns = db.prepare('PRAGMA table_info(project_directory_ownership)').all();
     expect(columns.map(({ name, pk, notnull }) => ({ name, pk, notnull }))).toEqual([

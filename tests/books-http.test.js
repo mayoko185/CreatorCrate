@@ -2,17 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { BookContentIntegrityError } from '../src/services/book-service.js';
 import { expectBookCoverForm } from './helpers/book-cover-form.js';
 import { createTagRepository } from '../src/data/tag-repository.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedBookPost } from './helpers/keyed-creation-post.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function expectBookSections(dialog, { edit = false, hasCover = false } = {}) {
   expect(dialog).toContain('class="app-dialog project-form-dialog app-dialog--refined"');
@@ -289,13 +287,12 @@ describe('Book HTTP routes', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     tagRepository = createTagRepository(db);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
-      { appDataRoot, authState: { csrfPepper }, tagRepository },
+      { appDataRoot, authentication, tagRepository },
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
   });
@@ -1287,12 +1284,12 @@ describe('Book HTTP routes', () => {
     const failingProjectsRoot = path.join(tmpDir, 'projects');
     const failingAppDataRoot = path.join(tmpDir, 'app');
     const failingTagRepository = createTagRepository(db);
-    const { csrfPepper } = ensureAuthEnablement(failingAppDataRoot);
+    const authentication = installationAuthentication(failingAppDataRoot);
     const failingApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: failingProjectsRoot },
       {
         appDataRoot: failingAppDataRoot,
-        authState: { csrfPepper },
+        authentication,
         tagRepository: failingTagRepository,
         applicationLogger,
       },

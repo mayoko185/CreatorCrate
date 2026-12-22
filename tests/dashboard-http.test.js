@@ -8,16 +8,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { openTestDatabase } from './helpers/database.js';
 
 function countTags(html, tag) {
   const re = new RegExp(`<${tag}[\\s>]`, 'g');
@@ -164,12 +162,11 @@ describe('dashboard HTTP composition', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
-    db = openDatabase(dbPath);
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(dbPath);
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     app.testDb = db;
     const { agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot);
     app.testAgent = agent;
@@ -1135,9 +1132,9 @@ describe('dashboard HTTP composition', () => {
       app.locals.appMetaRepository.setValue(LEGACY_DASHBOARD_DEFAULTS_KEY, '{not json');
       const appDataRoot = path.join(tmpDir, 'upgrade-app');
       fs.mkdirSync(appDataRoot, { recursive: true });
-      const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+      const authentication = installationAuthentication(appDataRoot);
 
-      const upgraded = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+      const upgraded = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
 
       expect(upgraded.locals).not.toHaveProperty('dashboardDefaultsService');
       expect(app.locals.appMetaRepository.getValue(LEGACY_DASHBOARD_DEFAULTS_KEY)).toBe('{not json');

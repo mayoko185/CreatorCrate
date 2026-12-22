@@ -2,18 +2,16 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { createApp } from '../src/app.js';
+import { createApp } from './helpers/app.js';
 import { createPreviewService } from '../src/services/preview-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createApplicationContext } from '../src/app-context.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { createApplicationContext } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { GENERATED_IMAGE_REBUILD_KEY } from '../src/data/generated-image-rebuild-repository.js';
-import { ensureAuthEnablement, enableAuthState, readAuthEnablement } from '../src/auth/auth-state.js';
 import { authenticate, getDisabledModeCsrf, AUTH_CONFIG } from './helpers/auth.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 describe('generated-image rebuild Settings actions', () => {
   let root;
@@ -29,8 +27,7 @@ describe('generated-image rebuild Settings actions', () => {
     const previewRoot = path.join(root, 'previews');
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(previewRoot);
-    db = openDatabase(path.join(root, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(root, 'test.db'));
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { authConfig: AUTH_CONFIG });
     ({ agent, csrfToken } = await authenticate(app));
   });
@@ -164,14 +161,20 @@ describe('generated-image rebuild Settings actions', () => {
       if (id < 3 && seen.length <= 2) { if (seen.length === 2) enter(); await gate; }
       return { cacheState: 'regenerated' };
     } };
+    const generation = 'c'.repeat(32);
     const backupService = {
-      hasActiveBackups: () => false,
-      isRestoreInProgress: () => false,
-      restoreBackup: async (_filename, liveDb, owner) => {
-        maintenanceSnapshot = { liveDb, owner, seen: [...seen] };
+      prepareRestore: async () => ({ outcome: 'prepared', token: 't', generation }),
+      installRestore: async () => ({ outcome: 'installed', token: 't', generation }),
+      settleRestore: async () => ({ outcome: 'settled', token: 't' }),
+    };
+    // Settings closes this graph's connection, and attaches the restored one, only under maintenance.
+    const hostedDatabase = {
+      close: (liveDb) => {
+        maintenanceSnapshot = { liveDb, seen: [...seen] };
         maintenanceEntered = true;
-        replacementDb = openDatabase(':memory:');
-        runMigrations(replacementDb, MIGRATIONS_DIR);
+      },
+      open: () => {
+        replacementDb = openTestDatabase(':memory:', { ownGeneration: true });
         replacementDb.prepare("INSERT INTO projects (id, title, slug, project_dir, status, project_type) VALUES (1, 'One', 'one', 'one', 'ready', 'images')").run();
         const replacementInsert = replacementDb.prepare(`INSERT INTO assets
           (id, project_id, relative_path, filename, extension, mime_type, is_present, size_bytes, modified_at)
@@ -183,12 +186,12 @@ describe('generated-image rebuild Settings actions', () => {
           GENERATED_IMAGE_REBUILD_KEY,
           db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get(GENERATED_IMAGE_REBUILD_KEY),
         );
-        return { db: replacementDb, filename: 'test.sqlite' };
+        return replacementDb;
       },
     };
     const context = createApplicationContext({ appName: 'CreatorCrate',
       projectsRoot: path.join(root, 'projects'), previewRoot: path.join(root, 'previews'),
-      appOpts: { authConfig: AUTH_CONFIG, previewService, backupService, processingConcurrency: 3 },
+      appOpts: { authConfig: AUTH_CONFIG, previewService, backupService, hostedDatabase, processingConcurrency: 3 },
     }, db, (deps, opts) => createApp(deps, { ...opts,
       beginReplacementAfterRebuild: (...args) => {
         pauseRequested();
@@ -215,7 +218,6 @@ describe('generated-image rebuild Settings actions', () => {
     expect(response.status).toBe(302);
     expect(maintenanceEntered).toBe(true);
     expect(maintenanceSnapshot.liveDb).toBe(db);
-    expect(maintenanceSnapshot.owner).toBeTruthy();
     expect(maintenanceSnapshot.seen).toEqual([1, 2]);
     expect(adoptionError).toBeUndefined();
     expect(adoptionCalled).toBe(true);
@@ -242,11 +244,7 @@ describe('generated-image rebuild Settings actions', () => {
       insert.run(1, 'one.png', 'one.png');
       insert.run(2, 'two.png', 'two.png');
       insert.run(3, 'three.png', 'three.png');
-      const initialState = ensureAuthEnablement(root);
-      if (mode === 'disable') {
-        enableAuthState(root, { sessionSecret: 'a'.repeat(64), csrfPepper: initialState.csrfPepper });
-      }
-      const stateBefore = readAuthEnablement(root);
+      const authentication = installationAuthentication(root);
       let enter, release, pauseRequested;
       const started = new Promise((resolve) => { enter = resolve; });
       const gate = new Promise((resolve) => { release = resolve; });
@@ -262,8 +260,7 @@ describe('generated-image rebuild Settings actions', () => {
       context = createApplicationContext({ appName: 'CreatorCrate',
         projectsRoot: path.join(root, 'projects'), previewRoot: path.join(root, 'previews'),
         appOpts: { appDataRoot: root, authConfig: mode === 'disable' ? AUTH_CONFIG : null, processingConcurrency: 3,
-          authSettings: { sessionTtlHours: 24, cookieSecure: false },
-          authState: stateBefore, previewService },
+          authSettings: AUTH_CONFIG, authentication, previewService },
       }, db, (deps, opts) => {
         builds++;
         if (builds === 2) {
@@ -272,12 +269,16 @@ describe('generated-image rebuild Settings actions', () => {
           expect(seen).toEqual([1, 2]);
           if (failBuild) throw new Error('Injected auth graph failure');
         }
-        return createApp(deps, { ...opts,
-          beginReplacementAfterRebuild: async () => {
+        const built = createApp(deps, opts);
+        const service = built.locals.generatedImageRebuildService;
+        built.locals.generatedImageRebuildService = {
+          ...service,
+          pauseForMaintenance: () => {
             pauseRequested();
-            return opts.beginReplacementAfterRebuild();
+            return service.pauseForMaintenance();
           },
-        });
+        };
+        return built;
       });
       app = context.app;
       const originalApp = app;
@@ -305,17 +306,21 @@ describe('generated-image rebuild Settings actions', () => {
       const response = await pending;
       app = context.app;
       if (failBuild) {
-        expect(response.headers.location).toBe('/settings/security?notice=auth_transition_failed');
+        // Core's committed change stands; the previous graph keeps its own
+        // background work but serves no further request until a restart.
+        expect(response.status).toBe(503);
+        expect(response.text).toContain('The authentication change was saved, but CreatorCrate could not apply it while running.');
+        expect(context.blocked).toEqual(expect.any(String));
+        expect(authentication.enabled).toBe(true);
         expect(context.app).toBe(originalApp);
         expect(context.generatedImageRebuildService).toBe(originalRunner);
-        expect(readAuthEnablement(root)).toEqual(stateBefore);
       } else {
         expect(response.headers.location).toBe(mode === 'enable'
           ? '/login?notice=authentication_enabled'
           : '/settings/security?notice=authentication_disabled');
         expect(context.app).not.toBe(originalApp);
         expect(context.generatedImageRebuildService).not.toBe(originalRunner);
-        expect(readAuthEnablement(root).enabled).toBe(mode === 'enable');
+        expect(authentication.enabled).toBe(mode === 'enable');
       }
       await context.generatedImageRebuildService.waitForIdle();
       if (!failBuild) {
@@ -348,8 +353,7 @@ describe('interactive routes while a manual rebuild is held in generation', () =
     const previewRoot = path.join(root, 'previews');
     fs.mkdirSync(path.join(projectsRoot, 'one'), { recursive: true });
     fs.mkdirSync(previewRoot);
-    db = openDatabase(path.join(root, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(root, 'test.db'));
     db.prepare("INSERT INTO projects (id, title, slug, project_dir, status, project_type) VALUES (1, 'One', 'one', 'one', 'ready', 'images')").run();
     const insert = db.prepare(`INSERT INTO assets
       (id, project_id, relative_path, filename, extension, mime_type, is_present, size_bytes, modified_at)

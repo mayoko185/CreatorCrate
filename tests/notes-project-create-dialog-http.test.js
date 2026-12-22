@@ -2,20 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP6.3: GET /notes/projects/:projectId/new renders the closed Create Note
 // dialog alone, for Project Detail to mount on demand (WP6.4). It is the shared
 // Notes form: a required, always-visible Note location (the Move Page
 // destinations) replaces Book contents, and the route's Project is the one
 // locked connection whose Assets are offered. It submits to the WP6.2 POST.
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function insertProject(db, title) {
   return Number(db.prepare(
@@ -57,10 +55,9 @@ describe('GET /notes/projects/:projectId/new (Project Detail Create Note dialog)
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
     projectId = insertProject(db, 'Host Project');
     otherProjectId = insertProject(db, 'Other Project');

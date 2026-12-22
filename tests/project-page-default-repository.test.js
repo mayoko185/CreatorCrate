@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectPageDefaultRepository } from '../src/data/project-page-default-repository.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PROJECT_DEFAULTS_MIGRATION_FILENAME = '024_add_project_page_defaults.sql';
@@ -60,8 +61,7 @@ describe('project page-default repository', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-project-page-defaults-'));
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createProjectPageDefaultRepository(db);
     projectRepository = createProjectRepository(db);
   });
@@ -262,8 +262,7 @@ describe('project page-default repository', () => {
 
     const dbPath = path.join(tmpDir, 'pre-page-scope.db');
     const legacyDir = createPrePageScopeMigrationsDir(tmpDir);
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyDir);
+    db = openMigratedDatabase(dbPath, legacyDir);
     projectRepository = createProjectRepository(db);
     const projectWithRows = createProject(projectRepository, 'Project With Rows');
     const projectWithoutRows = createProject(projectRepository, 'Project Without Rows');
@@ -281,7 +280,7 @@ describe('project page-default repository', () => {
     `).run();
     const sequenceBefore = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'projects'").pluck().get();
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     repository = createProjectPageDefaultRepository(db);
 
     expect(db.pragma("table_info('project_page_default_scopes')").map(({ name }) => name)).toEqual([
@@ -312,7 +311,7 @@ describe('project page-default repository', () => {
       .get(PAGE_SCOPE_MIGRATION_FILENAME)).toBe(PAGE_SCOPE_MIGRATION_FILENAME);
     expect(db.pragma('foreign_key_check')).toEqual([]);
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT COUNT(*) FROM project_page_default_scopes').pluck().get()).toBe(3);
   });
 
@@ -322,8 +321,7 @@ describe('project page-default repository', () => {
 
     const dbPath = path.join(tmpDir, 'existing.db');
     const legacyDir = createPreProjectPageDefaultsMigrationsDir(tmpDir);
-    db = openDatabase(dbPath);
-    runMigrations(db, legacyDir);
+    db = openMigratedDatabase(dbPath, legacyDir);
     db.prepare(`
       INSERT INTO app_meta (key, value)
       VALUES ('page_defaults.projects.view', 'list'),
@@ -331,7 +329,7 @@ describe('project page-default repository', () => {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run();
 
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
 
     expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get('page_defaults.projects.view'))
       .toBe('list');

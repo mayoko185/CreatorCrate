@@ -18,6 +18,11 @@
 # `recovery` it runs recovery-qualify.mjs: the worker's recovery composition,
 # the Node.js recovery client and the real scanner reconcile an adopted legacy
 # record across processes.
+# The outgoing Node.js Backup, Restore and generation rotation these probes
+# mix with the worker are no longer in the application: they run from the
+# verified dual-mode historical reference (historical-reference.mjs, which
+# needs that commit in the local repository), mounted read-only at
+# /app/reference, where Node.js resolves the image's own node_modules.
 # Resources are owned and removed as in owned-resources.sh. Output goes to a
 # new directory under test-results/native-qualification/ (Git-ignored).
 #
@@ -86,18 +91,26 @@ grep -qx 'elf-class 2 machine 62 interp 0' "$OUT/image-elf.txt" && pass "worker 
   || fail "worker ELF check: $(cat "$OUT/image-elf.txt")"
 
 echo "== production dormancy (working tree)"
-starters=$(grep -rlE 'startNativeWorker|worker-supervisor|qualify-effects|--database|--recovery|registration-receipts|native/recovery' src --include=*.js | grep -v '^src/native/' || true)
+# The supervisor's constants and hosted connection are used by the application;
+# starting a worker process is not.
+starters=$(grep -rlE 'startNativeWorker|bundledWorkerPath|qualify-effects|--database|--recovery|registration-receipts|native/recovery' src --include=*.js | grep -v '^src/native/' || true)
 [ -z "$starters" ] && pass "nothing outside src/native starts a native worker, names the database or recovery composition, recovers or registers receipts" \
   || fail "native worker references outside src/native: $starters"
 grep -rlq native_operations migrations && fail "a migration names native_operations" || pass "no migration names the candidate tables"
 
 echo "== $PROBE (separate disposable container)"
+REFERENCE=$OUT/reference
+reference() { node "$QUAL/historical-reference.mjs" "$1" dual-mode "$REFERENCE"; }
+reference materialize && pass "materialized the dual-mode historical reference" || { fail "historical reference"; exit 1; }
 mixed=0
 qual_run_container "$QUAL_PREFIX-mixed" --network none \
-  -v "$REPO/$QUAL:/probe:ro" -v "$REPO/native/creatorcrate-native/schema:/schema:ro" \
-  "$IMAGE" node "/probe/$PROBE" /schema/effects.sql > "$OUT/mixed.log" 2>&1 || mixed=$?
+  -v "$REPO/$REFERENCE:/app/reference:ro" \
+  -v "$REPO/$QUAL:/probe:ro" \
+  "$IMAGE" node "/probe/$PROBE" > "$OUT/mixed.log" 2>&1 || mixed=$?
 cat "$OUT/mixed.log"
 grep -qx "$RESULT RESULT PASS" "$OUT/mixed.log" && [ "$mixed" -eq 0 ] || status=1
+reference verify && pass "the reference is unchanged after the run" || fail "historical reference after the run"
+rm -rf "$REFERENCE"
 
 echo "== teardown"
 exit "$status"

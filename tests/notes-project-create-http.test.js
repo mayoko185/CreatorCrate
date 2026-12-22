@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
+import { openTestDatabase } from './helpers/database.js';
 
 // WP6.2: POST /notes/projects/:projectId creates a Notes Page from Project
 // Detail through the existing createNote() path. The route's Project is the
@@ -26,8 +26,6 @@ import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 // is a definitive 422 CREATION_REJECTED (was 422 VALIDATION, or 404 for a
 // missing Book/Chapter); an unexpected failure rolls back as 500
 // CREATION_NOT_COMMITTED. An unknown Project cannot even be issued a key.
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
 function insertProject(db, title) {
   return Number(db.prepare(
@@ -61,10 +59,9 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
-    db = openDatabase(path.join(tmpDir, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authState: { csrfPepper } });
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    const authentication = installationAuthentication(appDataRoot);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
 
     projectId = insertProject(db, 'Host Project');

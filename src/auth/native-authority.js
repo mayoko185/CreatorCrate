@@ -46,6 +46,20 @@ export class NativeAuthorityUnavailableError extends Error {
   }
 }
 
+/**
+ * The authentication composition every application graph requires: Core's
+ * authority, its host connection and the explicit standing (enabled or
+ * disabled) the graph is built for. Nothing stands in for a missing one.
+ */
+export function requireCoreAuthentication({ nativeAuthority, nativeConnection, nativeAuthEnabled } = {}, caller) {
+  if (!nativeAuthority || !nativeConnection || typeof nativeAuthEnabled !== 'boolean') {
+    throw new TypeError(
+      `${caller} requires the native authentication authority, its host connection and the explicit authentication standing.`,
+    );
+  }
+  return { nativeAuthority, nativeConnection, nativeAuthEnabled };
+}
+
 /** True when `error` is the client refusing admission before sending anything. */
 function refusedBusy(error) {
   return error?.sent === false && error?.code === 'busy';
@@ -75,7 +89,7 @@ export const USERNAME_HELP =
   'Username must be 3-64 characters of lowercase letters, digits, "_", "." or "-", '
   + 'and must not start or end with a separator.';
 
-/** The outgoing presentation of an `invalid_new_credentials` refusal. */
+/** The form errors of an `invalid_new_credentials` refusal. */
 export function credentialProblems(refusal) {
   const errors = [];
   if (refusal?.username_invalid === true) errors.push(USERNAME_HELP);
@@ -254,7 +268,7 @@ export function createNativeAuthority({
 
     /**
      * `verifyTicket` for the requester: `{ ok: true, claims }` or
-     * `{ ok: false, code }` with the outgoing codes; `{ ok: false, owner: false }`
+     * `{ ok: false, code }` with a `TICKET_` code; `{ ok: false, owner: false }`
      * when no owner resolves.
      */
     async verifyCreationTicket(evidence, { ticket, operationType, targetScope, purpose, generation }) {

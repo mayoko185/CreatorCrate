@@ -2,9 +2,10 @@
  * Phase 11.2 — settings/backups HTTP integration tests.
  *
  * Tests the server-rendered backup management and guarded restore workflow.
- * Uses a real backup service with a temporary directory; stubs are injected
- * only where the service-level behavior is already covered by
- * backup-service.test.js and what matters here is the HTTP layer.
+ * What the native worker itself validates, publishes, deletes and restores is
+ * tested with it (native/creatorcrate-native) and its client in
+ * native-backup-client.test.js; here a double works on real files, so what
+ * matters is the HTTP layer.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
@@ -12,18 +13,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../src/app.js';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
+import { createApp } from './helpers/app.js';
+import { closeDatabase } from '../src/db.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
   AUTO_SCAN_LAST_COMPLETED_AT_KEY,
   AUTO_SCAN_NEXT_SCHEDULED_AT_KEY,
 } from '../src/services/automatic-project-scan-scheduler.js';
-import { resolveBackupDir } from '../src/storage/backup-storage.js';
 import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
+import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -33,33 +34,6 @@ const AUTH_SETTINGS = {
   trustProxy: false,
   hstsEnabled: false,
 };
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
-function pauseNativeBackup(sourceDb) {
-  const started = deferred();
-  let released = false;
-  return {
-    db: {
-      backup: vi.fn((target) => sourceDb.backup(target, {
-        progress({ remainingPages }) {
-          started.resolve();
-          return released ? remainingPages : 0;
-        },
-      })),
-    },
-    started: started.promise,
-    release() { released = true; },
-  };
-}
 
 function countH1(html) {
   return (html.match(/<h1[\s>]/g) || []).length;
@@ -98,8 +72,8 @@ function activeNavKeys(html, expectedCurrentSettingsChild) {
 function insertProject(db, title) {
   return db
     .prepare(
-      `INSERT INTO projects (title, slug, description, notes, status, patreon_url)
-       VALUES (?, ?, '', '', 'tbd', NULL)`
+      `INSERT INTO projects (title, slug, description, notes, status, project_type, patreon_url)
+       VALUES (?, ?, '', '', 'tbd', 'images', NULL)`
     )
     .run(title, title.toLowerCase().replace(/\s+/g, '-')).lastInsertRowid;
 }
@@ -141,14 +115,14 @@ describe('settings — backup management HTTP', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
-    db = openDatabase(databasePath);
-    runMigrations(db, MIGRATIONS_DIR);
-    backupService = createBackupService({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
+    db = openTestDatabase(databasePath);
+    backupService = createNativeRestoreDouble({ appDataRoot, databasePath, migrationsDir: MIGRATIONS_DIR });
     maintenanceState = { active: false };
     app = createApp(
       { appName: APP_NAME, db, projectsRoot },
       {
         backupService,
+        hostedDatabase: backupService.hostedDatabase,
         maintenanceState,
         appDataRoot,
         databasePath,
@@ -181,6 +155,20 @@ describe('settings — backup management HTTP', () => {
     it('GET /settings/backups renders 200', async () => {
       const res = await agent.get('/settings/backups').expect(200);
       expect(res.text).toContain('Backups');
+    });
+
+    it('reports Backups as unavailable and refuses a Restore in a graph without a worker', async () => {
+      const alone = createApp({ appName: APP_NAME, db, projectsRoot }, { maintenanceState, appDataRoot, databasePath, authConfig: AUTH_CONFIG });
+      const { agent: aloneAgent, csrfToken: aloneCsrf } = await authenticate(alone);
+      const list = await aloneAgent.get('/settings/backups').expect(200);
+      expect(list.text).toContain('The backups could not be listed right now');
+      expect(list.text).not.toContain('No backups yet');
+      const post = (url) => aloneAgent.post(url).type('form').send({ _csrf: aloneCsrf }).expect(302);
+      expect((await post('/settings/backups')).headers.location).toBe('/settings/backups?notice=backup_failed');
+      expect((await post('/settings/backups/creatorcrate-2026-01-01T000000Z.sqlite/restore')).headers.location)
+        .toBe('/settings/backups?notice=restore_unavailable');
+      expect(fs.existsSync(backupService.directory)).toBe(false);
+      expect(db.open).toBe(true);
     });
 
     it('GET /settings/backups/:filename/restore returns 404 for an unknown backup', async () => {
@@ -354,8 +342,8 @@ describe('settings — backup management HTTP', () => {
     it('formats backup creation clocks on list and confirmation pages without changing backup metadata', async () => {
       const result = await backupService.createBackup(db);
       const recorded = new Date('2026-08-02T13:05:42.123Z');
-      fs.utimesSync(path.join(resolveBackupDir(appDataRoot), result.filename), recorded, recorded);
-      const backup = backupService.listBackups().find((entry) => entry.filename === result.filename);
+      fs.utimesSync(path.join(backupService.directory, result.filename), recorded, recorded);
+      const backup = await backupService.findBackup(result.filename);
       expect(backup.createdAt).toBe(recorded.toISOString());
       const pages = [
         '/settings/backups',
@@ -374,7 +362,7 @@ describe('settings — backup management HTTP', () => {
         expect(html).toContain('2026-08-02T1:05:42.123 PM Z');
         expect(html).toContain(result.filename);
       }
-      expect(backupService.listBackups().find((entry) => entry.filename === result.filename).createdAt)
+      expect((await backupService.findBackup(result.filename)).createdAt)
         .toBe(recorded.toISOString());
       expect((await agent.get('/settings').expect(200)).text).toContain(
         `<span class="settings-stat-value">${relativeBefore}</span>`,
@@ -418,7 +406,7 @@ describe('settings — backup management HTTP', () => {
       const res = await agent.post('/settings/backups').type('form').send({ _csrf: csrfToken }).expect(302);
       expect(res.headers.location).toBe('/settings/backups?notice=backup_created');
 
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
       const files = fs.readdirSync(backupDir);
       expect(files).toHaveLength(1);
       expect(files[0]).toMatch(/^creatorcrate-.*\.sqlite$/);
@@ -444,7 +432,6 @@ describe('settings — backup management HTTP', () => {
       const stubbedService = {
         ...backupService,
         createBackup: async () => { throw new Error('simulated'); },
-        isRestoreInProgress: () => false,
       };
       const appWithStub = createApp(
         { appName: APP_NAME, db, projectsRoot },
@@ -460,7 +447,6 @@ describe('settings — backup management HTTP', () => {
       const stubbedService = {
         ...backupService,
         createBackup: async () => { throw new Error('SECRET_INTERNAL_ERROR_XYZ'); },
-        isRestoreInProgress: () => false,
       };
       const appWithStub = createApp(
         { appName: APP_NAME, db, projectsRoot },
@@ -490,7 +476,7 @@ describe('settings — backup management HTTP', () => {
 
       const res = await rejectingAgent.post('/settings/backups').type('form').send({ _csrf: rejectingCsrf }).expect(302);
       expect(res.headers.location).toBe('/settings/backups?notice=backup_created');
-      expect(backupService.listBackups()).toHaveLength(1);
+      expect(backupService.filenames()).toHaveLength(1);
     });
   });
 
@@ -499,7 +485,7 @@ describe('settings — backup management HTTP', () => {
   describe('restore GET never mutates', () => {
     it('visiting the restore confirmation does not create or delete backup files', async () => {
       const result = await backupService.createBackup(db);
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
       const before = fs.readdirSync(backupDir).sort();
 
       await agent.get(`/settings/backups/${result.filename}/restore`)
@@ -542,8 +528,6 @@ describe('settings — backup management HTTP', () => {
     });
 
     it('redirects with failure notice for an unmanaged filename pattern', async () => {
-      // Express decodes %2F; the service's resolveBackupFile will reject a
-      // filename that doesn't match the naming contract.
       const res = await agent.post('/settings/backups/definitely-not-managed.db/restore')
         .type('form').send({ _csrf: csrfToken })
         .expect(302);
@@ -562,6 +546,7 @@ describe('settings — backup management HTTP', () => {
         { appName: APP_NAME, db, projectsRoot },
         {
           backupService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState,
           appDataRoot,
           databasePath,
@@ -582,32 +567,8 @@ describe('settings — backup management HTTP', () => {
       if (replacedDb) { try { replacedDb.close(); } catch {} }
     });
 
-    it('shows success notice on the backup list after restore', async () => {
-      const result = await backupService.createBackup(db);
-      const appWithReplace = createApp(
-        { appName: APP_NAME, db, projectsRoot },
-        {
-          backupService,
-          maintenanceState,
-          appDataRoot,
-          databasePath,
-          onDatabaseReplaced: (newDb) => { try { newDb.close(); } catch {} },
-        }
-      );
-
-      // Real (non-stubbed) restore swaps the live database handle; this
-      // ad hoc app instance has no app-rebuild hook to carry an
-      // authenticated session across that swap (production does this via
-      // app-context.js), so this request stays unauthenticated like the
-      // sibling restore tests below that also exercise a real restore.
-      await request(appWithReplace)
-        .post(`/settings/backups/${result.filename}/restore`)
-        .expect(302);
-
-      // The backup list is still reachable for the success-notice GET.
-      const res = await request(appWithReplace)
-        .get('/settings/backups?notice=restore_success')
-        .expect(200);
+    it('shows the success notice on the backup list', async () => {
+      const res = await agent.get('/settings/backups?notice=restore_success').expect(200);
       expect(res.text).toContain('Database restored from the selected backup');
     });
 
@@ -618,6 +579,7 @@ describe('settings — backup management HTTP', () => {
         { appName: APP_NAME, db, projectsRoot },
         {
           backupService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState,
           appDataRoot,
           databasePath,
@@ -642,6 +604,7 @@ describe('settings — backup management HTTP', () => {
         { appName: APP_NAME, db, projectsRoot },
         {
           backupService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState,
           appDataRoot,
           databasePath,
@@ -662,128 +625,9 @@ describe('settings — backup management HTTP', () => {
     });
   });
 
-  // ─── Restore POST — BackupError with recovered db ─────────────────────────
-
-  describe('restore POST — BackupError with recovered db handle', () => {
-    it('calls onDatabaseReplaced even when the restore throws BackupError with .db', async () => {
-      const result = await backupService.createBackup(db);
-      let replacedDb = null;
-      const fakeNewDb = { close: () => {} };
-
-      const stubbedService = {
-        ...backupService,
-        isRestoreInProgress: () => false,
-        restoreBackup: async () => {
-          throw new BackupError('forced failure', { db: fakeNewDb });
-        },
-      };
-
-      const appWithStub = createApp(
-        { appName: APP_NAME, db, projectsRoot },
-        {
-          backupService: stubbedService,
-          maintenanceState,
-          appDataRoot,
-          databasePath,
-          onDatabaseReplaced: (newDb) => { replacedDb = newDb; },
-          authConfig: AUTH_CONFIG,
-        }
-      );
-
-      const { agent: stubAgent, csrfToken: stubCsrf } = await authenticate(appWithStub);
-      const res = await stubAgent
-        .post(`/settings/backups/${result.filename}/restore`)
-        .type('form').send({ _csrf: stubCsrf })
-        .expect(302);
-      expect(res.headers.location).toBe('/settings/backups?notice=restore_failed');
-      expect(replacedDb).toBe(fakeNewDb);
-    });
-
-    it('leaves maintenance mode after a BackupError', async () => {
-      const result = await backupService.createBackup(db);
-      const stubbedState = { active: false };
-
-      const stubbedService = {
-        ...backupService,
-        isRestoreInProgress: () => false,
-        restoreBackup: async () => { throw new BackupError('fail'); },
-      };
-
-      const appWithStub = createApp(
-        { appName: APP_NAME, db, projectsRoot },
-        { backupService: stubbedService, maintenanceState: stubbedState, appDataRoot, databasePath, authConfig: AUTH_CONFIG }
-      );
-
-      const { agent: stubAgent2, csrfToken: stubCsrf2 } = await authenticate(appWithStub);
-      await stubAgent2
-        .post(`/settings/backups/${result.filename}/restore`)
-        .type('form').send({ _csrf: stubCsrf2 })
-        .expect(302);
-
-      expect(stubbedState.active).toBe(false);
-    });
-  });
-
   // ─── Restore POST — concurrent restore prevention ─────────────────────────
 
   describe('restore POST — concurrent restore prevention', () => {
-    it('rejects an active-backup conflict before restore admission, then admits the same path after completion', async () => {
-      const restoreSource = await backupService.createBackup(db);
-      const beginReplacement = vi.fn(() => ({ release: vi.fn() }));
-      const restoreBackup = vi.spyOn(backupService, 'restoreBackup').mockResolvedValue({ db });
-      const onDatabaseReplaced = vi.fn();
-      const appWithActiveBackup = createApp(
-        { appName: APP_NAME, db, projectsRoot },
-        {
-          backupService,
-          maintenanceState: { active: false },
-          beginReplacement,
-          onDatabaseReplaced,
-          appDataRoot,
-          databasePath,
-          authConfig: AUTH_CONFIG,
-          authSettings: AUTH_SETTINGS,
-          autoScanIntervalMinutes: null,
-        },
-      );
-      const { agent: activeBackupAgent, csrfToken: activeBackupCsrf } = await authenticate(appWithActiveBackup);
-      const controlled = pauseNativeBackup(db);
-      const backupPromise = backupService.createBackup(controlled.db);
-
-      try {
-        await controlled.started;
-
-        const blocked = await activeBackupAgent
-          .post(`/settings/backups/${restoreSource.filename}/restore`)
-          .type('form').send({ _csrf: activeBackupCsrf })
-          .expect(302);
-
-        expect(blocked.headers.location).toBe('/settings/backups?notice=restore_conflict');
-        expect(beginReplacement).not.toHaveBeenCalled();
-        expect(restoreBackup).not.toHaveBeenCalled();
-        expect(onDatabaseReplaced).not.toHaveBeenCalled();
-        expect(db.open).toBe(true);
-
-        controlled.release();
-        await backupPromise;
-
-        const allowed = await activeBackupAgent
-          .post(`/settings/backups/${restoreSource.filename}/restore`)
-          .type('form').send({ _csrf: activeBackupCsrf })
-          .expect(302);
-
-        expect(allowed.headers.location).toBe('/settings/backups?notice=restore_success');
-        expect(beginReplacement).toHaveBeenCalledOnce();
-        expect(restoreBackup).toHaveBeenCalledOnce();
-        expect(onDatabaseReplaced).toHaveBeenCalledWith(db, expect.objectContaining({
-          release: expect.any(Function),
-        }));
-      } finally {
-        controlled.release();
-        await backupPromise.catch(() => {});
-      }
-    });
-
     it('transfers a live Apply reservation into its queued job and unblocks restore after terminal completion', async () => {
       const projectId = Number(insertProject(db, 'Reservation transfer'));
       const backup = await backupService.createBackup(db);
@@ -812,12 +656,14 @@ describe('settings — backup management HTTP', () => {
         updateProgress({ completed: 1, total: 1 });
         return { changedCount: 1 };
       });
-      const restoreBackup = vi.fn(async () => ({ db }));
-      const onDatabaseReplaced = vi.fn();
+      const installRestore = vi.spyOn(backupService, 'installRestore');
+      let adopted = null;
+      const onDatabaseReplaced = vi.fn((attached) => { adopted = attached; });
       const appWithLiveApply = createApp(
         { appName: APP_NAME, db, projectsRoot },
         {
-          backupService: { ...backupService, isRestoreInProgress: () => false, restoreBackup },
+          backupService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState: { active: false },
           processingJobService,
           projectOperationCoordinator: coordinator,
@@ -851,7 +697,8 @@ describe('settings — backup management HTTP', () => {
         .type('form').send({ _csrf: liveCsrf })
         .expect(302);
       expect(blockedRestore.headers.location).toBe('/settings/backups?notice=restore_conflict');
-      expect(restoreBackup).not.toHaveBeenCalled();
+      expect(installRestore).not.toHaveBeenCalled();
+      expect(db.open).toBe(true);
       expect(onDatabaseReplaced).not.toHaveBeenCalled();
 
       releasePlanning({
@@ -885,8 +732,10 @@ describe('settings — backup management HTTP', () => {
         .type('form').send({ _csrf: liveCsrf })
         .expect(302);
       expect(allowedRestore.headers.location).toBe('/settings/backups?notice=restore_success');
-      expect(restoreBackup).toHaveBeenCalledOnce();
-      expect(onDatabaseReplaced).toHaveBeenCalledWith(db, expect.objectContaining({ release: expect.any(Function) }));
+      expect(installRestore).toHaveBeenCalledOnce();
+      expect(onDatabaseReplaced).toHaveBeenCalledWith(adopted, expect.objectContaining({ release: expect.any(Function) }));
+      expect(db.open).toBe(false);
+      closeDatabase(adopted);
     });
 
     it('redirects with restore_conflict before mutation when processing work or a pending Apply submission is active', async () => {
@@ -895,8 +744,7 @@ describe('settings — backup management HTTP', () => {
       let replacementCalls = 0;
       const stubbedService = {
         ...backupService,
-        isRestoreInProgress: () => false,
-        restoreBackup: async () => {
+        installRestore: async () => {
           restoreCalls += 1;
           throw new Error('restore should not start while processing jobs are active');
         },
@@ -910,6 +758,7 @@ describe('settings — backup management HTTP', () => {
         { appName: APP_NAME, db, projectsRoot },
         {
           backupService: stubbedService,
+          hostedDatabase: backupService.hostedDatabase,
           maintenanceState: { active: false },
           processingJobService: activeProcessingJobService,
           onDatabaseReplaced: () => { replacementCalls += 1; },
@@ -929,25 +778,6 @@ describe('settings — backup management HTTP', () => {
       expect(restoreCalls).toBe(0);
       expect(replacementCalls).toBe(0);
       expect(pendingSubmission.release()).toBe(true);
-    });
-
-    it('redirects with restore_conflict when isRestoreInProgress returns true', async () => {
-      const result = await backupService.createBackup(db);
-      const stubbedService = {
-        ...backupService,
-        isRestoreInProgress: () => true,
-      };
-      const appWithStub = createApp(
-        { appName: APP_NAME, db, projectsRoot },
-        { backupService: stubbedService, maintenanceState: { active: false }, appDataRoot, databasePath, authConfig: AUTH_CONFIG }
-      );
-
-      const { agent: stubAgent3, csrfToken: stubCsrf3 } = await authenticate(appWithStub);
-      const res = await stubAgent3
-        .post(`/settings/backups/${result.filename}/restore`)
-        .type('form').send({ _csrf: stubCsrf3 })
-        .expect(302);
-      expect(res.headers.location).toBe('/settings/backups?notice=restore_conflict');
     });
 
     it('returns 503 when maintenanceState.active is already true (another restore is running)', async () => {
@@ -981,7 +811,7 @@ describe('settings — backup management HTTP', () => {
   describe('delete GET never mutates', () => {
     it('visiting the delete confirmation does not delete backup files', async () => {
       const result = await backupService.createBackup(db);
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
       const before = fs.readdirSync(backupDir).sort();
 
       await agent.get(`/settings/backups/${result.filename}/delete`)
@@ -1022,7 +852,7 @@ describe('settings — backup management HTTP', () => {
   describe('POST /settings/backups/:filename/delete', () => {
     it('deletes the backup file and redirects with success notice', async () => {
       const result = await backupService.createBackup(db);
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
 
       const res = await agent.post(`/settings/backups/${result.filename}/delete`)
         .type('form').send({ _csrf: csrfToken })
@@ -1058,7 +888,7 @@ describe('settings — backup management HTTP', () => {
 
     it('rejects traversal filenames without touching other backups', async () => {
       const result = await backupService.createBackup(db);
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
 
       const res = await agent.post('/settings/backups/..%2F..%2Fetc%2Fpasswd/delete')
         .type('form').send({ _csrf: csrfToken })
@@ -1068,7 +898,8 @@ describe('settings — backup management HTTP', () => {
     });
 
     it('cannot delete a staging or rollback artifact', async () => {
-      const backupDir = resolveBackupDir(appDataRoot);
+      const backupDir = backupService.directory;
+      fs.mkdirSync(backupDir, { recursive: true });
       const stagingName = 'creatorcrate-2026-07-29T192447Z.sqlite.staging';
       fs.writeFileSync(path.join(backupDir, stagingName), 'x');
 
@@ -1119,7 +950,7 @@ describe('settings — backup management HTTP', () => {
         .type('form').send({ _csrf: rejectingCsrf })
         .expect(302);
       expect(res.headers.location).toBe('/settings/backups?notice=backup_deleted');
-      expect(backupService.listBackups()).toEqual([]);
+      expect(backupService.filenames()).toEqual([]);
     });
   });
 

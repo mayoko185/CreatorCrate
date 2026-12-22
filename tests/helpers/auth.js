@@ -1,26 +1,16 @@
 /**
- * Phase 12.2 — shared test helpers for authentication and CSRF.
+ * Shared test helpers for authentication and CSRF.
  *
  * These helpers authenticate through the real login route, extract CSRF tokens
- * from rendered HTML, and preserve cookie jars — never bypassing production
- * security. Integration tests use them; unit tests targeting session internals
- * may inject directly.
+ * from rendered HTML, and preserve cookie jars, over the in-memory stand-in of
+ * the native authentication owner (native-authentication-double.js).
  */
 import request from 'supertest';
-import { hashPassword } from '../../src/auth/password-hash.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { deriveDisabledModeCsrfToken } from '../../src/middleware/csrf.js';
+import { AUTH_SETTINGS } from './app.js';
+import { installationAuthentication, TEST_PASSWORD, TEST_USERNAME } from './native-authentication-double.js';
 
-const TEST_PASSWORD = 'CorrectHorseBatteryStaple';
-const TEST_USERNAME = 'admin';
-
-export const AUTH_CONFIG = {
-  username: TEST_USERNAME,
-  passwordHash: hashPassword(TEST_PASSWORD),
-  sessionSecret: 'a'.repeat(32),
-  sessionTtlHours: 24,
-  cookieSecure: false,
-};
+/** The enabled mode's browser settings; the operator is the test installation's. */
+export const AUTH_CONFIG = AUTH_SETTINGS;
 
 export { TEST_PASSWORD, TEST_USERNAME };
 
@@ -81,17 +71,14 @@ export async function authenticate(app, username = TEST_USERNAME, password = TES
 }
 
 /**
- * Phase 13 — disabled-mode CSRF (no authConfig / no session at all). Any
- * response sets the anonymous `cc_csrf_anon` cookie (see
- * middleware/csrf.js's createDisabledModeCsrfMiddleware); the expected token
- * is computed independently from that cookie value and the same
- * `csrfPepper` the app was built with — this does NOT depend on any page
- * happening to render a form field, unlike the authenticated-session helpers
- * above.
+ * Disabled-mode CSRF. Any response sets the anonymous `cc_csrf_anon` cookie;
+ * the expected token is the installation's for that cookie, so this does not
+ * depend on any page happening to render a form field, unlike the
+ * authenticated-session helpers above.
  *
  * Requires the app to have been created with
- * `{ appDataRoot, authState: { csrfPepper } }` in its opts (same
- * `appDataRoot` passed here), matching how server.js wires it in production.
+ * `authentication: installationAuthentication(appDataRoot)` for the same
+ * `appDataRoot`.
  *
  * Usage:
  *   const { agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot);
@@ -103,13 +90,10 @@ export async function getDisabledModeCsrf(app, appDataRoot, path = '/health') {
   const setCookie = res.headers['set-cookie'] || [];
   const cookieHeader = setCookie.find((c) => c.startsWith('cc_csrf_anon='));
   if (!cookieHeader) {
-    throw new Error(`No cc_csrf_anon cookie was set by GET ${path}. Did createApp get authState.csrfPepper?`);
+    throw new Error(`No cc_csrf_anon cookie was set by GET ${path}. Did createApp get the \`authentication\` option?`);
   }
-  const rawSecret = cookieHeader.split(';')[0].split('=')[1];
-  const cookieSecret = decodeURIComponent(rawSecret);
-  const { csrfPepper } = ensureAuthEnablement(appDataRoot);
-  const csrfToken = deriveDisabledModeCsrfToken(csrfPepper, cookieSecret);
-  return { agent, csrfToken };
+  const visitor = decodeURIComponent(cookieHeader.split(';')[0].split('=')[1]);
+  return { agent, csrfToken: installationAuthentication(appDataRoot).visitorToken(visitor) };
 }
 
 /**

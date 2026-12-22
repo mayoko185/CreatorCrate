@@ -9,11 +9,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, closeDatabase, runMigrations } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import {
   createProcessingPresetImportBatchReader,
   createProcessingPresetImportBatchRecorder,
 } from '../src/data/processing-preset-import-batches.js';
+import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const MIGRATION = '059_add_processing_preset_import_batches.sql';
@@ -49,11 +50,10 @@ describe('migration 059 — processing preset import batches', () => {
     expect(files.at(-2)).toBe(MIGRATION);
     expect(files.at(-1)).toBe('060_add_social_prep_creation_operations.sql');
     expect(files.at(-3)).toBe('058_add_processing_preset_creation_operations.sql');
-    db = openDatabase(path.join(tmpDir, 'upgrade.db'));
-    runMigrations(db, copyBefore(path.join(tmpDir, 'pre-059')));
+    db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-059')));
     insertPreset(db, 'Kept');
     const before = db.prepare('SELECT * FROM processing_presets ORDER BY id').all();
-    runMigrations(db, MIGRATIONS_DIR);
+    db = migrateDatabase(db);
     expect(db.prepare('SELECT * FROM processing_presets ORDER BY id').all()).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) FROM processing_preset_import_batches').pluck().get()).toBe(0);
     expect(members()).toEqual([]);
@@ -63,8 +63,7 @@ describe('migration 059 — processing preset import batches', () => {
   });
 
   it('records ordered batches, constrains and freezes rows, cascades members, and pairs ids with operations', () => {
-    db = openDatabase(path.join(tmpDir, 'clean.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const recorder = createProcessingPresetImportBatchRecorder(db);
     const reader = createProcessingPresetImportBatchReader(db);
     const second = insertPreset(db, 'Second');

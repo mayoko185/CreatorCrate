@@ -3,7 +3,6 @@ import express from 'express';
 import { createBookWithUploadedCover } from '../middleware/book-create-multipart.js';
 import { updateBookWithUploadedCover } from '../middleware/book-edit-multipart.js';
 import { isSafeRedirectTarget } from '../middleware/auth.js';
-import { readDisabledModeVisitorSecret } from '../middleware/csrf.js';
 import { sendAuthenticationUnavailable } from '../middleware/native-auth.js';
 import { NativeAuthorityUnavailableError } from '../auth/native-authority.js';
 import { BookPrimaryImageError } from '../services/book-primary-image-service.js';
@@ -45,7 +44,6 @@ import {
   creationDispositionHttp,
   nativeCreationTicketOperationId,
   prepareNativeCreationForm,
-  requestCreationOwner,
   runCreationDelivery,
   sendCreationDisposition,
 } from './creation-operations.js';
@@ -238,24 +236,14 @@ const PAGE_DELETION_UNDO_MESSAGES = {
   UNDO_ID_CONFLICT: 'This Page cannot be restored because its identity is in use again.',
 };
 
-// Page deletion recovery is scoped to one server-established identity: the session
-// when authentication is on, the CSRF visitor cookie when it is off. The mode comes
-// from the server, and neither mode falls back to the other.
-function resolvePageDeletionOwnerKey(req, res, noteService) {
+// Page deletion recovery is scoped to one identity the native owner established
+// from the request's own evidence: the session when authentication is on, the CSRF
+// visitor cookie when it is off. Neither mode falls back to the other.
+function resolvePageDeletionOwnerKey(res, noteService) {
   if (!noteService.isNoteDeletionUndoConfigured()) {
     throw new NoteOperationError('Page deletion Undo is not configured.', { code: 'UNDO_NOT_CONFIGURED' });
   }
-  // Natively derived for this request from its own evidence.
-  if (res.locals.pageUndoOwnerKey !== undefined) return res.locals.pageUndoOwnerKey;
-  const auth = res.locals.auth;
-  let owner = null;
-  if (auth?.enabled === true && auth.authenticated && auth.csrfSecret) {
-    owner = { kind: 'session', identity: auth.csrfSecret };
-  } else if (auth?.enabled === false) {
-    const identity = readDisabledModeVisitorSecret(req);
-    if (identity) owner = { kind: 'browser', identity };
-  }
-  return owner ? noteService.deriveNoteDeletionOwnerKey(owner) : null;
+  return res.locals.pageUndoOwnerKey ?? null;
 }
 
 function pageDeletionParent({ bookId, chapterId }) {
@@ -631,8 +619,8 @@ export function createNotesRouter({
   // /notes/projects/:projectId). Without it only unkeyed creation is served.
   creationOperationOrchestrator = null,
   // `{ ownerKey(req), token(req, receipt), verify(req, receipt, submitted) }`
-  // over the native owner; absent, Undo keys come from the note service.
-  nativePageUndo = null,
+  // over the native owner, the only source of Page Undo keys and tokens.
+  nativePageUndo,
 } = {}) {
   if (!bookService || typeof bookService.listBooks !== 'function') {
     throw new Error('createNotesRouter requires a bookService dependency.');
@@ -678,27 +666,28 @@ export function createNotesRouter({
     || typeof markdownRenderer.renderMarkdownPreview !== 'function') {
     throw new Error('createNotesRouter requires a markdownRenderer dependency.');
   }
+  if (!nativePageUndo) {
+    throw new Error('createNotesRouter requires a nativePageUndo dependency.');
+  }
 
   const router = express.Router();
   const projectRepository = projectService.repository;
 
   // Page deletion Undo ownership is derived by the native owner from
   // the request's own evidence, only for the requests that use it.
-  if (nativePageUndo) {
-    router.use(async (req, res, next) => {
-      const uses = req.path === '/page-deletions' || req.path.startsWith('/page-deletions/')
-        || (req.method === 'POST' && /^\/\d+\/delete$/.test(req.path))
-        || (req.query.notice === 'page_deleted' && typeof req.query.undo === 'string');
-      if (!uses) return next();
-      try {
-        res.locals.pageUndoOwnerKey = await nativePageUndo.ownerKey(req);
-      } catch (error) {
-        if (error instanceof NativeAuthorityUnavailableError) return sendAuthenticationUnavailable(req, res);
-        return next(error);
-      }
-      return next();
-    });
-  }
+  router.use(async (req, res, next) => {
+    const uses = req.path === '/page-deletions' || req.path.startsWith('/page-deletions/')
+      || (req.method === 'POST' && /^\/\d+\/delete$/.test(req.path))
+      || (req.query.notice === 'page_deleted' && typeof req.query.undo === 'string');
+    if (!uses) return next();
+    try {
+      res.locals.pageUndoOwnerKey = await nativePageUndo.ownerKey(req);
+    } catch (error) {
+      if (error instanceof NativeAuthorityUnavailableError) return sendAuthenticationUnavailable(req, res);
+      return next(error);
+    }
+    return next();
+  });
 
   function getPageDefaultsService(req) {
     const service = req.app?.locals?.pageDefaultsService;
@@ -721,7 +710,7 @@ export function createNotesRouter({
   function resolvePageDeletionRecovery(req, res, parent) {
     if (req.query.notice !== 'page_deleted' || typeof req.query.undo !== 'string') return null;
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
       if (!ownerKey) return null;
       const receipt = noteService.getNoteDeletionUndo(req.query.undo, { ownerKey });
       if (receipt.status !== 'available'
@@ -1806,7 +1795,7 @@ export function createNotesRouter({
       : { kind: 'book', id: parentId, url: `/notes/books/${parentId}` };
 
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
       const { deletions, hasMore } = ownerKey
         ? noteService.listNoteDeletionUndos({
           ownerKey, ...(hasChapterId ? { chapterId: parentId } : { bookId: parentId }),
@@ -1836,17 +1825,15 @@ export function createNotesRouter({
   // proves that its Delete committed, which settles a lost Delete response.
   router.get('/page-deletions/:deletionId', preventPageDeletionCaching, async (req, res) => {
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
       const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
       if (receipt.status === 'restored') return res.json(pageDeletionResponse(receipt));
       if (receipt.status === 'available') {
         const action = noteService.issueNoteDeletionUndoAction(req.params.deletionId, { ownerKey });
-        const undoToken = nativePageUndo
-          ? await nativePageUndo.token(req, {
-            deletionId: action.deletionId, ownerKey, noteId: action.noteId, expiresAt: action.expiresAt,
-          })
-          : action.undoToken;
+        const undoToken = await nativePageUndo.token(req, {
+          deletionId: action.deletionId, ownerKey, noteId: action.noteId, expiresAt: action.expiresAt,
+        });
         if (typeof undoToken !== 'string') throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
         return res.json({ ...pageDeletionResponse(action), undoToken });
       }
@@ -1863,19 +1850,15 @@ export function createNotesRouter({
   router.post('/page-deletions/:deletionId/restore', preventPageDeletionCaching, async (req, res) => {
     let ownerKey = null;
     try {
-      ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
+      ownerKey = resolvePageDeletionOwnerKey(res, noteService);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
-      let verifiedReceipt = null;
-      if (nativePageUndo) {
-        // The native owner verifies the token against the receipt's
-        // immutable identity first, as the outgoing service did.
-        const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
-        const identity = { deletionId: receipt.deletionId, ownerKey, noteId: receipt.noteId, expiresAt: receipt.expiresAt };
-        if (!await nativePageUndo.verify(req, identity, req.body?.undoToken)) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
-        verifiedReceipt = { noteId: receipt.noteId, expiresAt: receipt.expiresAt };
-      }
+      // The native owner verifies the token against the receipt's immutable
+      // identity first; the restore then requires that same receipt.
+      const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
+      const identity = { deletionId: receipt.deletionId, ownerKey, noteId: receipt.noteId, expiresAt: receipt.expiresAt };
+      if (!await nativePageUndo.verify(req, identity, req.body?.undoToken)) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
       const restored = noteService.restoreDeletedNote(req.params.deletionId, {
-        ownerKey, undoToken: req.body?.undoToken, verifiedReceipt,
+        ownerKey, verifiedReceipt: { noteId: receipt.noteId, expiresAt: receipt.expiresAt },
       });
       return res.json({
         status: 'restored',
@@ -2218,7 +2201,7 @@ export function createNotesRouter({
   // next Create sends it to POST /notes.
   //
   // Preparation issues only through the exclusive check-and-issue
-  // (orchestrator.issueExclusive, one writer transaction): while this owner
+  // (one writer transaction of the native ticket job): while this owner
   // has, for the same parent, an admitted unresolved submission or an issued
   // and still deliverable one (whose original request may still be
   // travelling), no ticket is issued. The form says so, keeps the draft, and
@@ -2915,7 +2898,7 @@ export function createNotesRouter({
       const { note, chapter, book } = loadNoteHierarchy({
         noteService, chapterService, bookService, id,
       });
-      const ownerKey = resolvePageDeletionOwnerKey(req, res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
       if (!ownerKey) {
         return refuse(403, 'UNDO_OWNER_UNAVAILABLE', 'Your session could not be verified, so the Page was not deleted. Reload the Page and try again.');
       }

@@ -2,19 +2,17 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { build } from 'vite';
-import { createApp } from '../../src/app.js';
+import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { ensureAuthEnablement } from '../../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../../src/db.js';
+import { installationAuthentication } from '../helpers/native-authentication-double.js';
+import { closeDatabase } from '../../src/db.js';
 import { createProcessingRecoveryGateRepository } from '../../src/data/processing-recovery-gate-repository.js';
 import { createProcessingJobService } from '../../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
-
-const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
+import { openTestDatabase } from '../helpers/database.js';
 
 function deferred() {
   let resolve;
@@ -78,7 +76,7 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
   const appDataRoot = path.join(root, 'app');
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
-  const db = openDatabase(path.join(root, 'test.db'));
+  const db = openTestDatabase(path.join(root, 'test.db'));
   const projectOperationCoordinator = createProjectOperationCoordinator();
   const processingJobService = createProcessingJobService({ projectOperationCoordinator });
   const executionCalls = [];
@@ -87,8 +85,7 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
   let server;
 
   try {
-    runMigrations(db, MIGRATIONS_DIR);
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const alreadyCoordinatedProcessingExecutor = {
       async convertAssets(...args) {
         executionCalls.push(args);
@@ -110,7 +107,7 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
       assetManifest,
       useViteAssets: true,
       viteDistRoot,
-      authState: { csrfPepper },
+      authentication,
       projectOperationCoordinator,
       processingJobService,
       alreadyCoordinatedProcessingExecutor,

@@ -6,14 +6,13 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import slugify from '@sindresorhus/slugify';
-import { openDatabase, runMigrations, closeDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
 import {
   createGeneratedImagePublicationLifecycleRepository,
-  resetGeneratedImagePublicationsForRestore,
   GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
 } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
@@ -21,10 +20,9 @@ import { createGeneratedImageRebuildService } from '../src/services/generated-im
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createPreviewService, PreviewPublicationJournalError } from '../src/services/preview-service.js';
-import { createBackupService, BackupError } from '../src/services/backup-service.js';
+import { createNativeRestoreDouble, resetRestoredPublications } from './helpers/native-restore-double.js';
 import {
   createManagedUploadTracker,
-  beginReplacementMaintenance,
 } from '../src/services/managed-upload-tracker.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import {
@@ -39,6 +37,7 @@ import {
   buildRevisionToken,
   metaSourceGeneration,
 } from '../src/storage/preview-cache.js';
+import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -85,8 +84,7 @@ function makeHarness() {
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(previewRoot, { recursive: true });
   const databasePath = path.join(tmpDir, 'app', 'creatorcrate.db');
-  let db = openDatabase(databasePath);
-  runMigrations(db, MIGRATIONS_DIR);
+  let db = openTestDatabase(databasePath);
 
   const h = {
     tmpDir, projectsRoot, previewRoot, databasePath,
@@ -917,21 +915,11 @@ describe('generated-image publication intent recovery', () => {
 
 describe('generated-image publication state across database restore', () => {
   let h;
-  let owner;
   beforeEach(() => { h = makeHarness(); });
-  afterEach(() => {
-    owner?.release();
-    owner = null;
-    h.cleanup();
-  });
+  afterEach(() => h.cleanup());
 
-  const takeOwner = () => {
-    owner = beginReplacementMaintenance(h.db, () => h.db.open);
-    return owner;
-  };
-  const backupService = (hooks) => createBackupService({
-    appDataRoot: path.join(h.tmpDir, 'app'), databasePath: h.databasePath,
-    migrationsDir: MIGRATIONS_DIR, _hooks: hooks,
+  const backupService = () => createNativeRestoreDouble({
+    appDataRoot: path.join(h.tmpDir, 'app'), databasePath: h.databasePath, migrationsDir: MIGRATIONS_DIR,
   });
 
   // Live DB with a committed publication, an unresolved intent, and a
@@ -955,43 +943,13 @@ describe('generated-image publication state across database restore', () => {
     return { project: ctx.project, asset, other, backup };
   }
 
-  it('resets the staged database index before adoption and marks it for regeneration', async () => {
-    let stagedState = null;
-    const service = backupService({
-      afterStagedRestorePrepared: (stagingPath) => {
-        const staged = new Database(stagingPath, { readonly: true });
-        try {
-          stagedState = {
-            counts: rowCounts(staged),
-            record: JSON.parse(staged.prepare('SELECT value FROM app_meta WHERE key = ?')
-              .pluck().get(GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY)),
-          };
-        } finally { staged.close(); }
-        // The live database has not been touched yet.
-        expect(fs.existsSync(`${h.databasePath}.rollback`)).toBe(false);
-      },
-    });
-    const { backup } = await populatedWithBackup(service);
-    const treeBefore = listTree(h.previewRoot);
-
-    const result = await service.restoreBackup(backup.filename, h.db, takeOwner());
-    h.bind(result.db);
-
-    expect(stagedState.counts).toEqual({ publications: 0, derivatives: 0, intents: 0 });
-    expect(stagedState.record).toMatchObject({ mode: 'restore', phase: 'completed', repairRequired: true });
-    expect(rowCounts(h.db)).toEqual({ publications: 0, derivatives: 0, intents: 0 });
-    // Cache directories are ignored derived remnants, never deleted.
-    expect(listTree(h.previewRoot)).toEqual(treeBefore);
-    // The backup file itself is unchanged.
-    const archived = new Database(path.join(resolveBackups(h), backup.filename), { readonly: true });
-    try { expect(rowCounts(archived)).toMatchObject({ publications: 2, intents: 1 }); } finally { archived.close(); }
-  });
-
   it('regenerates rather than importing the legacy cache after adoption', async () => {
     const service = backupService();
     const { project, asset, backup } = await populatedWithBackup(service);
-    const result = await service.restoreBackup(backup.filename, h.db, takeOwner());
-    h.bind(result.db);
+    const treeBefore = listTree(h.previewRoot);
+    h.bind(await service.restoreInto(backup.filename, h.db));
+    // Cache directories are ignored derived remnants, never deleted.
+    expect(listTree(h.previewRoot)).toEqual(treeBefore);
     const counting = { ...h.preview, inspectLegacyPublication: vi.fn(h.preview.inspectLegacyPublication) };
     const rebuildService = fakeRebuild();
 
@@ -1019,70 +977,7 @@ describe('generated-image publication state across database restore', () => {
     expect(h.publications.findPublication(project.id, asset.id).directoryName).toBe(pointer.dir);
   });
 
-  it('preserves the original publication rows and intents when restore fails', async () => {
-    const service = backupService({ afterStagedRestorePrepared: () => { throw new Error('crash before adoption'); } });
-    const { project, asset, other, backup } = await populatedWithBackup(service);
-    const committed = h.publications.findPublication(project.id, asset.id);
-    const intent = h.publications.findIntent(project.id, other.id);
-    const recordBefore = h.lifecycleRepo.get();
-
-    const error = await service.restoreBackup(backup.filename, h.db, takeOwner()).catch((err) => err);
-
-    expect(error).toBeInstanceOf(BackupError);
-    h.bind(error.db);
-    expect(h.publications.findPublication(project.id, asset.id)).toEqual(committed);
-    expect(h.publications.findIntent(project.id, other.id)).toEqual(intent);
-    expect(h.lifecycleRepo.get()).toMatchObject({ mode: recordBefore.mode, phase: recordBefore.phase });
-    expect(fs.readdirSync(path.dirname(h.databasePath)).filter((name) => name.includes('.restoring-'))).toEqual([]);
-  });
-
-  it('only ever installs an already-reset staged database', async () => {
-    // A crash at this point leaves exactly this staged file (the one that is
-    // installed next) on disk: it already carries no publication state.
-    const crashImage = path.join(h.tmpDir, 'crash-image.db');
-    const service = backupService({
-      afterStagedRestorePrepared: (stagingPath) => { fs.copyFileSync(stagingPath, crashImage); },
-    });
-    const { backup } = await populatedWithBackup(service);
-    const result = await service.restoreBackup(backup.filename, h.db, takeOwner());
-    h.bind(result.db);
-    const staged = new Database(crashImage, { readonly: true });
-    try {
-      expect(rowCounts(staged)).toEqual({ publications: 0, derivatives: 0, intents: 0 });
-    } finally { staged.close(); }
-    expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed' });
-  });
-
-  it('runs normal migrations on a restored pre-041 backup and still marks it for regeneration', async () => {
-    const legacyMigrations = path.join(h.tmpDir, 'legacy-migrations');
-    fs.mkdirSync(legacyMigrations);
-    for (const name of fs.readdirSync(MIGRATIONS_DIR).filter((file) => file < '041')) {
-      fs.copyFileSync(path.join(MIGRATIONS_DIR, name), path.join(legacyMigrations, name));
-    }
-    const legacyPath = path.join(h.tmpDir, 'legacy.db');
-    const legacy = openDatabase(legacyPath);
-    runMigrations(legacy, legacyMigrations);
-    const backupDir = resolveBackups(h);
-    fs.mkdirSync(backupDir, { recursive: true });
-    const filename = 'creatorcrate-2026-01-01T000000Z.sqlite';
-    await legacy.backup(path.join(backupDir, filename));
-    closeDatabase(legacy);
-    const service = backupService();
-    expect(service.validateBackup(filename)).toMatchObject({ valid: true });
-
-    const result = await service.restoreBackup(filename, h.db, takeOwner());
-    h.bind(result.db);
-
-    expect(h.db.prepare("SELECT filename FROM schema_migrations WHERE filename LIKE '041%'").pluck().get())
-      .toBe('041_add_generated_image_publications.sql');
-    expect(rowCounts(h.db)).toEqual({ publications: 0, derivatives: 0, intents: 0 });
-    expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed', repairRequired: true });
-  });
 });
-
-function resolveBackups(h) {
-  return path.join(h.tmpDir, 'app', 'backups');
-}
 
 describe('generated-image publication lifecycle record', () => {
   let h;
@@ -1094,8 +989,8 @@ describe('generated-image publication lifecycle record', () => {
     expect(h.lifecycleRepo.initialize()).toMatchObject({ mode: 'reset', phase: 'completed', repairRequired: true });
   });
 
-  it('restore reset is one transaction over the three publication tables', () => {
-    resetGeneratedImagePublicationsForRestore(h.db);
+  it('takes the record a Restore leaves as a ready, regenerating index', () => {
+    resetRestoredPublications(h.db);
     expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed' });
     expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(true);
   });
@@ -1261,7 +1156,7 @@ describe('rebuild repair admission', () => {
 
 describe('application context startup ordering', () => {
   it('prepares the publication lifecycle after migrations and rebuild recovery, before any runner', async () => {
-    const { createApplicationContext } = await import('../src/app-context.js');
+    const { createApplicationContext } = await import('./helpers/app.js');
     const calls = [];
     let graphs = 0;
     const service = (tag) => ({

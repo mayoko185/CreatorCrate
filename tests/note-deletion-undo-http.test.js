@@ -2,17 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from '../src/app.js';
-import { ensureAuthEnablement } from '../src/auth/auth-state.js';
-import { closeDatabase, openDatabase, runMigrations } from '../src/db.js';
+import { createApp } from './helpers/app.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { closeDatabase } from '../src/db.js';
 import { createNoteDeletionSnapshotRepository } from '../src/data/note-deletion-snapshot-repository.js';
-import { deriveDisabledModeCsrfToken } from '../src/middleware/csrf.js';
 import { createNoteDeletionId } from '../src/services/note-service.js';
-import { AUTH_CONFIG, extractCsrfToken, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
+import { AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
+import { openTestDatabase } from './helpers/database.js';
 
-const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const ELEVEN_MINUTES_MS = 11 * 60 * 1000;
 const LOCATOR = /^[0-9a-f]{64}$/;
 const SECRET_BODY = 'Secret body of the deleted Page';
@@ -21,14 +19,14 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
   let root;
   let db;
   let projectsRoot;
-  let csrfPepper;
+  let authentication;
   let app;
   let me;
 
   function buildApp(extra = {}) {
     return createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot: root,
-      authState: { csrfPepper },
+      authentication,
       ...(mode === 'session' ? { authConfig: AUTH_CONFIG } : {}),
       ...extra,
     });
@@ -51,7 +49,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       const jar = cookiesFrom(await request(target).get('/health'));
       return {
         cookie: cookieHeader(jar),
-        csrf: deriveDisabledModeCsrfToken(csrfPepper, decodeURIComponent(jar.cc_csrf_anon)),
+        csrf: authentication.visitorToken(decodeURIComponent(jar.cc_csrf_anon)),
       };
     }
     const loginPage = await request(target).get('/login').expect(200);
@@ -103,7 +101,6 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
     expect(text).not.toContain('snapshot_json');
     expect(text).not.toContain('owner_key');
     expect(text).not.toContain('ownerKey');
-    expect(text).not.toContain(csrfPepper);
     if (deletionId) expect(text).not.toContain(ownerKeyOf(deletionId));
   }
 
@@ -116,9 +113,8 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-undo-http-'));
     projectsRoot = path.join(root, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(root, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
-    ({ csrfPepper } = ensureAuthEnablement(root));
+    db = openTestDatabase(path.join(root, 'test.db'));
+    authentication = installationAuthentication(root);
     app = buildApp();
     me = await identify();
   });
@@ -629,8 +625,7 @@ describe('Page deletion recovery boundaries', () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-undo-http-'));
     projectsRoot = path.join(root, 'projects');
     fs.mkdirSync(projectsRoot);
-    db = openDatabase(path.join(root, 'test.db'));
-    runMigrations(db, MIGRATIONS_DIR);
+    db = openTestDatabase(path.join(root, 'test.db'));
   });
 
   afterEach(() => {
@@ -638,8 +633,9 @@ describe('Page deletion recovery boundaries', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('refuses every recovery operation, and the deletion itself, when Undo is not configured', async () => {
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root });
+  it('refuses every recovery operation, and the deletion itself, when Core cannot answer for Undo', async () => {
+    const authentication = installationAuthentication(root);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authentication });
     const { noteService, bookService, chapterService } = app.locals;
     const book = bookService.createBook({ title: 'Book' });
     const chapter = chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
@@ -648,32 +644,36 @@ describe('Page deletion recovery boundaries', () => {
     const revisions = db.prepare('SELECT COUNT(*) AS n FROM note_revisions WHERE note_id = ?').get(note.id).n;
     const deleteNote = vi.spyOn(noteService, 'deleteNote');
     const deletionId = createNoteDeletionId();
+    const { agent, csrfToken } = await getDisabledModeCsrf(app, root);
+    const unanswered = async (call) => {
+      authentication.answerNext('pageUndo', new Error('the owner did not answer'));
+      return call.expect(503);
+    };
 
-    const refused = await request(app).post(`/notes/${note.id}/delete`).set('Accept', 'application/json').type('form')
-      .send({ deletionId }).expect(503);
-    expect(refused.body).toMatchObject({ status: 'error', code: 'UNDO_NOT_CONFIGURED' });
-    expect(refused.body.message).toContain('not deleted');
-    await request(app).post(`/notes/${note.id}/delete`).set('Accept', 'text/html').type('form').send({ deletionId }).expect(503);
+    for (const accept of ['application/json', 'text/html']) {
+      await unanswered(agent.post(`/notes/${note.id}/delete`).set('Accept', accept).type('form').send({ deletionId, _csrf: csrfToken }));
+    }
     expect(deleteNote).not.toHaveBeenCalled();
     expect(noteService.getNote(note.id)).toBeDefined();
     expect(db.prepare('SELECT COUNT(*) AS n FROM note_revisions WHERE note_id = ?').get(note.id).n).toBe(revisions);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM note_deletion_snapshots').get().n).toBe(0);
 
     for (const call of [
-      request(app).get(`/notes/page-deletions/${deletionId}`),
-      request(app).get(`/notes/page-deletions?chapterId=${chapter.id}`),
-      request(app).post(`/notes/page-deletions/${deletionId}/restore`).type('form').send({ undoToken: 'a'.repeat(64) }),
+      () => agent.get(`/notes/page-deletions/${deletionId}`),
+      () => agent.get(`/notes/page-deletions?chapterId=${chapter.id}`),
+      () => agent.post(`/notes/page-deletions/${deletionId}/restore`).type('form').send({ undoToken: 'a'.repeat(64), _csrf: csrfToken }),
     ]) {
-      const response = await call.set('Accept', 'application/json').expect(503);
-      expect(response.body.code).toBe('UNDO_NOT_CONFIGURED');
-      expect(response.headers['cache-control']).toBe('private, no-store');
+      const response = await unanswered(call().set('Accept', 'application/json'));
+      expect(response.body.status).toBe('error');
+      expect(response.headers['cache-control']).toContain('no-store');
     }
   });
 
   it('requires a login, and a lost session loses access to its recovery', async () => {
     const appDataRoot = root;
-    const { csrfPepper } = ensureAuthEnablement(appDataRoot);
+    const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot, authState: { csrfPepper }, authConfig: AUTH_CONFIG,
+      appDataRoot, authentication, authConfig: AUTH_CONFIG,
     });
     const { noteService, bookService } = app.locals;
     const book = bookService.createBook({ title: 'Book' });
@@ -701,7 +701,7 @@ describe('Page deletion recovery boundaries', () => {
       .send({ _csrf: csrf, deletionId }).expect(200);
     const { body: { undoToken } } = await agent.get(`/notes/page-deletions/${deletionId}`).set('Accept', 'application/json').expect(200);
 
-    db.prepare('DELETE FROM sessions').run();
+    await authentication.client.invalidate();
     await agent.get(`/notes/page-deletions/${deletionId}`).set('Accept', 'application/json').expect(401);
 
     const next = await login();
@@ -712,8 +712,8 @@ describe('Page deletion recovery boundaries', () => {
   });
 
   it('never lets a request body, query or header choose the owner', async () => {
-    const { csrfPepper } = ensureAuthEnablement(root);
-    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authState: { csrfPepper } });
+    const authentication = installationAuthentication(root);
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authentication });
     const { noteService, bookService } = app.locals;
     const book = bookService.createBook({ title: 'Book' });
     const note = noteService.createNote({ bookId: book.id, title: 'Doomed', content: '' });
@@ -722,7 +722,7 @@ describe('Page deletion recovery boundaries', () => {
     const other = jar(await request(app).get('/health'));
     const deletionId = createNoteDeletionId();
     await request(app).post(`/notes/${note.id}/delete`).set('Cookie', owner).set('Accept', 'application/json').type('form')
-      .send({ _csrf: deriveDisabledModeCsrfToken(csrfPepper, decodeURIComponent(owner.split('=')[1])), deletionId }).expect(200);
+      .send({ _csrf: authentication.visitorToken(decodeURIComponent(owner.split('=')[1])), deletionId }).expect(200);
     const ownerKey = db.prepare('SELECT owner_key FROM note_deletion_snapshots WHERE id = ?').pluck().get(deletionId);
 
     await request(app).get(`/notes/page-deletions/${deletionId}?ownerKey=${ownerKey}`)
