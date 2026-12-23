@@ -41,9 +41,8 @@ const AUTO_RESCAN_OPERATIONS = new Set(['rename', 'convert', 'watermark']);
 const ACTIVE_PROCESSING_JOB_STATES = new Set(['queued', 'running']);
 const TERMINAL_PROCESSING_JOB_STATES = new Set(['succeeded', 'failed', 'cancelled']);
 const PROCESSING_RECOVERY_REQUIRED_CODE = 'PROCESSING_RECOVERY_REQUIRED';
-const PROCESSING_RECOVERY_REQUIRED_STATUS = 'Manual recovery required. Inspect the project folder, run a manual scan, then run Preview again before applying.';
-// Marks the automatic post-Apply refresh so the server never treats it as the
-// user's manual scan (which is what clears a processing recovery gate).
+const PROCESSING_RECOVERY_REQUIRED_STATUS = 'Recovery required. Review Recovery Details, then run Preview again before applying.';
+// Names the automatic post-Apply refresh, as distinct from the user's scan.
 const PROCESSING_REFRESH_SCAN_TRIGGER = 'processing-refresh';
 const LEGACY_WATERMARK_ARCHIVE_FIELDS = new Set([
   'makeArchives', 'archiveIncludeResized', 'replaceExistingArchives', 'archiveFormat',
@@ -997,7 +996,7 @@ function requestRecoveryDetailsSync(root) {
   document.dispatchEvent(new EventConstructor(RECOVERY_DETAILS_SYNC_EVENT));
 }
 
-// The server refuses this project until a manual scan, so any earlier Preview
+// The server refuses this project until recovery settles it, so any earlier Preview
 // may no longer describe the filesystem.
 function enterProcessingRecoveryRequired(root, message) {
   invalidatePreview(root);

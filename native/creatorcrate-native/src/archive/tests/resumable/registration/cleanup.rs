@@ -1654,8 +1654,8 @@ impl Continuation for Leave {
 /// published after the round unregistered, the operation in `attention`),
 /// and the job ends without a cleanup. The operation is entered as a
 /// recovery's share-bounded entry makes an entry: its request unit and its
-/// execution structure from the protected share (sized from the records'
-/// extent, `registration::RECOVERED_STRUCTURE_BYTES`) and no outcome
+/// execution structure from the protected share
+/// (`registration::RECOVERED_STRUCTURE_BYTES`) and no outcome
 /// capacity, which retaining nothing needs none of to establish its round.
 /// That structure is the same for every operation (D2-HIST02).
 /// Ordinary execution structure is all taken meanwhile, and independent
@@ -1694,8 +1694,7 @@ fn a_recovered_entry_reuses_its_carried_unit_and_structure_across_a_further_roun
     wait_for(&engine, id, JobState::Succeeded);
     assert!(engine.join().settled());
     let operation = fx.operation();
-    let extent = fx.store().extent(&operation).unwrap().unwrap();
-    let structure = crate::generated::registration::needs(&extent)
+    let structure = crate::generated::registration::needs()
         .into_iter()
         .find_map(|(resource, need)| (resource == Resource::Structures).then_some(need))
         .unwrap();

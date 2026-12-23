@@ -14,8 +14,8 @@
 // ordinary application context, with one addition: the acceptance
 // composition over one worker session of the production composition (every
 // job gated). Its native recovery client and native processing client share
-// the application's project coordination, ownership verification, pending-path
-// reader and scanner, so Recovery Details presents native recovery and the
+// the application's ownership verification, pending-path reader and scanner,
+// and the processing client takes its project coordination, so Recovery Details presents native recovery and the
 // processing routes submit to the worker: Archive natively, Conversion and
 // Workflow Prompt as legacy-body jobs, and a project category's deletion
 // natively, registered by the worker itself (L2); Watermark and Rename are not
@@ -335,7 +335,6 @@ function acceptanceComposition(db, worker, generation) {
         worker,
         generation,
         projects: collaborators.projects,
-        projectOperationCoordinator: collaborators.projectOperationCoordinator,
         ownershipVerifier: verifierFor(collaborators),
         scanner: collaborators.scanner,
         pendingPaths: composition.pendingPaths,

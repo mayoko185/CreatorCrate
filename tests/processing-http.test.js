@@ -836,7 +836,7 @@ describe('processing HTTP routes', () => {
       ok: false,
       error: {
         code: 'PROCESSING_RECOVERY_REQUIRED',
-        message: 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.',
+        message: 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.',
       },
     };
     const convertBody = { scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } };
@@ -897,6 +897,64 @@ describe('processing HTTP routes', () => {
       expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledTimes(1);
     });
 
+    it('hands the evidence of a finished job over only once its hold has settled, naming that hold, and never waits for it', async () => {
+      const projects = new Map([1, 2].map((id) => [id, { id, status: 'active', archived_at: null }]));
+      const handed = [];
+      const warn = vi.fn();
+      let gate;
+      const row = (projectId) => createAppMetaRepository(gate.db).getValue(`processing.recovery_required.v1.project.${projectId}`);
+      const { app, services } = createHarness({
+        projectService: { findById: vi.fn((id) => projects.get(id) || null) },
+        applicationLogger: { warn },
+        // Never settles for project 1; fails for project 2.
+        legacyEvidenceHandoff: (projectId, { hold }) => {
+          handed.push({ projectId, hold, row: row(projectId) });
+          return projectId === 1
+            ? new Promise(() => {})
+            : Promise.reject(Object.assign(new Error('refused'), { code: 'native_busy' }));
+        },
+      });
+      gate = services.processingRecoveryGate;
+      const during = [];
+      services.alreadyCoordinatedProcessingExecutor.convertAssets.mockImplementation(async (projectId) => {
+        during.push({ hold: JSON.parse(row(projectId)).hold, handed: handed.length });
+        if (projectId === 1) throw Object.assign(new Error('unresolved rollback'), { code: 'RECOVERY_REQUIRED' });
+        return { changedCount: 1 };
+      });
+
+      const failed = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
+      await services.processingJobService.waitForIdle();
+      const succeeded = await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
+      await services.processingJobService.waitForIdle();
+      await settle();
+
+      expect(services.processingJobService.getJob(failed.body.jobId)).toMatchObject({ state: 'failed', error: RECOVERY_REQUIRED.error });
+      expect(services.processingJobService.getJob(succeeded.body.jobId)).toMatchObject({ state: 'succeeded' });
+      expect(during.map((seen) => seen.handed)).toEqual([0, 1]);
+      expect(handed.map(({ projectId, hold }) => [projectId, hold])).toEqual([[1, during[0].hold], [2, during[1].hold]]);
+      // A retained row still carries that writer's hold; a released one is gone.
+      expect(JSON.parse(handed[0].row).hold).toBe(during[0].hold);
+      expect(handed[1].row).toBeUndefined();
+      expect(gate.isRecoveryRequired(1)).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toMatchObject({
+        event: 'processing.evidence.handoff_failed', context: { projectId: 2, code: 'native_busy' },
+      });
+    });
+
+    it('names a writer as completed only after its hold settled, and not a later writer of the project', () => {
+      const { services } = createHarness();
+      const gate = services.processingRecoveryGate;
+      const first = gate.holdForProcessing(1);
+      expect(first.completed()).toBeNull();
+      first.release();
+      const second = gate.holdForProcessing(1);
+      expect(second.completed()).toBeNull();
+      expect(first.completed()).toEqual({ projectId: 1, hold: expect.any(String) });
+      second.retain();
+      expect(second.completed().hold).not.toBe(first.completed().hold);
+    });
+
     it('fails a job queued behind the recovery failure without running it', async () => {
       const { app, services } = createHarness();
       let releaseFirst;
@@ -947,8 +1005,6 @@ describe('processing HTTP routes', () => {
       expect((await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(409)).body).toEqual(RECOVERY_REQUIRED);
       expect(services.assetProcessingPlanner.planConvert).not.toHaveBeenCalled();
       expect(createProcessingRecoveryGateRepository(gate.db).isRecoveryRequired(1)).toBe(true);
-      // A failed clear throws rather than reporting the gate cleared.
-      expect(() => gate.clearRecoveryRequired(1)).toThrow();
       expect(gate.isRecoveryRequired(1)).toBe(true);
 
       restoreGateWrites(gate.db);

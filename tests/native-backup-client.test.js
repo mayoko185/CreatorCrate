@@ -535,7 +535,7 @@ describe('Settings over the native Backup owner', () => {
   it('is the only Backup service of a composition with a native connection', async () => {
     const connected = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: {}, authConfig: AUTH_CONFIG },
+      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: { recovery: true }, authConfig: AUTH_CONFIG },
     );
     // The listing goes to the (absent) worker, so it is unavailable, never an
     // empty directory's.

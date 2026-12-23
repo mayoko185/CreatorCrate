@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { createApplicationContext, enableAuthentication } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
@@ -516,6 +517,85 @@ describe('application context — coordinator persistence across reconstruction'
       expect(Buffer.isBuffer(key)).toBe(true);
       expect(key.equals(injectedKey)).toBe(true);
     }
+  });
+});
+
+describe('application context — native recovery across reconstruction', () => {
+  let tmpDir;
+  let projectsRoot;
+  let asked;
+  let connection;
+
+  // A database holding one project, under its own generation.
+  function database(name, projectId) {
+    const db = openTestDatabase(path.join(tmpDir, `${name}.db`));
+    db.prepare("UPDATE app_meta SET value = ? WHERE key = 'creation_operation_generation'").run(String(projectId).repeat(32).slice(0, 32));
+    db.prepare(`INSERT INTO projects (id, title, slug, status, project_type, project_dir)
+      VALUES (?, 'Kept', 'kept', 'tbd', 'images', ?)`).run(projectId, `${projectId}-kept`);
+    return db;
+  }
+  const listing = (target, projectId) => request(target).get(`/projects/${projectId}/assets/processing/recovery`);
+  const recoveryRequests = () => asked.filter(([type]) => type === 'recovery_view').map(([, fields]) => fields.scope.project_id);
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-context-recovery-'));
+    projectsRoot = path.join(tmpDir, 'projects');
+    fs.mkdirSync(projectsRoot);
+    asked = [];
+    // The host's one session, which outlives every graph; it answers nothing.
+    connection = {
+      state: 'ready', jobs: true, recovery: true, correlated: true, exited: new Promise(() => {}),
+      async jobRequest(type, fields) {
+        asked.push([type, fields]);
+        throw new WorkerErrorResponse({ code: 'unavailable', message: 'not served', id: null });
+      },
+    };
+  });
+  afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  it('gives every graph its own client over the one session, and asks it nothing by building one', async () => {
+    const first = database('first', 1);
+    const second = database('second', 2);
+    const context = createApplicationContext({
+      appName: APP_NAME, projectsRoot, appOpts: { appDataRoot: tmpDir, nativeConnection: connection },
+    }, first);
+    const replaced = context.app;
+    expect(asked).toEqual([]);
+    await listing(context.handleRequest, 1);
+    expect(recoveryRequests()).toEqual([1]);
+
+    context.replaceDatabase(second);
+    expect(asked).toHaveLength(1);
+    expect((await listing(context.handleRequest, 1)).status).toBe(404);
+    await listing(context.handleRequest, 2);
+    expect(recoveryRequests()).toEqual([1, 2]);
+    // The replaced graph reaches nothing once its database is closed.
+    closeDatabase(first);
+    expect((await listing(replaced, 1)).status).toBeGreaterThanOrEqual(500);
+    expect(recoveryRequests()).toEqual([1, 2]);
+
+    // An authentication change rebuilds over the same database.
+    await enableAuthentication(context);
+    expect((await listing(context.handleRequest, 2).set({ Cookie: 'cc_session=none', Accept: 'application/json' })).status).toBe(401);
+    expect(recoveryRequests()).toEqual([1, 2]);
+    closeDatabase(second);
+  });
+
+  it('keeps the published graph\'s recovery when a candidate cannot be built', async () => {
+    const first = database('first', 1);
+    const context = createApplicationContext({
+      appName: APP_NAME, projectsRoot, appOpts: { appDataRoot: tmpDir, nativeConnection: connection },
+    }, first);
+    // A candidate whose native records cannot be read has no recovery to offer.
+    const candidate = database('candidate', 3);
+    candidate.pragma('foreign_keys = OFF');
+    candidate.exec('ALTER TABLE native_operation_items RENAME TO unreadable');
+    expect(() => context.replaceDatabase(candidate)).toThrow();
+    expect(candidate.open).toBe(false);
+    expect(context.db).toBe(first);
+    await listing(context.handleRequest, 1);
+    expect(recoveryRequests()).toEqual([1]);
+    closeDatabase(first);
   });
 });
 

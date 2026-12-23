@@ -6,15 +6,17 @@
 //! (`crate::generated::registration`, `crate::generated::cleanup`): the same
 //! records-only authority, exact permits, writer-owned recording, replay and
 //! typed unresolved hand-back as a live operation's cleanup. The synchronous
-//! recovery pass no longer acts on these operations
-//! (`super::recover_excluding_generated`); it still recovers every other
-//! native operation and the adopted legacy records.
+//! recovery pass never acts on these operations
+//! (`super::recover_excluding_generated`), nor does the recovery of the
+//! adopted legacy ones (`super::legacy::settling`), which a check completes
+//! before this part of it begins.
 //!
-//! **Handover.** Each caller begins as the recovery job's synchronous body,
-//! which validates the request, takes what it needs of the records and,
-//! for Retry and Dispose, the operation's ownership, then hands its job over
-//! to the continuation (`jobs::Work::run`): the job gives up its project
-//! grant and its worker, and acts only under the operations it owns.
+//! **Handover.** Each caller begins as the recovery job's first step
+//! (`super::job::Entering`), which validates the request, takes what it needs
+//! of the records and, for Retry and Dispose, the operation's ownership, then
+//! hands its job over to the continuation (`jobs`, "Handover"): the job gives
+//! up its project grant and its worker, and acts only under the operations it
+//! owns.
 //!
 //! **Retry and Dispose** run in the requesting job itself, under its
 //! continuous ownership of the one operation: the retry's write requests the
@@ -23,24 +25,24 @@
 //! is then registered and its operation cleaned up; the disposal is the
 //! shared cleanup restricted to that one action (`Cleanup::targeted`).
 //!
-//! **Check** coordinates (REC-01, REC-03). Each unsettled generated
-//! operation of the project is sized from its records under its ownership
-//! (`registration::needs`; an interrupted `executing` one as if each item
-//! may come to retain its incumbent) and entered as a child job of its own
-//! (`jobs::Execution::enter_child`), only with capacity of the free
-//! protected share (`jobs::Class::Entry`), reserved before the ownership is
-//! handed over. An operation another job owns is reported in progress at
-//! once. One that does not fit now is deferred holding nothing, not even
+//! **Check** coordinates (REC-01, REC-03). Each unsettled generated or
+//! category operation of the project is read under its ownership and entered as a
+//! child job of its own (`jobs::Execution::enter_child`), only with capacity
+//! of the free protected share (`jobs::Class::Entry`), reserved before the
+//! ownership is handed over. Every entry needs the same, whatever its
+//! operation records (`registration::needs`, `RECOVERED_OUTCOMES`), so none
+//! is refused for its number of items or retained captures. An operation
+//! another job owns is reported in progress at once. One that does not fit
+//! now is deferred holding nothing, not even
 //! its ownership, while independent siblings that fit are entered; once
 //! nothing else fits and no child is outstanding, the oldest deferred one is
 //! waited for with the engine's capacity waiters, oldest first
-//! (`Wait::Reserve`), then owned again, sized again and entered with what
-//! was reserved, or deferred again with its new need if it grew. A deferred
-//! obligation's known need is tried first, so one whose capacity is still in
-//! use is not read again. A need no protected share could ever hold is
-//! reported with its shortfall. No count of its own limits how many children
-//! a check has outstanding: what each holds of the protected share does
-//! (`Class::Entry`).
+//! (`Wait::Reserve`), then owned again, read again and entered with what
+//! was reserved. A deferred obligation's need is tried first, so one whose
+//! capacity is still in use is not read again. A need no protected share
+//! could ever hold is reported with its shortfall. No count of its own
+//! limits how many children a check has outstanding: what each holds of the
+//! protected share does (`Class::Entry`).
 //!
 //! **Completion storage.** Each child delivers its result into a slot the
 //! coordinator made before entering it ([`Delivery`]), so delivering
@@ -61,9 +63,9 @@
 //! project grant, and only their settlement ends that wait. The check's job
 //! is not terminal before every child it entered has settled, whatever ends
 //! the coordinator (its report, a failure, a panic): the engine keeps it
-//! running until then (`jobs`, "Coordination lifetime"), so the
-//! application's coordination of the project, held until the job is
-//! terminal, covers every entered operation. A stop or the session's
+//! running until then (`jobs`, "Coordination lifetime"), so a client that
+//! sees the job terminal knows every entered operation has settled. Its
+//! client holds nothing of the project meanwhile. A stop or the session's
 //! retirement enters nothing further and still joins what was entered.
 //!
 //! **Results (R7).** What each child established is reported on its
@@ -93,7 +95,10 @@ use crate::persistence::records::{OperationId, Phase, Write};
 use crate::persistence::registration::Extent;
 use crate::persistence::{PersistenceError, Store};
 
-use super::job::{Composition, Outcome, Registrations};
+use super::decision::unsettled;
+use super::job::{Composition, Outcome, Project, Registrations};
+use super::legacy::settling::{Capacity, Ended, Recovered, Settling};
+use super::legacy::{Access, DisposalTarget};
 use super::{Condition, Report, withholding};
 
 /// What one check entered of the generated operations (see "Check").
@@ -180,7 +185,7 @@ struct Entered {
     operation: Option<OperationId>,
 }
 
-/// An obligation not entered yet, and what it was sized to need.
+/// An obligation not entered yet, and what it needs.
 struct Deferred {
     operation: OperationId,
     needs: Vec<(Resource, Need)>,
@@ -203,19 +208,6 @@ enum Awaiting {
     Join,
     /// The capacity of the oldest deferred obligation.
     Entry,
-}
-
-/// The entry capacity of an operation of `extent`: its registration's and
-/// cleanup's ([`registration::needs`]); an interrupted `executing`
-/// operation's items may each come to retain their incumbent once
-/// classified, so it is sized by its items.
-fn sized(extent: &Extent) -> Vec<(Resource, Need)> {
-    if extent.phase == Phase::Executing.as_str() {
-        let mut executing = extent.clone();
-        executing.retained = extent.items;
-        return registration::needs(&executing);
-    }
-    registration::needs(extent)
 }
 
 /// Whether `reservation` holds every need of `needs`.
@@ -368,16 +360,16 @@ fn report_of(store: Option<&Store>, mut cleaned: Cleaned) -> Report {
     }
 }
 
-/// "Check again" over this generation's native generated operations, after
-/// the synchronous part of the check (see "Check" in the module
-/// documentation).
+/// "Check again" over this generation's generated and category operations,
+/// after everything the check does under its project's grant (see "Check" in
+/// the module documentation).
 pub struct Checking {
     composition: Arc<Composition>,
-    project: i64,
+    project: Project,
     generation: Arc<str>,
     scope: Arc<Scope>,
     dispositions: Disposals,
-    /// Enumerated by the synchronous part, in creation order.
+    /// Enumerated by the first step, in creation order.
     candidates: VecDeque<OperationId>,
     deferred: VecDeque<Deferred>,
     slots: Vec<Entered>,
@@ -391,11 +383,11 @@ pub struct Checking {
 }
 
 impl Checking {
-    /// The check of `project`'s generated operations `candidates`, after the
-    /// synchronous part reported `reports`, `registrations` and `unfinished`.
+    /// The check of `project`'s operations `candidates`, after what precedes it
+    /// reported `reports`, `registrations` and `unfinished`.
     pub(super) fn new(
         composition: Arc<Composition>,
-        project: i64,
+        project: Project,
         scope: Arc<Scope>,
         candidates: Vec<OperationId>,
         (reports, registrations, unfinished): (Vec<Report>, Registrations, Option<String>),
@@ -506,9 +498,8 @@ impl Checking {
     }
 
     /// Tries to enter `operation` now, with `reserved` where its capacity
-    /// was already reserved: owned, sized from its records under that
-    /// ownership and entered with what it needs, or deferred holding
-    /// nothing (see "Check").
+    /// was already reserved: owned, read under that ownership and entered
+    /// with what it needs, or deferred holding nothing (see "Check").
     fn try_enter(
         &mut self,
         execution: &Execution<'_>,
@@ -560,10 +551,10 @@ impl Checking {
             Some(kind) if extent.native && extent.current_generation && extent.phase != Phase::Settled.as_str() => kind,
             _ => return Tried::Done,
         };
-        let needs = sized(&extent);
+        let needs = registration::needs();
         let reservation = match reserved {
             Some(reservation) if covers(&reservation, &needs) => reservation,
-            // It grew since it was sized: waited for again with its new need.
+            // Never entered with less than it needs: waited for again.
             Some(_) => return Tried::Deferred(needs),
             None => match execution.reserve(Class::Entry, &needs) {
                 Ok(reservation) => reservation,
@@ -593,7 +584,7 @@ impl Checking {
         let entered_operation = operation.clone();
         let start = move |authority: Authority, mut reservation: Reservation| {
             let Ok(request) = reservation.split(Resource::DatabaseRequests, Need::count(1)) else {
-                unreachable!("an entry is sized with its request unit");
+                unreachable!("an entry is reserved with its request unit");
             };
             if category {
                 let settling: Box<dyn Continuation> = Box::new(crate::category::Settling::recovered(
@@ -731,7 +722,7 @@ impl Checking {
     }
 
     /// The oldest deferred obligation's capacity was reserved: it is owned,
-    /// sized again and entered with it, or deferred again.
+    /// read again and entered with it, or deferred again.
     fn reserved(mut self: Box<Self>, execution: &Execution<'_>, reservation: Reservation) -> Next {
         let Some(front) = self.deferred.pop_front() else {
             drop(reservation);
@@ -783,9 +774,9 @@ impl Checking {
         }
         let failure = self.unfinished.clone();
         execution.retain(Arc::new(Outcome::Checked {
-            project: self.project,
+            project: self.project.id,
             reports: std::mem::take(&mut self.reports),
-            native: true,
+            native: !self.project.archived,
             registrations: self.registrations,
             unfinished: self.unfinished.take(),
             entries: self.entries,
@@ -837,6 +828,172 @@ impl Continuation for Checking {
                     return Next::Await(self, Wait::Join);
                 }
                 self.finish(execution)
+            }
+        }
+    }
+}
+
+/// The part of "Check again" that recovers the project's adopted legacy
+/// operations, one after another, in the check's own job
+/// (`super::legacy::settling`), and then goes on as [`Checking`].
+///
+/// It keeps the project grant the check was selected with, although it holds
+/// no worker while it waits: a restoration recreates an entry of the project,
+/// and its claim is excluded by any other job of the project that holds the
+/// grant, one still waiting at its gate for its client included. Kept, the
+/// grant is what separates the adopted recovery from those jobs, since its
+/// client takes no coordination of its own. Records-only
+/// decisions, which take no grant, and other projects go on beside it.
+///
+/// The session's automatic recovery (`super::automatic`) enters it without any
+/// grant, only while no job holds the project's. A job of the project granted
+/// since excludes the claim of a restoration, which then waits for it holding
+/// only its own operation.
+pub(super) struct Adopting {
+    composition: Arc<Composition>,
+    project: Project,
+    scope: Arc<Scope>,
+    adopted: VecDeque<OperationId>,
+    /// This generation's generated and category operations.
+    others: Vec<OperationId>,
+    capacity: Option<Capacity>,
+    reports: Vec<Report>,
+    registrations: Registrations,
+    unfinished: Option<String>,
+}
+
+impl Adopting {
+    pub(super) fn new(
+        composition: Arc<Composition>,
+        project: Project,
+        scope: Arc<Scope>,
+        (adopted, others): (Vec<OperationId>, Vec<OperationId>),
+        (reports, registrations): (Vec<Report>, Registrations),
+    ) -> Adopting {
+        Adopting {
+            composition,
+            project,
+            scope,
+            adopted: adopted.into(),
+            others,
+            capacity: None,
+            reports,
+            registrations,
+            unfinished: None,
+        }
+    }
+
+    /// Recovers the next adopted operation this job can own, or goes on.
+    fn advance(mut self: Box<Self>, execution: &Execution<'_>) -> Next {
+        while !execution.stop_requested()
+            && let Some(operation) = self.adopted.pop_front()
+        {
+            let owned = match execution.own(&self.composition.generation(), operation.as_str()) {
+                Ok(owned) => owned,
+                Err(OwnershipRefused::Held { job, .. }) => {
+                    self.report(operation, vec![Condition::InProgress { job }], false);
+                    continue;
+                }
+                Err(OwnershipRefused::Retired) => break,
+            };
+            let Some(capacity) = self.capacity.take() else {
+                return Next::Done(Err("the check holds no capacity to recover with".to_owned()));
+            };
+            let (scope, access) = (Arc::clone(&self.scope), self.project.access());
+            let recovered = move |_: &Execution<'_>, recovered: Recovered| self.recovered(recovered);
+            let settling = Settling::new(owned.into_authority(), scope, access, None, capacity, Box::new(recovered));
+            return Next::Await(Box::new(settling.under_grant()), Wait::Yield);
+        }
+        let Adopting {
+            composition,
+            project,
+            scope,
+            others,
+            reports,
+            registrations,
+            unfinished,
+            ..
+        } = *self;
+        let checking = Checking::new(composition, project, scope, others, (reports, registrations, unfinished));
+        Next::Await(Box::new(checking), Wait::Yield)
+    }
+
+    fn recovered(mut self: Box<Self>, recovered: Recovered) -> Next {
+        let Recovered {
+            operation,
+            ended,
+            conditions,
+            observed,
+            capacity,
+        } = recovered;
+        // What could not be recorded fails the check; the operations after it
+        // are independent of it and are still recovered.
+        if ended == Ended::Unrecorded {
+            self.unfinished
+                .get_or_insert(format!("the recovery of {} was not recorded whole", operation.as_str()));
+        }
+        self.capacity = capacity;
+        self.report(operation, conditions, observed);
+        Next::Await(self, Wait::Yield)
+    }
+
+    /// Reports `operation` as its records hold it now.
+    fn report(&mut self, operation: OperationId, conditions: Vec<Condition>, observed: bool) {
+        let record = self.composition.reader().ok().and_then(|store| {
+            let record = store.operation(&operation).ok().flatten();
+            let _ = store.close();
+            record
+        });
+        self.reports.push(Report {
+            operation_id: operation,
+            phase: record.as_ref().map_or(Phase::Attention, |record| record.phase),
+            outcome: record.and_then(|record| record.outcome),
+            conditions,
+            observed,
+        });
+    }
+}
+
+impl Continuation for Adopting {
+    fn kind(&self) -> &'static str {
+        "recovery"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            phase: "check_adopted",
+            ..Identity::default()
+        }
+    }
+
+    fn keeps_grant(&self) -> bool {
+        true
+    }
+
+    fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+        match completion {
+            Completion::Resumed if self.capacity.is_some() || self.adopted.is_empty() => self.advance(execution),
+            // One recovery at a time, so one capacity for all of them.
+            Completion::Resumed if !execution.stop_requested() => {
+                let needs = one_action_needs();
+                Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs })
+            }
+            Completion::Reserved(reservation) => match Capacity::of(reservation) {
+                Some(capacity) => {
+                    self.capacity = Some(capacity);
+                    self.advance(execution)
+                }
+                None => Next::Done(Err("the check's reservation holds no request unit".to_owned())),
+            },
+            Completion::Resumed | Completion::Stopped | Completion::Retired => {
+                self.adopted.clear();
+                self.advance(execution)
+            }
+            other => {
+                self.unfinished
+                    .get_or_insert(format!("the adopted operations' recovery resumed with {other:?}"));
+                self.adopted.clear();
+                self.advance(execution)
             }
         }
     }
@@ -967,9 +1124,11 @@ impl Continuation for Retrying {
     fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
         match completion {
             Completion::Resumed if !self.writing => {
-                // The registration and cleanup it hands over to hold their
-                // execution structure as an entry's do (D2-RES03).
-                let mut needs = crate::durable::resumable::needs(self.sized.retained.max(1));
+                // The registration and cleanup it hands over to settle the
+                // operation as an entry's do: with the same outcomes,
+                // whatever it retains, and the same execution structure
+                // (D2-RES03).
+                let mut needs = crate::durable::resumable::needs(registration::RECOVERED_OUTCOMES);
                 needs.push((Resource::Structures, Need::new(0, registration::RECOVERED_STRUCTURE_BYTES)));
                 Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs })
             }
@@ -1049,18 +1208,6 @@ pub(crate) fn writing(engine: &crate::jobs::Engine, database: &std::path::Path) 
     }
 }
 
-/// A recovery decision that did not commit, as an acknowledgement reports
-/// one.
-fn unsettled(disposition: Disposition) -> Outcome {
-    Outcome::Unsettled {
-        disposition: disposition.name(),
-        reason: match disposition {
-            Disposition::NotApplied(class) => class.map(|class| class.name()),
-            _ => None,
-        },
-    }
-}
-
 /// A retry or disposal request about a category deletion that is refused
 /// before anything is acted on (malformed or unbound category evidence, or
 /// a category round, which is never requested again): its job is handed
@@ -1092,6 +1239,99 @@ impl Continuation for Refusing {
         let failure = format!("refused: {}", self.why);
         execution.retain(Arc::new(Outcome::Refused(self.why)));
         Next::Done(Err(failure))
+    }
+}
+
+/// The capacity of a cleanup that acts on one item at a time in its own job,
+/// reserved before it begins: its request unit, the one outcome it can have
+/// unrecorded and the cleanup's own storage (D2-RES03).
+fn one_action_needs() -> Vec<(Resource, Need)> {
+    let mut needs = crate::durable::resumable::needs(1);
+    needs.push((Resource::Structures, Need::new(0, crate::generated::cleanup::SUCCESSOR_BYTES)));
+    needs
+}
+
+/// The outcome of a disposal whose capacity wait ended with `completion`
+/// instead of a reservation: nothing was attempted.
+fn undisposed(execution: &Execution<'_>, completion: Completion) -> Next {
+    let ended = match completion {
+        Completion::Stopped | Completion::Retired => Ok(()),
+        Completion::Unreservable(_) => Err("the disposal's capacity could never be reserved".to_owned()),
+        other => return Next::Done(Err(format!("the disposal resumed with {other:?}"))),
+    };
+    execution.retain(Arc::new(unsettled(Disposition::NotApplied(None))));
+    Next::Done(ended)
+}
+
+/// The explicit disposal of one staged copy of an adopted legacy operation
+/// the job owns: its recovery restricted to that copy
+/// (`super::legacy::settling`).
+struct DisposingCopy {
+    authority: Authority,
+    scope: Arc<Scope>,
+    access: Access,
+    target: DisposalTarget,
+}
+
+pub(super) fn disposing_copy(
+    authority: Authority,
+    scope: Arc<Scope>,
+    access: Access,
+    target: DisposalTarget,
+) -> Box<dyn Continuation> {
+    Box::new(DisposingCopy {
+        authority,
+        scope,
+        access,
+        target,
+    })
+}
+
+impl Continuation for DisposingCopy {
+    fn kind(&self) -> &'static str {
+        "recovery"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            phase: "dispose",
+            ..Identity::default()
+        }
+    }
+
+    fn resume(self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+        let reservation = match completion {
+            Completion::Resumed => {
+                let needs = one_action_needs();
+                return Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs });
+            }
+            Completion::Reserved(reservation) => reservation,
+            other => return undisposed(execution, other),
+        };
+        let Some(capacity) = Capacity::of(reservation) else {
+            return Next::Done(Err("the disposal's reservation holds no request unit".to_owned()));
+        };
+        let DisposingCopy {
+            authority,
+            scope,
+            access,
+            target,
+        } = *self;
+        let report = Box::new(|execution: &Execution<'_>, recovered: Recovered| {
+            let conditions = recovered.conditions;
+            let (failure, outcome) = match recovered.ended {
+                Ended::Refused(why) => (Some(format!("refused: {why}")), Outcome::Refused(why)),
+                Ended::Unrecorded => (
+                    Some(format!("the disposal of {} was not recorded whole", recovered.operation.as_str())),
+                    Outcome::Disposal { conditions },
+                ),
+                _ => (None, Outcome::Disposal { conditions }),
+            };
+            execution.retain(Arc::new(outcome));
+            Next::Done(failure.map_or(Ok(()), Err))
+        });
+        let settling = Settling::new(authority, scope, access, Some(target), capacity, report);
+        Next::Await(Box::new(settling), Wait::Yield)
     }
 }
 
@@ -1144,12 +1384,7 @@ impl Continuation for Disposing {
                 self,
                 Wait::Reserve {
                     class: Class::Ordinary,
-                    // The targeted cleanup's own storage (D2-RES03).
-                    needs: {
-                        let mut needs = crate::durable::resumable::needs(1);
-                        needs.push((Resource::Structures, Need::new(0, crate::generated::cleanup::SUCCESSOR_BYTES)));
-                        needs
-                    },
+                    needs: one_action_needs(),
                 },
             ),
             Completion::Reserved(mut reservation) => {
@@ -1187,15 +1422,7 @@ impl Continuation for Disposing {
                 );
                 Next::Await(Box::new(cleanup), Wait::Yield)
             }
-            Completion::Stopped | Completion::Retired => {
-                execution.retain(Arc::new(unsettled(Disposition::NotApplied(None))));
-                Next::Done(Ok(()))
-            }
-            Completion::Unreservable(_) => {
-                execution.retain(Arc::new(unsettled(Disposition::NotApplied(None))));
-                Next::Done(Err("the disposal's capacity could never be reserved".to_owned()))
-            }
-            other => Next::Done(Err(format!("the disposal resumed with {other:?}"))),
+            other => undisposed(execution, other),
         }
     }
 }

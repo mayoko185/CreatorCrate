@@ -305,6 +305,11 @@ impl<'a> Write<'a> {
         }
     }
 
+    /// The database generation confirmed when the transaction began.
+    pub fn generation(&self) -> &str {
+        self.generation
+    }
+
     /// The transaction's connection, for tests that execute a statement of
     /// their own inside an attempt.
     #[cfg(test)]
@@ -315,12 +320,12 @@ impl<'a> Write<'a> {
     /// Creates a native record in the `preparing` phase, stamped with the
     /// current generation, before its private directory exists.
     pub fn insert_operation(&self, operation: &NewOperation) -> Result<(), PersistenceError> {
-        self.insert(&operation.fields(), Origin::Native, None)
+        self.insert(self.generation, &operation.fields(), Origin::Native, None)
     }
 
     /// [`Write::insert_operation`] from borrowed fields.
     pub fn insert_native_operation(&self, operation: &OperationFields<'_>) -> Result<(), PersistenceError> {
-        self.insert(operation, Origin::Native, None)
+        self.insert(self.generation, operation, Origin::Native, None)
     }
 
     /// The phase of operation `operation.id`, if it exists, and whether it
@@ -361,17 +366,31 @@ impl<'a> Write<'a> {
         operation: &NewOperation,
         legacy: &str,
     ) -> Result<(), PersistenceError> {
+        self.adopt_legacy_operation_of(self.generation, operation, legacy)
+    }
+
+    /// [`Write::adopt_legacy_operation`] of a record that belongs to
+    /// `generation`: the database's own, or the earlier one the legacy record
+    /// was written in (`legacy::Sources`), which makes the adopted record
+    /// historical from the start.
+    pub fn adopt_legacy_operation_of(
+        &self,
+        generation: &str,
+        operation: &NewOperation,
+        legacy: &str,
+    ) -> Result<(), PersistenceError> {
         if operation.registration_context.is_some() {
             return Err(PersistenceError::Conflict(format!(
                 "{}: an adopted legacy record carries no registration context",
                 operation.id.as_str()
             )));
         }
-        self.insert(&operation.fields(), Origin::Legacy, Some(legacy))
+        self.insert(generation, &operation.fields(), Origin::Legacy, Some(legacy))
     }
 
     fn insert(
         &self,
+        generation: &str,
         operation: &OperationFields<'_>,
         origin: Origin,
         legacy: Option<&str>,
@@ -384,7 +403,7 @@ impl<'a> Write<'a> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
             params![
                 operation.id.as_str(),
-                self.generation,
+                generation,
                 operation.label,
                 operation.project_id,
                 operation.root_label,

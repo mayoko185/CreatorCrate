@@ -211,12 +211,10 @@ export function createProcessingRecoveryEvidenceRepository(db, {
     VALUES (@groupId, @projectId, @operation, @runId, @itemKey, NULL, NULL, @now, @now)
   `);
   const findGroupStmt = db.prepare(`${GROUP_SELECT} WHERE project_id = ? AND group_id = ?`);
-  const listGroupsByProjectStmt = db.prepare(
-    `${GROUP_SELECT} WHERE project_id = ? ORDER BY created_at ASC, group_id ASC`,
-  );
-  const listGroupsByRunStmt = db.prepare(
-    `${GROUP_SELECT} WHERE project_id = ? AND run_id = ? ORDER BY created_at ASC, group_id ASC`,
-  );
+  const countRecordsStmt = db.prepare(`
+    SELECT (SELECT count(*) FROM processing_recovery_mutation_groups WHERE project_id = @projectId) AS groups,
+      (SELECT count(*) FROM processing_recovery_evidence WHERE project_id = @projectId) AS evidence
+  `);
   const markCheckpointStmt = db.prepare(`
     UPDATE processing_recovery_mutation_groups
     SET checkpoint = @checkpoint, checkpoint_at = @now, updated_at = @now
@@ -252,10 +250,6 @@ export function createProcessingRecoveryEvidenceRepository(db, {
   `);
   const assetInProjectStmt = db.prepare('SELECT 1 FROM assets WHERE id = ? AND project_id = ?').pluck();
   const findEvidenceStmt = db.prepare(`${EVIDENCE_SELECT} WHERE e.project_id = ? AND e.evidence_id = ?`);
-  const listEvidenceByProjectStmt = db.prepare(`${EVIDENCE_SELECT} WHERE e.project_id = ? ${EVIDENCE_ORDER}`);
-  const listEvidenceByRunStmt = db.prepare(
-    `${EVIDENCE_SELECT} WHERE e.project_id = ? AND g.run_id = ? ${EVIDENCE_ORDER}`,
-  );
   const listEvidenceByGroupStmt = db.prepare(
     `${EVIDENCE_SELECT} WHERE e.project_id = ? AND e.mutation_group_id = ? ${EVIDENCE_ORDER}`,
   );
@@ -331,12 +325,13 @@ export function createProcessingRecoveryEvidenceRepository(db, {
       return mapGroup(findGroupStmt.get(key.projectId, key.groupId));
     },
 
-    listMutationGroupsByProject(projectId) {
-      return listGroupsByProjectStmt.all(requireProjectId(projectId)).map(mapGroup);
-    },
-
-    listMutationGroupsByRun(projectId, runId) {
-      return listGroupsByRunStmt.all(requireProjectId(projectId), requireOpaqueId(runId, 'runId')).map(mapGroup);
+    /**
+     * How many groups and evidence rows of the project are still here: those
+     * of a running writer, and those native recovery did not take over.
+     * @returns {{ groups: number, evidence: number }}
+     */
+    countUnresolvedRecords(projectId) {
+      return countRecordsStmt.get({ projectId: requireProjectId(projectId) });
     },
 
     /**
@@ -399,15 +394,6 @@ export function createProcessingRecoveryEvidenceRepository(db, {
     findEvidence(projectId, evidenceId) {
       const key = evidenceKey(projectId, evidenceId);
       return mapEvidence(findEvidenceStmt.get(key.projectId, key.evidenceId));
-    },
-
-    /** Every evidence row of the project: rows exist only while unresolved. */
-    listUnresolvedEvidenceByProject(projectId) {
-      return listEvidenceByProjectStmt.all(requireProjectId(projectId)).map(mapEvidence);
-    },
-
-    listEvidenceByRun(projectId, runId) {
-      return listEvidenceByRunStmt.all(requireProjectId(projectId), requireOpaqueId(runId, 'runId')).map(mapEvidence);
     },
 
     listEvidenceByMutationGroup(projectId, groupId) {

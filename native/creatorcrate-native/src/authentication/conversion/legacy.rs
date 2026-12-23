@@ -6,10 +6,11 @@
 //!
 //! The records are read as the outgoing implementation reads them
 //! (`JSON.parse` of the whole file) and accepted only as it accepts them
-//! (`src/auth/auth-state.js`, `src/auth/credential-provider.js`), whatever
-//! their size: the bounded inspection of standing classification is not a
-//! limit here (NAA-WP4-R4). Identity-bearing values are kept exactly as
-//! stored.
+//! (`src/auth/auth-state.js` and `src/auth/credential-provider.js` of the
+//! `outgoing` historical reference,
+//! `tests/native-qualification/historical-reference.mjs`), whatever their
+//! size: the bounded inspection of standing classification is not a limit
+//! here (NAA-WP4-R4). Identity-bearing values are kept exactly as stored.
 
 use std::fs::File;
 use std::io::Read as _;

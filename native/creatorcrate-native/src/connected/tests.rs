@@ -35,6 +35,7 @@ use crate::jobs::resources::Resource;
 use crate::jobs::{self, Limits};
 use crate::lifecycle;
 use crate::persistence::tests::{GENERATION, database};
+use crate::recovery::legacy::adoption::LegacyAdoption;
 
 const SCHEMA: &str = include_str!("../../schema/effects.sql");
 
@@ -83,6 +84,7 @@ impl Site {
             settings: Settings::default(),
             backup_retention: 10,
             prepared: None,
+            legacy_adoption: LegacyAdoption::Dormant,
         }
     }
 
@@ -375,6 +377,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
             settings: Settings::default(),
             backup_retention: 10,
             prepared: None,
+            legacy_adoption: LegacyAdoption::Dormant,
         };
         let code = serve(served, program(), client, &mut err);
         let err = String::from_utf8_lossy(&err).into_owned();
@@ -413,6 +416,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
                 settings: Settings::default(),
                 backup_retention: 10,
                 prepared: None,
+                legacy_adoption: LegacyAdoption::Dormant,
             };
             let code = serve(configuration, program(), client, &mut err);
             (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
@@ -471,6 +475,7 @@ impl Fresh {
             settings: Settings::default(),
             backup_retention: 10,
             prepared,
+            legacy_adoption: LegacyAdoption::Dormant,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let client = Client::Ends(Ends { input: &mut input, out: &mut out, stdio: false });
@@ -1903,6 +1908,7 @@ fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls
                         settings: Settings::default(),
                         backup_retention: 10,
                         prepared: None,
+                        legacy_adoption: LegacyAdoption::Dormant,
                     };
                     let (mut out, mut err) = (Vec::new(), Vec::new());
                     let mut input = reader;
@@ -1931,15 +1937,15 @@ fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls
     }
 }
 
-/// Prepares the installation of the Rust-led deployment qualification
-/// (`tests/native-qualification/rust-led-deployment.mjs`) in this process's
+/// Prepares the installation of the connected authentication qualification
+/// (`tests/native-qualification/connected-authentication.mjs`) in this process's
 /// temporary directory and leaves it there: an enabled installation whose
 /// credential has the outgoing writer's parameters, the application
 /// database initialized from the repository's migrations inside the
 /// installation root, and a projects root. Prints one `DEPLOYMENT_SITE`
 /// JSON line.
 #[test]
-#[ignore = "prepares the Rust-led deployment qualification's installation"]
+#[ignore = "prepares the connected authentication qualification's installation"]
 fn deployment_site() {
     use crate::persistence::initialize::{self, Creation, Installation as Candidate};
     let harness = Harness::hashed(heavy_hash(1 << 14, 8, 1, crate::authentication::service_tests::PASSWORD));
@@ -1959,6 +1965,63 @@ fn deployment_site() {
     println!("DEPLOYMENT_SITE {described}");
     // The fixture's disposable storage, not this test, removes it.
     std::mem::forget(harness);
+}
+
+/// The deployment's composition starts with the legacy recovery records left
+/// where the application reads them; one that takes them over does so once,
+/// before it serves, and a later start finds nothing. A failure to adopt
+/// never refuses a start.
+#[test]
+fn startup_adopts_legacy_records_only_where_the_composition_takes_them_over() {
+    let _turn = turn();
+    let mut site = Site::over(Harness::new(true));
+    site.database = crate::persistence::tests::application_database(&site.scratch, "legacy.db", Some(SCHEMA));
+    let query = |sql: &str| -> i64 { rusqlite::Connection::open(&site.database).unwrap().query_row(sql, [], |row| row.get(0)).unwrap() };
+    let owned = || {
+        (
+            query("SELECT (SELECT count(*) FROM processing_recovery_mutation_groups) + (SELECT count(*) FROM app_meta WHERE key LIKE 'processing.recovery%')"),
+            query("SELECT count(*) FROM native_operations WHERE origin = 'legacy'"),
+        )
+    };
+    rusqlite::Connection::open(&site.database)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO projects (id, title, slug, status, project_type) VALUES (5, 'p', 'p', 'tbd', 'images');
+             INSERT INTO processing_recovery_mutation_groups
+                 (group_id, project_id, operation, run_id, checkpoint, checkpoint_at, created_at, updated_at)
+                 VALUES ('00000001-0000-4000-8000-000000000001', 5, 'convert', 'run', 'replace', '2026-11-20T10:00:00.000Z',
+                         '2026-11-20T10:00:00.000Z', '2026-11-20T10:00:00.000Z');
+             INSERT INTO app_meta (key, value) VALUES
+                 ('processing.recovery_required.v1.project.5', '{\"version\":1,\"since\":\"2026-11-20T10:00:00.000Z\",\"hold\":\"h\"}');",
+        )
+        .unwrap();
+    let run = |legacy_adoption: LegacyAdoption| {
+        reset_stop();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let configuration = Configuration { legacy_adoption, ..site.configuration(GENERATION) };
+        let client = Client::Ends(Ends { input: &mut io::empty(), out: &mut out, stdio: false });
+        let code = serve(configuration, program(), client, &mut err);
+        (code, String::from_utf8_lossy(&err).into_owned())
+    };
+
+    assert_eq!(site.configuration(GENERATION).legacy_adoption, LegacyAdoption::Dormant);
+    let (_, err) = run(LegacyAdoption::Dormant);
+    assert!(err.contains("native database closed") && !err.contains("legacy recovery records"), "{err}");
+    assert_eq!(owned(), (2, 0), "a dormant start changes no legacy record");
+
+    let fail = "CREATE TRIGGER fail BEFORE DELETE ON processing_recovery_mutation_groups BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    rusqlite::Connection::open(&site.database).unwrap().execute_batch(fail).unwrap();
+    let (_, err) = run(LegacyAdoption::Active);
+    assert!(err.contains("stay under legacy ownership until the next start") && err.contains("installation released"), "{err}");
+    assert_eq!(owned(), (2, 0));
+    rusqlite::Connection::open(&site.database).unwrap().execute_batch("DROP TRIGGER fail").unwrap();
+
+    let (_, err) = run(LegacyAdoption::Active);
+    assert!(err.contains("legacy recovery records: 1 groups and 0 gates adopted"), "{err}");
+    assert_eq!(owned(), (0, 1));
+    let (_, err) = run(LegacyAdoption::Active);
+    assert!(!err.contains("legacy recovery records"), "{err}");
+    assert_eq!(owned(), (0, 1));
 }
 
 /// An unsettled Restore's retained original beside the application database

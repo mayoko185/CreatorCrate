@@ -9,6 +9,7 @@ import {
   PROCESSING_RECOVERY_OPERATIONS,
 } from '../src/data/processing-recovery-evidence-repository.js';
 import { createDatabaseFile } from './helpers/database.js';
+import { mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 
 const SHA = 'ab'.repeat(32);
 // Beyond Number.MAX_SAFE_INTEGER (2^53 - 1): a Number round-trip would corrupt these.
@@ -235,8 +236,8 @@ describe('processing recovery evidence repository', () => {
     expect(() => evidence(projectA, g.groupId, { assetId: assetB })).toThrow(InvalidProcessingRecoveryEvidenceError);
     expect(() => evidence(projectA, g.groupId, { assetId: assetB + 1000 })).toThrow(InvalidProcessingRecoveryEvidenceError);
     expect(countRows('processing_recovery_evidence')).toBe(2);
-    expect(repo.listUnresolvedEvidenceByProject(projectA).map((e) => e.assetId)).toEqual([assetA, null]);
-    expect(repo.listUnresolvedEvidenceByProject(projectB)).toEqual([]);
+    expect(unresolvedEvidence(db, projectA).map((e) => e.assetId)).toEqual([assetA, null]);
+    expect(unresolvedEvidence(db, projectB)).toEqual([]);
   });
 
   it('updates lifecycle and observation independently', () => {
@@ -309,10 +310,11 @@ describe('processing recovery evidence repository', () => {
 
     expect(repo.findEvidence(projectB, rowA.evidenceId)).toBeNull();
     expect(repo.findMutationGroup(projectB, gA.groupId)).toBeNull();
-    expect(repo.listUnresolvedEvidenceByProject(projectB)).toEqual([]);
-    expect(repo.listEvidenceByRun(projectB, 'run-1')).toEqual([]);
+    expect(unresolvedEvidence(db, projectB)).toEqual([]);
     expect(repo.listEvidenceByMutationGroup(projectB, gA.groupId)).toEqual([]);
-    expect(repo.listMutationGroupsByRun(projectB, 'run-1').map((g) => g.groupId)).toEqual([gB.groupId]);
+    expect(repo.countUnresolvedRecords(projectA)).toEqual({ groups: 1, evidence: 1 });
+    expect(repo.countUnresolvedRecords(projectB)).toEqual({ groups: 1, evidence: 0 });
+    expect(mutationGroups(db, projectB).map((g) => g.groupId)).toEqual([gB.groupId]);
 
     expect(repo.attachEvidenceIdentity(projectB, rowA.evidenceId, { dev: '1', ino: '2' })).toBe(false);
     expect(repo.updateEvidenceContentProof(projectB, rowA.evidenceId, { expectedSize: 1 })).toBe(false);
@@ -360,10 +362,8 @@ describe('processing recovery evidence repository', () => {
     expect(repo.listEvidenceByMutationGroup(projectA, g1.groupId).map((e) => [e.evidenceId, e.identity]))
       .toEqual([[staged.evidenceId, null], [backup.evidenceId, null]]);
 
-    expect(repo.listEvidenceByRun(projectA, 'run-1').map((e) => e.evidenceId))
-      .toEqual([staged.evidenceId, backup.evidenceId, second.evidenceId]);
-    expect(repo.listMutationGroupsByRun(projectA, 'run-1').map((g) => g.groupId)).toEqual([g1.groupId, g2.groupId]);
-    expect(repo.listMutationGroupsByProject(projectA).map((g) => g.groupId))
+    expect(repo.listEvidenceByMutationGroup(projectA, g2.groupId).map((e) => e.evidenceId)).toEqual([second.evidenceId]);
+    expect(mutationGroups(db, projectA).map((g) => g.groupId))
       .toEqual([g1.groupId, g2.groupId, other.groupId]);
 
     // Advancing to a later checkpoint overwrites; clearing is explicit.
@@ -395,7 +395,7 @@ describe('processing recovery evidence repository', () => {
 
     expect(repo.findEvidence(projectA, row.evidenceId)).toEqual(row);
     expect(repo.findMutationGroup(projectA, g.groupId)).toEqual(savedGroup);
-    expect(repo.listUnresolvedEvidenceByProject(projectA)).toEqual([row]);
+    expect(unresolvedEvidence(db, projectA)).toEqual([row]);
   });
 
   it('deletes only the intended evidence row and never prunes implicitly', () => {
@@ -410,7 +410,7 @@ describe('processing recovery evidence repository', () => {
     }
 
     // Dispensable/missing rows remain until an explicit caller deletes them.
-    expect(repo.listUnresolvedEvidenceByProject(projectA).map((e) => e.evidenceId))
+    expect(unresolvedEvidence(db, projectA).map((e) => e.evidenceId))
       .toEqual([keep.evidenceId, cleaned.evidenceId]);
 
     // A group with remaining evidence cannot be removed.
@@ -419,7 +419,7 @@ describe('processing recovery evidence repository', () => {
     expect(repo.deleteEvidence(projectA, cleaned.evidenceId)).toBe(true);
     expect(repo.deleteEvidence(projectA, cleaned.evidenceId)).toBe(false);
     expect(repo.findEvidence(projectA, cleaned.evidenceId)).toBeNull();
-    expect(repo.listUnresolvedEvidenceByProject(projectA).map((e) => e.evidenceId)).toEqual([keep.evidenceId]);
+    expect(unresolvedEvidence(db, projectA).map((e) => e.evidenceId)).toEqual([keep.evidenceId]);
     expect(repo.findEvidence(projectB, other.evidenceId)).toEqual(other);
     expect(repo.findMutationGroup(projectA, g.groupId)).not.toBeNull();
 
@@ -437,7 +437,7 @@ describe('processing recovery evidence repository', () => {
     const intent = evidence(projectA, g.groupId);
     const critical = evidence(projectA, g.groupId, { lifecycle: 'recovery-critical' });
     const dispensable = evidence(projectA, g.groupId, { lifecycle: 'dispensable' });
-    expect(repo.listUnresolvedEvidenceByProject(projectA).map((e) => [e.evidenceId, e.lifecycle])).toEqual([
+    expect(unresolvedEvidence(db, projectA).map((e) => [e.evidenceId, e.lifecycle])).toEqual([
       [intent.evidenceId, 'intent'],
       [critical.evidenceId, 'recovery-critical'],
       [dispensable.evidenceId, 'dispensable'],
@@ -455,7 +455,7 @@ describe('processing recovery evidence repository', () => {
       throw new Error('abort');
     });
     expect(() => failing()).toThrow('abort');
-    expect(repo.listUnresolvedEvidenceByProject(projectA)).toEqual([]);
+    expect(unresolvedEvidence(db, projectA)).toEqual([]);
     expect(repo.findMutationGroup(projectA, g.groupId).checkpoint).toBeNull();
     expect(db.prepare('SELECT filename FROM assets WHERE id = ?').pluck().get(assetId)).toBe('cover.png');
 

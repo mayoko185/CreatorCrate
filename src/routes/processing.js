@@ -447,6 +447,25 @@ function sendRecoveryRequired(res) {
   return sendError(res, 409, code, message);
 }
 
+// Answers a request for a project whose processing recovery keeps closed: by
+// the outgoing writers' own gate, or by an adopted record that awaits "Accept
+// current files", which only native recovery can tell. While it cannot tell,
+// nothing is processed. True once answered.
+async function refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction) {
+  if (!processingRecoveryGate.isRecoveryRequired(projectId)) {
+    if (!recoveryRestriction) return false;
+    try {
+      if (!await recoveryRestriction(projectId)) return false;
+    } catch {
+      res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
+      sendError(res, 503, 'PROCESSING_RECOVERY_UNCONFIRMED', 'CreatorCrate could not confirm whether recovery restricts this project, so nothing was processed. Try again shortly.');
+      return true;
+    }
+  }
+  sendRecoveryRequired(res);
+  return true;
+}
+
 // Submits the accepted Apply to the application's one processing job
 // authority and resolves with its public job ID. Every path completes with the
 // same `{ result, refreshUrl }` envelope.
@@ -476,7 +495,7 @@ function submitProcessingJob({
   });
 }
 
-function createExecutionHandler({ operation, mode, projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, alreadyCoordinatedProcessingExecutor }) {
+function createExecutionHandler({ operation, mode, projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, recoveryRestriction = null, alreadyCoordinatedProcessingExecutor, onWriterCompleted = null }) {
   const methods = OPERATION_METHODS[operation];
   const jobs = nativeProcessingClient ?? processingJobService;
   return async (req, res, next) => {
@@ -488,9 +507,9 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
       if (project.archived_at || project.status === 'archived') {
         return sendError(res, 409, 'PROJECT_ARCHIVED', 'Archived projects cannot be processed.');
       }
-      // Until a manual scan reconciles the project, neither a Preview nor an
-      // Apply may describe or act on its uncertain files.
-      if (processingRecoveryGate.isRecoveryRequired(projectId)) return sendRecoveryRequired(res);
+      // Until recovery settles the project, neither a Preview nor an Apply may
+      // describe or act on its uncertain files.
+      if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
 
       let { scope, options } = parseExecutionRequest(req.body, {
         operation, projectId, assetRepository, processingPresetService,
@@ -540,9 +559,11 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
             // project gate before the job becomes terminal.
             if (error?.code === 'RECOVERY_REQUIRED') hold.retain();
             else hold.release();
+            onWriterCompleted?.(hold);
             throw error;
           }
           hold.release();
+          onWriterCompleted?.(hold);
           return { result, refreshUrl };
         },
       });
@@ -576,7 +597,12 @@ export function createProcessingRouter({
   processingJobService,
   nativeProcessingClient = null,
   processingRecoveryGate,
+  recoveryRestriction = null,
   alreadyCoordinatedProcessingExecutor,
+  // Hands the recovery evidence a finished job left over to Core (the native
+  // recovery client's `adoptLegacyRecords`). Only a composition that presents
+  // Core's records in place of the evidence gives it.
+  legacyEvidenceHandoff = null,
   applicationLogger = null,
   creationOperationOrchestrator = null,
   // The combined status and detail response allowance; injected only to
@@ -605,6 +631,15 @@ export function createProcessingRouter({
       // Logging is observational and cannot change processing command results.
     }
   };
+  // Never awaited: the job's outcome neither waits for the handoff nor
+  // depends on it. Evidence that is not taken over keeps its owner and its
+  // gate, for the project's next finished job or the next startup.
+  const onWriterCompleted = legacyEvidenceHandoff && ((hold) => {
+    const { projectId, hold: token } = hold.completed();
+    Promise.resolve()
+      .then(() => legacyEvidenceHandoff(projectId, { hold: token }))
+      .catch((error) => logAction('warn', 'processing.evidence.handoff_failed', { projectId, code: error?.code ?? null }, 'diagnostic'));
+  });
   const hasExecutionSurface = projectService
     && assetRepository
     && assetProcessingScopeService
@@ -647,10 +682,10 @@ export function createProcessingRouter({
       if (nativeProcessingClient && !(methods.native === 'legacy-body'
         || typeof assetProcessingService[methods.native] === 'function')) continue;
       router.post(`/projects/:id/assets/processing/${operation}/plan`, createExecutionHandler({
-        operation, mode: 'plan', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingRecoveryGate,
+        operation, mode: 'plan', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingRecoveryGate, recoveryRestriction,
       }));
       router.post(`/projects/:id/assets/processing/${operation}/apply`, createExecutionHandler({
-        operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, alreadyCoordinatedProcessingExecutor,
+        operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, recoveryRestriction, alreadyCoordinatedProcessingExecutor, onWriterCompleted,
       }));
     }
 
@@ -665,8 +700,8 @@ export function createProcessingRouter({
             return sendError(res, 409, 'PROJECT_ARCHIVED', 'Archived projects cannot be processed.');
           }
           // The preview reads and renders a project file; an unresolved
-          // project's files are not rendered until a manual scan.
-          if (processingRecoveryGate.isRecoveryRequired(projectId)) return sendRecoveryRequired(res);
+          // project's files are not rendered until recovery settles them.
+          if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
           const { scope, options } = parseExecutionRequest(req.body, {
             operation: 'watermark', projectId, assetRepository, processingPresetService,
           });

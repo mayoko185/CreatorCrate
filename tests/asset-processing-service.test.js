@@ -51,7 +51,7 @@ import {
   replaceWithForeignFile,
 } from './helpers/processing-fs-races.js';
 import { stagingWorkspaces, stageArtifact, stageNames } from './helpers/processing-staging.js';
-import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
+import { processingRecoveryEvidenceDependencies, mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 import { openTestDatabase } from './helpers/database.js';
 
 // Live SMB timeline (as modelled for Watermark and archives): a file's creating descriptor
@@ -4510,8 +4510,8 @@ describe('asset processing service', () => {
     const RUN = 'convert-evidence-run';
     const progress = (jobId = RUN) => Object.assign(() => {}, { jobId });
     const repository = () => createProcessingRecoveryEvidenceRepository(db);
-    const rows = () => repository().listUnresolvedEvidenceByProject(project.id);
-    const groups = () => repository().listMutationGroupsByProject(project.id);
+    const rows = () => unresolvedEvidence(db, project.id);
+    const groups = () => mutationGroups(db, project.id);
     const relative = (p) => path.relative(projectDir, p).split(path.sep).join('/');
     const isPrivate = (p) => String(p).includes('.creatorcrate-convert-staging');
     const convertWorkspaces = () => stagingWorkspaces(projectDir, '.creatorcrate-convert-');
@@ -6371,8 +6371,8 @@ describe('asset processing service', () => {
       evidenceRepository = createProcessingRecoveryEvidenceRepository(db);
     });
 
-    const groups = () => evidenceRepository.listMutationGroupsByProject(project.id);
-    const evidenceRows = () => evidenceRepository.listUnresolvedEvidenceByProject(project.id);
+    const groups = () => mutationGroups(db, project.id);
+    const evidenceRows = () => unresolvedEvidence(db, project.id);
     const rowsByRole = () => Object.fromEntries(evidenceRows().map((row) => [row.artifactRole, row]));
     const workspacePath = () => path.join(projectDir, PROMPT_WORKSPACE);
 

@@ -107,7 +107,7 @@ describe('processing job service', () => {
       error: { code: 'PROCESSING_RECOVERY_REQUIRED' },
     });
     expect(Object.keys(job.error).sort()).toEqual(['code', 'message']);
-    expect(job.error.message).toMatch(/Inspect the project folder/);
+    expect(job.error.message).toMatch(/Review Recovery Details/);
     expect(JSON.stringify(job)).not.toContain('secret');
   });
 

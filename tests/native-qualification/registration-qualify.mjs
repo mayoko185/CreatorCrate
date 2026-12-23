@@ -132,9 +132,20 @@ async function main() {
   const replay = attempt(toRequest(round1));
   check('an exact duplicate request replays the receipt without registering again',
     replay.replayed === true && domainCalls === 1 && artifacts('a') === 2 && JSON.stringify(replay.reply) === JSON.stringify(committed.reply));
+  // Recording a plan protects nothing; only its admission does. Every item
+  // that holds an outcome keeps the protection recorded with it, and the plan
+  // nothing ever admitted keeps having none.
   const settledState = await worker.send(`show ${batch}`);
-  check('settlement keeps every effect record and its pending protection',
-    settledState.phase === 'executing' && settledState.items.every((i) => i.pending) && settledState.items[0].state === 'applied');
+  const standing = (state) => state.items.map((i) => [i.ordinal, i.state, i.pending]);
+  const consequential = [[0, 'applied', true], [1, 'applied', true], [2, 'uncertain', true], [3, 'not_applied', true]];
+  check('settlement keeps every recorded outcome and its pending protection',
+    settledState.phase === 'executing' && JSON.stringify(standing(settledState).slice(0, 4)) === JSON.stringify(consequential),
+    JSON.stringify(standing(settledState)));
+  check('the plan never admitted stays planned and unprotected, before the round and after it',
+    settledState.items.length === 5 && [shown, settledState].every((state) => (
+      JSON.stringify(standing(state)[4]) === '[4,"planned",false]' && state.items[4].registered_round === null)));
+  check('settling the round changed no item\'s state or protection',
+    JSON.stringify(standing(settledState)) === JSON.stringify(standing(shown)));
 
   console.log('== a later round for an effect that became eligible');
   await worker.send(`resolve ${batch} 2 applied`);

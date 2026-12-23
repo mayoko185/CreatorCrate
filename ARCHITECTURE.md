@@ -60,6 +60,95 @@ operation, tests and qualification probes alike (§8).
 The supported platforms stay native Linux and Docker, including Docker on
 Windows ([DEPLOYMENT.md](docs/native/DEPLOYMENT.md#supported-targets)).
 
+**Permanent native recovery (MR-1-WP6; uncommitted, not accepted, awaiting
+independent review and the user's manual verification).** Recovery of
+interrupted processing belongs to Core:
+
+- *Records.* The Node.js processing writers still record their evidence and
+  hold the project's recovery gate while they run
+  (`processing-recovery-evidence-recorder.js`,
+  `processing-recovery-gate-repository.js`). Core takes both over when it
+  starts, in the stage of a Restore, and after each finished writer
+  (`legacyEvidenceHandoff` of the processing router, never awaited). What it
+  cannot take over stays unchanged and keeps its project's gate.
+- *Composition.* The connected session belongs to the process. Each
+  application graph builds its own pending-path reader, recovery client and
+  handoff over it (`src/native/connected-recovery.js`), bound to the
+  generation of that graph's database. Building them asks Core nothing. A
+  replaced graph's client refuses every request, because its database is
+  closed.
+- *Coordination.* Recovery takes no project operation coordination. Every
+  caller that could invalidate a path recovery still has to settle checks the
+  pending-path protection instead
+  ([callers and ordering](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation));
+  asset actions and Auto Rename then answer `409 NATIVE_PATH_PENDING`.
+- *Recovery Details* (`routes/processing-recovery.js`) presents Core's
+  records and decisions. A listing names its database opaquely, and every
+  request that continues or decides on it must name the same one. Beside
+  them it counts the records Core has not taken over, which offer no action.
+- *Processing* stays closed for a project while the outgoing gate remains or
+  an adopted record awaits "Accept current files".
+- *Scans* synchronize the asset index only. A scan settles recovery solely
+  for the reconciliation Core requested.
+
+*Since (recorded by MR-1-WP7):* MR-1-WP6 with its correction MR-1-WP6-C1 is
+formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, and still
+uncommitted.
+
+**Automatic recovery resumption (MR-1-WP7, K4; uncommitted, not accepted,
+awaiting independent review and rendered or manual verification).** Core takes
+up unfinished recovery again by itself, at each start and while it runs. No
+page, click or request is involved (`recovery/automatic.rs`):
+
+- *What.* Everything "Check again" would do for a project that is not archived,
+  through the same code, ownership, permits and recording. Core first proves,
+  as the web application does for a click, that the project's folder is its
+  own. What needs a person stays with the person: rescans, Keep, Accept,
+  disposal and the retry of a refused registration.
+- *When.* Storage that does not answer, a busy database, capacity in use and an
+  operation another job owns are tried again after a growing, capped pause.
+  Contradictions, missing authority and open decisions are not, until the
+  records or the project change. The reason comes from typed conditions, never
+  from message text.
+- *Beside other work.* Storage is proven on a thread of its own first. An
+  attempt takes no place in the job queue and no project grant, and gives way
+  to a Restore and to a user's action on the same operation.
+- *State.* The records are the only durable state. Pauses are kept in memory,
+  bounded, and belong to one database generation.
+
+"Check again" and the page's own refresh are unchanged. The web application
+never retried recovery by itself, so nothing was retired there (MR-D13).
+
+*Since (recorded by MR-1-WP8):* the user formally accepted MR-1-WP7 with its
+correction MR-1-WP7-C1, ACCEPTED WITH ASSIGNED RECEIVERS, still uncommitted.
+Two limits stay open with their receivers: a storage call that never returns
+occupies a worker (MR-1-WP7-N1, priority H), and the memory of attempts is
+bounded but not reserved in the resource ledger (MR-1-WP7-N2, priority C).
+
+**Standing of Stage 1 (MR-1-WP8; executed, uncommitted, not accepted).** The
+connected recovery above is qualified on its final worker and in a candidate
+runtime image
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-1-wp8--final-worker-qualification-and-documentation-reconciliation)).
+That is neither cumulative L1 acceptance nor production activation. Still open
+or undecided: MR-WP1-Q1 (MR-D14 is not approved), an automatic restart of the
+worker (DBF-D3), L1 step G, the integrated resource measurement (RS-01, C-R1),
+full NAA-A01, production-image and SMB qualification (priority H), and the
+original installation's stuck Recovery Report. Native processing and category
+work stay uncomposed.
+
+*Since (recorded by MR-1-CLOSE-01):* after the final independent cumulative
+review MR-1-CUM-R1 (PASS WITH ASSIGNED RECEIVERS), the user formally accepted
+MR-1-WP8 and the cumulative Stage 1 (MR-D01), each ACCEPTED WITH ASSIGNED
+RECEIVERS
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-1-close-01--formal-stage-1-acceptance-and-documentation-closeout)).
+This is development acceptance only, and everything named above as open or
+undecided stays so. The development checkpoint is prepared, uncommitted, and
+awaits separate commit and push authorizations.
+
+The former Node recovery (evidence refresh and cleanup, the manual-scan
+acceptance and the legacy Recovery Details) is retired
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-1-wp6--permanent-connected-recovery-and-legacy-recovery-retirement)).
+
 Superseded Node backend implementations are retired progressively
 ([MR-D13](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)). When a
 responsibility has been permanently transferred to Core and safely integrated,
@@ -129,11 +218,12 @@ planned target, not the running system. Three things are kept distinct:
   store, native recovery, legacy import and recovery communication are
   described in
   [NATIVE-ARCHITECTURE.md](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation).
-  Their Node seams (pending-path fences, the project operation coordinator
-  in the project service, and the `createApp` option
-  `nativeRecoveryComposition` with its native Recovery Details mode) are
-  optional dependencies that the production composition does not supply; the
-  candidate schema is not a migration. The worker runs only in isolated
+  *Superseded for recovery (MR-1-WP6; see "Permanent native recovery" above):*
+  the application composes native recovery, and the statements of this list
+  that no recovery path uses the worker describe the time before it. Native
+  processing stays a seam only (`createProcessing` of the `createApp` option
+  `nativeRecoveryComposition`), which no deployment supplies; the candidate
+  schema is not a migration. The worker's processing execution runs only in isolated
   execution: the explicit qualification commands in
   [DEPLOYMENT.md](docs/native/DEPLOYMENT.md#qualifying-the-worker), isolated
   native persistence and mixed-process qualification, and isolated
@@ -188,12 +278,15 @@ planned target, not the running system. Three things are kept distinct:
   operation's round from its durable records alone, under the job's
   ownership, requesting an unconfirmed historical round again (DBF-P1-E2D-B1,
   REG-03), which a recovery job can enter as an independent job of its own
-  under the operation's exact ownership, with protected capacity sized from
-  the records beforehand and no project grant, handing the complete
-  registration standing of every round on (DBF-P1-E2D-B2-WP1, accepted
-  within its verified scope), and after which one shared cleanup
-  continuation, for live and recovered registrations alike, restores,
-  removes, disposes of and settles what the records authorize, each action
+  under the operation's exact ownership, with protected capacity reserved
+  beforehand and no project grant, handing the complete registration
+  standing of every round on (DBF-P1-E2D-B2-WP1, accepted within its
+  verified scope). That capacity covers the one physical outcome a
+  recovered settlement can have issued and not yet recorded, never one for
+  each item or capture of the operation, so no history is too large to be
+  entered (MR-1-WP2, accepted). After registration
+  one shared cleanup continuation, for live and recovered registrations
+  alike, restores, removes, disposes of and settles what the records authorize, each action
   under a permit for exactly that action and recorded as an exact
   transition through the write owner (DBF-P1-E2D-B2-WP2, accepted within
   its verified scope; its standing overlay and lost planning confirmation
@@ -361,8 +454,8 @@ planned target, not the running system. Three things are kept distinct:
   for this database generation's native generated operations
   (DBF-P1-E2D-B2-WP3-C1, its components accepted within their verified
   scope; closed by DBF-P1-E2D-B2-WP3-C2; E2D-B2 cumulatively accepted and
-  closed by the user after E2D-B2-WP3-C2-R1): "Check again" runs its synchronous pass over everything else,
-  then enters each such operation as a child job, bounded only by the
+  closed by the user after E2D-B2-WP3-C2-R1): "Check again" first recovers
+  everything else, then enters each such operation as a child job, bounded only by the
   protected share left free (REC-01; no count of its own), and joins them
   all. The engine keeps a job with a running child non-terminal, however
   its own work ended (failure, panic, a retirement's drain), so Node's
@@ -373,10 +466,22 @@ planned target, not the running system. Three things are kept distinct:
   executions are classified in the continuations, and what an action
   establishes once issued is written into storage reserved before it. The
   live composition is not activated, so Archive still runs as its
-  synchronous body; recovery of other operations still runs on its own
-  connection, deciding registration authority from the complete standing
-  of every round rather than from receipts alone, as the shared cleanup
-  does. Retirement beginning interrupts no write attempt; once its drain
+  synchronous body. A native operation that is neither generated nor a
+  category's, which production never makes, is still recovered
+  synchronously on its own connection, deciding registration authority from
+  the complete standing of every round rather than from receipts alone, as
+  the shared cleanup does. *Recovery execution (MR-1-WP3, dormant,
+  accepted with assigned receivers):* no recovery action holds a worker
+  while it waits at its gate, for the database or for capacity. Keep,
+  acknowledgement, a reconciliation request and its settlement are decided
+  on the records alone, under the ownership of their one operation and, in a
+  gated session, without the project grant; what they record is read,
+  compared and written in one transaction of the write owner. An adopted
+  legacy operation is recovered in the check's job by planning, admitting,
+  acting and recording steps, each write an exact transition, under the
+  operation's ownership and the project grant, which the check gives up only
+  once those operations are done; its explicit disposal is the same recovery
+  restricted to one copy. Retirement beginning interrupts no write attempt; once its drain
   has ended, a write attempt still under way stops, observing the drain's
   end itself, whether the client stays connected or not, between the items
   of its substantial loops and, through SQLite's progress handler, within
@@ -1374,9 +1479,9 @@ independent review pending; WP6 not accepted).* No Rust source changed.
     (MR-0A-WP2):* a start without the channel is always refused, before
     anything is read, and that examination is removed.
   - The conversion sentinel is unchanged.
-  - `main({ createNativeComposition })` lets a host-launched qualification
-    frontend supply the isolated native processing and recovery
-    composition. Ordinary startup supplies none.
+  - Each application graph composes native recovery over the host's session
+    (MR-1-WP6, not accepted). `main()` takes no composition: native
+    processing cannot be supplied to a hosted start.
 - **Request isolation.** A status query caused by a web request is never
   shared with another request (`job-delivery.js` `query`).
 - **Keyed category creation.** The request's exact ticket and canonical
@@ -7044,7 +7149,13 @@ Inside the lock:
 5. Hand the **complete snapshot** to `reconcileScannedAssets` for a single
    atomic transaction: insert new paths, restore and update existing ones,
    and mark undiscovered paths missing. No database transaction is held
-   while walking the directory.
+   while walking the directory. With native recovery composed (dormant), a
+   path an unsettled native operation protects is left as recorded. The
+   protection is read before the walk and again inside this transaction,
+   which is then IMMEDIATE: native work may begin or settle during a walk, so
+   the project coordination alone does not keep the two apart. A scan
+   requested by native recovery exempts only the items it names, validated at
+   both moments, and reconciles nothing if they changed.
 6. Optionally apply automatic primary-image selection, which is fail-closed:
    any non-automatic (or unrecognized) provenance on an existing primary
    image is treated as manual and left alone.
@@ -8448,7 +8559,8 @@ permanent connected composition composes no native recovery: B12's historical
 Recovery Details presentation was verified after a restart into the native
 qualification composition with the preserved L3 frontend build, so continuous
 adoption and presentation in the permanent composition stay with subsequent
-native recovery integration qualification. Second, every applicable Settings
+native recovery integration qualification (implemented by MR-1-WP6, not
+accepted). Second, every applicable Settings
 page request repeats the full integrity validation of each listed Backup
 (L4-WP3-D04), which is slow for large, uncached Backups; its improvement is
 assigned to the approved post-L4 roadmap reassessment. Cumulative DBF-L4 is
@@ -9259,7 +9371,7 @@ Manual Refresh creates no Processing job, invokes no Apply and performs no
 filesystem scan. The separate `rescanProjectAssetsAfterApply()` behavior remains:
 completed Rename, Convert and Watermark run their existing automatic scan POST
 before starting the shared GET; Image Workflow Editor and Archives do not gain
-an automatic scan. Processing-triggered scans do not clear the manual-recovery
+an automatic scan. No scan clears the processing recovery
 gate. Refresh does not alter Apply eligibility, archived restrictions or recovery
 authority; it displays the server's current asset index.
 

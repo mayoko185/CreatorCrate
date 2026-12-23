@@ -14,7 +14,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
-import { closeDatabase } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
+import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
@@ -622,6 +623,85 @@ describe('settings — backup management HTTP', () => {
       expect(res.headers.location).toBe('/settings/backups?notice=restore_success');
       expect(replacedDb).not.toBeNull();
       try { replacedDb?.close(); } catch {}
+    });
+  });
+
+  // ─── Restore POST — refusals of the native worker ─────────────────────────
+
+  describe('restore POST — native refusals', () => {
+    const UNSETTLED = 'There are unsettled recovery records that this backup does not contain in their current state.';
+    let adopted;
+
+    async function restoreRefused(service) {
+      const backup = await backupService.createBackup(db);
+      const projectId = insertProject(db, 'Kept by the refusal');
+      adopted = null;
+      const refusing = createApp(
+        { appName: APP_NAME, db, projectsRoot },
+        {
+          backupService: { ...backupService, ...service },
+          hostedDatabase: backupService.hostedDatabase,
+          maintenanceState,
+          appDataRoot,
+          databasePath,
+          onDatabaseReplaced: (attached) => { adopted = attached; },
+          authConfig: AUTH_CONFIG,
+        },
+      );
+      const session = await authenticate(refusing);
+      const response = await session.agent.post(`/settings/backups/${backup.filename}/restore`)
+        .type('form').send({ _csrf: session.csrfToken }).expect(302);
+      const serving = adopted ?? db;
+      expect(serving.prepare('SELECT title FROM projects WHERE id = ?').pluck().get(projectId)).toBe('Kept by the refusal');
+      expect(backupActivityRecords(serving).filter(({ event }) => event === 'backup.restored')).toEqual([]);
+      expect(maintenanceState.active).toBe(false);
+      expect(fs.existsSync(`${databasePath}.restoring`)).toBe(false);
+      return response.headers.location;
+    }
+    const refusedPreparation = (refusal) => ({
+      prepareRestore: async () => ({ operation: 'restore_prepare', outcome: 'refused', refusal, detail: 'SECRET_WORKER_DETAIL' }),
+    });
+    // A refused installation retires the preparation and serves the original.
+    const refusedInstallation = (outcome, refusal) => ({
+      installRestore: async (token) => {
+        const original = openDatabase(databasePath);
+        const generation = readCreationGeneration(original);
+        closeDatabase(original);
+        await backupService.discardRestore({ token });
+        return { operation: 'restore_install', outcome, refusal, generation };
+      },
+    });
+    afterEach(() => { if (adopted?.open) closeDatabase(adopted); });
+
+    it('explains unsettled recovery records the backup omits, and where to resolve them', async () => {
+      expect(await restoreRefused(refusedPreparation('unsettled_omitted'))).toBe('/settings/backups?notice=restore_unsettled_recovery');
+      const page = await agent.get('/settings/backups?notice=restore_unsettled_recovery').expect(200);
+      expect(page.text).toContain('the database was left unchanged');
+      expect(page.text).toContain(UNSETTLED);
+      expect(page.text).toContain('Resolve them in Recovery Details on the Assets page of each affected project, then restore this backup again.');
+      expect(page.text).not.toContain('unsettled_omitted');
+    });
+
+    it('explains them as well when only the installation found them', async () => {
+      expect(await restoreRefused(refusedInstallation('refused', 'unsettled_omitted'))).toBe('/settings/backups?notice=restore_unsettled_recovery');
+      expect(adopted).not.toBeNull();
+    });
+
+    it.each([
+      ['invalid', 'restore_failed'], ['not_found', 'restore_failed'], ['other_workspace', 'restore_failed'],
+      ['historical_conflict', 'restore_failed'], ['retained_missing', 'restore_failed'], ['workspace_inaccessible', 'restore_failed'],
+      ['busy', 'restore_conflict'], ['preparation_held', 'restore_conflict'], ['unsupported', 'restore_unavailable'],
+    ])('keeps the notice of a preparation refused as %s', async (refusal, notice) => {
+      expect(await restoreRefused(refusedPreparation(refusal))).toBe(`/settings/backups?notice=${notice}`);
+      const page = await agent.get(`/settings/backups?notice=${notice}`).expect(200);
+      expect(page.text).not.toContain(UNSETTLED);
+    });
+
+    it.each([
+      ['refused', 'conflict', 'restore_conflict'], ['refused', 'frontend_open', 'restore_conflict'],
+      ['refused', 'historical_conflict', 'restore_failed'], ['recovered', null, 'restore_failed'],
+    ])('keeps the notice of an installation %s as %s', async (outcome, refusal, notice) => {
+      expect(await restoreRefused(refusedInstallation(outcome, refusal))).toBe(`/settings/backups?notice=${notice}`);
     });
   });
 

@@ -1,8 +1,10 @@
-//! The application-defined SQL functions: `cc_js_lower` (`src/db.js`) and
-//! `is_project_option_catalogue_v1_valid` (`src/db.js` over
-//! `src/services/project-option-catalogue-v1.js`), with the results the
-//! JavaScript definitions give for the values better-sqlite3 delivers to
-//! them, returned to SQLite as better-sqlite3 returns those results.
+//! The application-defined SQL functions: `cc_js_lower`, which the
+//! application's own connections register too (`src/db.js`), and
+//! `is_project_option_catalogue_v1_valid`, which only migration 034 calls
+//! and only the initializer registers ([`super::catalogue`]). Both give the
+//! results of their JavaScript definitions for the values better-sqlite3
+//! delivers to them, returned to SQLite as better-sqlite3 returns those
+//! results.
 //!
 //! **Values.** better-sqlite3 passes NULL as `null`, INTEGER and REAL as a
 //! JavaScript number (an INTEGER converted to the nearest double), TEXT as a
@@ -50,7 +52,7 @@ fn js_lower(value: ValueRef<'_>) -> Option<String> {
     Some(text.to_lowercase())
 }
 
-/// `Number(isProjectOptionCatalogueV1SerializedValid(serialized))`: 1.0 or
+/// Whether a value is a valid serialized catalogue ([`catalogue`]): 1.0 or
 /// 0.0, REAL as better-sqlite3 returns every number. Only TEXT is a string.
 fn catalogue_v1_valid(value: ValueRef<'_>) -> f64 {
     match value {

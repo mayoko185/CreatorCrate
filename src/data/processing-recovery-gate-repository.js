@@ -8,9 +8,10 @@ import { createAppMetaRepository } from './app-meta-repository.js';
  * leaves the project's files in a state the asset index may not describe.
  * One small row per affected project
  * (`processing.recovery_required.v1.project.<id>`) blocks processing
- * Preview/Apply for that project until a successful manual scan of it. The row
- * is durable so a process restart cannot silently reopen processing on
- * uncertain files. Project IDs are AUTOINCREMENT and never reused, so a row
+ * Preview/Apply for that project until native recovery adopts it with the
+ * evidence the job left. A row it cannot adopt stays, and keeps the project
+ * gated. The row is durable so a process restart cannot silently reopen
+ * processing on uncertain files. Project IDs are AUTOINCREMENT and never reused, so a row
  * left by a deleted project can never gate another one.
  *
  * The row is written ahead: a processing job holds it before touching any file
@@ -18,6 +19,12 @@ import { createAppMetaRepository } from './app-meta-repository.js';
  * An unresolved rollback therefore never depends on a later write succeeding;
  * the gate is already durable, and a failed removal or a crash mid-job leaves
  * the project gated rather than open.
+ *
+ * The row is also the running job's lease on the project's recovery evidence:
+ * every job that records any holds it from before its first record until after
+ * its last, and none starts while a row exists. Native recovery takes evidence
+ * over only from a writer that finished, which it verifies against this row
+ * (native/creatorcrate-native/src/recovery/legacy/adoption.rs).
  */
 
 const PROJECT_KEY_PREFIX = 'processing.recovery_required.v1.project.';
@@ -41,7 +48,6 @@ export function createProcessingRecoveryGateRepository(db, {
   appMetaRepository = null, now = () => new Date(),
 } = {}) {
   const appMeta = appMetaRepository ?? createAppMetaRepository(db);
-  const deleteKeyStmt = db.prepare('DELETE FROM app_meta WHERE key = ?');
   const deleteKeyValueStmt = db.prepare('DELETE FROM app_meta WHERE key = ? AND value = ?');
   // Rows written ahead by this process's running jobs, by project. Only the
   // exact row a live job wrote is exempt from gating; after the job settles,
@@ -65,7 +71,8 @@ export function createProcessingRecoveryGateRepository(db, {
     holdForProcessing(projectId) {
       const key = projectKey(projectId);
       if (heldRows.has(projectId) || appMeta.getValue(key) !== undefined) throw recoveryRequiredError();
-      const value = JSON.stringify({ version: 1, since: now().toISOString(), hold: randomUUID() });
+      const token = randomUUID();
+      const value = JSON.stringify({ version: 1, since: now().toISOString(), hold: token });
       appMeta.setValue(key, value);
       heldRows.set(projectId, value);
       let open = true;
@@ -89,14 +96,16 @@ export function createProcessingRecoveryGateRepository(db, {
           open = false;
           heldRows.delete(projectId);
         },
+        // The finished writer, named by the hold its row carried; null while
+        // it may still record evidence.
+        completed() {
+          return open ? null : { projectId, hold: token };
+        },
       };
     },
-    // A running job's own row is never cleared from under it. A failed delete
-    // throws, so no caller can report the gate as cleared.
-    clearRecoveryRequired(projectId) {
-      const key = projectKey(projectId);
-      if (heldRows.has(projectId)) return false;
-      return deleteKeyStmt.run(key).changes > 0;
+    /** Whether a processing job of this process holds the project now. */
+    isHeld(projectId) {
+      return heldRows.has(projectId);
     },
   };
 }

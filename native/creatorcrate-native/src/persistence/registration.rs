@@ -894,9 +894,9 @@ impl Standings {
     }
 }
 
-/// The bounded facts of an operation's records that size the obligation of
-/// recovering it, read with aggregates only: no item, registration context,
-/// plan or detail is materialized to size it.
+/// The bounded facts of an operation's records its recovery is entered from
+/// and revalidated against, read with aggregates only: no item, registration
+/// context, plan or detail is materialized for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub label: String,
@@ -911,8 +911,9 @@ pub struct Extent {
     pub items: usize,
     /// The members of its current round.
     pub members: usize,
-    /// The captures whose incumbent it retains (applied or uncertain): each
-    /// one's restoration or disposal records one further outcome.
+    /// The captures that took an incumbent (applied or uncertain), those
+    /// already restored or disposed of included: each one's restoration or
+    /// disposal is recorded before the next is issued.
     pub retained: usize,
 }
 

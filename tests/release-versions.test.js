@@ -205,6 +205,7 @@ describe('Settings version presentation', () => {
   // handshake identity, which it keeps after the connection ends.
   const coreConnection = (state, version) => ({
     state,
+    recovery: true,
     identity: Object.freeze({
       protocol: 3, name: 'creatorcrate-native-worker', version, target: 'x86_64-unknown-linux-musl', profile: 'release',
     }),
@@ -241,7 +242,7 @@ describe('Settings version presentation', () => {
   });
 
   it('presents no running Core for a connection without a readiness state', async () => {
-    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: { identity: { version: '0.3.1' } } }));
+    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: { recovery: true, identity: { version: '0.3.1' } } }));
     expect(running((await agent.get('/settings').expect(200)).text)).toBe('Not connected');
   });
 

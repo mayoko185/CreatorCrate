@@ -13,3 +13,21 @@ export function processingRecoveryEvidenceDependencies(db, { repository } = {}) 
     }),
   };
 }
+
+const idsOf = (db, table, column, projectId) => db.prepare(
+  `SELECT ${column} FROM ${table} WHERE project_id = ? ORDER BY created_at, ${column}`,
+).pluck().all(projectId);
+
+// Everything the writers left of one project, oldest first, as the repository
+// reads each row. The application itself reads only what one group holds.
+export function mutationGroups(db, projectId) {
+  const repository = createProcessingRecoveryEvidenceRepository(db);
+  return idsOf(db, 'processing_recovery_mutation_groups', 'group_id', projectId)
+    .map((id) => repository.findMutationGroup(projectId, id));
+}
+
+export function unresolvedEvidence(db, projectId) {
+  const repository = createProcessingRecoveryEvidenceRepository(db);
+  return idsOf(db, 'processing_recovery_evidence', 'evidence_id', projectId)
+    .map((id) => repository.findEvidence(projectId, id));
+}

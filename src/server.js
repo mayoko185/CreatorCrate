@@ -271,12 +271,11 @@ async function connectHostAuthority(channelValue) {
 /**
  * Starts the web application under CreatorCrate Core, its only supported
  * launcher (`creatorcrate-native-worker --serve`; `pnpm start` and `pnpm dev`
- * run it). `createNativeComposition({ db, connection })` supplies the isolated
- * native processing and recovery composition (`createApp`'s
- * `nativeRecoveryComposition`) over the host's own session; only qualification
- * frontends pass it, and nothing activates it in production.
+ * run it). The host's session is connected once, here, and outlives every
+ * application graph; each graph composes its own native recovery over it
+ * (src/native/connected-recovery.js).
  */
-export async function main({ createNativeComposition = null } = {}) {
+export async function main() {
   // Core is the only application authority. Without its channel nothing is
   // read, opened or created, so this process can never compete with, or stand
   // in for, the installation's owner.
@@ -376,18 +375,6 @@ export async function main({ createNativeComposition = null } = {}) {
     throw err;
   }
 
-  let nativeComposition = null;
-  if (createNativeComposition) {
-    try {
-      nativeComposition = await createNativeComposition({ db, connection: hosted.connection });
-    } catch (err) {
-      closeDatabase(db);
-      console.error(`Native composition error: ${err instanceof Error ? err.message : String(err)}`);
-      await endHostSession();
-      process.exit(1);
-    }
-  }
-
   // Phase 11.2: shared maintenance boundary so the 503 middleware, health
   // endpoint, and settings router all see the same flag.
   const maintenanceState = { active: false };
@@ -437,7 +424,6 @@ export async function main({ createNativeComposition = null } = {}) {
       nativeAuthority: hosted.authority,
       nativeConnection: hosted.connection,
       nativeAuthEnabled: hosted.standing.enabled,
-      ...(nativeComposition ? { nativeRecoveryComposition: nativeComposition } : {}),
       assetManifest,
       assetMode: resolveAssetMode(config.nodeEnv),
       comicRuntime,

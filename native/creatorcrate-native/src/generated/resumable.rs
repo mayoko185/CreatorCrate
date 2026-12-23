@@ -1665,10 +1665,12 @@ mod structure {
     /// beyond the whole protected share for its members and rounds alone,
     /// is reserved by the protected entry (`registration::needs`,
     /// `Class::Entry`) and by an ordinary Retry from the production
-    /// capacities, its outcome need still one outcome per retained capture.
-    /// Releasing it gives every share back whole.
+    /// capacities. D2-HIST03: so is one retaining more captures than either
+    /// share has outcomes, since its settlement holds one outcome at a time.
+    /// A live execution of as many items is still sized by them. Releasing it
+    /// gives every share back whole.
     #[test]
-    fn a_large_historical_entry_is_not_refused_for_its_members_or_rounds() {
+    fn a_large_historical_entry_is_not_refused_for_its_items_captures_or_rounds() {
         use crate::jobs::resources::Ledger;
         use crate::jobs::{Class, Need};
 
@@ -1676,33 +1678,22 @@ mod structure {
         let protected = capacities.get(Resource::Structures).protected.bytes;
         let ledger = std::sync::Arc::new(Ledger::new(capacities, || {}));
         let items = 9_000_000usize;
-        let extent = crate::persistence::registration::Extent {
-            label: "Archive".to_owned(),
-            phase: "attention".to_owned(),
-            round: u32::try_from(items).unwrap(),
-            permit: Some("ab".repeat(16)),
-            native: true,
-            current_generation: true,
-            items,
-            members: 1,
-            retained: 2,
-        };
         assert!(
             provisional::further_round_bytes(items as u64, items as u64) > protected,
             "D2-C1 claimed more than the protected share for its members and rounds"
         );
-        let needs = crate::generated::registration::needs(&extent);
+        let needs = crate::generated::registration::needs();
         let need = |resource: Resource| {
             needs.iter().filter(|(r, _)| *r == resource).fold(Need::default(), |sum, (_, need)| {
                 Need::new(sum.count + need.count, sum.bytes + need.bytes)
             })
         };
         assert_eq!(need(Resource::Structures), Need::new(0, RECOVERED_STRUCTURE_BYTES));
-        let outcomes = crate::durable::resumable::needs(2)
-            .into_iter()
-            .filter(|(r, _)| *r == Resource::Outcomes)
-            .fold(Need::default(), |sum, (_, need)| Need::new(sum.count + need.count, sum.bytes + need.bytes));
-        assert_eq!(need(Resource::Outcomes), outcomes, "the existing outcome requirement is kept");
+        assert_eq!(need(Resource::Outcomes), Need::new(1, crate::durable::RECORDED_ITEM_BYTES));
+        for class in [Class::Entry, Class::Ordinary] {
+            let live = ledger.reserve(class, &crate::durable::resumable::needs(items));
+            assert!(live.is_err_and(|exhausted| exhausted.never), "a live execution reserves for every item");
+        }
         let entry = ledger.reserve(Class::Entry, &needs).expect("the protected entry is reserved");
         let retry = ledger.reserve(Class::Ordinary, &needs).expect("an ordinary Retry is reserved");
         assert_eq!(ledger.in_use(Resource::Structures), Need::new(0, 2 * RECOVERED_STRUCTURE_BYTES));

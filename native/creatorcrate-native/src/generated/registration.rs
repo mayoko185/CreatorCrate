@@ -89,7 +89,8 @@
 //! ([`Register::recovered`]): no execution state, output result or held
 //! directory exists for it, and none is made up. It is given the job's
 //! ownership of exactly that operation, its kind, the database request unit
-//! and the outcome capacity of the incumbents it retains ([`Recovering`]).
+//! and the outcome capacity of its settlement ([`Recovering`],
+//! [`RECOVERED_OUTCOMES`]).
 //! Its first write, attempted by the write owner as settlement like every
 //! other, establishes the round from the records under that ownership and
 //! changes nothing else: the operation's current round and permit, the
@@ -109,8 +110,8 @@
 //! a recorded refusal as refused (only the explicit retry requests it again,
 //! so nothing here attempts it twice), anything unauthorized or contradicted
 //! as such; an operation with no round to register for a reason that is
-//! neither ([`Ineligible`]) and a retained capacity that does not cover what
-//! the records need ([`Shortfall`]) are typed, never refusals or losses of
+//! neither ([`Ineligible`]) and an outcome capacity its settlement could not
+//! record with ([`Shortfall`]) are typed, never refusals or losses of
 //! authority. From there on the round is registered, retried and reconciled
 //! by exactly the steps and transaction of a live round. A recovered round
 //! moves on to `attention` once committed ([`RECOVERED_AFTER_REGISTRATION`]),
@@ -130,9 +131,10 @@
 //! registration is attempted.
 //!
 //! **Protected entry.** [`enter`] makes a recovered registration a job of its
-//! own: the calling job owns the operation first, sizes it from the records
-//! under that ownership ([`needs`]), reserves everything together as
-//! protected capacity without waiting, and transfers both to the new job.
+//! own: the calling job owns the operation first, reads its extent from the
+//! records under that ownership, reserves everything its settlement needs
+//! together ([`needs`]) as protected capacity without waiting, and transfers
+//! both to the new job.
 //! Nothing is reserved partially or waited for while owning; an operation
 //! another job owns is skipped at once.
 //!
@@ -347,9 +349,9 @@ pub struct Recovering {
     pub authority: jobs::Authority,
     /// The database request unit.
     pub request: Reservation,
-    /// Outcome capacity for one outcome of each incumbent the operation
-    /// retains, as `durable::resumable::needs` sizes it; the records decide
-    /// how many that is ([`Extent::retained`]).
+    /// The outcome capacity the settlement records with: at least
+    /// [`RECOVERED_OUTCOMES`] where the operation retains anything. A live
+    /// execution's further round hands over all it kept.
     pub retained: Reservation,
     /// What the records held when the obligation was sized under the job's
     /// ownership ([`enter`]), revalidated by the establishing transaction;
@@ -363,17 +365,36 @@ pub struct Recovering {
     pub structure: Option<Reservation>,
 }
 
-/// What the recovered registration of an operation of `extent` and the
-/// cleanup that follows it need together, as one protected reservation: the
-/// successor's started-continuation unit, the database request unit and one
-/// outcome of each retained incumbent (`durable::resumable::needs`), at least
-/// one, since an operation retaining nothing may still need a candidate, a
-/// slot or its directory removed and its settlement recorded
-/// (`super::cleanup`), and the execution structure they hold
-/// ([`RECOVERED_STRUCTURE_BYTES`], the same whatever the operation's size),
-/// from the protected share of `Resource::Structures` (D2-RES03).
-pub fn needs(extent: &Extent) -> Vec<(Resource, Need)> {
-    let mut needs = crate::durable::resumable::needs(extent.retained.max(1));
+/// The most physical outcomes a recovered operation's settlement has issued
+/// and not yet recorded at any moment, whatever it records (D2-HIST03): the
+/// capacity it holds from before its first step until it ends.
+///
+/// It is one because of how the settlement acts, not because of an
+/// operation's size. A retained capture is already a durable, protected
+/// record, and its restoration or disposal a later call. Classifying an
+/// interrupted execution (`crate::recovery::classify_interrupted`) and
+/// registering a round change the database alone and issue nothing. Every
+/// physical call is a cleanup action on at most one item
+/// (`jobs::CleanupAction`), and the next one is planned only once the
+/// outcome of the last is committed (`super::cleanup`, "Resources"). A
+/// recovered step that issued a call of several members, or a second call
+/// before the first is recorded, would have to raise it.
+///
+/// Never the sizing of a live execution, whose calls record several members
+/// and which reserves for every item (`super::resumable::needs`).
+pub const RECOVERED_OUTCOMES: usize = 1;
+
+/// What the recovered registration of an operation and the cleanup that
+/// follows it need together, as one protected reservation, the same for
+/// every operation: the successor's started-continuation unit, the database
+/// request unit and the outcomes its settlement can have outstanding
+/// ([`RECOVERED_OUTCOMES`]; an operation retaining nothing may still need a
+/// candidate, a slot or its directory removed), and the execution structure
+/// they hold ([`RECOVERED_STRUCTURE_BYTES`]), from the protected share of
+/// `Resource::Structures` (D2-RES03). No operation is refused for how much it
+/// records.
+pub fn needs() -> Vec<(Resource, Need)> {
+    let mut needs = crate::durable::resumable::needs(RECOVERED_OUTCOMES);
     needs.push((Resource::Continuations, Need::count(1)));
     needs.push((Resource::Structures, Need::new(0, RECOVERED_STRUCTURE_BYTES)));
     needs
@@ -553,10 +574,10 @@ impl std::fmt::Display for NotEntered {
 /// Enters the recovered registration of `operation` as an independent
 /// continuation job of its own (protected recovered entry): the calling job
 /// takes the operation's ownership first (an operation another job owns is
-/// skipped at once), sizes the obligation from bounded aggregates of the
-/// records read under that ownership ([`Extent`], [`needs`]), reserves
-/// everything it needs together as protected capacity without waiting, and
-/// only then transfers the ownership and the reservation to the new job
+/// skipped at once), reads the obligation's bounded aggregates under that
+/// ownership ([`Extent`]), reserves everything it needs together
+/// ([`needs`]) as protected capacity without waiting, and only then
+/// transfers the ownership and the reservation to the new job
 /// (`jobs::Execution::enter_protected`), whose first step is the
 /// registration ([`Register::recovered`]). The new job is admitted by no
 /// queue and holds no project grant, so neither ordinary admission nor a
@@ -597,7 +618,7 @@ pub fn enter(
             ),
         });
     }
-    let needs = needs(&extent);
+    let needs = needs();
     let mut reservation = match execution.reserve(Class::Protected, &needs) {
         Ok(reservation) => reservation,
         Err(exhausted) => {
@@ -1283,7 +1304,7 @@ impl Register {
     /// module documentation), read with bounded aggregates and revalidated
     /// against what was sized under that ownership. It changes nothing but,
     /// for an eligible unconfirmed round, its request again (REG-03); the
-    /// retained capacity is checked before that, so a shortfall changes
+    /// outcome capacity is checked before that, so a shortfall changes
     /// nothing at all. Read again after its own commit may have applied
     /// (`reestablishing`), it requests nothing.
     fn establish(&self, w: &Write<'_>) -> Result<Found, PersistenceError> {
@@ -1321,18 +1342,21 @@ impl Register {
             let requested_here = sized.phase == Phase::Attention.as_str() && registering;
             if sized.round != extent.round
                 || sized.members != extent.members
+                || sized.retained != extent.retained
                 || (sized.phase != extent.phase && !requested_here)
             {
                 return found(
                     Establish::Changed(format!(
-                        "{}: sized at round {} ({}, {} members), the records now hold round {} ({}, {} members)",
+                        "{}: sized at round {} ({}, {} members, {} retained), the records now hold round {} ({}, {} members, {} retained)",
                         id.as_str(),
                         sized.round,
                         sized.phase,
                         sized.members,
+                        sized.retained,
                         extent.round,
                         extent.phase,
-                        extent.members
+                        extent.members,
+                        extent.retained
                     )),
                     Some(standings),
                 );
@@ -1386,8 +1410,12 @@ impl Register {
                 Reattempt::Ineligible(standing) => return found(Establish::Standing(standing), Some(standings)),
             }
         };
+        // No round is registered by a job that could not then record what
+        // the cleanup of its captures does. One retaining nothing needs none
+        // here: its cleanup reserves its own unit before it acts.
         let held = self.retained.as_ref().map_or_else(Need::default, |r| r.holds(Resource::Outcomes));
-        let needed = Need::new(extent.retained, extent.retained as u64 * RECORDED_ITEM_BYTES);
+        let outcomes = extent.retained.min(RECOVERED_OUTCOMES);
+        let needed = Need::new(outcomes, outcomes as u64 * RECORDED_ITEM_BYTES);
         if held.count < needed.count || held.bytes < needed.bytes {
             return found(
                 Establish::Short(Shortfall {

@@ -7,13 +7,17 @@
 //! allocating, through [`inspect`] and [`Need`], and reserves that need in
 //! the resource ledger before anything is materialized for them.
 //!
-//! JavaScript and Node semantics govern throughout (`src/auth/password-hash.js`,
-//! `src/auth/credential-provider.js`): credential inputs are UTF-16 code-unit
-//! strings that may hold unpaired surrogates; usernames are trimmed and
-//! lowercased the JavaScript way; a password is never trimmed, normalized or
-//! bounded, and reaches scrypt as Node's UTF-8 encoding of the string. An
-//! encoded hash is accepted and decoded as Node accepts and decodes it, and
-//! its parameters are refused exactly where Node and OpenSSL refuse them,
+//! JavaScript and Node semantics govern throughout, because every credential
+//! the outgoing Node.js authentication stored must keep verifying
+//! (`src/auth/password-hash.js` and `src/auth/credential-provider.js` of the
+//! `outgoing` historical reference,
+//! `tests/native-qualification/historical-reference.mjs`): credential
+//! inputs are UTF-16 code-unit strings that may hold unpaired surrogates;
+//! usernames are trimmed and lowercased the JavaScript way; a password is
+//! never trimmed, normalized or bounded, and reaches scrypt as Node's UTF-8
+//! encoding of the string. An encoded hash is accepted and decoded as Node
+//! accepts and decodes it, and its parameters are refused exactly where Node
+//! and OpenSSL refuse them,
 //! before RustCrypto sees them: RustCrypto alone accepts parameters Node
 //! refuses (it omits OpenSSL's `N < 2^(16 r)` bound and the 64 MiB `maxmem`
 //! limit) and multiplies `r * p` in 32 bits.
@@ -310,7 +314,8 @@ fn base64_walk(units: impl Iterator<Item = u16>, capacity: usize, mut emit: impl
 
 /// OpenSSL's `SCRYPT_PR_MAX`.
 const PR_MAX: u64 = (1 << 30) - 1;
-/// The outgoing `maxmem` (`MAX_MEM` in `src/auth/password-hash.js`).
+/// The `maxmem` the outgoing Node.js authentication derived every stored
+/// credential under.
 pub(crate) const NODE_MAXMEM: u64 = 64 * 1024 * 1024;
 
 /// Why Node refuses an encoded credential's parameters at derivation.

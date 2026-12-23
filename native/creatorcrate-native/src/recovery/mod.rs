@@ -3,8 +3,8 @@
 //! storage now shows, completes the ordinary authorized recovery and cleanup
 //! they allow through the shared filesystem operations, and reports what
 //! stays unresolved ([`recover`]), plus the few explicit dispositions the
-//! records can safely support ([`keep`], [`retry_registration`],
-//! [`dispose`], [`acknowledge`]). [`projection`] presents them for Recovery
+//! records can safely support ([`keep_in`], [`retry_registration`],
+//! [`dispose`], [`acknowledge_in`]). [`projection`] presents them for Recovery
 //! Details, and [`job`] carries both over the private protocol in the
 //! recovery qualification composition.
 //!
@@ -16,9 +16,9 @@
 //! enumeration is never authority. An operation another job owns, a live
 //! producer or an outstanding request, is reported as in progress
 //! ([`Condition::InProgress`]) and left exactly as it is, while the pass
-//! goes on with the others. The composition also still runs the pass as the
-//! body of a job of that project, whose project grant keeps every other job
-//! of the project out of it; ownership does not rely on that.
+//! goes on with the others. The composition also runs the pass in the first
+//! step of a job of that project, whose project grant keeps out every other
+//! job that may act on the project's storage; ownership does not rely on that.
 //!
 //! **Records decide.** Every action follows from the durable record alone;
 //! the filesystem is observed only to carry out what the record already
@@ -86,14 +86,12 @@
 //! restored, its replacement's candidate is private cleanup only and
 //! protects nothing.
 //!
-//! **Adopted legacy records** ([`legacy`]) are reconciled by the same pass,
-//! through their own entry point, because their authority differs: their
-//! private data is in the legacy staging directories, never in a native
+//! **Adopted legacy records** ([`legacy`]) are never acted on by this pass:
+//! their private data is in the legacy staging directories, never in a native
 //! workspace, and their authority comes from validated historical evidence.
-//! The consequential decisions are the same functions for both: what a
-//! restoration attempt establishes (`Pass::settle_restoration`), the
-//! single-issue removal of a recorded stage (`Pass::remove_stage_once`) and
-//! the record of a stage that is gone (`stage_cleared`).
+//! "Check again" recovers each in turn (`legacy::settling`), under that
+//! operation's ownership and the project's grant, holding no worker while its
+//! writes wait for the session's write owner.
 //!
 //! **Records of another database generation**, native or adopted, are only
 //! observed by the pass. A historical native record whose items still protect
@@ -130,6 +128,8 @@ use crate::persistence::records::{
 use crate::persistence::registration::{RegistrationRequest, RoundSettlement, Standings};
 use crate::persistence::{PersistenceError, Store};
 
+pub(crate) mod automatic;
+mod decision;
 pub mod generated;
 pub mod job;
 pub mod legacy;
@@ -141,6 +141,64 @@ pub(crate) const RESOLVED_WITH_RESIDUE: &str = "resolved_with_residue";
 const KEPT: &str = "kept";
 
 pub(crate) const RESTORED_CANDIDATE_REMOVED: &str = "its original was restored; the candidate was removed";
+
+/// The records a recovery decision is made from: a store's connection where
+/// it is presented (`projection`), and the write owner's transaction where it
+/// is taken (`decision`), so what is offered and what is recorded are decided
+/// by the same functions.
+pub trait Records {
+    /// The database generation the records are read under.
+    fn generation(&self) -> &str;
+    fn operation(&self, id: &OperationId) -> Result<Option<OperationRecord>, PersistenceError>;
+    fn items(&self, id: &OperationId) -> Result<Vec<ItemRecord>, PersistenceError>;
+    fn standings(&self, id: &OperationId) -> Result<Standings, PersistenceError>;
+}
+
+impl Records for Store {
+    fn generation(&self) -> &str {
+        Store::generation(self)
+    }
+
+    fn operation(&self, id: &OperationId) -> Result<Option<OperationRecord>, PersistenceError> {
+        Store::operation(self, id)
+    }
+
+    fn items(&self, id: &OperationId) -> Result<Vec<ItemRecord>, PersistenceError> {
+        Store::items(self, id)
+    }
+
+    fn standings(&self, id: &OperationId) -> Result<Standings, PersistenceError> {
+        Store::standings(self, id)
+    }
+}
+
+impl Records for Write<'_> {
+    fn generation(&self) -> &str {
+        Write::generation(self)
+    }
+
+    fn operation(&self, id: &OperationId) -> Result<Option<OperationRecord>, PersistenceError> {
+        Write::operation(self, id)
+    }
+
+    fn items(&self, id: &OperationId) -> Result<Vec<ItemRecord>, PersistenceError> {
+        Write::items(self, id)
+    }
+
+    fn standings(&self, id: &OperationId) -> Result<Standings, PersistenceError> {
+        Write::standings(self, id)
+    }
+}
+
+/// A decision made inside a write transaction, with its refusal as a value,
+/// so that refusing never fails (and never repeats) the attempt that decided
+/// it; only a database failure does.
+pub(crate) fn decided<T>(result: Result<T, DurableError>) -> Result<Result<T, DurableError>, PersistenceError> {
+    match result {
+        Err(DurableError::Persistence(error)) => Err(error),
+        other => Ok(other),
+    }
+}
 
 /// What a pass established about one operation, as of its end.
 #[derive(Debug)]
@@ -163,7 +221,7 @@ pub enum Condition {
     /// later pass reconciles again.
     Unavailable(String),
     /// A preparation's directory exists and holds data that nothing binds to
-    /// the operation. It was never adopted or removed: only [`keep`] settles
+    /// the operation. It was never adopted or removed: only [`keep_in`] settles
     /// it, leaving the data in place.
     UnadoptedDirectory,
     /// The registration round must be requested, again if it was before,
@@ -196,7 +254,7 @@ pub enum Condition {
     Uncertain { ordinal: u32, path: String },
     /// A captured original is retained: awaiting restoration if its
     /// replacement was not applied, otherwise a disposition that no
-    /// authority covered ([`dispose`] or [`keep`]).
+    /// authority covered ([`dispose`] or [`keep_in`]).
     Retained { ordinal: u32, path: String },
     /// The original could not be restored, such as to an occupied
     /// destination; everything is kept, and a later pass tries again.
@@ -228,7 +286,7 @@ pub enum Condition {
     /// The records refused the action.
     Refused(String),
     /// Adopted legacy public paths await the existing scanner's
-    /// reconciliation (`legacy::settle_reconciled`).
+    /// reconciliation (`legacy::settle_reconciled_in`).
     ReconciliationDue(legacy::ReconciliationRequest),
     /// An adopted legacy checkpoint with no known affected path: only the
     /// "Accept current files" reconciliation settles it.
@@ -271,6 +329,22 @@ pub enum Condition {
 /// the independent others.
 pub(crate) fn shared_failure(error: &PersistenceError) -> bool {
     error.class().invalidates_store()
+}
+
+/// Whether a failure to open something says only that its storage does not
+/// answer now, or denies access to it now: nothing is concluded from it about
+/// what is there. Absence counts for a project's own directory alone, whose
+/// storage may not be mounted; an entry of it is confirmed absent only
+/// beneath a directory that answers.
+pub(crate) fn unanswered(kind: crate::filesystem::workspace::FsErrorKind) -> bool {
+    use crate::filesystem::workspace::FsErrorKind;
+    kind == FsErrorKind::Missing || not_answering(kind)
+}
+
+/// As [`unanswered`], for an entry beneath a directory that is open.
+pub(crate) fn not_answering(kind: crate::filesystem::workspace::FsErrorKind) -> bool {
+    use crate::filesystem::workspace::FsErrorKind;
+    matches!(kind, FsErrorKind::Unavailable | FsErrorKind::Denied | FsErrorKind::Io)
 }
 
 /// What an observation found at a recorded private directory name.
@@ -416,7 +490,7 @@ fn pass_over(
     excluding_generated: bool,
 ) -> Result<Vec<Report>, PersistenceError> {
     // Adopted legacy records name legacy staging directories, not native
-    // ones: only `legacy::recover_legacy` reconciles them.
+    // ones: only `legacy::settling` recovers them.
     let only = match &ownerships {
         Ownerships::Only(owned) if owned.generation() != store.generation() => {
             return Ok(Vec::new());
@@ -493,42 +567,48 @@ fn pass_over(
 /// captures: its other protected paths are released only by the covering
 /// scan of `legacy::accept_current_situation`, which never covers the
 /// vacated directory a standalone capture protects.
-/// An adopted legacy record is kept only through `legacy::keep`, which names
-/// the obligations it relinquishes.
-pub fn keep(store: &mut Store, id: &OperationId) -> Result<(), DurableError> {
-    let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = store
-        .operation(id)?
-        .ok_or_else(|| refused("no such operation"))?;
+/// An adopted legacy record is kept only through `legacy::keep_in`, which
+/// names the obligations it relinquishes.
+///
+/// Decided and recorded in the caller's transaction `w`, from the records it
+/// reads there; the inner `Err` is the refusal, which changes nothing.
+pub fn keep_in(w: &Write<'_>, id: &OperationId) -> Result<Result<(), DurableError>, PersistenceError> {
+    let refused = |why: &str| Ok(Err(DurableError::Refused(format!("{}: {why}", id.as_str()))));
+    let Some(record) = w.operation(id)? else {
+        return refused("no such operation");
+    };
     if record.origin != Origin::Native {
-        return Err(refused(
-            "an adopted legacy record is kept only with the obligations it relinquishes",
-        ));
+        return refused("an adopted legacy record is kept only with the obligations it relinquishes");
     }
-    let items = store.items(id)?;
-    if let Some(why) = keep_refusal(store, &record, &items)? {
-        return Err(refused(why));
+    let items = w.items(id)?;
+    if let Some(why) = keep_refusal(w, &record, &items)? {
+        return refused(why);
     }
-    store.write(|w| {
-        for item in items.iter().filter(|item| item.pending) {
-            w.record_item(id, item.ordinal, &facts(item).released())?;
-        }
-        w.settle(id, record.phase, KEPT)
-    })?;
-    Ok(())
+    for item in items.iter().filter(|item| item.pending) {
+        w.check_interrupted()?;
+        w.record_item(id, item.ordinal, &facts(item).released())?;
+    }
+    w.settle(id, record.phase, KEPT)?;
+    Ok(Ok(()))
+}
+
+/// [`keep_in`] in a transaction of its own, for the records' tests.
+#[cfg(test)]
+pub fn keep(store: &mut Store, id: &OperationId) -> Result<(), DurableError> {
+    store.write(|w| keep_in(w, id))?
 }
 
 /// Why the native operation `record` cannot be kept now, if it cannot: the
-/// one decision [`keep`] and the Recovery Details projection share.
+/// one decision [`keep_in`] and the Recovery Details projection share.
 fn keep_refusal(
-    store: &Store,
+    records: &impl Records,
     record: &OperationRecord,
     items: &[ItemRecord],
 ) -> Result<Option<&'static str>, PersistenceError> {
     if record.phase == Phase::Settled {
         return Ok(Some("the operation is already settled"));
     }
-    if record.generation != store.generation() {
+    if record.generation != records.generation() {
         // Only an identified category deletion's capture protects a vacated
         // directory no scan covers (RC-02 Finding 3); a generic standalone
         // capture awaits its scan like any other protected path.
@@ -545,7 +625,7 @@ fn keep_refusal(
         ));
     }
     let round = record.registration_round;
-    let standings = store.standings(&record.id)?;
+    let standings = records.standings(&record.id)?;
     if withholding(&standings).is_some() {
         return Ok(Some(
             "its registration evidence contradicts itself or its authority, so none of its protection is released",
@@ -646,7 +726,7 @@ enum Observed<'a> {
     Unobservable,
 }
 
-/// One operation's reconciliation within a pass, native or adopted legacy.
+/// One native operation's reconciliation within a pass.
 struct Pass<'p, 'a> {
     store: &'p mut Store,
     scope: &'a Scope,
@@ -657,8 +737,6 @@ struct Pass<'p, 'a> {
     stopped: bool,
     /// Storage did not answer: nothing further is concluded from it.
     unavailable: bool,
-    /// The project is archived: nothing is mutated and no scan is requested.
-    archived: bool,
     /// The settlement waits of the job that owns the operation, where the
     /// pass holds its ownership: then contention only delays what it records
     /// ([`Pass::record`]).
@@ -728,7 +806,6 @@ impl<'p, 'a> Pass<'p, 'a> {
             },
             stopped: false,
             unavailable: false,
-            archived: false,
             settler: None,
         }
     }
@@ -1115,7 +1192,7 @@ impl<'p, 'a> Pass<'p, 'a> {
             // record says, and where it is now is not established: it may
             // have been restored by an earlier, interrupted pass.
             Err(DurableError::Filesystem(error)) if error.kind == FsErrorKind::Missing => {
-                return self.settle_restoration(item, false, Attempt::Absent(error), facts(item));
+                return self.settle_restoration(item, Attempt::Absent(error), facts(item));
             }
             Err(DurableError::Filesystem(error)) => {
                 self.not_answering(&error);
@@ -1142,7 +1219,7 @@ impl<'p, 'a> Pass<'p, 'a> {
         })?;
         if let Some(conflict) = admitted {
             let error = FsError::new(FsErrorKind::NotAdmitted, conflict.to_string());
-            return self.settle_restoration(item, false, Attempt::Refused(error), facts(item));
+            return self.settle_restoration(item, Attempt::Refused(error), facts(item));
         }
         let mut restored = facts(item).released();
         restored.retained_kind = None;
@@ -1165,21 +1242,19 @@ impl<'p, 'a> Pass<'p, 'a> {
             Restoration::Absent { error, .. } => Attempt::Absent(error),
             Restoration::Uncertain { error, .. } => Attempt::Uncertain(error),
         };
-        self.settle_restoration(item, false, attempt, restored)
+        self.settle_restoration(item, attempt, restored)
     }
 
     /// Records what a restoration attempt of `item`'s original established:
     /// on success `restored`, the actual effect; on a stop or a definite
-    /// refusal the item's prior obligation, rewritten only if the attempt was
-    /// `planned`, that is, recorded as possibly issued before it was made;
-    /// and otherwise an uncertain outcome that keeps its data's recorded
-    /// location and its path protected. Neither an absent original nor an
-    /// occupied destination shows that a restoration took place, and nothing
-    /// is retried or reversed.
+    /// refusal nothing, its prior obligation standing; and otherwise an
+    /// uncertain outcome that keeps its data's recorded location and its path
+    /// protected. Neither an absent original nor an occupied destination
+    /// shows that a restoration took place, and nothing is retried or
+    /// reversed.
     fn settle_restoration(
         &mut self,
         item: &ItemRecord,
-        planned: bool,
         attempt: Attempt,
         restored: ItemOutcome,
     ) -> Result<(), PersistenceError> {
@@ -1201,9 +1276,6 @@ impl<'p, 'a> Pass<'p, 'a> {
             Attempt::Uncertain(error) => {
                 return self.record(item, &facts(item).uncertain(error.to_string()));
             }
-        }
-        if planned {
-            self.record(item, &facts(item))?;
         }
         Ok(())
     }
@@ -1725,7 +1797,7 @@ pub fn acknowledgeable(record: &OperationRecord, items: &[ItemRecord]) -> bool {
 /// Records only: nothing is observed or mutated, no obligation is released,
 /// and an archived project's history may be acknowledged like any other. The
 /// live acknowledgement attempts this through the session's write owner
-/// (`job::Acknowledgement`).
+/// (`decision::Deciding`).
 pub fn acknowledge_in(
     w: &crate::persistence::records::Write<'_>,
     project_id: Option<i64>,

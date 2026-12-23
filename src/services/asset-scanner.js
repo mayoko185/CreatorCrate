@@ -269,7 +269,6 @@ export function createAssetScanner(
     previewCategorySettingsService,
     projectPrimaryImageRepository,
     projectDirectoryOwnershipRepository,
-    manualScanAcceptance = null,
     applicationLogger = null,
     nativePendingPaths = null,
   }
@@ -367,18 +366,12 @@ export function createAssetScanner(
   /**
    * Scan a project's directory and sync the asset index.
    *
-   * `afterScan(result, acceptance)` (the manual scan's recovery acceptance only) runs under
-   * the same project lock once the scan's reconciliation has committed, and only if it
-   * succeeded; whatever it throws propagates without undoing the committed scan.
-   * `acceptance` is a fresh one-shot authority for this project, minted by the
-   * `manualScanAcceptance` grant only for this callback and dead once it returns. Scans
-   * without `afterScan` (automatic, scheduled, processing refresh) mint none.
-   *
    * `reconcileNativeOperation` is the native recovery's reconciliation request for
    * one adopted operation (Rust `legacy::reconciliation_request`), or the acceptance
    * scan of an adopted or older-generation native one
    * (`legacy::accept_current_situation`). It is validated
-   * against the current native records before anything is traversed; only the
+   * against the current native records before anything is traversed and again
+   * in the transaction that reconciles; only the
    * items it names are exempt from their own protection, and every other native
    * hold, another item's on the same path included, stays in force. The result's
    * `nativeReconciliation.coverage` says, per requested path, what this scan
@@ -386,46 +379,40 @@ export function createAssetScanner(
    * throw reports nothing covered and leaves every protection in place.
    *
    * @param {number} projectId
-   * @param {{ kind?: string, afterScan?: (result: object, acceptance?: object) => any,
-   *   reconcileNativeOperation?: object }} [options]
+   * @param {{ kind?: string, reconcileNativeOperation?: object }} [options]
    * @returns {{ added: number, updated: number, removed: number, total: number }}
    * @throws {ProjectNotFoundError} if the project is unknown
    * @throws {Error} if the project directory is missing or unsafe
    */
-  function scanProjectAssets(projectId, { kind = 'activity', afterScan, reconcileNativeOperation = null } = {}) {
+  function scanProjectAssets(projectId, { kind = 'activity', reconcileNativeOperation = null } = {}) {
     if (reconcileNativeOperation !== null && !nativePendingPaths) {
       throw new Error('A native reconciliation scan requires the native pending-path protection.');
     }
     return projectOperationCoordinator.run(projectId, () => {
-      // Native admission and recovery hold the same project lock, so the
-      // validated request stays current until reconciliation commits. The
-      // project may have been archived since the request was made; the worker
-      // settles nothing for an archived project, so its scan must not
+      // The project may have been archived since the request was made; the
+      // worker settles nothing for an archived project, so its scan must not
       // reconcile the catalogue either.
-      let exemption = null;
-      if (reconcileNativeOperation !== null) {
-        if (isProjectArchived(projectService.findById(projectId))) {
-          throw new NativeReconciliationRefusedError('the project is archived');
-        }
-        exemption = nativePendingPaths.reconciliationExemption(projectId, reconcileNativeOperation);
+      if (reconcileNativeOperation !== null && isProjectArchived(projectService.findById(projectId))) {
+        throw new NativeReconciliationRefusedError('the project is archived');
       }
-      const result = scanProjectAssetsLocked(projectId, kind, exemption);
-      if (afterScan) {
-        if (manualScanAcceptance) {
-          manualScanAcceptance.withAcceptance(projectId, (acceptance) => afterScan(result, acceptance));
-        } else {
-          afterScan(result);
-        }
-      }
-      return result;
+      const readHolds = nativePendingPaths ? () => {
+        const exemption = reconcileNativeOperation === null
+          ? null : nativePendingPaths.reconciliationExemption(projectId, reconcileNativeOperation);
+        return { exemption, isHeld: nativePendingPaths.heldBy(projectId, { exempt: exemption }) };
+      } : null;
+      return scanProjectAssetsLocked(projectId, kind, readHolds);
     });
   }
 
   // Runs only while projectOperationCoordinator holds this project's lock —
   // covers project validation, filesystem traversal, and the reconciliation
   // transaction as a single protected region, so a rename/move can never
-  // begin between traversal and reconciliation.
-  function scanProjectAssetsLocked(projectId, kind, exemption = null) {
+  // begin between traversal and reconciliation. Native work is not excluded by
+  // it, so `readHolds`, which reads the native protection and validates the
+  // requested reconciliation, runs before the traversal and again with the
+  // reconciliation it governs.
+  function scanProjectAssetsLocked(projectId, kind, readHolds = null) {
+    const heldBefore = readHolds?.() ?? null;
     const project = projectService.findById(projectId);
     if (!project) {
       throw new ProjectNotFoundError(projectId);
@@ -447,7 +434,7 @@ export function createAssetScanner(
     // Walk the directory and collect file metadata
     // Throws on permission/I/O errors to prevent false missing states
     let discovered;
-    const observed = exemption ? { directories: [], incomplete: [] } : null;
+    const observed = heldBefore?.exemption ? { directories: [], incomplete: [] } : null;
     try {
       discovered = walkDirectory(absPath, '', observed);
       // Root loss can surface as a tolerated child ENOENT when the root was
@@ -488,15 +475,25 @@ export function createAssetScanner(
     // Reconcile the complete discovered snapshot in one atomic repository
     // transaction: insert new paths, restore/update existing ones (including
     // a path-derived-field repair when size/mtime are unchanged), and mark
-    // undiscovered paths missing. Native pending paths are read under the
-    // project lock, which native admission and recovery for the project must
-    // also hold, so the set cannot change before reconciliation commits.
-    const isHeld = nativePendingPaths
-      ? nativePendingPaths.heldBy(projectId, { exempt: exemption })
-      : null;
-    const result = isHeld
-      ? repository.reconcileScannedAssets(projectId, classified, isHeld)
-      : repository.reconcileScannedAssets(projectId, classified);
+    // undiscovered paths missing. A native hold may have begun, ended or
+    // changed during the traversal. One that ended leaves this snapshot
+    // describing what the operation had not settled, so a path held at either
+    // moment is left as the catalogue records it; one that begins later waits
+    // for this transaction. A requested reconciliation that is no longer
+    // current is refused here, with nothing reconciled.
+    let exemption = null;
+    let isHeld = null;
+    let result;
+    if (heldBefore) {
+      result = nativePendingPaths.atomically(() => {
+        const heldNow = readHolds();
+        exemption = heldNow.exemption;
+        isHeld = (relativePath) => heldBefore.isHeld(relativePath) || heldNow.isHeld(relativePath);
+        return repository.reconcileScannedAssets(projectId, classified, isHeld);
+      });
+    } else {
+      result = repository.reconcileScannedAssets(projectId, classified);
+    }
     applyAutomaticPreviewSelection(projectId, categories, isHeld);
     logScanCompleted(projectId, result, kind);
     if (exemption) {

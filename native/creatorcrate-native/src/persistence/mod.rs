@@ -42,6 +42,7 @@ pub mod identity;
 pub mod initialize;
 pub mod issuance;
 pub mod legacy;
+pub mod obligations;
 pub mod pepper_loss;
 pub mod records;
 pub mod registration;
@@ -66,8 +67,14 @@ pub(crate) const GENERATION_KEY: &str = "creation_operation_generation";
 /// is independent of the generation, so it survives a generation rotation
 /// and travels with the database file. Beside it Rust writes only the
 /// logical database identity ([`identity::IDENTITY_KEY`]), enrolled by the
-/// confirmed pepper replacement alone.
+/// confirmed pepper replacement alone, and the source generations of legacy
+/// recovery records ([`legacy::SOURCES_KEY`]), written by the rotation of a
+/// managed Restore's stage alone.
 pub const WORKSPACE_TOKEN_KEY: &str = "native_workspace_ownership_token";
+/// The `app_meta` key of the generated-image publication lifecycle record
+/// (`GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY`), whose mode says that a
+/// Restore reset the publications.
+pub(crate) const PUBLICATION_LIFECYCLE_KEY: &str = "images.publication_lifecycle.v1";
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -758,6 +765,13 @@ impl Store {
             .path()
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from)
+    }
+
+    /// Runs `sql` on this store's own connection, such as a temporary
+    /// trigger, which no other connection sees and no schema records.
+    #[cfg(test)]
+    pub(crate) fn run_on_connection(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
     }
 
     /// The connection's busy timeout as SQLite reports it, in milliseconds.

@@ -499,7 +499,7 @@ test('job failure and recovery-required outcomes never report archive success or
   try {
     await openArchive(page);
     const dialog = editor(page);
-    for (const expected of ['Processing failed.', 'Manual recovery required.']) {
+    for (const expected of ['Processing failed.', 'Recovery required.']) {
       await previewArchive(page);
       await dialog.getByRole('button', { name: 'Apply', exact: true }).click();
       await expect(dialog.locator('[data-processing-error]')).toContainText(expected);
@@ -509,7 +509,7 @@ test('job failure and recovery-required outcomes never report archive success or
       await expect(dialog.locator('[data-archive-add]')).toBeEnabled();
     }
     expect(calls).toBe(2);
-    await expect(dialog.locator('[data-processing-status]')).toContainText('Manual recovery required');
+    await expect(dialog.locator('[data-processing-status]')).toContainText('Recovery required');
   } finally { await fixture.close(); }
 });
 

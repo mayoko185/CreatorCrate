@@ -4,12 +4,13 @@
 //! only native code that runs migrations or may create the database; Store
 //! opening never does either.
 //!
-//! **Migrations** keep `src/db.js`'s contract. Every `*.sql` file of the
-//! migration directory is read before the database is opened, so no file is
-//! read while a transaction is open. The files are ordered as
+//! **Migrations** keep the contract every existing application database was
+//! migrated under. Every `*.sql` file of the migration directory is read
+//! before the database is opened, so no file is read while a transaction is
+//! open. The files are ordered as
 //! `localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })`
-//! orders them ([`order`]). The `schema_migrations` ledger is created as
-//! the application creates it, a file is applied only when no row carries
+//! orders them ([`order`]). The `schema_migrations` ledger is created
+//! where it is missing, a file is applied only when no row carries
 //! its exact filename, and each pending file runs in its own transaction
 //! together with its marker (`applied_at` from SQLite's `datetime('now')`),
 //! with foreign keys disabled outside that transaction and restored to their
@@ -58,8 +59,9 @@ use rusqlite::{Batch, Connection, OpenFlags, TransactionBehavior};
 use super::schema::{self, Shape};
 use super::{PersistenceError, Store};
 
-/// The ledger exactly as `runMigrations` creates it, so a database the
-/// application created and one created here record the same definition.
+/// The migration ledger. `sqlite_schema` keeps the text a table was created
+/// with, and existing application databases hold this one, so it is kept
+/// exactly: every database records the same definition.
 const LEDGER: &str = "
     CREATE TABLE IF NOT EXISTS schema_migrations (
       filename TEXT PRIMARY KEY,

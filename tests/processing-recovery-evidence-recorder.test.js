@@ -13,6 +13,7 @@ import {
 } from '../src/services/processing-recovery-evidence-recorder.js';
 import { createOwnedFile, removeFileIfExactIdentityMatches } from '../src/services/owned-file.js';
 import { openTestDatabase } from './helpers/database.js';
+import { mutationGroups } from './helpers/processing-recovery-evidence.js';
 
 const RECORDER_SOURCE = fileURLToPath(new URL('../src/services/processing-recovery-evidence-recorder.js', import.meta.url));
 const SHA = 'cd'.repeat(32);
@@ -120,7 +121,7 @@ describe('processing recovery evidence recorder', () => {
       const first = startGroup(recorder, { itemKey: 'item-1' });
       const second = startGroup(recorder, { itemKey: 'item-2' });
       expect(first.groupId).not.toBe(second.groupId);
-      expect(repo.listMutationGroupsByRun(projectId, 'job-0001').map((g) => g.itemKey).sort()).toEqual(['item-1', 'item-2']);
+      expect(mutationGroups(db, projectId).map((g) => g.itemKey).sort()).toEqual(['item-1', 'item-2']);
     });
 
     it('fails as an ordinary persistence failure when the group cannot be written', () => {

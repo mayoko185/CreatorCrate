@@ -186,8 +186,12 @@ function refusalOf(error) {
  * @param {() => Date} [deps.now] - the Social Preparation clock (the same one
  *   the app-graph service uses), so keyed and unkeyed attempts agree on
  *   expiry and staleness.
+ * @param {object|null} [deps.nativePendingPaths] - the app-graph service's
+ *   native pending-path protection. It reads through the application's own
+ *   connection, which the completion transaction runs on, so a keyed attempt
+ *   is checked in the transaction that records its snapshot.
  */
-export function createSocialPrepCreationAdapters({ now = () => new Date() } = {}) {
+export function createSocialPrepCreationAdapters({ now = () => new Date(), nativePendingPaths = null } = {}) {
   function serviceOver(db) {
     return createSocialPrepService({
       db,
@@ -195,6 +199,7 @@ export function createSocialPrepCreationAdapters({ now = () => new Date() } = {}
       socialPrepSettingsService: createSocialPrepSettingsService({ appMetaRepository: createAppMetaRepository(db) }),
       releaseService: { repository: createReleaseRepository(db) },
       now,
+      nativePendingPaths,
     });
   }
 

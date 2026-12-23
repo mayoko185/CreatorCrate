@@ -126,8 +126,8 @@ const PRODUCTION_FLAG: &str = "--production";
 /// (24 when unset, as the frontend's default). It owns the installation,
 /// establishes authentication, composes the production worker with the
 /// native authentication authority and launches the frontend covered by its
-/// ownership (`connected`). The ordinary production activation does not use
-/// it yet; it runs only in isolated qualification.
+/// ownership (`connected`). It is the application's only launcher, and its
+/// composition adopts the legacy recovery records.
 #[cfg(target_os = "linux")]
 const SERVE_FLAG: &str = "--serve";
 /// The operator's explicit one-time initialization of a genuinely new
@@ -417,6 +417,9 @@ fn deployment(
         settings,
         backup_retention,
         prepared,
+        // The application presents adopted records and hands over what its
+        // finished processing writers leave.
+        legacy_adoption: recovery::legacy::adoption::LegacyAdoption::Active,
     };
     let frontend = connected::FrontendProgram { node, script };
     connected::serve(configuration, program, connected::Client::<io::Empty, io::Sink>::Frontend(frontend), err)
@@ -2454,7 +2457,10 @@ fn serve_production(
             return Ok(1);
         }
     };
-    let composition = match reserved_workspace(&mut store, database, projects_root, None) {
+    // Only qualification starts this session. It owns no installation, so it
+    // cannot prove that no legacy writer exists.
+    let left = recovery::legacy::adoption::LegacyAdoption::Dormant;
+    let composition = match reserved_workspace(&mut store, database, projects_root, None, left) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -2495,13 +2501,15 @@ fn serve_production(
 /// The production recovery composition over the reserved native workspace of
 /// `projects_root`, bound to the database of `store` on first use, granting
 /// the managed Backup authority and the Restore authority over it where the
-/// deployment has them.
+/// deployment has them, and taking over legacy recovery records as
+/// `legacy_adoption` says.
 #[cfg(target_os = "linux")]
 fn reserved_workspace(
     store: &mut persistence::Store,
     database: &Path,
     projects_root: &Path,
     backups: Option<(backup::Managed, std::sync::Arc<restore::Authority>)>,
+    legacy_adoption: recovery::legacy::adoption::LegacyAdoption,
 ) -> io::Result<std::sync::Arc<recovery::job::Composition>> {
     let composition = recovery::job::Composition::open_production(store, database, projects_root)?;
     // Recovery after a restart or registration retry disposes of what a
@@ -2509,6 +2517,7 @@ fn reserved_workspace(
     let composition = composition.with_dispositions(|record, item| {
         generated::disposition(record, item).or_else(|| category::disposition(record, item))
     });
+    let composition = composition.with_legacy_adoption(legacy_adoption);
     Ok(std::sync::Arc::new(match backups {
         Some((backups, restoration)) => composition.with_backups(backups).with_restoration(restoration),
         None => composition,

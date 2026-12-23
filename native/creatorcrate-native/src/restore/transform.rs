@@ -1,9 +1,10 @@
 //! The Restore-specific changes of a private staged database (DBF-L4 WP4):
-//! the four inseparable Restore transactions the application performed on
-//! a staged Restore (`src/services/backup-service.js`
-//! `prepareStagedRestore`), carried over with their exact current
-//! semantics, and the workspace compatibility of the staged database with
-//! the installation's reserved native workspace (L4-DEC-WORKSPACE).
+//! the four inseparable transactions of a staged Restore, with exactly the
+//! semantics of the outgoing application's (`prepareStagedRestore` in
+//! `src/services/backup-service.js` of the `dual-mode` historical
+//! reference, `tests/native-qualification/historical-reference.mjs`), and
+//! the workspace compatibility of the staged database with the
+//! installation's reserved native workspace (L4-DEC-WORKSPACE).
 //!
 //! Every function here runs on the private stage, inside the caller's one
 //! transaction, with the live database attached read-only as `live`.
@@ -22,12 +23,10 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::persistence::{GENERATION_KEY, WORKSPACE_TOKEN_KEY};
+use crate::persistence::{GENERATION_KEY, PUBLICATION_LIFECYCLE_KEY, WORKSPACE_TOKEN_KEY};
 use crate::specification::ALLOCATION_OVERHEAD;
 use crate::specification::json::{self as spec, Node};
 
-/// `GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY`.
-const LIFECYCLE_KEY: &str = "images.publication_lifecycle.v1";
 /// `BACKFILL_OUTCOMES`, in the application's order.
 const BACKFILL_OUTCOMES: [&str; 11] = [
     "imported",
@@ -61,7 +60,7 @@ pub(super) fn reset_generated_images(conn: &Connection, now: &str) -> rusqlite::
     record.insert("repairRequired".into(), json!(true));
     record.insert("counts".into(), Value::Object(counts));
     record.insert("updatedAt".into(), json!(now));
-    set_meta(conn, LIFECYCLE_KEY, &Value::Object(record).to_string())
+    set_meta(conn, PUBLICATION_LIFECYCLE_KEY, &Value::Object(record).to_string())
 }
 
 /// `invalidateNoteDeletionSnapshotsForRestore`: every page deletion Undo
@@ -162,8 +161,7 @@ pub(super) fn bounded_meta(conn: &Connection, schema: Schema, key: &str, limit: 
 }
 
 pub(super) mod notifications {
-    //! `disableReleaseNotificationsForRestore`
-    //! (`src/services/release-notification-restore.js`): an enabled
+    //! Release notifications never resume from a restored database: an enabled
     //! notification configuration is saved disabled exactly as the user's own
     //! disable saves it (`updateSettings`, which cancels the unsent work of
     //! every channel it deactivates with `notifications_disabled`), keeping
@@ -746,7 +744,6 @@ pub(super) mod notifications {
     /// The process zone's UTC offset, in seconds, at `instant`, from the C
     /// library's zone rules.
     fn offset(instant: i64) -> Option<i64> {
-        let instant: libc::time_t = instant;
         // SAFETY: localtime_r is given a valid time and an exclusively owned
         // structure.
         unsafe {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { closeDatabase } from '../src/db.js';
+import { closeDatabase, openDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
@@ -50,6 +50,17 @@ describe('pathsIntersect', () => {
     expect(pathsIntersect('art/a.png', 'art/a.png.bak')).toBe(false);
     expect(pathsIntersect('art', 'artwork/a.png')).toBe(false);
     expect(pathsIntersect('art/a', 'art/b')).toBe(false);
+  });
+
+  // Storage that ignores case may be served to a Linux process, so native
+  // admission treats these as one entry on every host.
+  it('compares names as native admission does, whatever the host', () => {
+    expect(pathsIntersect('Exports/Cover.png', 'exports/cover.png')).toBe(true);
+    expect(pathsIntersect('EXPORTS', 'exports/cover.png')).toBe(true);
+    expect(pathsIntersect('ÉTÉ/x', 'été/x')).toBe(true);
+    expect(pathsIntersect('ΟΔΟΣ', 'οδοσ')).toBe(true);
+    expect(pathsIntersect('ΟΔΟΣ', 'οδος')).toBe(true);
+    expect(pathsIntersect('Art/a', 'art/ab')).toBe(false);
   });
 });
 
@@ -215,6 +226,39 @@ describe('native pending paths through existing callers', () => {
       expect(service.deleteAssets(project.id, [asset.id]).deletedCount).toBe(1);
     });
 
+    it('refuses a destination that differs from a vacated pending path only in case', () => {
+      // The operation holds the original elsewhere, so nothing on disk says
+      // the name is taken; storage that ignores case would lose it its place.
+      writeFile('art/draft.png');
+      const draft = indexAsset('art/draft.png');
+      seedOperation({ items: [{ effect: 'capture', path: 'art/Cover.png', state: 'applied' }] });
+      expect(() => actions(fence).renameAsset(project.id, draft.id, 'cover.png'))
+        .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
+      expect(fs.readdirSync(path.join(absPath, 'art'))).toEqual(['draft.png']);
+    });
+
+    it('decides and removes missing rows in one write transaction no hold can begin inside', () => {
+      const missing = indexAsset('missing.png');
+      db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(missing.id);
+      const other = openDatabase(path.join(tmpDir, 'app.db'));
+      other.pragma('busy_timeout = 0');
+      try {
+        let refused;
+        const racing = { ...fence, heldBy: (...args) => {
+          const held = fence.heldBy(...args);
+          try {
+            other.prepare("UPDATE native_operations SET phase = phase").run();
+            other.exec('BEGIN IMMEDIATE; COMMIT');
+          } catch (err) { refused = err.code; }
+          return held;
+        } };
+        expect(actions(racing).removeMissingAssets(project.id)).toMatchObject({ removedCount: 1 });
+        expect(refused).toBe('SQLITE_BUSY');
+      } finally {
+        closeDatabase(other);
+      }
+    });
+
     it('does not settle a protected missing row through Remove Missing', () => {
       const retained = indexAsset('retained.png');
       const gone = indexAsset('gone.png');
@@ -227,8 +271,16 @@ describe('native pending paths through existing callers', () => {
   });
 
   describe('scanning', () => {
-    function scanner(nativePendingPaths) {
-      const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
+    // `duringScan` runs once, after the traversal and before the reconciliation.
+    function scanner(nativePendingPaths, duringScan = null) {
+      const categories = createAssetCategoryService(createAssetCategoryRepository(db));
+      let pending = duringScan;
+      const assetCategoryService = { ...categories, listProjectCategories: (...args) => {
+        const hook = pending;
+        pending = null;
+        hook?.();
+        return categories.listProjectCategories(...args);
+      } };
       return createAssetScanner(db, projectsRoot, {
         projectService,
         assetCategoryService,
@@ -328,6 +380,103 @@ describe('native pending paths through existing callers', () => {
       // The scan reconciles the catalogue only; settlement stays native.
       expect(nativeSnapshot()).toEqual(before);
       expect(() => fence.heldBy(project.id, { exempt: { items: new Set([`${legacy}/4`]) } })).toThrow(TypeError);
+    });
+
+    it('leaves a path held when the traversal began, though its operation settled meanwhile', () => {
+      // The file was away while the traversal looked and is back since.
+      const restored = indexAsset('restored.png');
+      const gone = indexAsset('gone.png');
+      writeFile('free.png');
+      const operationId = seedOperation({ items: [{ effect: 'capture', path: 'restored.png', state: 'applied' }] });
+
+      const result = scanner(fence, () => { writeFile('restored.png'); settle(operationId); }).scanProjectAssets(project.id);
+      expect(result).toMatchObject({ added: 1, removed: 1 });
+      expect(assetRepository.findById(restored.id).is_present).toBe(1);
+      expect(assetRepository.findById(gone.id).is_present).toBe(0);
+
+      // The next scan observes the settled file.
+      expect(scanner(fence).scanProjectAssets(project.id)).toMatchObject({ added: 0, removed: 0, held: 0 });
+      expect(assetRepository.findById(restored.id).is_present).toBe(1);
+    });
+
+    it('leaves a path whose hold begins during the traversal and reconciles the rest of the project', () => {
+      const captured = indexAsset('art/captured.png');
+      writeFile('art/new.png');
+      writeFile('other/free.png');
+      const result = scanner(fence, () => {
+        seedOperation({ items: [{ effect: 'capture', path: 'art', state: 'uncertain' }] });
+      }).scanProjectAssets(project.id);
+      expect(result).toMatchObject({ added: 1, removed: 0, held: 1 });
+      expect(assetRepository.findById(captured.id).is_present).toBe(1);
+      expect(assetRepository.findByProjectIdAndPath(project.id, 'art/new.png')).toBeUndefined();
+      expect(assetRepository.findByProjectIdAndPath(project.id, 'other/free.png')).toBeTruthy();
+    });
+
+    it('reads the protection and reconciles in one write transaction no hold can begin inside', () => {
+      writeFile('free.png');
+      const other = openDatabase(path.join(tmpDir, 'app.db'));
+      other.pragma('busy_timeout = 0');
+      try {
+        let refused;
+        const racing = { ...fence, atomically: (write) => fence.atomically(() => {
+          const value = write();
+          try { other.exec('BEGIN IMMEDIATE; COMMIT'); } catch (err) { refused = err.code; }
+          return value;
+        }) };
+        expect(scanner(racing).scanProjectAssets(project.id)).toMatchObject({ added: 1 });
+        expect(refused).toBe('SQLITE_BUSY');
+      } finally {
+        closeDatabase(other);
+      }
+    });
+
+    it('reconciles nothing for a request that stops being current during the traversal', () => {
+      writeFile('out/legacy.cbz');
+      writeFile('free.png');
+      const gone = indexAsset('gone.png');
+      const change = {
+        settled: (id) => settle(id),
+        released: (id) => db.prepare('UPDATE native_operation_items SET pending = 0 WHERE operation_id = ? AND ordinal = 0').run(id),
+        restated: (id) => db.prepare("UPDATE native_operation_items SET state = 'applied' WHERE operation_id = ? AND ordinal = 0").run(id),
+      };
+      for (const [name, apply] of Object.entries(change)) {
+        const legacy = seedOperation({ phase: 'attention', origin: 'legacy', items: [{ path: 'out/legacy.cbz' }, { path: 'gone.png' }] });
+        const target = request(legacy, [0, 1]);
+        expect(() => scanner(fence, () => apply(legacy)).scanProjectAssets(project.id, { reconcileNativeOperation: target }), name)
+          .toThrow(expect.objectContaining({ code: 'NATIVE_RECONCILIATION_REFUSED' }));
+        // Refused as a whole: unrelated files wait for the next scan too.
+        expect(assetRepository.findByProjectIdAndPath(project.id, 'out/legacy.cbz')).toBeUndefined();
+        expect(assetRepository.findByProjectIdAndPath(project.id, 'free.png')).toBeUndefined();
+        expect(assetRepository.findById(gone.id).is_present).toBe(1);
+        settle(legacy);
+      }
+    });
+
+    it("keeps another operation's hold on a requested path, whenever that hold stood", () => {
+      writeFile('ended.png');
+      writeFile('begun.png');
+      writeFile('own.png');
+      const legacy = seedOperation({ phase: 'attention', origin: 'legacy',
+        items: [{ path: 'ended.png' }, { path: 'begun.png' }, { path: 'own.png' }] });
+      const ended = seedOperation({ items: [{ path: 'ended.png' }] });
+      const result = scanner(fence, () => {
+        settle(ended);
+        seedOperation({ items: [{ path: 'begun.png' }] });
+      }).scanProjectAssets(project.id, { reconcileNativeOperation: request(legacy, [0, 1, 2]) });
+      expect(result.nativeReconciliation).toMatchObject({ project: 'incomplete', coverage: [
+        { path: 'ended.png', coverage: 'held' },
+        { path: 'begun.png', coverage: 'held' },
+        { path: 'own.png', coverage: 'reconciled' },
+      ] });
+      expect(assetRepository.findByProjectIdAndPath(project.id, 'ended.png')).toBeUndefined();
+      expect(assetRepository.findByProjectIdAndPath(project.id, 'begun.png')).toBeUndefined();
+    });
+
+    it('protects the paths of an older generation as any other', () => {
+      const kept = indexAsset('kept.png');
+      seedOperation({ generation: hex(), items: [{ effect: 'capture', path: 'kept.png', state: 'applied' }] });
+      scanner(fence).scanProjectAssets(project.id);
+      expect(assetRepository.findById(kept.id).is_present).toBe(1);
     });
 
     it('refuses a reconciliation target that is not current before scanning anything', () => {
@@ -820,10 +969,12 @@ describe('native pending paths through existing callers', () => {
     });
   });
 
-  it('is not part of the ordinary production composition', () => {
+  // That an application without the native composition restricts nothing is
+  // shown by native-crossing-protection.test.js.
+  it('is composed by nothing ordinary startup loads', () => {
     for (const file of ['../src/app.js', '../src/app-context.js', '../src/server.js']) {
       const source = fs.readFileSync(fileURLToPath(new URL(file, import.meta.url)), 'utf8');
-      expect(source).not.toMatch(/pending-paths|nativePendingPaths/);
+      expect(source).not.toMatch(/native\/pending-paths|createNativePendingPaths/);
     }
   });
 });

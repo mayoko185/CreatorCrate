@@ -46,7 +46,12 @@
 //!    approved production capacities, in the engine's one ledger.
 //! 5. The application database's generation (the native initializer, which
 //!    runs while this process owns the installation and no frontend exists),
-//!    the codec, the store and the reserved native workspace.
+//!    the codec, the store and the reserved native workspace. A composition
+//!    whose legacy adoption is active, as the deployment's is, then adopts the
+//!    legacy recovery records (`recovery::legacy::adoption`): this process owns
+//!    the installation and no frontend exists, so none of their writers does.
+//!    A failure or a stop leaves the rest of them for the next start and never
+//!    refuses this one.
 //! 6. The frontend ([`Client::Frontend`]): launched with the installation's
 //!    locked description inherited and its end of the protocol channel. A
 //!    launch that fails once its child exists keeps that child in custody,
@@ -54,7 +59,10 @@
 //!    ended within the one retirement standing, and otherwise stays owned
 //!    until this process exits ([`refuse`]).
 //! 7. The execution root ([`lifecycle::start`]), the write owner and read
-//!    service, and the protocol session over the channel, served at once.
+//!    service, the automatic recovery of what earlier sessions left
+//!    (`recovery::automatic`), and the protocol session over the channel,
+//!    served at once. The recovery waits for neither the frontend nor its
+//!    readiness.
 //!
 //! Readiness: until [`lifecycle::ready`] installs the opened owner in the
 //! engine, every typed authentication request is answered
@@ -127,6 +135,8 @@ use crate::authentication::{Installation, ManagedPath, ManagedRole, Origin, Stan
 use crate::installation_ownership::frontend::{self, Exit, Frontend};
 use crate::installation_ownership::{InstallationOwnership, OwnershipError};
 use crate::jobs::{self, Retirement, envelope::Envelope};
+use crate::recovery::automatic::Automatic;
+use crate::recovery::legacy::adoption::{self, LegacyAdoption};
 use crate::{Ends, INCOMPLETE_RETIREMENT, NAME, close_store, lifecycle, protocol};
 
 /// How often readiness, the frontend and retirement settlement are
@@ -174,6 +184,8 @@ pub(crate) struct Configuration<'a> {
     /// preparation prepared the root (`elevation`): startup binds it instead
     /// of acquiring its own, so exclusion is continuous from preparation on.
     pub(crate) prepared: Option<InstallationOwnership>,
+    /// Whether the composition takes over the legacy recovery records.
+    pub(crate) legacy_adoption: LegacyAdoption,
 }
 
 /// The frontend program: the Node.js executable and its script.
@@ -393,6 +405,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         settings,
         backup_retention,
         prepared,
+        legacy_adoption,
     } = configuration;
     let mut configured = vec![
         ManagedPath { role: ManagedRole::ApplicationDatabase, path: database.to_owned() },
@@ -508,13 +521,23 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     };
     let backups = crate::backup::Managed::new(root, database, backup_retention);
     let restoration = Arc::new(crate::restore::Authority::new(database, establishing.migrations));
-    let composition = match crate::reserved_workspace(&mut store, database, projects, Some((backups, Arc::clone(&restoration)))) {
+    let authorities = Some((backups, Arc::clone(&restoration)));
+    let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
             return refuse(root, installation, store, err);
         }
     };
+    if legacy_adoption == LegacyAdoption::Active {
+        let (adopted, ended) = adoption::adopt_quiescent(&mut store, composition.root_label(), &mut || recorded().is_some());
+        if adopted.found() {
+            let _ = writeln!(err, "{NAME}: legacy recovery records: {adopted}");
+        }
+        if let Err(e) = ended {
+            let _ = writeln!(err, "{NAME}: the remaining legacy recovery records stay under legacy ownership until the next start: {e}");
+        }
+    }
     #[cfg(test)]
     hook::before_execution();
 
@@ -599,6 +622,14 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     restoration.attach_engine(&engine);
     restoration.attach_reads(Arc::clone(&reads));
     observe_readiness(covered, err);
+    let mut automatic = match Automatic::start(&engine, Arc::clone(&reads), Arc::clone(&composition)) {
+        Ok(automatic) => Some(automatic),
+        Err(e) => {
+            // Every obligation stays recorded and protected, for a check.
+            let _ = writeln!(err, "{NAME}: automatic recovery cannot start: {e}");
+            None
+        }
+    };
 
     let jobs = protocol::Jobs {
         engine: &engine,
@@ -615,7 +646,13 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     // itself, and whatever of its group remains at the drain is killed. A
     // stop that ended it has already asked the frontend to exit.
     let (timing, first) = begin(proposed(Some(&engine)));
-    retire(engine, Some(reads), true, timing, code, Ending { root, covered, requested: !first }, err)
+    // It only enters work, which the engine's retirement settles; a schedule
+    // that did not end is an incomplete retirement like any other thread's.
+    let ended = automatic.as_mut().is_none_or(|automatic| automatic.end_by(timing.deadline));
+    if !ended {
+        let _ = writeln!(err, "{NAME}: automatic recovery did not end by the retirement deadline");
+    }
+    retire(engine, Some(reads), ended, timing, code, Ending { root, covered, requested: !first }, err)
 }
 
 /// What startup establishes an installation for.

@@ -82,6 +82,9 @@ function createNotFound() {
 // Native Restore installation refusals that changed nothing and may succeed
 // once other work or the web application's own database access has ended.
 const RESTORE_RETRYABLE_REFUSALS = new Set(['conflict', 'frontend_open', 'frontend_unconfirmed', 'closure_unconfirmed']);
+// The notice for a refusal, of a preparation or an installation, that waiting
+// and trying again cannot end.
+const restoreRefusalNotice = (refusal) => (refusal === 'unsettled_omitted' ? 'restore_unsettled_recovery' : 'restore_failed');
 // Attempts to settle a hosted Restore's adoption whose reply is lost; a
 // repeated settlement is answered as the first one ended.
 const RESTORE_SETTLE_ATTEMPTS = 3;
@@ -95,6 +98,10 @@ const NOTICES = {
   restore_success: { variant: 'success', text: 'Database restored from the selected backup.' },
   restore_failed: { variant: 'error', text: 'Restore failed. The database was left unchanged.' },
   restore_conflict: { variant: 'warning', text: 'Restore cannot start while conflicting work is active. Please wait for it to finish.' },
+  restore_unsettled_recovery: {
+    variant: 'error',
+    text: 'This backup was not restored, and the database was left unchanged. There are unsettled recovery records that this backup does not contain in their current state. Resolve them in Recovery Details on the Assets page of each affected project, then restore this backup again.',
+  },
   backup_deleted: { variant: 'success', text: 'Backup deleted.' },
   delete_failed: { variant: 'error', text: 'Could not delete the backup. It may have already been removed.' },
   password_rotated: { variant: 'success', text: 'Password changed. Sign in again with the new password.' },
@@ -2534,7 +2541,7 @@ export function createSettingsRouter({
     if (prepared.outcome !== 'prepared') {
       if (prepared.refusal === 'busy' || prepared.refusal === 'preparation_held') return notice('restore_conflict');
       if (prepared.refusal === 'unsupported') return notice('restore_unavailable');
-      return notice('restore_failed');
+      return notice(restoreRefusalNotice(prepared.refusal));
     }
     const { token } = prepared;
     const discard = () => discardTarget({ token });
@@ -2616,7 +2623,8 @@ export function createSettingsRouter({
       if (restored) logSettingsActivity(applicationLogger, 'backup.restored');
       owner.release();
       if (restored) return notice(settled.outcome === 'settled' ? 'restore_success' : 'restore_cleanup_warning');
-      return notice(installed.outcome === 'refused' && RESTORE_RETRYABLE_REFUSALS.has(installed.refusal) ? 'restore_conflict' : 'restore_failed');
+      if (installed.outcome !== 'refused') return notice('restore_failed');
+      return notice(RESTORE_RETRYABLE_REFUSALS.has(installed.refusal) ? 'restore_conflict' : restoreRefusalNotice(installed.refusal));
     }
     if (['stopped', 'not_performed'].includes(installed.outcome)) {
       // Nothing was retired: the original serves as prepared beside, and the

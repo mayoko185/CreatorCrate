@@ -1,5 +1,4 @@
-//! Native login throttling, as the outgoing implementation throttles
-//! (`src/auth/login-throttle.js`, NAA-D11): one record per normalized
+//! Native login throttling (NAA-D11): one record per normalized
 //! username and normalized client address; a failure delays the next
 //! attempt by 1, 2, 4, 8, 16 and then 30 seconds; a record lives ten minutes
 //! from its last failure; at most 512 records, the oldest by insertion (a

@@ -1,6 +1,22 @@
 //! The legacy processing recovery records, read and retired only inside the
 //! ownership-transfer transaction (`recovery::legacy::transfer`).
 //!
+//! **One record at a time.** [`Write::legacy_cohort`] reads a whole cohort
+//! into memory, which only a disposable database's qualification does. The
+//! adoption that startup, a staged Restore and a completed writer run
+//! (`recovery::legacy::adoption`) reads one group, then one evidence row,
+//! then one gate at a time ([`Write::next_group`], [`Write::next_evidence`],
+//! [`Write::next_gate`]), each measured by SQLite before any of it is read, so
+//! what it holds never depends on how many records there are. A record that
+//! could not be adopted without losing something is reported
+//! [`Unadoptable`] and left exactly as it is.
+//!
+//! **Source generations.** A legacy record names no database generation; it
+//! belongs to the one that was current when it was written. The rotation of a
+//! staged Restore therefore records, for whatever legacy records it leaves,
+//! which generation they came from ([`Write::retain_sources`]), so an adoption
+//! after it never takes them for the new generation's ([`Sources`]).
+//!
 //! Three record kinds hold the legacy authority, all written by Node.js:
 //! the mutation groups and evidence rows of migration 045 and the
 //! `app_meta` recovery gate rows (`processing-recovery-gate-repository.js`).
@@ -19,11 +35,17 @@
 //! Timestamps are the application's `toISOString()` UTC text, whose fixed
 //! format orders lexicographically.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 
-use super::PersistenceError;
-use super::records::Write;
+use super::records::{Write, is_hex128};
+use super::{PUBLICATION_LIFECYCLE_KEY, PersistenceError};
+
+mod stepwise;
+
+#[cfg(test)]
+pub use stepwise::SOURCES_KEY;
+pub use stepwise::{Belongs, Lease, Sources, Unadoptable};
 
 /// The key prefix of a project's gate row; the suffix is its project ID.
 pub const GATE_PREFIX: &str = "processing.recovery_required.v1.project.";
@@ -318,6 +340,35 @@ fn gate_project(key: &str) -> Option<i64> {
     canonical.then(|| digits.parse().ok()).flatten()
 }
 
+const EVIDENCE_COLUMNS: &str = "evidence_id, asset_id, artifact_role, retention_reason, artifact_path,
+     source_path, destination_path, identity_dev, identity_ino, identity_birthtime_ns,
+     expected_size, expected_sha256, lifecycle, observation";
+
+/// An evidence row selected as [`EVIDENCE_COLUMNS`].
+fn evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LegacyEvidence> {
+    let dev: Option<String> = row.get(7)?;
+    let ino: Option<String> = row.get(8)?;
+    let birthtime_ns: Option<String> = row.get(9)?;
+    Ok(LegacyEvidence {
+        evidence_id: row.get(0)?,
+        asset_id: row.get(1)?,
+        artifact_role: row.get(2)?,
+        retention_reason: row.get(3)?,
+        artifact_path: row.get(4)?,
+        source_path: row.get(5)?,
+        destination_path: row.get(6)?,
+        identity: dev.zip(ino).map(|(dev, ino)| Identity {
+            dev,
+            ino,
+            birthtime_ns,
+        }),
+        expected_size: row.get(10)?,
+        expected_sha256: row.get(11)?,
+        lifecycle: row.get(12)?,
+        observation: row.get(13)?,
+    })
+}
+
 fn read_groups(conn: &Connection, frozen_at: &str) -> Result<Vec<LegacyGroup>, PersistenceError> {
     let mut statement = conn.prepare(
         "SELECT group_id, project_id, operation, run_id, item_key, checkpoint, checkpoint_at,
@@ -341,39 +392,14 @@ fn read_groups(conn: &Connection, frozen_at: &str) -> Result<Vec<LegacyGroup>, P
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut evidence = conn.prepare(
-        "SELECT evidence_id, asset_id, artifact_role, retention_reason, artifact_path,
-                source_path, destination_path, identity_dev, identity_ino, identity_birthtime_ns,
-                expected_size, expected_sha256, lifecycle, observation
-         FROM processing_recovery_evidence
+    let mut evidence = conn.prepare(&format!(
+        "SELECT {EVIDENCE_COLUMNS} FROM processing_recovery_evidence
          WHERE mutation_group_id = ?1 AND project_id = ?2
          ORDER BY created_at, evidence_id",
-    )?;
+    ))?;
     for group in &mut groups {
         group.evidence = evidence
-            .query_map(params![group.group_id, group.project_id], |row| {
-                let dev: Option<String> = row.get(7)?;
-                let ino: Option<String> = row.get(8)?;
-                let birthtime_ns: Option<String> = row.get(9)?;
-                Ok(LegacyEvidence {
-                    evidence_id: row.get(0)?,
-                    asset_id: row.get(1)?,
-                    artifact_role: row.get(2)?,
-                    retention_reason: row.get(3)?,
-                    artifact_path: row.get(4)?,
-                    source_path: row.get(5)?,
-                    destination_path: row.get(6)?,
-                    identity: dev.zip(ino).map(|(dev, ino)| Identity {
-                        dev,
-                        ino,
-                        birthtime_ns,
-                    }),
-                    expected_size: row.get(10)?,
-                    expected_sha256: row.get(11)?,
-                    lifecycle: row.get(12)?,
-                    observation: row.get(13)?,
-                })
-            })?
+            .query_map(params![group.group_id, group.project_id], evidence_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     Ok(groups)
@@ -443,32 +469,45 @@ impl Write<'_> {
     /// transaction, and every legacy record, as it was.
     pub fn retire_legacy(&self, cohort: &LegacyCohort) -> Result<(), PersistenceError> {
         for group in &cohort.groups {
-            let removed = self.conn.execute(
-                "DELETE FROM processing_recovery_evidence WHERE mutation_group_id = ?1 AND project_id = ?2",
-                params![group.group_id, group.project_id],
-            )?;
-            let removed_group = self.conn.execute(
-                "DELETE FROM processing_recovery_mutation_groups WHERE group_id = ?1 AND project_id = ?2",
-                params![group.group_id, group.project_id],
-            )?;
-            if removed != group.evidence.len() || removed_group != 1 {
-                return Err(PersistenceError::Conflict(format!(
-                    "legacy group {} changed while it was being transferred",
-                    group.group_id
-                )));
-            }
+            self.retire_group(group, group.evidence.len())?;
         }
         for gate in &cohort.gates {
-            let removed = self.conn.execute(
-                "DELETE FROM app_meta WHERE key = ?1 AND value = ?2",
-                params![gate.key, gate.value],
-            )?;
-            if removed != 1 {
-                return Err(PersistenceError::Conflict(format!(
-                    "legacy gate {} changed while it was being transferred",
-                    gate.key
-                )));
-            }
+            self.retire_gate(gate)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes `group` and its `evidence` rows, exactly as many as were
+    /// adopted.
+    pub fn retire_group(&self, group: &LegacyGroup, evidence: usize) -> Result<(), PersistenceError> {
+        let removed = self.conn.execute(
+            "DELETE FROM processing_recovery_evidence WHERE mutation_group_id = ?1 AND project_id = ?2",
+            params![group.group_id, group.project_id],
+        )?;
+        let removed_group = self.conn.execute(
+            "DELETE FROM processing_recovery_mutation_groups WHERE group_id = ?1 AND project_id = ?2",
+            params![group.group_id, group.project_id],
+        )?;
+        if removed != evidence || removed_group != 1 {
+            return Err(PersistenceError::Conflict(format!(
+                "legacy group {} changed while it was being transferred",
+                group.group_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes `gate`'s row while it still holds the value that was read.
+    pub fn retire_gate(&self, gate: &LegacyGate) -> Result<(), PersistenceError> {
+        let removed = self.conn.execute(
+            "DELETE FROM app_meta WHERE key = ?1 AND value = ?2",
+            params![gate.key, gate.value],
+        )?;
+        if removed != 1 {
+            return Err(PersistenceError::Conflict(format!(
+                "legacy gate {} changed while it was being transferred",
+                gate.key
+            )));
         }
         Ok(())
     }

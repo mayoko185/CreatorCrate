@@ -995,6 +995,49 @@ fn capacity_shortfalls_change_nothing_and_hold_up_no_independent_obligation() {
     assert!(engine.join().settled());
 }
 
+/// D2-HIST03: the retained captures counted when an obligation was sized
+/// under the job's ownership are counted again in the establishing
+/// transaction. Where the records hold more or fewer, something other than
+/// the owning job changed them: a contradiction, with the round neither
+/// requested nor registered and the operation handed on still owned. Sized
+/// as the records stand, the same round registers.
+#[test]
+fn a_retained_count_that_changed_since_it_was_sized_registers_nothing() {
+    let fx = Staging7::new();
+    let sources = sources(&fx);
+    let members = two_plan_members(&sources);
+    let codec = fx.codec("cat", "cat", &listing(&members[0]));
+    let engine = staging_engine(&fx, 2);
+    let (specification, _) = plans_with_incumbent(&fx);
+    let left = left_registering(&engine, &fx, &codec, 1, &specification);
+    let id = OperationId::parse(&left.operation).unwrap();
+    let sized = fx.store().extent(&id).unwrap().unwrap();
+    assert_eq!(sized.retained, 1);
+    let recover_sized = |submission: u64, retained: usize| {
+        let (job, got) = submit_entry(&engine, submission, &left.operation, |entry| {
+            entry.retained = 1;
+            entry.extent = Some(Extent { retained, ..sized.clone() });
+        });
+        let got = got.recv_timeout(WAIT).unwrap();
+        wait_for(&engine, job, JobState::Succeeded);
+        assert_eq!(got.owned, (true, Some(job)));
+        got
+    };
+    for (submission, retained) in [(2, 0), (3, 2)] {
+        let got = recover_sized(submission, retained);
+        let Settlement::Contradicted(why) = &got.settlement else {
+            panic!("{:?}", got.settlement);
+        };
+        assert!(why.contains(&format!("{retained} retained")) && why.contains("1 retained"), "{why}");
+        assert_eq!((got.round, receipts(&fx).len()), (None, 0));
+        assert_eq!(fx.operations(), [("registering".to_owned(), None)]);
+    }
+    let got = recover_sized(4, 1);
+    assert!(matches!(got.settlement, Settlement::Committed { replayed: false, .. }), "{:?}", got.settlement);
+    released(&engine);
+    assert!(engine.join().settled());
+}
+
 /// E2D-B2-WP1 §5, §11 E (E2D-B1 F4, E2C2-C1-R1 M1): the complete standing of
 /// an operation's rounds, read from real SQLite records an actual Archive
 /// execution left and then changed by statements (constructed evidence). A

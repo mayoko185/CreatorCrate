@@ -24,7 +24,13 @@
 //! notifications saved disabled with their unsent work cancelled, note
 //! deletion Undo removed and the creation generation rotated to a fresh value
 //! distinct from both the Backup's and the live database's
-//! (MS-WP4-D01-R4/R6). The stage carries the Backup's logical identity
+//! (MS-WP4-D01-R4/R6). In the same transaction, after the comparison and
+//! before that rotation, the Backup's legacy recovery records are adopted
+//! where the composition takes them over
+//! (`recovery::legacy::adoption::adopt_staged`), so they keep the generation
+//! they were written in; the generation of any that stay legacy is recorded
+//! beside them (`persistence::legacy::SOURCES_KEY`), whether or not it does,
+//! so no later adoption takes them for the restored database's own. The stage carries the Backup's logical identity
 //! unchanged, or its absence (L4-WP4-D01 Option A): nothing here enrolls,
 //! overwrites or regenerates it. It is bound to the reserved workspace
 //! (scenario F's staged-only token transfer, or a matching token) and its
@@ -70,7 +76,12 @@
 //! retired its own database connection. In one acquisition of the job
 //! table's lock the Restore confirms that it is the session's only queued or
 //! running job and excludes every new admission (`Engine::exclude_alone`);
-//! otherwise it is refused, changing nothing (`conflict`). It is refused
+//! otherwise it is refused, changing nothing (`conflict`). The session's own
+//! background work (`jobs`, "Background entry") is no reason to refuse: a
+//! preparation and an installation first ask it to stop and wait for its next
+//! safe boundary, briefly and holding no worker, and none is entered while a
+//! Restore is held ([`Authority::while_idle`]), so neither the records a
+//! preparation compared nor the database change under it. It is refused
 //! likewise while any descriptor of the frontend's process group refers to
 //! the database, its WAL or its shared memory, or while the workspace is not
 //! compatible now that physical issue has stopped (step 11). The read service
@@ -126,9 +137,11 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use crate::jobs::{Class, Completion, Continuation, Engine, Execution, Identity, Need, Next, Reservation, Resource, Retained, Retirement, Wait};
-use crate::persistence::{GENERATION_KEY, StopSignal, Store, WORKSPACE_TOKEN_KEY};
+use crate::persistence::records::Write;
+use crate::persistence::{GENERATION_KEY, PersistenceError, StopSignal, Store, WORKSPACE_TOKEN_KEY};
 use crate::reads::Reads;
 use crate::recovery::job::Composition;
+use crate::recovery::legacy::adoption::{self, LegacyAdoption};
 use crate::specification::json::{self as spec, Node};
 
 use transform::workspace::{self, Binding, Incompatible};
@@ -157,6 +170,12 @@ const REFERENCE_DOMAIN: &[u8] = b"creatorcrate.restore.reference.v1\0";
 /// The longest a closure step blocks its worker for the services to end
 /// before it looks at the session's retirement again.
 const CLOSING_SLICE: Duration = Duration::from_millis(20);
+
+// The adoption of the stage's legacy records follows the comparison of its
+// native ones in the same step, within the coverage reserved for that: what
+// it holds itself, and the one legacy and the one native record SQLite loads
+// for it (each legacy path and metadata at its bound, stored twice).
+const _: () = assert!(adoption::WORKING_BYTES + 4 * (3 * 4096 + 2 * 2048) <= workspace::COMPARISON_BYTES);
 
 const fn allocated(bytes: usize) -> u64 {
     if bytes == 0 { 0 } else { bytes as u64 + crate::specification::ALLOCATION_OVERHEAD }
@@ -465,6 +484,15 @@ impl Authority {
     /// or unconfirmed: work other than its settlement is refused.
     pub fn excluding(&self) -> bool {
         matches!(self.slot().held, Held::Installing { .. } | Held::Adopting(_) | Held::Unavailable)
+    }
+
+    /// Runs `enter` while no Restore is prepared, preparing, installing or
+    /// awaiting its adoption's settlement, decided and run under the
+    /// authority's lock, so none begins between the two; `None` where one is.
+    /// `enter` takes no lock of the authority.
+    pub(crate) fn while_idle<R>(&self, enter: impl FnOnce() -> R) -> Option<R> {
+        let slot = self.slot();
+        matches!(slot.held, Held::Empty).then(enter)
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
@@ -794,6 +822,46 @@ enum Preparing {
 }
 
 /// An installation's progress between steps.
+/// How long a Restore waits for the session's background work, asked to
+/// stop, to reach its next safe boundary. Work still running then, such as a
+/// physical call on storage that does not return, is met as any other
+/// accepted work is.
+const BACKGROUND_YIELD: Duration = Duration::from_secs(2);
+
+/// The wait of a preparation or an installation for the session's background
+/// work to stop, before anything of the Restore begins: in short slices, so a
+/// worker is given up between them.
+struct Yielding {
+    engine: Weak<Engine>,
+    until: Instant,
+    then: Option<(Box<dyn Continuation>, Wait)>,
+}
+
+impl Continuation for Yielding {
+    fn kind(&self) -> &'static str {
+        crate::backup::KIND
+    }
+
+    fn identity(&self) -> Identity {
+        Identity { phase: "restore_yield", ..Identity::default() }
+    }
+
+    fn resume(mut self: Box<Self>, execution: &Execution<'_>, _: Completion) -> Next {
+        let now = Instant::now();
+        let slice = self.until.min(now + CLOSING_SLICE);
+        let ended = execution.stop_requested()
+            || now >= self.until
+            || self.engine.upgrade().is_none_or(|engine| engine.background_yielded_by(slice));
+        if !ended {
+            return Next::Await(self, Wait::Yield);
+        }
+        match self.then.take() {
+            Some((next, wait)) => Next::Await(next, wait),
+            None => Next::Done(Err("a Restore waited with nothing to go on with".to_owned())),
+        }
+    }
+}
+
 enum Installing {
     /// The read service and write owner were asked to close; confirmed by
     /// the drain of `bound` (or of the session's retirement, if earlier) at
@@ -914,8 +982,20 @@ impl Restoring {
         }
         let retained = if matches!(request, Request::Prepare { .. }) { Restoring::retained_bytes(&restoring.authority.database) } else { 0 };
         let structure = Restoring::structure_bytes(&restoring.authority.database) + Restoring::comparison_bytes(&request) + retained;
+        // What a preparation compares, and what an installation replaces, must
+        // not change under it, and neither may be refused for the session's
+        // own background work: that work stops first. None is entered while
+        // the authority holds anything ([`Authority::while_idle`]).
+        let alone = !matches!(request, Request::Prepare { .. } | Request::Install { .. });
         restoring.request = Some(request);
-        Next::Await(Box::new(restoring), Wait::Reserve { class: Class::Ordinary, needs: vec![(Resource::Structures, Need::new(0, structure))] })
+        let wait = Wait::Reserve { class: Class::Ordinary, needs: vec![(Resource::Structures, Need::new(0, structure))] };
+        match restoring.authority.engine() {
+            Some(engine) if !alone && !engine.background_yielded_by(Instant::now()) => {
+                let yielding = Yielding { engine: Arc::downgrade(&engine), until: Instant::now() + BACKGROUND_YIELD, then: Some((Box::new(restoring), wait)) };
+                Next::Await(Box::new(yielding), Wait::Yield)
+            }
+            _ => Next::Await(Box::new(restoring), wait),
+        }
     }
 
     fn end(mut self: Box<Self>, execution: &Execution<'_>) -> Next {
@@ -1263,6 +1343,14 @@ impl Restoring {
                     Ok(Err(incompatible)) => return Ok(Err(incompatible)),
                     Err(e) => return Err(("workspace", format!("the native records cannot be compared: {e}"))),
                 }
+                let records = Write::staged(&conn, previous);
+                let legacy = |e: PersistenceError| ("transformation", format!("the legacy recovery records cannot be carried over: {e}"));
+                if self.composition.legacy_adoption() == LegacyAdoption::Active
+                    && adoption::adopt_staged(&records, root_label, &|| execution.stop_requested()).map_err(legacy)?.is_none()
+                {
+                    return Err(("transformation", INTERRUPTED.to_owned()));
+                }
+                records.retain_sources(&now).map_err(legacy)?;
                 transform::rotate_generation(&conn, previous, &generation).map_err(|e| ("transformation", e))?;
                 if !carries_identity(&conn, identity.as_deref()).map_err(|e| ("transformation", e.to_string()))? {
                     return Err(("transformation", "the stage's logical identity changed during preparation".to_owned()));
@@ -1296,7 +1384,11 @@ impl Restoring {
             }
             Err((stage, e)) => {
                 self.discard(&directory);
-                self.outcome.fail(stage, e);
+                if e == INTERRUPTED {
+                    self.outcome.outcome = "stopped";
+                } else {
+                    self.outcome.fail(stage, e);
+                }
                 self.end(execution)
             }
         }

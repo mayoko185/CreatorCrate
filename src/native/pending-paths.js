@@ -17,16 +17,22 @@
  * directory. Records of every database generation apply, as they do to
  * `Store::pending`.
  *
- * Matching. Paths are compared with the repository's own path key on whole
- * path segments: a pending path protects itself, everything beneath it and
- * each directory above it. The empty path is the whole root.
+ * Matching. Paths are compared on whole path segments: a pending path
+ * protects itself, everything beneath it and each directory above it. The
+ * empty path is the whole root. Names compare as native admission compares
+ * them by default (`Names::Folded` in durable/admission.rs, RC02-D4a), on
+ * every host: a Linux process may serve storage that ignores case, where a
+ * name differing only in case is the protected entry itself.
  *
- * A check is only as good as the coordination around it: callers check
- * inside the section that already excludes conflicting CreatorCrate work for
- * the project, or atomically with the SQLite write that would persist the
- * observation.
+ * A check is only as good as what orders it with native work. Recording a
+ * pending path needs the database's write lock, so a check inside the
+ * IMMEDIATE transaction that persists the caller's own catalogue write cannot
+ * straddle it. The project coordination alone does not order the two: native
+ * category jobs run without it. A physical step cannot join a transaction, so
+ * its caller checks immediately before it, and native effects re-examine the
+ * storage when they act.
  */
-import { normalizeRelativePath, pathKey } from '../services/asset-processing-contracts.js';
+import { normalizeRelativePath } from '../services/asset-processing-contracts.js';
 
 export class NativePathPendingError extends Error {
   constructor(conflicts) {
@@ -49,7 +55,8 @@ export class NativeReconciliationRefusedError extends Error {
 function footprintKey(value) {
   if (typeof value !== 'string') throw new TypeError('A pending-path footprint entry must be a string.');
   const normalized = normalizeRelativePath(value).replace(/^\/+|\/+$/g, '');
-  return pathKey(normalized);
+  // Per character, so that a sigma folds alike wherever it stands in a name.
+  return Array.from(normalized, (character) => character.toLowerCase()).join('').replaceAll('ς', 'σ');
 }
 
 function intersectsKey(a, b) {
@@ -83,6 +90,10 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
     ORDER BY operation.created_at, item.operation_id, item.ordinal
   `);
 
+  const adoptedStmt = db.prepare(`
+    SELECT 1 FROM native_operations
+    WHERE origin = 'legacy' AND phase <> 'settled' AND project_id IS ? AND root_label = ? LIMIT 1
+  `).pluck();
   const generationStmt = db.prepare("SELECT value FROM app_meta WHERE key = 'creation_operation_generation'");
   const operationStmt = db.prepare(`
     SELECT generation, project_id, root_label, phase, origin
@@ -230,6 +241,7 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
   const writeIfClearTx = db.transaction((projectId, paths, write) => (
     conflicts(projectId, paths).length > 0 ? { written: false } : { written: true, value: write() }
   ));
+  const atomicallyTx = db.transaction((write) => write());
 
   return {
     read,
@@ -238,6 +250,11 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
     /** The database generation the records are read in, as Restore rotates it. */
     generation() {
       return generationStmt.pluck().get();
+    },
+
+    /** Whether an adopted legacy operation of the project has not settled, whatever paths it names. */
+    hasUnsettledAdopted(projectId) {
+      return adoptedStmt.get(projectId, rootLabel) !== undefined;
     },
 
     /** Throws NativePathPendingError if any footprint entry is protected. */
@@ -257,11 +274,21 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
       return writeIfClearTx.immediate(projectId, paths, write);
     },
 
+    /**
+     * Runs the synchronous SQLite `write` in one IMMEDIATE transaction, for a
+     * caller that decides path by path: the protection it reads inside, with
+     * `heldBy` or `reconciliationExemption`, stays current until its write
+     * commits. Never hold it across filesystem, codec or IPC work.
+     */
+    atomically(write) {
+      return atomicallyTx.immediate(write);
+    },
+
     reconciliationExemption,
 
     /**
      * A predicate over one read of the project's pending paths, for a caller
-     * that classifies many paths inside one coordinated section.
+     * that classifies many paths. It answers for the moment of that read.
      *
      * `exempt`, from {@link reconciliationExemption}, lifts for this read only
      * the protection of the items the scanner was asked to reconcile; every

@@ -90,12 +90,23 @@ qual_run_container "$QUAL_PREFIX-elf" --network none --entrypoint node "$IMAGE" 
 grep -qx 'elf-class 2 machine 62 interp 0' "$OUT/image-elf.txt" && pass "worker is ELF64 x86-64 without a program interpreter" \
   || fail "worker ELF check: $(cat "$OUT/image-elf.txt")"
 
-echo "== production dormancy (working tree)"
-# The supervisor's constants and hosted connection are used by the application;
-# starting a worker process is not.
-starters=$(grep -rlE 'startNativeWorker|bundledWorkerPath|qualify-effects|--database|--recovery|registration-receipts|native/recovery' src --include=*.js | grep -v '^src/native/' || true)
-[ -z "$starters" ] && pass "nothing outside src/native starts a native worker, names the database or recovery composition, recovers or registers receipts" \
+echo "== production composition (working tree)"
+# The application is connected to its host's one session, over which each of
+# its graphs composes native recovery (src/native/connected-recovery.js).
+# Starting a worker, naming its qualification sessions, and composing its
+# recovery or processing clients any other way stay out of it.
+starters=$(grep -rlE 'startNativeWorker|bundledWorkerPath|qualify-effects|--database|--recovery|registration-receipts|from .[^ ]*native/(recovery|processing-client)\.js' src --include=*.js | grep -v '^src/native/' || true)
+[ -z "$starters" ] && pass "nothing outside src/native starts a native worker, names a qualification session, registers receipts or composes a native client itself" \
   || fail "native worker references outside src/native: $starters"
+composers=$(grep -rlE "from '[^']*connected-recovery\.js'" src --include=*.js || true)
+[ "$composers" = src/app.js ] && pass "the application graph alone composes the permanent connected recovery" \
+  || fail "connected recovery is composed by: ${composers:-nothing}"
+# src/app.js only asks whether a composition offers it; a harness supplies it.
+dormant=$(grep -rnE 'createProcessing *(:|,|=[^=]|\([^)]*\) *\{)|createNativeProcessingClient\(' src --include=*.js | grep -v '^src/native/processing-client\.js:' || true)
+[ -z "$dormant" ] && pass "nothing supplies createProcessing: native processing and category work stay dormant" \
+  || fail "native processing is supplied: $dormant"
+retired=$(grep -rlE 'processing-recovery-evidence-service|manual-scan-acceptance|createProcessingRecoveryEvidenceService|createManualScanAcceptanceAuthority|reconcileAfterManualScan' src --include=*.js || true)
+[ -z "$retired" ] && pass "no superseded recovery authority is left in the application" || fail "superseded recovery authority: $retired"
 grep -rlq native_operations migrations && fail "a migration names native_operations" || pass "no migration names the candidate tables"
 
 echo "== $PROBE (separate disposable container)"

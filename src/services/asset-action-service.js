@@ -1239,12 +1239,26 @@ export function createAssetActionService({
   // Holds the project lock through candidate selection and indexed cleanup.
   // This operation only removes rows already marked missing; it never needs
   // to inspect, stage, or delete anything on the filesystem.
+  // A row whose file a native operation still protects (for example an
+  // original it retains for restoration) is not settled as missing: the
+  // protection is read in the transaction that deletes, so none can begin
+  // between the two.
   function removeMissingAssetsLocked(projectId) {
+    if (!nativePendingPaths) return removeMissingRows(projectId, () => false);
+    try {
+      return nativePendingPaths.atomically(() => removeMissingRows(projectId, nativePendingPaths.heldBy(projectId)));
+    } catch (err) {
+      if (err instanceof AssetActionError) throw err;
+      throw new AssetActionError(
+        'CreatorCrate could not remove the missing asset records.',
+        { code: 'REMOVE_MISSING_DATABASE_OPERATION_FAILED' }
+      );
+    }
+  }
+
+  function removeMissingRows(projectId, held) {
     requireMutableProject(projectId);
 
-    // A row whose file a native operation still protects (for example an
-    // original it retains for restoration) is not settled as missing.
-    const held = nativePendingPaths ? nativePendingPaths.heldBy(projectId) : () => false;
     const candidates = assetRepository.findMissingByProjectId(projectId)
       .filter((asset) => !held(asset.relative_path));
     const candidateIds = candidates.map((asset) => asset.id);

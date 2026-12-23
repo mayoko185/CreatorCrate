@@ -43,8 +43,8 @@ impl Fixture {
         let path = application_database(&scratch, database, Some(EFFECTS_SQL));
         bind_project(&path);
         let conn = connection(&path);
-        // The ledger the application's initialization records every shipped
-        // migration in (src/db.js, persistence::initialize).
+        // The ledger the initializer records every shipped migration in
+        // (persistence::initialize).
         conn.execute_batch("CREATE TABLE schema_migrations (filename TEXT PRIMARY KEY, applied_at TEXT NOT NULL);").unwrap();
         for migration in crate::persistence::initialize::inventory::REQUIRED {
             conn.execute("INSERT INTO schema_migrations (filename, applied_at) VALUES (?1, datetime('now'))", [migration]).unwrap();

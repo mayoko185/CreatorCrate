@@ -1,8 +1,8 @@
 //! Legacy processing recovery: the records the Node.js Archive, Watermark,
 //! Convert and Workflow Prompt writers left (`persistence::legacy`),
 //! classified, adopted into native records ([`transfer`]) and then settled
-//! physically by the shared recovery pass ([`recover_legacy`]) and the
-//! existing scanner ([`settle_reconciled`]).
+//! physically, each operation by a recovery of its own ([`settling`]), and by
+//! the existing scanner ([`settle_reconciled_in`]).
 //!
 //! **What the legacy records establish.** Every writer that holds the gate
 //! also records a mutation group per item and commits the group's checkpoint
@@ -21,8 +21,9 @@
 //!
 //! **Import is records only.** [`transfer`] translates the frozen cohort in
 //! one transaction with no filesystem access, then deletes it from the
-//! legacy tables, so every record has exactly one owner and the legacy
-//! cleanup and Manual Scan acceptance can no longer reach it. One operation
+//! legacy tables, so every record has exactly one owner. A composition
+//! adopts with the same classification, but one record at a time and only from
+//! writers proven to have finished ([`adoption`]). One operation
 //! of legacy origin per group (its ID the group's UUID where it is one), one
 //! item per evidence row; a gate-only restriction becomes settled history; a
 //! group with nothing left is obsolete history.
@@ -59,8 +60,8 @@
 //! dispensable ones as reported residue and recovery-critical ones as
 //! unresolved.
 //!
-//! **What settles automatically** ([`recover_legacy`], under the project's
-//! grant): an authorized dispensable copy is removed once its operation's
+//! **What settles automatically** ([`settling`], under the operation's
+//! ownership and the project's grant): an authorized dispensable copy is removed once its operation's
 //! public paths are reconciled; a recovery-critical original is restored to
 //! its live target by the shared no-replace movement when that name is free,
 //! after its restoration is recorded as possibly issued; dispensable data
@@ -72,7 +73,7 @@
 //! only observed: nothing is mutated and no scan is requested.
 //!
 //! **Scanner reconciliation** ([`reconciliation_request`],
-//! [`settle_reconciled`]) is per item: a request names the items whose
+//! [`settle_reconciled_in`]) is per item: a request names the items whose
 //! public-path protection awaits a scan and the footprint of each, the scan
 //! exempts exactly those from their own protection and reports, per path,
 //! whether it actually reconciled it, and only items whose whole footprint
@@ -87,14 +88,14 @@
 //! recovery-critical data, unrecognized entries, uncertain items, a
 //! checkpoint with no validated affected path (accepted only by an explicit
 //! scan that reports the whole project reconciled), and every record of another database generation,
-//! which the pass only observes. [`keepable`], [`keep`] and [`targets`] say which
-//! explicit decisions the records support. "Accept current situation"
+//! which its recovery only observes. [`keepable`], [`keep_in`] and
+//! [`targets`] say which explicit decisions the records support. "Accept current situation"
 //! ([`acceptable`], [`accept_current_situation`]) names the same kind of
 //! relinquished obligations for what Keep never relinquishes, uncertain
 //! restorations and missing recovery-critical data; it settles as
 //! `accepted_unresolved` only once a scan has reconciled every protected path
-//! of the operation. [`dispose`] discards one confirmed, verified recovery
-//! copy.
+//! of the operation. An explicit disposal ([`DisposalTarget`]) discards one
+//! confirmed, verified recovery copy.
 //!
 //! **Records of another database generation** keep their own generation and
 //! their historical physical effects are never replayed. Their public paths
@@ -119,22 +120,29 @@ use std::time::UNIX_EPOCH;
 
 use rustix::fs::Stat;
 
-use crate::durable::{DurableError, Scope, restoration_conflict};
-use crate::filesystem::movement::move_entry_checked;
+use crate::durable::{DurableError, Scope};
 use crate::filesystem::read::EntryKind;
-use crate::filesystem::workspace::{ContainedRoot, Flow, FsError, FsErrorKind, InputFile};
+#[cfg(test)]
+use crate::filesystem::workspace::Flow;
+use crate::filesystem::workspace::{FsError, FsErrorKind, InputFile};
+#[cfg(test)]
 use crate::jobs::Owners;
 use crate::persistence::legacy::{
-    HistoricalItem, HistoricalOperation, LegacyCohort, LegacyEvidence, LegacyGroup,
+    HistoricalItem, HistoricalOperation, LegacyCohort, LegacyEvidence, LegacyGate, LegacyGroup,
 };
 use crate::persistence::records::{
     Effect, ItemOutcome, ItemRecord, ItemState, NewItem, NewOperation, OperationId,
-    OperationRecord, Origin, Phase,
+    OperationRecord, Origin, Phase, Write,
 };
 use crate::persistence::{PersistenceError, Store};
 
 use super::projection::CopyRole;
-use super::{Acquired, Attempt, Condition, KEPT, Pass, Presence, Report, facts, stage_cleared};
+#[cfg(test)]
+use super::{Acquired, Report};
+use super::{Condition, KEPT, Presence, Records, facts, stage_cleared};
+
+pub mod adoption;
+pub(super) mod settling;
 
 /// Display labels only: the origin, never the label, identifies an adopted
 /// record.
@@ -512,7 +520,7 @@ pub enum Disposition {
     /// A checkpointed group with no evidence: no affected path is known, so
     /// only an explicit scan of the project accepts its current files.
     AcceptanceRequired,
-    /// A group with evidence, for [`recover_legacy`].
+    /// A group with evidence, for its recovery ([`settling`]).
     Active,
 }
 
@@ -646,6 +654,86 @@ fn plan_item(
     }
 }
 
+impl Planned {
+    /// Creates its operation `id` in the `preparing` phase, of `generation`
+    /// where the record belongs to an earlier one than the database's.
+    fn begin(&self, w: &Write<'_>, root_label: &str, id: &OperationId, generation: Option<&str>) -> Result<(), PersistenceError> {
+        w.adopt_legacy_operation_of(
+            generation.unwrap_or(w.generation()),
+            &NewOperation {
+                id: id.clone(),
+                label: self.label.clone(),
+                project_id: Some(self.project_id),
+                root_label: root_label.to_owned(),
+                private_dir: self.private_dir.clone(),
+                registration_context: None,
+            },
+            &self.history.to_json()?,
+        )
+    }
+
+    /// Ends its adoption, once every item is adopted.
+    fn end(&self, w: &Write<'_>, id: &OperationId) -> Result<(), PersistenceError> {
+        match self.end {
+            Some(outcome) => w.settle(id, Phase::Preparing, outcome),
+            None => w.advance(id, Phase::Preparing, Phase::Attention),
+        }
+    }
+}
+
+/// A gate that restricts nothing its project's groups do not carry.
+fn plan_gate(gate: &LegacyGate) -> Planned {
+    let (end, disposition) = if gate.project_exists {
+        (RESOLVED, Disposition::ResolvedHistory)
+    } else {
+        (OBSOLETE, Disposition::Obsolete)
+    };
+    Planned {
+        derived: None,
+        legacy: gate.key.clone(),
+        label: GATE_LABEL.to_owned(),
+        project_id: gate.project_id,
+        // A gate names no private data; the project root stands for it.
+        private_dir: ".".to_owned(),
+        history: HistoricalOperation::Gate {
+            key: gate.key.clone(),
+            since: gate.since.clone(),
+            held: gate.held,
+        },
+        items: Vec::new(),
+        end: Some(end),
+        disposition,
+    }
+}
+
+/// A group, without its items; `evidenced` if it has any evidence.
+fn plan_group(group: &LegacyGroup, evidenced: bool) -> Planned {
+    let (end, disposition) = match (evidenced, group.checkpoint.is_some()) {
+        (false, false) => (Some(OBSOLETE), Disposition::Obsolete),
+        (false, true) => (None, Disposition::AcceptanceRequired),
+        (true, _) => (None, Disposition::Active),
+    };
+    Planned {
+        derived: group_operation_id(&group.group_id),
+        legacy: group.group_id.clone(),
+        label: format!("{LABEL_PREFIX}{}", group.operation),
+        project_id: group.project_id,
+        private_dir: staging_root(&group.operation).unwrap_or(".").to_owned(),
+        history: HistoricalOperation::Group {
+            group: group.group_id.clone(),
+            operation: group.operation.clone(),
+            run: group.run_id.clone(),
+            item: group.item_key.clone(),
+            checkpoint: group.checkpoint.clone(),
+            checkpoint_at: group.checkpoint_at.clone(),
+            created_at: group.created_at.clone(),
+        },
+        items: Vec::new(),
+        end,
+        disposition,
+    }
+}
+
 /// The record-only classification of a frozen cohort into native records.
 /// Refused if any record's historical metadata cannot be represented.
 fn plan(cohort: &LegacyCohort) -> Result<(Vec<Planned>, Vec<String>), PersistenceError> {
@@ -660,55 +748,15 @@ fn plan(cohort: &LegacyCohort) -> Result<(Vec<Planned>, Vec<String>), Persistenc
             subsumed.push(gate.key.clone());
             continue;
         }
-        let (end, disposition) = if gate.project_exists {
-            (RESOLVED, Disposition::ResolvedHistory)
-        } else {
-            (OBSOLETE, Disposition::Obsolete)
-        };
-        planned.push(Planned {
-            derived: None,
-            legacy: gate.key.clone(),
-            label: GATE_LABEL.to_owned(),
-            project_id: gate.project_id,
-            // A gate names no private data; the project root stands for it.
-            private_dir: ".".to_owned(),
-            history: HistoricalOperation::Gate {
-                key: gate.key.clone(),
-                since: gate.since.clone(),
-                held: gate.held,
-            },
-            items: Vec::new(),
-            end: Some(end),
-            disposition,
-        });
+        planned.push(plan_gate(gate));
     }
     for group in &cohort.groups {
-        let (end, disposition) = match (group.evidence.is_empty(), group.checkpoint.is_some()) {
-            (true, false) => (Some(OBSOLETE), Disposition::Obsolete),
-            (true, true) => (None, Disposition::AcceptanceRequired),
-            (false, _) => (None, Disposition::Active),
-        };
         planned.push(Planned {
-            derived: group_operation_id(&group.group_id),
-            legacy: group.group_id.clone(),
-            label: format!("{LABEL_PREFIX}{}", group.operation),
-            project_id: group.project_id,
-            private_dir: staging_root(&group.operation).unwrap_or(".").to_owned(),
-            history: HistoricalOperation::Group {
-                group: group.group_id.clone(),
-                operation: group.operation.clone(),
-                run: group.run_id.clone(),
-                item: group.item_key.clone(),
-                checkpoint: group.checkpoint.clone(),
-                checkpoint_at: group.checkpoint_at.clone(),
-                created_at: group.created_at.clone(),
-            },
             items: (0u32..)
                 .zip(&group.evidence)
                 .map(|(ordinal, evidence)| plan_item(group, ordinal, evidence))
                 .collect::<Result<_, _>>()?,
-            end,
-            disposition,
+            ..plan_group(group, !group.evidence.is_empty())
         });
     }
     Ok((planned, subsumed))
@@ -732,28 +780,15 @@ pub fn transfer(
         let (planned, subsumed_gates) = plan(&cohort)?;
         let mut adopted = Vec::with_capacity(planned.len());
         for planned in planned {
-            let id = match planned.derived {
-                Some(id) => id,
+            let id = match &planned.derived {
+                Some(id) => id.clone(),
                 None => w.random_operation_id()?,
             };
-            w.adopt_legacy_operation(
-                &NewOperation {
-                    id: id.clone(),
-                    label: planned.label,
-                    project_id: Some(planned.project_id),
-                    root_label: root_label.to_owned(),
-                    private_dir: planned.private_dir,
-                    registration_context: None,
-                },
-                &planned.history.to_json()?,
-            )?;
+            planned.begin(w, root_label, &id, None)?;
             for (item, history, outcome) in &planned.items {
                 w.adopt_legacy_item(&id, item, history, outcome)?;
             }
-            match planned.end {
-                Some(outcome) => w.settle(&id, Phase::Preparing, outcome)?,
-                None => w.advance(&id, Phase::Preparing, Phase::Attention)?,
-            }
+            planned.end(w, &id)?;
             adopted.push(Adopted {
                 operation_id: id,
                 legacy: planned.legacy,
@@ -788,7 +823,7 @@ pub struct Access {
 /// nothing is exempt, and only a scan that reports the whole project
 /// reconciled ([`ProjectCoverage::Complete`]) accepts it. The scan reports
 /// what it actually covered, and only then
-/// does the composition call [`settle_reconciled`]; a failed scan reports
+/// does the composition settle it ([`settle_reconciled_in`]); a failed scan reports
 /// nothing, and the request is simply made again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconciliationRequest {
@@ -806,6 +841,14 @@ pub struct ReconciliationRequest {
     /// path, which then include the targets of its accepted uncertain
     /// restorations. Empty for any other reconciliation.
     pub accepted: Vec<Relinquished>,
+}
+
+impl ReconciliationRequest {
+    /// The requested paths, repeated ones counted each time: what a scan's
+    /// coverage holds one entry for each of, in this order.
+    pub fn path_count(&self) -> usize {
+        self.items.iter().map(|item| item.paths.len()).sum()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -839,11 +882,30 @@ pub enum Coverage {
 }
 
 impl Coverage {
+    /// The coverage a settlement's one-character `code` stands for.
+    pub fn from_code(code: u8) -> Option<Coverage> {
+        Some(match code {
+            b'r' => Coverage::Reconciled,
+            b'm' => Coverage::Missing,
+            b'e' => Coverage::Excluded,
+            b'h' => Coverage::Held,
+            b'i' => Coverage::Indeterminate,
+            _ => return None,
+        })
+    }
+
+    /// How much an occurrence establishes for its path: nothing, that its
+    /// obligation is fulfilled, or also that the scanner's policy excludes it.
+    fn rank(self) -> u8 {
+        match self {
+            Coverage::Held | Coverage::Indeterminate => 0,
+            Coverage::Reconciled | Coverage::Missing => 1,
+            Coverage::Excluded => 2,
+        }
+    }
+
     fn fulfils(self) -> bool {
-        matches!(
-            self,
-            Coverage::Reconciled | Coverage::Missing | Coverage::Excluded
-        )
+        self.rank() > 0
     }
 }
 
@@ -859,7 +921,7 @@ pub enum ProjectCoverage {
     Incomplete,
 }
 
-/// What [`settle_reconciled`] recorded.
+/// What [`settle_reconciled_in`] recorded.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Settlement {
     /// Items whose public-path protection the scan's coverage released.
@@ -868,12 +930,10 @@ pub struct Settlement {
     pub outcome: Option<String>,
 }
 
-/// Reconciles every unsettled adopted legacy operation of `scope`, in
-/// creation order, with the shared recovery pass. Repeatable. As for
-/// `recover`, each operation is reconciled only under its ownership, taken
-/// from `owners` with its record read again under it, and one another job
-/// owns, such as one whose reconciliation request is outstanding, is
-/// reported in progress and left alone.
+/// Recovers every unsettled adopted legacy operation of `scope` in creation
+/// order, one after another through `store` alone, for the records' tests:
+/// the live check enters each as a job of its own ([`settling::Settling`]).
+#[cfg(test)]
 pub fn recover_legacy(
     store: &mut Store,
     scope: &Scope,
@@ -890,8 +950,7 @@ pub fn recover_legacy(
         if decide() == Flow::Stop {
             break;
         }
-        // Held until this operation's report is taken, and no longer.
-        let (owned, record) = match super::acquire(store, owners, &enumerated.id)? {
+        let (_owned, record) = match super::acquire(store, owners, &enumerated.id)? {
             Acquired::Owned(owned, record) => (owned, record),
             Acquired::InProgress(job) => {
                 reports.push(super::in_progress(&enumerated, job));
@@ -900,375 +959,21 @@ pub fn recover_legacy(
             Acquired::Settled => continue,
             Acquired::Retired => break,
         };
-        let mut pass =
-            Pass::new(store, scope, 0, decide, record.id.clone()).settled_by(owned.settler());
-        pass.archived = access.archived;
-        pass.legacy_operation(&record)?;
-        let stopped = pass.stopped;
-        reports.push(pass.report()?);
-        if stopped {
+        let mut recovery = settling::Reconciling::new(record.id.clone(), access, None);
+        settling::alone(store, scope, &mut recovery, decide)?;
+        let current = store.operation(&record.id)?.unwrap_or(record);
+        reports.push(Report {
+            operation_id: current.id,
+            phase: current.phase,
+            outcome: current.outcome,
+            conditions: recovery.conditions,
+            observed: recovery.observed,
+        });
+        if recovery.stopped {
             break;
         }
     }
     Ok(reports)
-}
-
-/// How the pass found an operation's staging directory.
-enum Staging {
-    Present(ContainedRoot),
-    /// Absent beneath a project root that answers.
-    Absent,
-    /// Unobservable or refused: nothing private is concluded or touched.
-    Withheld,
-}
-
-impl Pass<'_, '_> {
-    fn legacy_operation(&mut self, record: &OperationRecord) -> Result<(), PersistenceError> {
-        if record.generation != self.store.generation() {
-            // An older snapshot's records are only observed.
-            let presence = match self
-                .scope
-                .root()
-                .open_directory_nofollow(&record.private_dir)
-            {
-                Ok(_) => Presence::Present,
-                Err(error) if error.kind == FsErrorKind::Missing => Presence::Absent,
-                Err(error) => Presence::Unobservable(error.to_string()),
-            };
-            self.other_generation(presence);
-            return Ok(());
-        }
-        if record.phase != Phase::Attention {
-            self.condition(Condition::Refused(format!(
-                "a legacy record in phase {} is not reconciled here",
-                record.phase.as_str()
-            )));
-            return Ok(());
-        }
-        let (operation, checkpointed) = group_of(record);
-        let operation = operation.as_deref();
-        let items = self.store.items(&record.id)?;
-        if needs_acceptance(record, &items) {
-            // Whatever entries it records, none validates an affected path.
-            self.condition(Condition::AcceptanceRequired);
-            for item in &items {
-                self.condition(Condition::Unauthorized {
-                    ordinal: item.ordinal,
-                    path: item.path.clone(),
-                });
-            }
-            if self.archived {
-                self.condition(Condition::Archived);
-            }
-            return Ok(());
-        }
-        if items.is_empty() && !checkpointed {
-            self.store
-                .write(|w| w.settle(&record.id, Phase::Attention, RESOLVED))?;
-            return Ok(());
-        }
-        // A restoration recorded as possibly issued whose outcome was never
-        // recorded is never replayed: its outcome is unknown.
-        for item in items.iter().filter(|item| item.state == ItemState::Planned) {
-            let detail = "interrupted: the restoration may have been issued, with unknown outcome";
-            self.record(item, &facts(item).uncertain(detail.to_owned()))?;
-        }
-        let items = self.store.items(&record.id)?;
-        // The public paths of an unreconciled checkpoint are protected:
-        // nothing private is disposed of until they are reconciled.
-        let mut reconciled = !items
-            .iter()
-            .any(|item| awaits_reconciliation(item, &evidence(operation, item)));
-        let staged =
-            |item: &ItemRecord| item.stage_name.is_some() && item.state == ItemState::NotApplied;
-        if items.iter().any(staged) {
-            match self.staging(record, operation) {
-                Staging::Present(staging) => {
-                    for item in items.iter().filter(|item| staged(item)) {
-                        if self.stopped || self.unavailable {
-                            break;
-                        }
-                        let operation = operation.unwrap_or_default();
-                        if self.staged_copy(operation, &staging, item, reconciled, false)? {
-                            reconciled = false;
-                        }
-                    }
-                }
-                Staging::Absent => {
-                    for item in items.iter().filter(|item| staged(item)) {
-                        self.copy_missing(operation, item)?;
-                    }
-                }
-                Staging::Withheld => {}
-            }
-        }
-        self.legacy_conclude(record, operation)
-    }
-
-    fn staging(&mut self, record: &OperationRecord, operation: Option<&str>) -> Staging {
-        if operation.and_then(staging_root) != Some(record.private_dir.as_str()) {
-            self.condition(Condition::Refused(format!(
-                "{} is not the staging directory of the record's operation",
-                record.private_dir
-            )));
-            return Staging::Withheld;
-        }
-        match self
-            .scope
-            .root()
-            .open_directory_nofollow(&record.private_dir)
-        {
-            Ok(staging) => {
-                self.answered();
-                Staging::Present(staging)
-            }
-            Err(error) if error.kind == FsErrorKind::Missing => {
-                self.answered();
-                Staging::Absent
-            }
-            Err(error) if error.kind == FsErrorKind::Unavailable => {
-                self.not_answering(&error);
-                Staging::Withheld
-            }
-            // A link or other entry in its place is not the staging namespace.
-            Err(error) => {
-                self.condition(Condition::Refused(error.to_string()));
-                Staging::Withheld
-            }
-        }
-    }
-
-    /// A staged copy confirmed absent on storage that answers. Dispensable
-    /// data's cleanup obligation is settled, while a public path of a
-    /// checkpoint it protects stays protected until it is reconciled; missing
-    /// data that may be unique becomes uncertain, keeping its recorded
-    /// location and protecting its live target, because where it is now is
-    /// not established.
-    fn copy_missing(
-        &mut self,
-        operation: Option<&str>,
-        item: &ItemRecord,
-    ) -> Result<(), PersistenceError> {
-        if !critical(&evidence(operation, item)) {
-            return self.record(item, &stage_cleared(item, "copy confirmed absent"));
-        }
-        self.condition(Condition::PrivateDataMissing);
-        let stage = item.stage_name.as_deref().unwrap_or_default();
-        let detail =
-            format!("the copy {stage} is missing; where its data is now is not established");
-        self.record(item, &facts(item).uncertain(detail))
-    }
-
-    /// Acts on one staged copy that is still recorded `not_applied`. Returns
-    /// whether it attempted a restoration, whose live target then awaits
-    /// reconciliation. `directed` is an explicit disposal ([`dispose`]): the
-    /// verified copy is removed whatever its lifecycle, exactly as an
-    /// automatic removal is.
-    fn staged_copy(
-        &mut self,
-        operation: &str,
-        staging: &ContainedRoot,
-        item: &ItemRecord,
-        reconciled: bool,
-        directed: bool,
-    ) -> Result<bool, PersistenceError> {
-        let stage = item.stage_name.clone().unwrap_or_default();
-        let evidence = evidence(Some(operation), item);
-        let critical = critical(&evidence);
-        let (ordinal, path) = (item.ordinal, item.path.clone());
-        let opened = match staging.open_regular_file_nofollow(&stage) {
-            Err(error) if error.kind == FsErrorKind::Missing => {
-                return self.copy_missing(Some(operation), item).map(|()| false);
-            }
-            Err(error) if error.kind == FsErrorKind::Unavailable => {
-                self.not_answering(&error);
-                return Ok(false);
-            }
-            Err(error) => Err(error.to_string()),
-            Ok(file) => Ok(file),
-        };
-        if item.stage_length.is_none() {
-            // Never removed by recovery: dispensable data is residue, data
-            // that may be unique stays unresolved.
-            if critical {
-                self.condition(Condition::Unauthorized { ordinal, path });
-            }
-            return Ok(false);
-        }
-        let Some((class, meta)) = evidence else {
-            let why = "its historical evidence is not recognized";
-            return self.unverified(item, critical, why).map(|()| false);
-        };
-        let verified = recorded_authority(&meta, item)
-            .and_then(|recorded| verify(recorded, opened?).map(|()| recorded));
-        let recorded = match verified {
-            Ok(recorded) => recorded,
-            Err(why) => return self.unverified(item, critical, &why).map(|()| false),
-        };
-        if directed || (meta.lifecycle == "dispensable" && disposal(operation, &meta.reason)) {
-            if !reconciled {
-                return Ok(false);
-            }
-            if self.archived {
-                self.condition(Condition::Archived);
-                return Ok(false);
-            }
-            if self.remove_stage_once(item, staging, &stage, same_file(recorded, &stage))? {
-                let detail = if directed {
-                    "disposed of on explicit direction"
-                } else {
-                    "removed"
-                };
-                self.record(item, &stage_cleared(item, detail))?;
-            }
-            return Ok(false);
-        }
-        let restorable = matches!(class, Class::Original(_))
-            && meta.lifecycle == "recovery-critical"
-            && recognized(operation, &meta.reason);
-        if !restorable {
-            self.condition(Condition::KeptStage { ordinal, path });
-            return Ok(false);
-        }
-        if self.archived {
-            self.condition(Condition::Archived);
-            self.condition(Condition::KeptStage { ordinal, path });
-            return Ok(false);
-        }
-        self.restore_original(staging, item, recorded)?;
-        Ok(true)
-    }
-
-    /// A present copy that no verified historical authority covers is
-    /// preserved and never mutated. Dispensable data's length is withdrawn,
-    /// so recovery never removes it and it stays only as reported residue;
-    /// data that may be unique stays unresolved.
-    fn unverified(
-        &mut self,
-        item: &ItemRecord,
-        critical: bool,
-        why: &str,
-    ) -> Result<(), PersistenceError> {
-        if critical {
-            self.condition(Condition::Unauthorized {
-                ordinal: item.ordinal,
-                path: item.path.clone(),
-            });
-            return Ok(());
-        }
-        let mut withdrawn = facts(item);
-        withdrawn.stage_length = None;
-        withdrawn.detail = Some(format!(
-            "not verified as the recorded copy, so never removed: {why}"
-        ));
-        self.record(item, &withdrawn)
-    }
-
-    /// Restores a recovery-critical original to its live target with the
-    /// shared no-replace movement, never replacing anything there. The
-    /// restoration is recorded as possibly issued, protecting its target,
-    /// before it is attempted, and the shared decision then records what the
-    /// attempt established. A restored target awaits the scanner's
-    /// reconciliation.
-    fn restore_original(
-        &mut self,
-        staging: &ContainedRoot,
-        item: &ItemRecord,
-        recorded: Recorded,
-    ) -> Result<(), PersistenceError> {
-        let stage = item.stage_name.clone().unwrap_or_default();
-        let mut planned = facts(item);
-        planned.state = ItemState::Planned;
-        planned.pending = true;
-        planned.detail = Some("its restoration to its live target may have been issued".to_owned());
-        // Admitted against the other operations' pending effects in the
-        // same transaction that records it as possibly issued.
-        let scope = self.scope;
-        let conflict = self.store.write(|w| {
-            let conflict = restoration_conflict(w, scope, &item.operation_id, &item.path)?;
-            if conflict.is_none() {
-                w.record_item(&item.operation_id, item.ordinal, &planned)?;
-            }
-            Ok(conflict)
-        })?;
-        if let Some(conflict) = conflict {
-            let error = FsError::new(FsErrorKind::NotAdmitted, conflict.to_string());
-            return self.settle_restoration(item, false, Attempt::Refused(error), facts(item));
-        }
-        let decide = &mut *self.decide;
-        let moved = move_entry_checked(
-            staging,
-            &stage,
-            self.scope.root(),
-            &item.path,
-            EntryKind::File,
-            same_file(recorded, &stage),
-            || decide(),
-        );
-        let mut restored = facts(item);
-        restored.state = ItemState::Applied;
-        restored.stage_name = None;
-        restored.stage_length = None;
-        restored.pending = true;
-        restored.detail = Some("restored to its live target".to_owned());
-        self.settle_restoration(item, true, Attempt::from(moved), restored)
-    }
-
-    /// Reports what stays unresolved and settles the operation once nothing
-    /// does.
-    fn legacy_conclude(
-        &mut self,
-        record: &OperationRecord,
-        operation: Option<&str>,
-    ) -> Result<(), PersistenceError> {
-        let items = self.store.items(&record.id)?;
-        let mut open = false;
-        let mut residue = false;
-        let mut due = false;
-        for item in &items {
-            let evidence = evidence(operation, item);
-            due |= awaits_reconciliation(item, &evidence);
-            let (ordinal, path) = (item.ordinal, item.path.clone());
-            match &evidence {
-                None => self.condition(Condition::Unauthorized {
-                    ordinal,
-                    path: path.clone(),
-                }),
-                Some((Class::Public { .. }, _)) => {}
-                Some(_) if matches!(item.state, ItemState::Planned | ItemState::Uncertain) => {
-                    self.condition(Condition::Uncertain { ordinal, path });
-                }
-                Some(_) => {}
-            }
-            if spent(item, &evidence) {
-                residue = true;
-                let stage = item.stage_name.as_deref().unwrap_or_default();
-                self.condition(Condition::Residue(format!("{stage}: not removed")));
-            }
-            open |= unresolved(item, &evidence);
-        }
-        if due {
-            if self.archived {
-                self.condition(Condition::Archived);
-            } else if !self.unavailable && !self.stopped {
-                self.condition(Condition::ReconciliationDue(request_for(
-                    record,
-                    &items,
-                    &[],
-                )));
-            }
-        }
-        if open || self.unavailable || self.stopped {
-            return Ok(());
-        }
-        let outcome = if residue {
-            RESOLVED_WITH_RESIDUE
-        } else {
-            RESOLVED
-        };
-        self.store
-            .write(|w| w.settle(&record.id, Phase::Attention, outcome))
-    }
 }
 
 /// Whether the item's protection awaits the scanner's reconciliation, which
@@ -1326,10 +1031,8 @@ pub(super) fn since(record: &OperationRecord) -> Option<String> {
 
 /// The paths an item's protection holds, as the pending-path reader
 /// projects them.
-fn footprint(item: &ItemRecord) -> Vec<String> {
-    std::iter::once(item.path.clone())
-        .chain(item.source_path.clone())
-        .collect()
+fn footprint(item: &ItemRecord) -> impl Iterator<Item = &String> {
+    std::iter::once(&item.path).chain(&item.source_path)
 }
 
 /// The reconciliation the records ask of the scanner now: the items whose
@@ -1342,29 +1045,72 @@ fn request_for(
     items: &[ItemRecord],
     accepted: &[Relinquished],
 ) -> ReconciliationRequest {
-    let (operation, _) = group_of(record);
-    let native = record.origin == Origin::Native;
-    let named = |ordinal: u32| accepted_only(record, accepted, ordinal);
     ReconciliationRequest {
         operation_id: record.id.clone(),
         project_id: record.project_id,
         root_label: record.root_label.clone(),
         generation: record.generation.clone(),
-        items: items
-            .iter()
-            .filter(|item| {
-                (!native && awaits_reconciliation(item, &evidence(operation.as_deref(), item)))
-                    || named(item.ordinal)
-            })
+        items: requested_items(record, items, accepted)
             .map(|item| RequestedItem {
                 ordinal: item.ordinal,
                 state: item.state,
-                paths: footprint(item),
+                paths: footprint(item).cloned().collect(),
             })
             .collect(),
-        acceptance: !native && needs_acceptance(record, items),
+        acceptance: accepts_files(record, items),
         accepted: accepted.to_vec(),
     }
+}
+
+/// The items [`request_for`] requests, in ordinal order.
+fn requested_items<'a>(
+    record: &'a OperationRecord,
+    items: &'a [ItemRecord],
+    accepted: &'a [Relinquished],
+) -> impl Iterator<Item = &'a ItemRecord> {
+    let (operation, _) = group_of(record);
+    let native = record.origin == Origin::Native;
+    items.iter().filter(move |item| {
+        (!native && awaits_reconciliation(item, &evidence(operation.as_deref(), item)))
+            || accepted_only(record, accepted, item.ordinal)
+    })
+}
+
+/// Whether the reconciliation of `record` is "Accept current files".
+fn accepts_files(record: &OperationRecord, items: &[ItemRecord]) -> bool {
+    record.origin != Origin::Native && needs_acceptance(record, items)
+}
+
+/// Whether `request` is exactly what [`request_for`] makes of the records
+/// for the obligations it accepts. Compared in place: a request holds as many
+/// paths as a settlement carries, so building the current one to compare
+/// would hold a second copy of all of them.
+fn still_requested(
+    record: &OperationRecord,
+    items: &[ItemRecord],
+    request: &ReconciliationRequest,
+) -> bool {
+    let ReconciliationRequest {
+        operation_id,
+        project_id,
+        root_label,
+        generation,
+        items: requested,
+        acceptance,
+        accepted,
+    } = request;
+    let mut current = requested_items(record, items, accepted);
+    *operation_id == record.id
+        && *project_id == record.project_id
+        && *root_label == record.root_label
+        && *generation == record.generation
+        && *acceptance == accepts_files(record, items)
+        && requested.iter().all(|RequestedItem { ordinal, state, paths }| {
+            current.next().is_some_and(|item| {
+                item.ordinal == *ordinal && item.state == *state && footprint(item).eq(paths)
+            })
+        })
+        && current.next().is_none()
 }
 
 /// Whether `accepted` names the item `ordinal` as an obligation that only its
@@ -1372,14 +1118,17 @@ fn request_for(
 /// of a historical native record, which never awaits a scan on its own. Such
 /// an item is released only together with the settled acceptance, so a
 /// partial scan never releases protection that no decision replaced.
+/// `accepted` is in ordinal order, as [`relinquishable`] derives it.
 fn accepted_only(record: &OperationRecord, accepted: &[Relinquished], ordinal: u32) -> bool {
-    accepted.iter().any(|relinquished| match relinquished {
-        Relinquished::Uncertain { ordinal: named, .. } => *named == ordinal,
-        Relinquished::Unreconciled { ordinal: named, .. } => {
-            record.origin == Origin::Native && *named == ordinal
-        }
-        _ => false,
-    })
+    let first = accepted.partition_point(|relinquished| relinquished.ordinal() < ordinal);
+    accepted[first..]
+        .iter()
+        .take_while(|relinquished| relinquished.ordinal() == ordinal)
+        .any(|relinquished| match relinquished {
+            Relinquished::Uncertain { .. } => true,
+            Relinquished::Unreconciled { .. } => record.origin == Origin::Native,
+            _ => false,
+        })
 }
 
 /// A native record of another database generation than `generation`: its
@@ -1416,11 +1165,35 @@ fn unresolved(item: &ItemRecord, evidence: &Option<(Class, HistoricalItem)>) -> 
     }
 }
 
+/// The project root a decision is granted for, as its records name it. A
+/// records-only decision needs no more of a [`Scope`], and so no project
+/// storage.
+#[derive(Clone, Copy)]
+pub struct Granted<'g> {
+    pub project_id: Option<i64>,
+    pub root_label: &'g str,
+}
+
+impl<'g> From<&'g Scope> for Granted<'g> {
+    fn from(scope: &'g Scope) -> Granted<'g> {
+        Granted {
+            project_id: scope.project_id(),
+            root_label: scope.root_label(),
+        }
+    }
+}
+
+impl Granted<'_> {
+    fn owns(self, record: &OperationRecord) -> bool {
+        record.project_id == self.project_id && record.root_label == self.root_label
+    }
+}
+
 /// The adopted record `id` and its group operation, for the explicit
 /// decisions below.
-fn adopted_record(store: &Store, id: &OperationId) -> Result<OperationRecord, DurableError> {
+fn adopted_record(records: &impl Records, id: &OperationId) -> Result<OperationRecord, DurableError> {
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = store
+    let record = records
         .operation(id)?
         .ok_or_else(|| refused("no such operation"))?;
     if record.origin != Origin::Legacy {
@@ -1431,35 +1204,35 @@ fn adopted_record(store: &Store, id: &OperationId) -> Result<OperationRecord, Du
 
 /// The record `id` for "Accept current situation": an adopted record, or a
 /// historical native one.
-fn acceptance_record(store: &Store, id: &OperationId) -> Result<OperationRecord, DurableError> {
-    let record = store
+fn acceptance_record(records: &impl Records, id: &OperationId) -> Result<OperationRecord, DurableError> {
+    let record = records
         .operation(id)?
         .ok_or_else(|| DurableError::Refused(format!("{}: no such operation", id.as_str())))?;
-    if historical_native(store.generation(), &record) {
+    if historical_native(records.generation(), &record) {
         return Ok(record);
     }
-    adopted_record(store, id)
+    adopted_record(records, id)
 }
 
-/// The record `id` as an operation of `scope` awaiting reconciliation, which
-/// alone a reconciliation applies to: an adopted one that needs attention or,
-/// when `accepting` its current situation, a historical native one in
-/// whatever unsettled phase its own generation left it. The scope is the
-/// composition's current grant; the record keeps whatever generation it
-/// holds.
+/// The record `id` as an operation of `granted` awaiting reconciliation,
+/// which alone a reconciliation applies to: an adopted one that needs
+/// attention or, when `accepting` its current situation, a historical native
+/// one in whatever unsettled phase its own generation left it. What is
+/// granted is the composition's current root; the record keeps whatever
+/// generation it holds.
 fn reconcilable(
-    store: &Store,
-    scope: &Scope,
+    records: &impl Records,
+    granted: Granted<'_>,
     id: &OperationId,
     accepting: bool,
 ) -> Result<OperationRecord, DurableError> {
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
     let record = if accepting {
-        acceptance_record(store, id)?
+        acceptance_record(records, id)?
     } else {
-        adopted_record(store, id)?
+        adopted_record(records, id)?
     };
-    if record.project_id != scope.project_id() || record.root_label != scope.root_label() {
+    if !granted.owns(&record) {
         return Err(refused(
             "the record does not belong to the granted project root",
         ));
@@ -1480,7 +1253,7 @@ fn reconcilable(
 /// acceptance: its pass never requests a scan, and accepting the record's
 /// unresolved history never establishes its catalogue state by itself.
 fn generation_refusal(
-    store: &Store,
+    generation: &str,
     record: &OperationRecord,
     request: &ReconciliationRequest,
 ) -> Option<&'static str> {
@@ -1488,7 +1261,7 @@ fn generation_refusal(
         return Some("the request names another generation than its record");
     }
     let explicit = request.acceptance || !request.accepted.is_empty();
-    (record.generation != store.generation() && !explicit).then_some(
+    (record.generation != generation && !explicit).then_some(
         "a record of another database generation is reconciled only by an explicit acceptance",
     )
 }
@@ -1500,14 +1273,14 @@ fn generation_refusal(
 /// files", and when nothing of it awaits a scan: missing recovery-critical
 /// data and uncertain or possibly issued movements are never scan
 /// obligations.
-pub fn reconciliation_request(
-    store: &Store,
-    scope: &Scope,
+pub fn reconciliation_request<'g>(
+    records: &impl Records,
+    granted: impl Into<Granted<'g>>,
     id: &OperationId,
     access: Access,
 ) -> Result<ReconciliationRequest, DurableError> {
-    let record = reconcilable(store, scope, id, false)?;
-    reconciliation_due(store, &record, &store.items(id)?, access)
+    let record = reconcilable(records, granted.into(), id, false)?;
+    reconciliation_due(records.generation(), &record, &records.items(id)?, access)
 }
 
 /// The decision [`reconciliation_request`] makes for an adopted `record` of
@@ -1516,7 +1289,7 @@ pub fn reconciliation_request(
 /// files" by this same decision, so it never differs from what the request
 /// then admits.
 pub(super) fn reconciliation_due(
-    store: &Store,
+    generation: &str,
     record: &OperationRecord,
     items: &[ItemRecord],
     access: Access,
@@ -1529,7 +1302,7 @@ pub(super) fn reconciliation_due(
         return Err(refused("scans are withheld while the project is archived"));
     }
     let request = request_for(record, items, &[]);
-    if let Some(why) = generation_refusal(store, record, &request) {
+    if let Some(why) = generation_refusal(generation, record, &request) {
         return Err(refused(why));
     }
     if !request.acceptance && request.items.is_empty() {
@@ -1538,13 +1311,16 @@ pub(super) fn reconciliation_due(
     Ok(request)
 }
 
-/// Settles what a successful scan for `request` actually covered. The
-/// request must be exactly the one the records ask for now (the operation,
-/// its generation, project root, eligible items, their states and
-/// footprints), so a stale or ineligible target changes nothing. An item's
-/// protection is released only when every path of its footprint is in
-/// `coverage` as fulfilled; anything held by another hold, indeterminate or
-/// not reported keeps it, so a partial scan settles only what it covered.
+/// Settles what a successful scan for `request` actually covered:
+/// `coverage` holds one entry per requested path, in the request's own item
+/// and path order, so it names no path itself and nothing here copies the
+/// request's. The request must be exactly the one the records ask for now
+/// (the operation, its generation, project root, eligible items, their states
+/// and footprints), so a stale or ineligible target changes nothing. An
+/// item's protection is released only when every path of its footprint is
+/// fulfilled; anything held by another hold or indeterminate keeps it, so a
+/// partial scan settles only what it covered. A path requested more than once
+/// is fulfilled everywhere once one of its entries fulfils it.
 /// Missing recovery-critical data and uncertain or possibly issued movements
 /// are never requested, and keep their protection.
 ///
@@ -1567,111 +1343,181 @@ pub(super) fn reconciliation_due(
 /// settles the operation as `accepted_unresolved`, their state unchanged;
 /// otherwise only the items that awaited reconciliation on their own are
 /// released as covered, and nothing is accepted.
-pub fn settle_reconciled(
-    store: &mut Store,
-    scope: &Scope,
+///
+/// The records are read, compared with the request and changed in the
+/// caller's transaction `w`, so nothing can have changed between them; a
+/// refusal is decided before anything is recorded. `coverage` has had its
+/// repeated paths shared ([`share_repeated`]).
+pub fn settle_reconciled_in(
+    w: &Write<'_>,
+    granted: Granted<'_>,
     request: &ReconciliationRequest,
-    coverage: &[(String, Coverage)],
+    coverage: &[Coverage],
     project: ProjectCoverage,
 ) -> Result<Settlement, DurableError> {
     let id = &request.operation_id;
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = reconcilable(store, scope, id, !request.accepted.is_empty())?;
-    if let Some(why) = generation_refusal(store, &record, request) {
+    let record = reconcilable(w, granted, id, !request.accepted.is_empty())?;
+    if let Some(why) = generation_refusal(w.generation(), &record, request) {
         return Err(refused(why));
     }
-    let items = store.items(id)?;
+    let items = w.items(id)?;
     if !request.accepted.is_empty()
-        && relinquishable(store.generation(), &record, &items, true).as_deref()
-            != Ok(request.accepted.as_slice())
+        && !still_relinquishes(w.generation(), &record, &items, &request.accepted)
     {
         return Err(refused(
             "the obligations to relinquish are not the ones accepted",
         ));
     }
-    if request_for(&record, &items, &request.accepted) != *request {
+    if !still_requested(&record, &items, request) {
         return Err(refused(
             "the reconciliation request is not the one its records ask for now",
         ));
     }
-    let requested = |path: &String| request.items.iter().any(|item| item.paths.contains(path));
-    if coverage.iter().any(|(path, _)| !requested(path)) {
-        return Err(refused("the coverage names a path that was not requested"));
+    if coverage.len() != request.path_count() {
+        return Err(refused(
+            "the coverage does not hold exactly one entry per requested path",
+        ));
     }
-    let covered = |path: &String| {
-        coverage
-            .iter()
-            .any(|(covered, how)| covered == path && how.fulfils())
-    };
-    let excluded = |paths: &[String]| {
-        coverage
-            .iter()
-            .any(|(path, how)| *how == Coverage::Excluded && paths.contains(path))
-    };
     let (operation, _) = group_of(&record);
-    let accepting = !request.accepted.is_empty()
-        && request
-            .items
-            .iter()
-            .all(|requested| requested.paths.iter().all(covered));
-    let accepted_uncertain = |ordinal: u32| accepted_only(&record, &request.accepted, ordinal);
-    Ok(store.write(|w| {
-        let mut released = Vec::new();
-        let mut current = Vec::with_capacity(items.len());
-        for item in items {
-            let fulfilled = request
-                .items
-                .iter()
-                .find(|requested| requested.ordinal == item.ordinal)
-                .filter(|requested| requested.paths.iter().all(covered))
-                .filter(|_| accepting || !accepted_uncertain(item.ordinal));
-            let item = match fulfilled {
-                Some(requested) => {
-                    let mut outcome = facts(&item).released();
-                    outcome.detail = Some(if accepted_uncertain(item.ordinal) {
-                        "accepted as it stands, its outcome unknown; its path was reconciled by scan"
-                            .to_owned()
-                    } else if excluded(requested.paths.as_slice()) {
-                        "reconciled by scan: the scanner's policy keeps it out of the catalogue, and its historical provenance is not reconstructed".to_owned()
-                    } else {
-                        "reconciled by scan".to_owned()
-                    });
-                    w.record_item(id, item.ordinal, &outcome)?;
-                    released.push(item.ordinal);
-                    ItemRecord {
-                        pending: false,
-                        detail: outcome.detail,
-                        ..item
-                    }
+    let accepting = !request.accepted.is_empty() && coverage.iter().all(|how| how.fulfils());
+    let mut released = Vec::new();
+    let (mut pending, mut open, mut residue) = (false, false, false);
+    // The request holds a subsequence of the items, both in ordinal order,
+    // and the coverage follows it, so all three advance together.
+    let mut requested = request.items.iter().peekable();
+    let mut uncounted = coverage;
+    for item in items {
+        w.check_interrupted()?;
+        let accepted_uncertain = accepted_only(&record, &request.accepted, item.ordinal);
+        let fulfilled = requested
+            .next_if(|requested| requested.ordinal == item.ordinal)
+            .map(|requested| {
+                let (own, rest) = uncounted.split_at(requested.paths.len());
+                uncounted = rest;
+                own
+            })
+            .filter(|own| own.iter().all(|how| how.fulfils()))
+            .filter(|_| accepting || !accepted_uncertain);
+        let item = match fulfilled {
+            Some(own) => {
+                let mut outcome = facts(&item).released();
+                outcome.detail = Some(if accepted_uncertain {
+                    "accepted as it stands, its outcome unknown; its path was reconciled by scan".to_owned()
+                } else if own.contains(&Coverage::Excluded) {
+                    "reconciled by scan: the scanner's policy keeps it out of the catalogue, and its historical provenance is not reconstructed".to_owned()
+                } else {
+                    "reconciled by scan".to_owned()
+                });
+                w.record_item(id, item.ordinal, &outcome)?;
+                released.push(item.ordinal);
+                ItemRecord {
+                    pending: false,
+                    detail: outcome.detail,
+                    ..item
                 }
-                None => item,
-            };
-            let evidence = evidence(operation.as_deref(), &item);
-            current.push((item, evidence));
-        }
-        let outcome = if !request.accepted.is_empty() {
-            accepting.then_some(ACCEPTED_UNRESOLVED)
-        } else if request.acceptance {
-            (project == ProjectCoverage::Complete && !current.iter().any(|(item, _)| item.pending))
-                .then_some(ACCEPTED)
-        } else if current
-            .iter()
-            .any(|(item, evidence)| unresolved(item, evidence))
-        {
-            None
-        } else if current.iter().any(|(item, evidence)| spent(item, evidence)) {
-            Some(RESOLVED_WITH_RESIDUE)
-        } else {
-            Some(RESOLVED)
+            }
+            None => item,
         };
-        if let Some(outcome) = outcome {
-            w.settle(id, record.phase, outcome)?;
+        let evidence = evidence(operation.as_deref(), &item);
+        pending |= item.pending;
+        open |= unresolved(&item, &evidence);
+        residue |= spent(&item, &evidence);
+    }
+    let outcome = if !request.accepted.is_empty() {
+        accepting.then_some(ACCEPTED_UNRESOLVED)
+    } else if request.acceptance {
+        (project == ProjectCoverage::Complete && !pending).then_some(ACCEPTED)
+    } else if open {
+        None
+    } else if residue {
+        Some(RESOLVED_WITH_RESIDUE)
+    } else {
+        Some(RESOLVED)
+    };
+    if let Some(outcome) = outcome {
+        w.settle(id, record.phase, outcome)?;
+    }
+    Ok(Settlement {
+        released,
+        outcome: outcome.map(str::to_owned),
+    })
+}
+
+/// Whether the transaction that decided `settlement` for `request` committed,
+/// from the records `w` reads, where its confirmation was lost: the job owns
+/// the operation without interruption, and each settlement commits whole, so
+/// the settled outcome or the first released item tells. A settlement that
+/// changed nothing is as good as decided again.
+pub fn settled_as(w: &Write<'_>, request: &ReconciliationRequest, settlement: &Settlement) -> Result<bool, PersistenceError> {
+    let id = &request.operation_id;
+    if let Some(outcome) = &settlement.outcome {
+        return Ok(w
+            .operation(id)?
+            .is_some_and(|record| record.phase == Phase::Settled && record.outcome.as_ref() == Some(outcome)));
+    }
+    let Some(&released) = settlement.released.first() else {
+        return Ok(false);
+    };
+    Ok(w.items_in(id, released, released + 1)?.first().is_some_and(|item| !item.pending))
+}
+
+/// [`settle_reconciled_in`] in a transaction of its own, for the records'
+/// tests.
+#[cfg(test)]
+pub fn settle_reconciled(
+    store: &mut Store,
+    scope: &Scope,
+    request: &ReconciliationRequest,
+    mut coverage: Vec<Coverage>,
+    project: ProjectCoverage,
+) -> Result<Settlement, DurableError> {
+    if coverage.len() == request.path_count() {
+        share_repeated(request, &mut coverage);
+    }
+    store.write(|w| super::decided(settle_reconciled_in(w, scope.into(), request, &coverage, project)))?
+}
+
+/// One occurrence of a requested path, by its places in the request and in
+/// the coverage. Never the path: a request may hold 60 000 long ones.
+struct Occurrence {
+    item: u32,
+    path: u32,
+    entry: u32,
+}
+
+/// Gives every occurrence of a repeated path the entry that establishes most
+/// for it, so each entry then speaks for its path alone. Only a `coverage`
+/// that mixes ranks can differ between occurrences, and only it is indexed,
+/// transiently and within 12 bytes per requested path.
+pub(super) fn share_repeated(request: &ReconciliationRequest, coverage: &mut [Coverage]) {
+    if coverage.windows(2).all(|pair| pair[0].rank() == pair[1].rank()) {
+        return;
+    }
+    let mut occurrences = Vec::with_capacity(coverage.len());
+    let paths = request
+        .items
+        .iter()
+        .zip(0u32..)
+        .flat_map(|(item, n)| (0u32..).take(item.paths.len()).map(move |path| (n, path)));
+    occurrences.extend(
+        paths
+            .zip(0u32..)
+            .map(|((item, path), entry)| Occurrence { item, path, entry }),
+    );
+    let path = |at: &Occurrence| &request.items[at.item as usize].paths[at.path as usize];
+    occurrences.sort_unstable_by(|a, b| path(a).cmp(path(b)));
+    for same in occurrences.chunk_by(|a, b| path(a) == path(b)) {
+        let entries = || same.iter().map(|at| at.entry as usize);
+        let Some(best) = entries().map(|at| coverage[at]).max_by_key(|how| how.rank()) else {
+            continue;
+        };
+        for at in entries() {
+            if coverage[at].rank() < best.rank() {
+                coverage[at] = best;
+            }
         }
-        Ok(Settlement {
-            released,
-            outcome: outcome.map(str::to_owned),
-        })
-    })?)
+    }
 }
 
 /// Whether the project's processing admission stays closed: an unsettled
@@ -1712,17 +1558,29 @@ pub enum Relinquished {
     Unreconciled { ordinal: u32, path: String },
 }
 
+impl Relinquished {
+    /// The item whose obligation it is.
+    fn ordinal(&self) -> u32 {
+        match self {
+            Relinquished::KeptStage { ordinal, .. }
+            | Relinquished::Unauthorized { ordinal, .. }
+            | Relinquished::Uncertain { ordinal, .. }
+            | Relinquished::Unreconciled { ordinal, .. } => *ordinal,
+        }
+    }
+}
+
 /// What keeping the adopted operation `id` would relinquish, or why it
 /// cannot be kept. Keep never stands in for a reconciliation, a restoration
 /// or an acceptance: it is refused while a public path awaits the scanner's
 /// reconciliation, while a movement is uncertain or possibly issued
 /// (missing recovery-critical data and interrupted restorations included),
 /// and for a checkpoint with no validated affected path, which only
-/// "Accept current files" ([`settle_reconciled`] after a scan) settles.
-pub fn keepable(store: &Store, id: &OperationId) -> Result<Vec<Relinquished>, DurableError> {
-    let record = adopted_record(store, id)?;
-    let items = store.items(id)?;
-    relinquishable(store.generation(), &record, &items, false)
+/// "Accept current files" ([`settle_reconciled_in`] after a scan) settles.
+pub fn keepable(records: &impl Records, id: &OperationId) -> Result<Vec<Relinquished>, DurableError> {
+    let record = adopted_record(records, id)?;
+    let items = records.items(id)?;
+    relinquishable(records.generation(), &record, &items, false)
         .map_err(|why| DurableError::Refused(format!("{}: {why}", id.as_str())))
 }
 
@@ -1745,6 +1603,38 @@ fn relinquishable(
     items: &[ItemRecord],
     accept: bool,
 ) -> Result<Vec<Relinquished>, &'static str> {
+    let mut relinquished = Vec::new();
+    each_relinquished(generation, record, items, accept, &mut |one| relinquished.push(one))?;
+    Ok(relinquished)
+}
+
+/// Whether accepting `record` relinquishes exactly `accepted` now. Compared
+/// one obligation at a time, never against a second list of them all.
+fn still_relinquishes(
+    generation: &str,
+    record: &OperationRecord,
+    items: &[ItemRecord],
+    accepted: &[Relinquished],
+) -> bool {
+    let mut accepted = accepted.iter();
+    let mut same = true;
+    each_relinquished(generation, record, items, true, &mut |one| {
+        same = same && accepted.next() == Some(&one);
+    })
+    .is_ok()
+        && same
+        && accepted.next().is_none()
+}
+
+/// Hands `each` what [`relinquishable`] lists, in ordinal order. What it was
+/// handed counts only if this then succeeds.
+fn each_relinquished(
+    generation: &str,
+    record: &OperationRecord,
+    items: &[ItemRecord],
+    accept: bool,
+    each: &mut dyn FnMut(Relinquished),
+) -> Result<(), &'static str> {
     if record.origin == Origin::Native {
         if !accept || !historical_native(generation, record) {
             return Err("only a native operation of another database generation is accepted");
@@ -1754,22 +1644,18 @@ fn relinquishable(
         }
         // Every path the item's protection holds is named, a copy's or
         // movement's source included, so the confirmation lists all of it.
-        let relinquished: Vec<_> = items
-            .iter()
-            .filter(|item| item.pending)
-            .flat_map(|item| {
-                footprint(item)
-                    .into_iter()
-                    .map(|path| Relinquished::Unreconciled {
-                        ordinal: item.ordinal,
-                        path,
-                    })
-            })
-            .collect();
-        if relinquished.is_empty() {
+        if !items.iter().any(|item| item.pending) {
             return Err("nothing of it is genuinely unresolved; keep it instead");
         }
-        return Ok(relinquished);
+        for item in items.iter().filter(|item| item.pending) {
+            for path in footprint(item) {
+                each(Relinquished::Unreconciled {
+                    ordinal: item.ordinal,
+                    path: path.clone(),
+                });
+            }
+        }
+        return Ok(());
     }
     if record.phase != Phase::Attention {
         return Err("only an operation that needs attention can be kept or accepted");
@@ -1781,7 +1667,6 @@ fn relinquishable(
     }
     let current = record.generation == generation;
     let (operation, _) = group_of(record);
-    let mut relinquished = Vec::new();
     let mut unresolved = false;
     for item in items {
         let (ordinal, path) = (item.ordinal, item.path.clone());
@@ -1797,7 +1682,7 @@ fn relinquishable(
                 );
             }
             unresolved = true;
-            relinquished.push(Relinquished::Uncertain { ordinal, path });
+            each(Relinquished::Uncertain { ordinal, path });
             continue;
         }
         if item.pending {
@@ -1806,14 +1691,14 @@ fn relinquishable(
             }
             if !current {
                 unresolved = true;
-                relinquished.push(Relinquished::Unreconciled {
+                each(Relinquished::Unreconciled {
                     ordinal,
                     path: path.clone(),
                 });
             }
         }
         if evidence.is_none() {
-            relinquished.push(Relinquished::Unauthorized { ordinal, path });
+            each(Relinquished::Unauthorized { ordinal, path });
             continue;
         }
         if public {
@@ -1822,7 +1707,7 @@ fn relinquishable(
         if let Some(stage) = &item.stage_name
             && !spent(item, &evidence)
         {
-            relinquished.push(Relinquished::KeptStage {
+            each(Relinquished::KeptStage {
                 ordinal,
                 stage: stage.clone(),
             });
@@ -1831,7 +1716,7 @@ fn relinquishable(
     if accept && !unresolved {
         return Err("nothing of it is genuinely unresolved; keep it instead");
     }
-    Ok(relinquished)
+    Ok(())
 }
 
 /// What "Accept current situation" of the adopted or historical native
@@ -1839,14 +1724,14 @@ fn relinquishable(
 /// ([`relinquishable`]). An acceptance is delivered with a scan, which is
 /// withheld while the project is archived.
 pub fn acceptable(
-    store: &Store,
+    records: &impl Records,
     id: &OperationId,
     access: Access,
 ) -> Result<Vec<Relinquished>, DurableError> {
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = acceptance_record(store, id)?;
-    let items = store.items(id)?;
-    let accepted = relinquishable(store.generation(), &record, &items, true).map_err(refused)?;
+    let record = acceptance_record(records, id)?;
+    let items = records.items(id)?;
+    let accepted = relinquishable(records.generation(), &record, &items, true).map_err(refused)?;
     if access.archived {
         return Err(refused("scans are withheld while the project is archived"));
     }
@@ -1862,48 +1747,60 @@ pub fn acceptable(
 ///
 /// Returns the scan that must reconcile every protected path of the
 /// operation, including the targets of the accepted uncertain restorations,
-/// before [`settle_reconciled`] settles it as `accepted_unresolved`, whatever
+/// before [`settle_reconciled_in`] settles it as `accepted_unresolved`, whatever
 /// generation its record holds. Until then nothing is released.
-pub fn accept_current_situation(
-    store: &mut Store,
-    scope: &Scope,
+pub fn accept_current_situation<'g>(
+    records: &impl Records,
+    granted: impl Into<Granted<'g>>,
     id: &OperationId,
     accepted: &[Relinquished],
     access: Access,
 ) -> Result<ReconciliationRequest, DurableError> {
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = acceptance_record(store, id)?;
-    if record.project_id != scope.project_id() || record.root_label != scope.root_label() {
+    let record = acceptance_record(records, id)?;
+    if !granted.into().owns(&record) {
         return Err(refused(
             "the record does not belong to the granted project root",
         ));
     }
-    if acceptable(store, id, access)? != accepted {
+    if acceptable(records, id, access)? != accepted {
         return Err(refused(
             "the obligations to relinquish are not the ones accepted",
         ));
     }
-    let items = store.items(id)?;
+    let items = records.items(id)?;
     Ok(request_for(&record, &items, accepted))
 }
 
-/// Keeps the adopted operation `id` as it stands, relinquishing exactly
-/// `accepted`, which must be what [`keepable`] reports now: the decision
-/// names the obligations it gives up. Nothing is mutated, registered or
-/// recorded as restored, and the data stays where it is.
-pub fn keep(
-    store: &mut Store,
+/// Keeps the adopted operation `id` as it stands, relinquishing exactly what
+/// [`keepable`] reports in the caller's transaction `w`, once `confirmed`
+/// finds that to be what the decision named: the decision names the
+/// obligations it gives up, so a changed list relinquishes nothing. Nothing
+/// is mutated, registered or recorded as restored, and the data stays where
+/// it is.
+pub fn keep_in(
+    w: &Write<'_>,
     id: &OperationId,
-    accepted: &[Relinquished],
+    confirmed: impl FnOnce(&[Relinquished]) -> Result<(), DurableError>,
 ) -> Result<(), DurableError> {
-    if keepable(store, id)? != accepted {
-        return Err(DurableError::Refused(format!(
+    confirmed(&keepable(w, id)?)?;
+    w.settle(id, Phase::Attention, KEPT)?;
+    Ok(())
+}
+
+/// [`keep_in`] in a transaction of its own, for the records' tests.
+#[cfg(test)]
+pub fn keep(store: &mut Store, id: &OperationId, accepted: &[Relinquished]) -> Result<(), DurableError> {
+    let confirmed = |current: &[Relinquished]| {
+        if current == accepted {
+            return Ok(());
+        }
+        Err(DurableError::Refused(format!(
             "{}: the obligations to relinquish are not the ones accepted",
             id.as_str()
-        )));
-    }
-    store.write(|w| w.settle(id, Phase::Attention, KEPT))?;
-    Ok(())
+        )))
+    };
+    store.write(|w| super::decided(keep_in(w, id, confirmed)))?
 }
 
 /// The items of an adopted operation that a restoration ("Check again", the
@@ -1923,19 +1820,19 @@ pub struct Targets {
     pub dispose: Vec<u32>,
 }
 
-pub fn targets(store: &Store, id: &OperationId, access: Access) -> Result<Targets, DurableError> {
-    let record = adopted_record(store, id)?;
+pub fn targets(records: &impl Records, id: &OperationId, access: Access) -> Result<Targets, DurableError> {
+    let record = adopted_record(records, id)?;
     let mut targets = Targets::default();
     let (Some(operation), _) = group_of(&record) else {
         return Ok(targets);
     };
-    if record.generation != store.generation()
+    if record.generation != records.generation()
         || record.phase != Phase::Attention
         || access.archived
     {
         return Ok(targets);
     }
-    let items = store.items(id)?;
+    let items = records.items(id)?;
     let reconciled = !items
         .iter()
         .any(|item| awaits_reconciliation(item, &evidence(Some(operation.as_str()), item)));
@@ -1974,15 +1871,18 @@ pub struct DisposalTarget {
 }
 
 /// Discards the specifically identified recovery copy `target` of the
-/// adopted operation `id` of `scope`, on explicit, confirmed direction. The
-/// records must still name that copy and [`targets`] still list it, now, for
-/// a current-generation operation of the scope on a project that is not
-/// archived; then it is removed exactly as the pass removes a dispensable
-/// copy: only once the contained lookup verifies its recorded identity and
-/// size, through the single-issue checked removal, withdrawn before it is
-/// issued and never issued again. A copy that is not the recorded one is
-/// preserved, and a missing one is recorded as the pass records it. Nothing
-/// else of the operation is touched; the next pass settles it.
+/// adopted operation `id` of `scope`, on explicit, confirmed direction,
+/// through `store` alone, for the records' tests. The live disposal is the
+/// recovery restricted to that one copy ([`settling::Settling`]): the records
+/// must still name it and [`targets`] still list it, now, for a
+/// current-generation operation of the scope on a project that is not
+/// archived; then it is removed exactly as a dispensable copy is, only once
+/// the contained lookup verifies its recorded identity and size, through the
+/// single-issue checked removal, withdrawn before it is issued and never
+/// issued again. A copy that is not the recorded one is preserved, and a
+/// missing one is recorded as the recovery records it. Nothing else of the
+/// operation is touched; the next check settles it.
+#[cfg(test)]
 pub fn dispose(
     store: &mut Store,
     scope: &Scope,
@@ -1991,42 +1891,11 @@ pub fn dispose(
     access: Access,
     decide: &mut dyn FnMut() -> Flow,
 ) -> Result<Vec<Condition>, DurableError> {
-    let refused = |why: &str| {
-        DurableError::Refused(format!("{} item {}: {why}", id.as_str(), target.ordinal))
-    };
-    let record = reconcilable(store, scope, id, false)?;
-    if access.archived {
-        return Err(refused(
-            "mutations are withheld while the project is archived",
-        ));
+    let mut recovery = settling::Reconciling::new(id.clone(), access, Some(target.clone()));
+    match settling::alone(store, scope, &mut recovery, decide)? {
+        settling::Ended::Refused(why) => Err(DurableError::Refused(why)),
+        _ => Ok(recovery.conditions),
     }
-    if !targets(store, id, access)?
-        .dispose
-        .contains(&target.ordinal)
-    {
-        return Err(refused("the records do not authorize its disposal now"));
-    }
-    let items = store.items(id)?;
-    let item = items
-        .iter()
-        .find(|item| item.ordinal == target.ordinal)
-        .ok_or_else(|| refused("no such item"))?;
-    if item.path != target.path || item.stage_name.as_deref() != Some(target.stage.as_str()) {
-        return Err(refused(
-            "the confirmation names another copy than the records",
-        ));
-    }
-    let (operation, _) = group_of(&record);
-    let operation = operation.as_deref();
-    let mut pass = Pass::new(store, scope, 0, decide, id.clone());
-    match pass.staging(&record, operation) {
-        Staging::Present(staging) => {
-            pass.staged_copy(operation.unwrap_or_default(), &staging, item, true, true)?;
-        }
-        Staging::Absent => pass.copy_missing(operation, item)?,
-        Staging::Withheld => {}
-    }
-    Ok(pass.report.conditions)
 }
 
 /// One entry of a legacy staging directory that no adopted record names.

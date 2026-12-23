@@ -101,10 +101,12 @@ function isReorderValidationError(err) {
  *   native processing client of the native composition: when present, a
  *   category's directory is deleted only by the native category deletion
  *   (WP3-D5), never by the filesystem steps below
- * @param {{ writeIfClear: Function }|null} [deps.nativePendingPaths] - the
- *   native pending-path protection: in the native composition a category
+ * @param {{ conflicts: Function, writeIfClear: Function }|null} [deps.nativePendingPaths] -
+ *   the native pending-path protection, given wherever native recovery is
+ *   composed, with or without the native category deletion: a category
  *   directory is created only atomically with a check that no native effect
- *   holds its path, such as a native category deletion (C1B-D3)
+ *   holds its path (C1B-D3), and the filesystem deletion below removes
+ *   neither a directory nor a category a native effect holds
  */
 export function createProjectAssetCategoryService({
   db,
@@ -138,15 +140,15 @@ export function createProjectAssetCategoryService({
   }
 
   /**
-   * Creates a category directory as `create` does, in the native composition
-   * only together with a check that no native effect holds its path (C1B-D3):
+   * Creates a category directory as `create` does, under the native
+   * protection only together with a check that no native effect holds its path (C1B-D3):
    * the check, the creation and `write`, the catalogue change it belongs to,
    * run in one IMMEDIATE transaction, which every native admission also needs,
    * so a native category deletion is either admitted before (and this
    * creation refused) or after it (and it finds the directory this created).
    * The single mkdir it holds the write lock across is what the existing
    * synchronous legacy creation already does inside its own transaction.
-   * Without the native composition `create` and `write` run as before.
+   * Without that protection `create` and `write` run as before.
    */
   function createGuarded(projectId, slug, create) {
     if (!nativePendingPaths) return create();
@@ -586,6 +588,10 @@ export function createProjectAssetCategoryService({
       // the category directory: all of it requires the ownership witness.
       const absPath = resolveOwnedProjectAbsPath(project);
 
+      // An operation may have emptied the directory it still has to restore
+      // a file into, so emptiness alone does not make the directory free.
+      if (nativePendingPaths && nativePendingPaths.conflicts(projectId, [slug]).length > 0) throw inUse(slug);
+
       let categoryPath;
       try {
         categoryPath = resolveCategoryDir(absPath, slug);
@@ -701,7 +707,10 @@ export function createProjectAssetCategoryService({
         // All non-transactional deletion preconditions and filesystem
         // cleanup have completed above.
         const runDelete = db.transaction(() => deleteCategoryRows(projectId, categoryId));
-        runDelete();
+        if (!nativePendingPaths) runDelete();
+        // A native effect recorded since the check above keeps the category,
+        // whose directory the rollback below puts back.
+        else if (!nativePendingPaths.writeIfClear(projectId, [slug], runDelete).written) throw inUse(slug);
       } catch (err) {
         // SQLite has already rolled the row and its order back on its own
         // (including a commit-time failure such as a deferred constraint).

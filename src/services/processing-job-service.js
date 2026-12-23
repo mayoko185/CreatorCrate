@@ -13,11 +13,11 @@ export const PROCESSING_FAILURE = Object.freeze({
   message: 'Processing failed.',
 });
 
-// Filesystem state could not be positively restored or verified, so the
-// project stays gated until the user inspects it and runs a manual scan.
+// Filesystem state could not be positively restored or verified, so processing
+// of the project stays closed until recovery settles it.
 export const PROCESSING_RECOVERY_REQUIRED_FAILURE = Object.freeze({
   code: 'PROCESSING_RECOVERY_REQUIRED',
-  message: 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.',
+  message: 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.',
 });
 
 export function clientFailureFor(error) {

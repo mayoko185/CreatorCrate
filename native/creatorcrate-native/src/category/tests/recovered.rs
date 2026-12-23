@@ -170,6 +170,46 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// K4: the session's own recovery enters this generation's category and
+/// generated operations as a check does, each alone and as a child of a job
+/// that holds no grant. What the records authorize settles with nobody asking;
+/// evidence that contradicts itself is withheld and not attempted again.
+#[test]
+fn the_sessions_own_recovery_settles_native_operations_without_a_client() {
+    let fx = Fixture::new();
+    for (id, slug) in [(40, "m-wm"), (42, "h-commit")] {
+        fx.category(id, slug, true);
+    }
+    let scope = fx.scope();
+    let mut store = fx.composition.store().unwrap();
+    let interrupted = interrupted_capture(&mut store, &scope, versioned(40, "m-wm"), "m-wm", false);
+    let committed = interrupted_capture(&mut store, &scope, historical(42, "h-commit"), "h-commit", false);
+    store.write(|w| crate::recovery::classify_items(w, &committed)).unwrap();
+    issued(&fx, &committed, "registering", PERMIT, Some(r#"{"deleted":1}"#));
+    connection(&fx.database()).execute("DELETE FROM project_asset_categories WHERE id = 42", []).unwrap();
+    store.close().unwrap();
+    drop(scope);
+    let contradictory = contradictory_archive(&fx, 9);
+    issued(&fx, &contradictory, "registering", PERMIT, None);
+
+    let engine = engine_with_writer(&fx.database());
+    let composition = production(&fx);
+    let reads = Arc::new(crate::reads::Reads::start(&fx.database(), GENERATION, Arc::clone(engine.resources())).unwrap());
+    let mut driven = crate::recovery::automatic::tests::Driven::new(&engine, &reads, &composition);
+    driven.until("both deletions settle", || {
+        [&interrupted, &committed].into_iter().all(|id| record(&fx, id).phase == Phase::Settled)
+    });
+    assert!(!fx.category_exists(40), "registered by its own settlement");
+    driven.rest(2);
+    let (attempts, kept) = (driven.entered().len(), rows(&fx, &contradictory));
+    assert!(driven.entered().iter().all(|entered| *entered == (7, 1)), "{:?}", driven.entered());
+    assert_ne!(record(&fx, &contradictory).phase, Phase::Settled);
+    driven.rest(5);
+    assert_eq!((driven.entered().len(), rows(&fx, &contradictory)), (attempts, kept), "{:?}", driven.lines());
+    assert!(engine.owned_operations(GENERATION).is_empty());
+    assert_eq!(engine.summary().running, 0);
+}
+
 /// Findings 2 and 3, N1, N3, through the recovery job itself. "Check again"
 /// enters each of this generation's category deletions as its settlement:
 /// a versioned deletion whose project directory's marker names another

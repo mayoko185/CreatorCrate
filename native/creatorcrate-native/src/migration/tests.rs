@@ -1340,6 +1340,7 @@ fn serve(root: &Path, database: &Path, projects: &Path) -> (u8, String) {
         settings: Settings::default(),
         backup_retention: 10,
         prepared: None,
+        legacy_adoption: crate::recovery::legacy::adoption::LegacyAdoption::Dormant,
     };
     let (reader, mut writer) = io::pipe().unwrap();
     let payload = serde_json::to_vec(&json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "recovery", "correlated", "authentication"] })).unwrap();

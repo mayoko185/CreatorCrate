@@ -37,7 +37,7 @@ import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
-import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
+import { processingRecoveryEvidenceDependencies, mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { stagingWorkspaces, stageNames, stageArtifact } from './helpers/processing-staging.js';
 import * as ownedPathContent from '../src/services/owned-path-content.js';
@@ -885,8 +885,8 @@ describe('watermark asset processing', () => {
     const options = { mode: 'custom', outputFormat: 'png' };
     const progress = (jobId = 'watermark-evidence-run') => Object.assign(() => {}, { jobId });
     const repository = () => createProcessingRecoveryEvidenceRepository(db);
-    const rows = () => repository().listUnresolvedEvidenceByProject(project.id);
-    const groups = () => repository().listMutationGroupsByProject(project.id);
+    const rows = () => unresolvedEvidence(db, project.id);
+    const groups = () => mutationGroups(db, project.id);
     const outputPath = (name = 'evidence') => path.join(projectDir, 'wm', `${name}_wm.png`);
     const relative = (p) => path.relative(projectDir, p).split(path.sep).join('/');
     const isPrivate = (p) => p.includes('.creatorcrate-watermark-staging');
@@ -3681,9 +3681,8 @@ describe('watermark asset processing', () => {
         expect(assetRepository.findByProjectIdAndPath(project.id, 'wm/content-a_wm.png')).toBeFalsy();
         expect(assetRepository.findByProjectIdAndPath(project.id, 'wm/content-b_wm.png')).toBeFalsy();
         expect(watermarkWorkspaces()).toEqual([]);
-        const evidence = createProcessingRecoveryEvidenceRepository(db);
-        expect(evidence.listUnresolvedEvidenceByProject(project.id)).toEqual([]);
-        expect(evidence.listMutationGroupsByProject(project.id)).toEqual([]);
+        expect(unresolvedEvidence(db, project.id)).toEqual([]);
+        expect(mutationGroups(db, project.id)).toEqual([]);
       });
 
       it('maps only the affected Watermark group when a later hash displaces an earlier public output', async () => {
@@ -3702,14 +3701,13 @@ describe('watermark asset processing', () => {
         } finally { apply.mockRestore(); hook.restore(); }
         expect(hook.fired).toBe(true);
         expect(error.code).toBe('RECOVERY_REQUIRED');
-        const evidence = createProcessingRecoveryEvidenceRepository(db);
-        const retained = evidence.listUnresolvedEvidenceByProject(project.id);
+        const retained = unresolvedEvidence(db, project.id);
         expect(retained).toHaveLength(2);
         expect(retained.every((row) => row.assetId === first.id && row.runId === 'cross-item-evidence'
           && row.lifecycle === 'recovery-critical')).toBe(true);
         expect(retained.find((row) => row.artifactRole === 'published-output').observation).toBe('replaced');
         expect(retained.find((row) => row.artifactRole === 'stage-output').observation).toBe('present');
-        expect(evidence.listMutationGroupsByProject(project.id)).toEqual([
+        expect(mutationGroups(db, project.id)).toEqual([
           expect.objectContaining({ itemKey: `asset:${first.id}`, checkpoint: 'public-create' }),
         ]);
         expect(fs.existsSync(outputB)).toBe(false);
@@ -3877,7 +3875,7 @@ describe('watermark asset processing', () => {
         expect(stageNames(workspace)).toEqual(['0.destination']);
         expect(fs.readFileSync(stageArtifact(workspace, '0.destination'))).toEqual(before);
         const evidence = createProcessingRecoveryEvidenceRepository(db);
-        const backupRow = evidence.listUnresolvedEvidenceByProject(project.id)
+        const backupRow = unresolvedEvidence(db, project.id)
           .find((row) => row.artifactRole === 'destination-backup');
         expect(backupRow).toMatchObject({ assetId: source.id, lifecycle: 'recovery-critical', observation: 'present',
           retentionReason: 'watermark-restoration-failed' });
@@ -3965,7 +3963,7 @@ describe('watermark asset processing', () => {
       expect(names[0]).toMatch(/\.original$/);
       expect(fs.readFileSync(stageArtifact(path.join(projectDir, workspace), names[0]))).toEqual(secondBytes);
       const evidence = createProcessingRecoveryEvidenceRepository(db);
-      const originalRow = evidence.listUnresolvedEvidenceByProject(project.id)
+      const originalRow = unresolvedEvidence(db, project.id)
         .find((row) => row.artifactRole === 'staged-original' && row.assetId === sources[1].id);
       expect(originalRow).toMatchObject({ lifecycle: 'recovery-critical', observation: 'present',
         retentionReason: 'watermark-source-restoration-failed' });

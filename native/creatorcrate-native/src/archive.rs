@@ -2117,6 +2117,7 @@ impl Crc32 {
 #[cfg(test)]
 pub(crate) mod tests {
     mod decoding;
+    mod historical;
     pub(crate) mod resumable;
 
     use super::*;
@@ -5613,16 +5614,15 @@ pub(crate) mod tests {
         assert!(engine.join_by(Instant::now() + WAIT).settled());
     }
 
-    /// E2D-B2-WP3-C1 REC-01 (WP2-R1 F6): an obligation that does not fit the
-    /// free protected share now is deferred holding nothing, and never holds
-    /// up an independent later sibling that fits: with all but two units of
-    /// the entry share held elsewhere, an interrupted execution of three
-    /// publications (sized as three outcomes) is deferred while the later
-    /// one-outcome round is entered, registered and settled. The check stays
-    /// running meanwhile, waiting for the deferred one's capacity without
-    /// holding it partially, and once the share is free enters and settles it.
+    /// E2D-B2-WP3-C1 REC-01 (WP2-R1 F6), D2-HIST03: an obligation that does
+    /// not fit the free protected share now is deferred holding nothing, not
+    /// even its ownership, and none holds up another for how much it records:
+    /// with every outcome of the entry share held elsewhere, an interrupted
+    /// execution of three publications and a later round both wait untouched
+    /// while the check stays running. Once a single unit is free, each enters
+    /// with it in turn and settles, the rest of the share still held.
     #[test]
-    fn a_deferred_obligation_never_holds_up_an_independent_sibling_that_fits() {
+    fn deferred_obligations_hold_nothing_and_settle_in_turn_through_one_free_outcome() {
         use crate::jobs::{Class, Need, Resource};
         let fx = Staging7::new();
         let mut store = fx.store();
@@ -5634,22 +5634,21 @@ pub(crate) mod tests {
         while let Ok(unit) = engine.resources().reserve(Class::Entry, &[(Resource::Outcomes, Need::count(1))]) {
             held.push(unit);
         }
-        assert!(held.len() >= 3, "the entry share holds a maximal operation");
-        held.truncate(held.len() - 2);
-
         let check = submit_recovery(&fx, &engine, 1, json!({ "action": "check" }));
         let phase = |operation: &OperationId| fx.store().operation(operation).unwrap().unwrap().phase;
         let deadline = Instant::now() + WAIT;
-        while phase(&small.operation_id) != Phase::Settled {
-            assert!(Instant::now() < deadline, "the sibling that fits was held up");
+        // The check's own unit is all it holds once it waits for capacity.
+        while engine.continuations().0 != 1 {
+            assert!(Instant::now() < deadline, "the check never waited for capacity");
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(phase(&large), Phase::Executing, "the deferred one is untouched");
+        assert_eq!((phase(&large), phase(&small.operation_id)), (Phase::Executing, Phase::Registering));
         assert_eq!(engine.status(check).unwrap().state, JobState::Running);
-        assert!(!engine.owned_operations(GENERATION).contains(large.as_str()), "deferred holding nothing");
+        assert!(engine.owned_operations(GENERATION).is_empty(), "deferred holding nothing");
 
-        drop(held);
+        held.pop();
         let done = settled(&engine, check);
+        assert_eq!(engine.resources().in_use(Resource::Outcomes).count, held.len(), "the rest was never released");
         assert_eq!(done.state, JobState::Succeeded, "{done:?}");
         assert_eq!(
             fx.operations(),

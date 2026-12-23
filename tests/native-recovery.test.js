@@ -7,7 +7,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { ProjectOperationError } from '../src/services/project-operation-coordinator.js';
 import { nativeJobChannel } from '../src/native/job-delivery.js';
 import { NativeRecoveryError, createNativeRecovery } from '../src/native/recovery.js';
 import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
@@ -73,15 +73,13 @@ function scriptedWorker(script) {
 const EMPTY_PAGE = Object.freeze({ processing_restricted: false, entries: [], next: null });
 
 function client(worker, {
-  project = {}, scan, generation = GENERATION, coordinator = createProjectOperationCoordinator(), owned = () => {},
-  registration,
+  project = {}, scan, generation = GENERATION, owned = () => {}, registration, adopted = false,
 } = {}) {
   const scans = [];
   const recovery = createNativeRecovery({
     worker,
     generation: GENERATION,
     projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null, ...project } : undefined) },
-    projectOperationCoordinator: coordinator,
     ownershipVerifier: { verifyProject: owned },
     scanner: {
       scanProjectAssets(projectId, options) {
@@ -89,7 +87,10 @@ function client(worker, {
         return scan(options.reconcileNativeOperation);
       },
     },
-    pendingPaths: { generation: () => generation },
+    pendingPaths: {
+      generation: () => (typeof generation === 'function' ? generation() : generation),
+      hasUnsettledAdopted: () => adopted,
+    },
     registration,
     pollMs: 1,
   });
@@ -130,7 +131,7 @@ describe('native recovery client', () => {
     await expect(recovery.checkAgain(8)).rejects.toMatchObject({ code: 'project_not_found' });
   });
 
-  it('never reports a job whose settlement it did not see as settled, and protects its project until the worker exits', async () => {
+  it('never reports a job whose settlement it did not see as settled, and reports nothing until the worker exits', async () => {
     const lost = Object.assign(new Error('worker exited'), { code: 'not_connected' });
     for (const [script, jobId] of [
       // Communication lost while the admitted job runs.
@@ -139,17 +140,15 @@ describe('native recovery client', () => {
       [{ job_submit: [() => { throw lost; }] }, undefined],
     ]) {
       const scripted = scriptedWorker(script);
-      const coordinator = createProjectOperationCoordinator();
       let exitConfirmed = false;
       let settledAt = null;
-      const pending = client(scripted.worker, { coordinator }).recovery.checkAgain(7)
+      const pending = client(scripted.worker).recovery.checkAgain(7)
         .catch((caught) => { settledAt = exitConfirmed; return caught; });
       await vi.waitFor(() => expect(scripted.sent.at(-1)).toEqual({ type: 'close' }));
-      // Termination was requested but exit is unconfirmed: the project stays protected.
+      // Termination was requested but exit is unconfirmed: nothing is reported.
       await new Promise((resolve) => { setTimeout(resolve, 20); });
       expect(settledAt).toBeNull();
-      expect(coordinator.isActive(7)).toBe(true);
-      expect(() => coordinator.run(7, () => {})).toThrow(/already in progress/);
+      expect(nativeJobChannel(scripted.worker).busy()).toBe(true);
       exitConfirmed = true;
       scripted.exit();
       const err = await pending;
@@ -158,7 +157,7 @@ describe('native recovery client', () => {
       expect(err.jobId).toBe(jobId);
       // Reported only once the exit was confirmed.
       expect(settledAt).toBe(true);
-      await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
+      expect(nativeJobChannel(scripted.worker).busy()).toBe(false);
     }
 
     // A worker refusal of the submission admitted nothing: no termination is needed.
@@ -178,20 +177,19 @@ describe('native recovery client', () => {
       .toEqual([1, 2, 3]);
 
     // Never accepted within the wait: busy, with nothing admitted and the
-    // session kept, the coordination never taken.
-    const coordinator = createProjectOperationCoordinator();
+    // session kept.
     const never = scriptedWorker({ job_submit: Array.from({ length: 200 }, () => refuse) });
     const started = performance.now();
-    const err = await client(never.worker, { coordinator }).recovery.checkAgain(7).catch((caught) => caught);
+    const err = await client(never.worker).recovery.checkAgain(7).catch((caught) => caught);
     expect(err).toBeInstanceOf(NativeRecoveryError);
     expect(err).toMatchObject({ code: 'native_busy', cause: full });
     expect(performance.now() - started).toBeGreaterThanOrEqual(1800);
     expect(never.sent.every((request) => request.type === 'job_submit')).toBe(true);
     expect(nativeJobChannel(never.worker).connected()).toBe(true);
-    expect(coordinator.isActive(7)).toBe(false);
+    expect(nativeJobChannel(never.worker).busy()).toBe(false);
   });
 
-  it('keeps a project protected through the supervisor\'s termination of a worker whose reply was lost', async () => {
+  it('reports a lost reply only after the supervisor\'s confirmed termination of the worker', async () => {
     const worker = await startNativeWorker({
       executable: process.execPath,
       leadingArgs: [FIXTURE, 'jobs-recovery-silent'],
@@ -206,19 +204,18 @@ describe('native recovery client', () => {
         recovery: { projectsRoot: path.resolve('/fixture/projects'), nativeRoot: path.resolve('/fixture/native'), rootLabel: 'project' },
       },
     });
-    const coordinator = createProjectOperationCoordinator();
-    const pending = client(worker, { coordinator }).recovery.checkAgain(7).catch((caught) => caught);
+    let reported = false;
+    const pending = client(worker).recovery.checkAgain(7).catch((caught) => { reported = true; return caught; });
     // The submission timed out and the connection failed; the fixture ignores
     // end of input, so the process is still running.
     await vi.waitFor(() => expect(worker.failure?.code).toBe('request_timeout'));
     expect(worker.exit).toBeNull();
-    expect(coordinator.isActive(7)).toBe(true);
+    expect(reported).toBe(false);
     const err = await pending;
     expect(err).toMatchObject({ code: 'interrupted', cause: { code: 'request_timeout' } });
     expect(err).not.toHaveProperty('jobId');
     // Reported only once the existing termination sequence confirmed exit.
     expect(worker.exit).not.toBeNull();
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
   });
 
   it('answers status at once while a Recovery Details read is pending, and releases the read, over the real supervisor', async () => {
@@ -280,18 +277,12 @@ describe('native recovery client', () => {
     });
   });
 
-  it('verifies the project\'s directory ownership inside its coordination before anything is submitted', async () => {
+  it('verifies the project\'s directory ownership before anything is submitted', async () => {
     const { worker, sent } = scriptedWorker({});
-    const coordinator = createProjectOperationCoordinator();
     const mismatch = Object.assign(new Error('Project directory belongs to a different project.'), { code: 'MARKER_MISMATCH' });
-    let heldWhileVerifying = null;
-    const { recovery } = client(worker, {
-      coordinator,
-      owned: (project) => { heldWhileVerifying = coordinator.isActive(project.id); throw mismatch; },
-    });
+    const { recovery } = client(worker, { owned: () => { throw mismatch; } });
     await expect(recovery.checkAgain(7)).rejects.toMatchObject({ code: 'project_not_owned', cause: mismatch });
     await expect(recovery.dispose(7, OP, { ordinal: 0, mode: 'file' })).rejects.toMatchObject({ code: 'project_not_owned' });
-    expect(heldWhileVerifying).toBe(true);
     expect(sent).toEqual([]);
     // Records-only requests open no project storage and are not verified.
     const view = scriptedWorker({ recovery_view: [{ page: EMPTY_PAGE }] });
@@ -301,7 +292,7 @@ describe('native recovery client', () => {
     expect(view.results.size).toBe(0);
   });
 
-  it('in a gated session, takes the coordination only once the job is selected, and validates the project inside it before authorizing', async () => {
+  it('in a gated session, validates the project once its job is selected and authorizes nothing it refuses', async () => {
     const token = 'ef'.repeat(16);
     const waiting = (jobId) => job(jobId, 'running', { gate: { state: 'waiting', token, bytes: 0, paths: 0, received: 0 } });
     const { worker, sent } = scriptedWorker({
@@ -314,19 +305,11 @@ describe('native recovery client', () => {
       job_cancel: [job(2, 'running', { stop_requested: true, gate: { state: 'closed' } })],
     });
     worker.gated = true;
-    const coordinator = createProjectOperationCoordinator();
-    const held = [];
-    const relay = worker.jobRequest;
-    worker.jobRequest = (type, fields, options) => {
-      held.push([type, coordinator.isActive(7)]);
-      return relay(type, fields, options);
-    };
-    let owned = () => {};
-    const { recovery } = client(worker, { coordinator, owned: (project) => owned(project) });
+    let owned = () => { sent.push({ type: 'verified' }); };
+    const { recovery } = client(worker, { owned: (project) => owned(project) });
     expect(await recovery.checkAgain(7)).toMatchObject({ jobId: 1, state: 'succeeded', result: { status: 'checked' } });
-    expect(held.slice(0, 6)).toEqual([
-      ['job_submit', false], ['job_query', false], ['job_query', false],
-      ['job_query', true], ['job_proceed', true], ['job_query', true],
+    expect(sent.slice(0, 7).map((request) => request.type)).toEqual([
+      'job_submit', 'job_query', 'job_query', 'job_query', 'verified', 'job_proceed', 'job_query',
     ]);
     expect(sent.find((request) => request.type === 'job_proceed')).toEqual({
       type: 'job_proceed', job_id: 1, token, offset: 0, proceed: true,
@@ -334,13 +317,29 @@ describe('native recovery client', () => {
 
     // A project no longer owned stops the selected job before it runs.
     const mismatch = Object.assign(new Error('Project directory belongs to a different project.'), { code: 'MARKER_MISMATCH' });
-    let heldWhileVerifying = null;
-    owned = () => { heldWhileVerifying = coordinator.isActive(7); throw mismatch; };
+    owned = () => { throw mismatch; };
     await expect(recovery.keep(7, OP)).rejects.toMatchObject({ code: 'project_not_owned', cause: mismatch });
-    expect(heldWhileVerifying).toBe(true);
     expect(sent.filter((request) => request.type === 'job_proceed')).toHaveLength(1);
     expect(sent.find((request) => request.type === 'job_cancel')).toEqual({ type: 'job_cancel', job_id: 2 });
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
+  });
+
+  it.each([['gated', true], ['ungated', false]])('hands a finished writer\'s evidence over in a %s session without its storage', async (_, gated) => {
+    const token = 'ef'.repeat(16);
+    const waiting = job(1, 'running', { gate: { state: 'waiting', token, bytes: 0, paths: 0, received: 0 } });
+    const adopted = { status: 'adopted', complete: true, groups: 1, gates: 0, carried_gates: 1, historical: 0, left: 0, left_because: null };
+    const { worker, sent } = scriptedWorker({
+      job_submit: [job(1, 'queued')],
+      job_query: [...(gated ? [waiting, waiting] : []), job(1, 'succeeded', { result: adopted })],
+      job_proceed: [job(1, 'running', { gate: { state: 'authorized' } })],
+    });
+    worker.gated = gated;
+    const owned = vi.fn();
+    const { recovery } = client(worker, { owned });
+    expect(await recovery.adoptLegacyRecords(7, { hold: 'writer' })).toMatchObject({ state: 'succeeded', result: adopted });
+    expect(sent[0].job).toEqual({
+      kind: 'recovery', project: '7', scope: { project_id: 7, directory: '7-p', archived: false }, action: 'adopt_legacy', hold: 'writer',
+    });
+    expect(owned).not.toHaveBeenCalled();
   });
 
   it('acknowledges archived history without storage while physical actions still require ownership', async () => {
@@ -349,21 +348,12 @@ describe('native recovery client', () => {
       job_submit: [job(1, 'queued')],
       job_query: [job(1, 'succeeded', { result: { status: 'acknowledged' } })],
     });
-    const coordinator = createProjectOperationCoordinator();
-    const submit = worker.jobRequest;
-    let heldWhileSubmitting = null;
-    worker.jobRequest = (type, fields, options) => {
-      heldWhileSubmitting ??= coordinator.isActive(7);
-      return submit(type, fields, options);
-    };
     const { recovery } = client(worker, {
-      coordinator,
       project: { status: 'archived', archived_at: '2026-12-01' },
       owned: () => { throw unavailable; },
     });
     expect(await recovery.acknowledge(7, OP)).toMatchObject({ state: 'succeeded', result: { status: 'acknowledged' } });
-    // Bound to the project record, inside the project's coordination.
-    expect(heldWhileSubmitting).toBe(true);
+    // Bound to the project record.
     expect(sent[0].job).toEqual({
       kind: 'recovery', project: '7', scope: { project_id: 7, directory: '7-p', archived: true },
       action: 'acknowledge', operation_id: OP,
@@ -379,6 +369,46 @@ describe('native recovery client', () => {
       await expect(physical()).rejects.toMatchObject({ code: 'project_not_owned', cause: unavailable });
     }
     expect(sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+  });
+
+  it('sends nothing for a database that was replaced, and authorizes no job it submitted before', async () => {
+    const actions = (recovery) => [
+      () => recovery.view(7), () => recovery.obligations(7, OP, 'keep'), () => recovery.checkAgain(7), () => recovery.keep(7, OP),
+      () => recovery.acknowledge(7, OP), () => recovery.dispose(7, OP, { ordinal: 0, mode: 'file' }), () => recovery.reconcile(7, OP),
+      () => recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32) }), () => recovery.adoptLegacyRecords(7, { hold: 'h' }),
+      () => recovery.processingRestricted(7),
+    ];
+    for (const generation of ['e'.repeat(32), () => { throw new TypeError('The database connection is not open'); }]) {
+      const { worker, sent } = scriptedWorker({});
+      const { recovery } = client(worker, { generation });
+      for (const act of actions(recovery)) await expect(act()).rejects.toMatchObject({ code: 'generation_changed' });
+      expect(sent).toEqual([]);
+    }
+
+    const token = 'ef'.repeat(16);
+    const waiting = job(1, 'running', { gate: { state: 'waiting', token, bytes: 0, paths: 0, received: 0 } });
+    const { worker, sent } = scriptedWorker({
+      job_submit: [job(1, 'queued')], job_query: [waiting, waiting, job(1, 'cancelled')],
+      job_cancel: [job(1, 'running', { stop_requested: true, gate: { state: 'closed' } })],
+    });
+    worker.gated = true;
+    const generation = () => (sent.length > 0 ? 'e'.repeat(32) : GENERATION);
+    await expect(client(worker, { generation }).recovery.checkAgain(7)).rejects.toMatchObject({ code: 'generation_changed' });
+    expect(sent.some((request) => request.type === 'job_proceed')).toBe(false);
+    expect(sent.some((request) => request.type === 'job_cancel')).toBe(true);
+  });
+
+  it('names its database opaquely, and asks whether processing is restricted only about unsettled adopted records', async () => {
+    const free = scriptedWorker({});
+    const { recovery } = client(free.worker);
+    expect(recovery.database).toMatch(/^[0-9a-f]{32}$/);
+    expect(recovery.database).not.toBe(GENERATION);
+    expect(await recovery.processingRestricted(7)).toBe(false);
+    expect(free.sent).toEqual([]);
+    for (const restricted of [true, false]) {
+      const asked = scriptedWorker({ recovery_view: [{ page: { ...EMPTY_PAGE, processing_restricted: restricted } }] });
+      expect(await client(asked.worker, { adopted: true }).recovery.processingRestricted(7)).toBe(restricted);
+    }
   });
 
   it('scans between the native request and settlement and settles exactly what the scan covered', async () => {
@@ -443,11 +473,25 @@ describe('native recovery client', () => {
     expect(failing.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
     expect(failing.sent[0].job.action).toBe('accept_current_files');
 
-    const restored = requested();
-    const { recovery, scans } = client(restored.worker, { generation: 'e'.repeat(32), scan: () => ({}) });
-    await expect(recovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'generation_changed' });
-    expect(scans).toHaveLength(0);
-    expect(restored.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    // Other work of the project holds its coordination: said so, and the same.
+    const occupied = requested();
+    const inProgress = new ProjectOperationError('An operation is already in progress.', { code: 'PROJECT_OPERATION_IN_PROGRESS' });
+    await expect(client(occupied.worker, { scan: () => { throw inProgress; } }).recovery.reconcile(7, OP))
+      .rejects.toMatchObject({ code: 'project_busy', cause: inProgress });
+    expect(occupied.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+    expect(occupied.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+
+    // The database replaced between the request and its scan: another
+    // generation, or the closed connection of the graph a Restore replaced.
+    for (const replaced of [() => 'e'.repeat(32), () => { throw new TypeError('The database connection is not open'); }]) {
+      const restored = requested();
+      const generation = () => (restored.sent.some((request) => request.type === 'recovery_result') ? replaced() : GENERATION);
+      const { recovery, scans } = client(restored.worker, { generation, scan: () => ({}) });
+      await expect(recovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'generation_changed' });
+      expect(scans).toHaveLength(0);
+      expect(restored.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+      expect(restored.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    }
 
     const refused = scriptedWorker({
       job_submit: [job(1, 'queued')],
@@ -651,12 +695,12 @@ describe('native recovery client', () => {
     const releases = manyRequests.filter(([type]) => type === 'job_release');
     expect(releases).toHaveLength(checks);
     expect(releases.every(([, jobId, presentedOwner]) => presentedOwner === owner(jobId))).toBe(true);
-    // One project's checks run one at a time; the next may be admitted while
-    // the last one's release is still answered, never more.
+    // Each check in flight owns its one job, never more: the worker orders one
+    // project's checks by its own grant, so none waits here for another.
     const { peaks } = manyChannel.communication();
     expect(peaks.owned).toBeGreaterThanOrEqual(1);
-    expect(peaks.owned).toBeLessThanOrEqual(2);
-    expect(peaks.activeOwners).toBeLessThanOrEqual(2);
+    expect(peaks.owned).toBeLessThanOrEqual(50);
+    expect(peaks.activeOwners).toBeLessThanOrEqual(50);
 
     // A terminal reconciliation request keeps its owner through the scan; its
     // settlement's owner ends when it settles, the request's at its release.
@@ -755,7 +799,7 @@ describe('native recovery client', () => {
     expect(nativeJobChannel(pruned.worker).busy()).toBe(false);
   });
 
-  it('answers a job\'s registration wait inside the coordination it holds, and reports only how the attempt ended', async () => {
+  it('answers a job\'s registration wait, and reports only how the attempt ended', async () => {
     const gate = {
       state: 'registration', token: 'ab'.repeat(16), operation_id: OP, generation: GENERATION, round: 2, permit_token: 'cd'.repeat(16),
     };
@@ -771,16 +815,14 @@ describe('native recovery client', () => {
         () => { throw new WorkerErrorResponse({ type: 'error', id: 9, code: 'gate_unavailable', message: 'not waiting' }); },
       ],
     });
-    const coordinator = createProjectOperationCoordinator();
     const attempts = [];
     const registration = (presented) => {
-      // Held for the job, so the registration needs no coordination of its own.
-      attempts.push({ presented, held: coordinator.isActive(7) });
+      attempts.push(presented);
       return attempts.length === 1 ? 'committed' : 'refused';
     };
-    const { recovery } = client(worker, { coordinator, registration });
+    const { recovery } = client(worker, { registration });
     expect(await recovery.checkAgain(7)).toMatchObject({ state: 'succeeded', result: { registrations: { committed: 1 } } });
-    expect(attempts).toEqual([{ presented: gate, held: true }]);
+    expect(attempts).toEqual([gate]);
     const reports = () => sent.filter((request) => request.type === 'job_registration');
     expect(reports()).toEqual([{
       type: 'job_registration', job_id: 1, token: gate.token, operation_id: OP, round: 2, attempt: 'committed',
@@ -795,7 +837,6 @@ describe('native recovery client', () => {
     // A report the worker no longer waits for is not an interruption.
     expect(await recovery.checkAgain(7)).toMatchObject({ jobId: 3, state: 'succeeded' });
     expect(sent.some((request) => request.type === 'close')).toBe(false);
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
 
     // Without a registration, nothing is attempted and the round stays due.
     const bare = scriptedWorker({

@@ -2526,8 +2526,8 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
 
   it('consecutive Workflow Prompt recovery required failure keeps Apply blocked until a manual scan and a fresh Preview', async () => {
     const fixture = buildFixture();
-    const recoveryStatus = 'Manual recovery required. Inspect the project folder, run a manual scan, then run Preview again before applying.';
-    const recoveryMessage = 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.';
+    const recoveryStatus = 'Recovery required. Review Recovery Details, then run Preview again before applying.';
+    const recoveryMessage = 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.';
     const gatedPlan = () => ({
       ok: false, status: 409, json: async () => ({ ok: false, error: { code: 'PROCESSING_RECOVERY_REQUIRED', message: recoveryMessage } }),
     });
@@ -2551,7 +2551,7 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
     expect(fixture.footer.error.hidden).toBe(false);
     expect(fixture.footer.errorText.textContent).toBe(recoveryMessage);
     expect(fixture.footer.status.textContent).toBe(recoveryStatus);
-    expect(fixture.footer.status.textContent).toMatch(/run a manual scan/);
+    expect(fixture.footer.status.textContent).toMatch(/Review Recovery Details/);
 
     // The old Preview is retired: Apply cannot resubmit it.
     expect(fixture.root.__ccPreviewValid).toBe(false);
@@ -2621,8 +2621,8 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
 
   it('consecutive Workflow Prompt direct Apply recovery required rejection blocks Apply until a manual scan and a fresh Preview', async () => {
     const fixture = buildFixture();
-    const recoveryStatus = 'Manual recovery required. Inspect the project folder, run a manual scan, then run Preview again before applying.';
-    const recoveryMessage = 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.';
+    const recoveryStatus = 'Recovery required. Review Recovery Details, then run Preview again before applying.';
+    const recoveryMessage = 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.';
     // Another dialog gated the project after this dialog's Preview succeeded.
     applyOverrides.push({
       ok: false, status: 409, json: async () => ({ ok: false, error: { code: 'PROCESSING_RECOVERY_REQUIRED', message: recoveryMessage } }),

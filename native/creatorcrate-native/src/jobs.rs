@@ -92,11 +92,27 @@
 //! its deadline: a job still pending then is reported unfinished like any
 //! running one ([`Retired`]), and only the process's confirmed exit ends it.
 //!
-//! **Handover.** A synchronous recovery body (`Work::Recovery`) is started
-//! with a started-continuation unit and may end by handing its job over to a
-//! continuation (`Next::Await`). The handover gives up the project grant, so
-//! the continuation's waits and joins hold up none of its project's later
-//! jobs; the job keeps its unit and the operations it owns.
+//! **Handover.** A recovery action that may act on storage
+//! (`Work::Recovery`) is a continuation from its selection on
+//! (`recovery::job::Entering`), so it waits at its gate holding no worker. It
+//! is selected with its project's grant, which it gives up with the first wait
+//! of a continuation that no longer needs it
+//! ([`Continuation::keeps_grant`]), so its further waits and joins hold up
+//! none of its project's later jobs. The job keeps its unit and the operations
+//! it owns, which are all it then acts under.
+//!
+//! **Background entry.** The session's automatic recovery
+//! (`recovery::automatic`), which has no client, enters its work as running
+//! continuation jobs of its own ([`Engine::enter_background`]). They pass
+//! neither the queue nor a submission number, so they never use up what a
+//! client may submit, and hold no project grant, so they never hold up a
+//! project's jobs; they act only under the operations they own and the claims
+//! they are granted. They are refused, never waited for, while a job runs
+//! under the project's grant, and take their started-continuation unit from
+//! the entry class. They give way to what a client asks for: a managed
+//! Restore, which must be the session's only job, asks them to stop before it
+//! begins ([`Engine::background_yielded_by`]), and a decision about an
+//! operation one of them owns asks that one ([`Execution::reclaimed_by`]).
 //!
 //! **Fixed workers and continuations.** The execution threads are a fixed
 //! set of reusable workers started with the engine. A continuation job
@@ -161,7 +177,9 @@
 //! selected, and only then goes on. This is the unaccepted DBF-L1a
 //! mechanism: it stays reachable only until those waits' callers
 //! (`durable::settle`, recovery's `Pass`, the registration wait) execute as
-//! continuations, and no continuation uses it.
+//! continuations. No continuation uses it, except a recovery action's first
+//! step for an operation that only the synchronous pass recovers
+//! (`recovery::job`), which no production producer makes.
 //!
 //! Codec capacity is one ledger resource (`Resource::Codecs`, `codec_slots`
 //! units): a codec process runs only under a unit of it, so at most
@@ -272,7 +290,8 @@
 //! A body may retain a result ([`Execution::retain`]), which is reported only
 //! once the job is terminal and is kept exactly as long as its terminal
 //! record. Only the job's kind interprets it. A result its client must still
-//! use after the job settles is retained held ([`Execution::retain_held`]):
+//! use after the job settles is retained held ([`Execution::retain_held`],
+//! [`Execution::retain_request`]):
 //! the record is then exempt from expiry and eviction until the client
 //! releases it ([`Engine::release`]). Each hold belongs to its own job:
 //! holding a result never releases another job's hold, even in the same
@@ -329,7 +348,7 @@
 //! A body's ownership ends when it is dropped or, at the latest, when the
 //! body has returned, so a stop, an error or a panic never leaves one
 //! behind. The one ownership that outlives its body is the outstanding
-//! request a held record hands it to ([`Ownership::hand_off`]): the job that
+//! request a held record hands it to ([`Execution::retain_request`]): the job that
 //! settles that request takes it over ([`Execution::take_over`]), and the
 //! record's release ends it. Once the session retires no ownership is
 //! granted: an empty table in a later worker proves nothing, so taking over
@@ -755,8 +774,10 @@ pub enum Work {
         codec: Arc<crate::codec::Codec>,
         project: String,
     },
-    /// Native recovery of one project, admitted only by the recovery
-    /// qualification composition, which supplies the database and the roots.
+    /// A native recovery action of one project that may act on its storage,
+    /// admitted only by a composition granted recovery, which supplies the
+    /// database and the roots. Queued as its request; from its selection on a
+    /// continuation (see "Handover" in the module documentation).
     #[cfg(target_os = "linux")]
     Recovery {
         composition: Arc<crate::recovery::job::Composition>,
@@ -833,6 +854,14 @@ pub trait Continuation: Send + 'static {
     /// ([`Execution::issue`]) and every write claim
     /// ([`Execution::claim_write`]).
     fn phased(&self) -> bool {
+        false
+    }
+
+    /// For a recovery action's job, whether this continuation still acts
+    /// under the project grant the job was selected with: the first wait of
+    /// one that does not gives the grant up (see "Handover" in the module
+    /// documentation). Never asked of any other job.
+    fn keeps_grant(&self) -> bool {
         false
     }
 
@@ -1172,10 +1201,9 @@ impl Work {
         }
     }
 
-    /// Whether the job is started with a started-continuation unit: a
-    /// continuation, and a recovery body, which may hand its job over to a
-    /// continuation ([`Work::run`]).
-    fn holds_unit(&self) -> bool {
+    /// Whether the job executes as a continuation, started with a
+    /// started-continuation unit.
+    fn continues(&self) -> bool {
         match *self {
             Work::Continuation(_) => true,
             #[cfg(target_os = "linux")]
@@ -1184,20 +1212,19 @@ impl Work {
         }
     }
 
-    /// Runs a synchronous body to its end. A recovery body may instead hand
-    /// its job over to a continuation, which then executes as continuation
-    /// steps holding the unit the job was started with ([`Next::Await`]).
-    fn run(self, execution: &Execution) -> Next {
+    /// The work as a selected job executes it: a recovery action as the
+    /// continuation that enters it.
+    fn selected(self) -> Work {
         match self {
             #[cfg(target_os = "linux")]
-            Work::Recovery {
-                composition,
-                request,
-            } => crate::recovery::job::run(&composition, request, execution),
-            work => Next::Done(work.run_body(execution)),
+            Work::Recovery { composition, request } => {
+                Work::Continuation(crate::recovery::job::entering(composition, request))
+            }
+            work => work,
         }
     }
 
+    /// Runs a synchronous body to its end.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_variables))]
     fn run_body(self, execution: &Execution) -> Result<(), String> {
         match self {
@@ -1229,8 +1256,6 @@ impl Work {
                 codec,
                 project,
             } => crate::watermark::production::run_create(&composition, &codec, &project, execution),
-            #[cfg(target_os = "linux")]
-            Work::Recovery { .. } => Err("a recovery body is run by `Work::run`".to_owned()),
             Work::LegacyBody(_) => match execution.await_legacy_body() {
                 // Settles cancelled, as the stop was accepted.
                 LegacyWait::Stopped | LegacyWait::Reported(LegacyOutcome::Succeeded) => Ok(()),
@@ -1243,6 +1268,8 @@ impl Work {
                 ),
             },
             // The engine steps a continuation itself (`execute`).
+            #[cfg(target_os = "linux")]
+            Work::Recovery { .. } => Err("a recovery action is not a synchronous body".to_owned()),
             Work::Continuation(_) => Err("a continuation is not a synchronous body".to_owned()),
             #[cfg(test)]
             Work::Test(body) => body(execution),
@@ -2023,6 +2050,19 @@ pub(crate) enum Exclusion {
     Adopting(&'static str),
 }
 
+/// Why a background job was not entered ([`Engine::enter_background`]).
+/// Nothing was reserved or recorded, and nothing waits.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundRefused {
+    /// Admission has ended or a managed Restore excludes new work.
+    Closed,
+    /// Job `job` runs under the project's grant.
+    Occupied { job: u64 },
+    /// No started-continuation unit is free for an entry now.
+    Capacity,
+}
+
 /// The job ID was never issued in this session, or its terminal record is
 /// no longer retained (`expired`).
 #[derive(Debug, PartialEq, Eq)]
@@ -2090,22 +2130,6 @@ impl Ownership<'_> {
             shared: self.shared.map_or_else(Weak::new, |shared| shared.this.clone()),
             job: self.job,
             key: self.key.clone(),
-        }
-    }
-
-    /// Hands the authority to the outstanding request `request` that this
-    /// job's held record carries, once the body will no longer act on the
-    /// operation itself: it then outlives the body, until the job that
-    /// settles the request takes it over or the record is released.
-    pub fn hand_off(mut self, request: String) {
-        if let Some(shared) = self.shared {
-            let mut table = shared.lock();
-            if let Some(owner) = table.operations.get_mut(&self.key)
-                && owner.job == self.job
-            {
-                owner.handoff = Some(request);
-                self.handed_off = true;
-            }
         }
     }
 }
@@ -2292,7 +2316,8 @@ struct Job {
     /// authorization hands it to the first step with the specification.
     specification: Option<Reservation>,
     result: Option<Retained>,
-    /// Exempt from pruning; set only by `Execution::retain_held`.
+    /// Exempt from pruning; set only by `Execution::retain_held` and
+    /// `Execution::retain_request`.
     held: bool,
     /// The owned result of a result-bearing job, from its admission
     /// ([`Engine::submit_result_bearing`]); its record is exempt from
@@ -2322,8 +2347,7 @@ struct Job {
     /// ([`Execution::issue`]).
     issuing: usize,
     /// Whether the job holds its project's grant while it runs: every
-    /// admitted job does until it hands over to a continuation
-    /// (`handover`); a protected entry ([`Execution::enter_protected`])
+    /// admitted job does, one that hands over only until then (`handover`); a protected entry ([`Execution::enter_protected`])
     /// and a phased job never do.
     grant: bool,
     /// Whether it acts under exact operation authority instead of the grant
@@ -2340,10 +2364,8 @@ struct Job {
     /// the job drops it after unlocking: it may be the last owner of a large
     /// specification.
     released: Option<Arc<dyn Footprint>>,
-    /// A synchronous body that may hand its job over to a continuation
-    /// ([`Work::Recovery`]), until it does: it was started with a
-    /// started-continuation unit, and its handover gives up the project
-    /// grant.
+    /// A recovery action ([`Work::Recovery`]) until it gives up its project's
+    /// grant ([`Continuation::keeps_grant`]).
     handover: bool,
     /// The job that entered this one as its child
     /// ([`Execution::enter_child`]), which its settlement resumes.
@@ -2540,6 +2562,10 @@ struct Table {
     /// The owner of each owned operation, by database generation and
     /// operation identifier (see the module documentation).
     operations: HashMap<(String, String), Owner>,
+    /// The background jobs entered and not yet seen terminal
+    /// ([`Engine::enter_background`]).
+    #[cfg(target_os = "linux")]
+    background: Vec<u64>,
     /// Running bodies parked for database settlement: they hold no execution
     /// slot (see "Database settlement" in the module documentation).
     parked: usize,
@@ -2643,8 +2669,9 @@ fn gated_need(work: Option<&Work>, limits: &Limits) -> [(Resource, Need); 2] {
 }
 
 /// Whether queued job `job` receives its specification into reserved storage
-/// at its gate: only a gated continuation does; a body handing over later
-/// (`Job::handover`) passes its gate as a synchronous body does.
+/// at its gate: only a gated continuation does; a recovery action's client
+/// authorizes it with none, and a synchronous body takes it once a worker
+/// runs it.
 fn stepped(job: &Job) -> bool {
     job.gate.is_some() && matches!(job.work, Some(Work::Continuation(_)))
 }
@@ -3386,7 +3413,7 @@ impl Table {
         let Some(work) = job.work.take() else {
             fail_stop("a queued job holds no work");
         };
-        match work {
+        match work.selected() {
             // A gated continuation waits for its authorization in its own
             // record, holding its project grant (a phased one, none) and
             // nothing else.
@@ -3907,6 +3934,39 @@ impl Table {
         summary
     }
 
+    /// Whether any background job is still running; those that ended are
+    /// forgotten.
+    #[cfg(target_os = "linux")]
+    fn background_running(&mut self) -> bool {
+        let jobs = &self.jobs;
+        self.background
+            .retain(|id| jobs.get(id).is_some_and(|job| job.state == JobState::Running));
+        !self.background.is_empty()
+    }
+
+    /// The background job that job `id` is or was entered by.
+    #[cfg(target_os = "linux")]
+    fn background_of(&self, id: u64) -> Option<u64> {
+        let parent = self.jobs.get(&id).and_then(|job| job.parent);
+        std::iter::once(id).chain(parent).find(|job| self.background.contains(job))
+    }
+
+    /// Asks the running background jobs, or only `only`, and what they
+    /// entered to stop.
+    #[cfg(target_os = "linux")]
+    fn stop_background(&mut self, only: Option<u64>) {
+        let asked: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(id, _)| self.background_of(**id).is_some_and(|background| only.is_none_or(|only| only == background)))
+            .filter(|(_, job)| job.state == JobState::Running && !job.stop.swap(true, Ordering::AcqRel))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in asked {
+            self.interrupt_reserving(Some(id), false);
+        }
+    }
+
     /// The jobs still running, with what they may still have under way.
     fn unfinished(&self) -> Vec<Unfinished> {
         let mut unfinished: Vec<Unfinished> = self
@@ -4196,11 +4256,13 @@ impl Shared {
                 if job.footprint.is_some()
                     || (footprint.binding().project != job.project && (job.phased || !binding_scoped))
         );
-        // A body handing its job over to a continuation gives up its project
-        // grant: the continuation acts only under the operations it owns,
-        // so it neither holds up the project's later jobs nor waits for them.
-        let handed_over = std::mem::take(&mut job.handover);
+        // A job that hands over gives up its project grant as it waits with a
+        // continuation that no longer needs it: it then acts only under the
+        // operations it owns, so it neither holds up the project's later jobs
+        // nor waits for them.
+        let handed_over = job.handover && !continuation.keeps_grant();
         if handed_over {
+            job.handover = false;
             job.grant = false;
         }
         // A join ends at once when no child is outstanding or one settled
@@ -5145,6 +5207,41 @@ impl Execution<'_> {
         }
     }
 
+    /// Retains `result` held, as [`Execution::retain_held`] does, and hands
+    /// the ownership `authority` to the outstanding request `request` the
+    /// record then carries, in one transition: the ownership outlives the job
+    /// until the job that settles the request takes it over or the record is
+    /// released. That is the job's whole work, so a later stop no longer
+    /// turns it into `cancelled`. Once a stop was accepted nothing is
+    /// retained or handed over and the ownership ends here, so a cancelled
+    /// job leaves no operation owned by a request its client was never given.
+    /// Returns whether it was handed over.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn retain_request(&self, result: Arc<dyn Any + Send + Sync>, authority: Authority, request: String) -> bool {
+        let mut table = self.shared.lock();
+        // Decided under the lock that `cancel` and a retirement hold when
+        // they set the stop.
+        let handed = !self.stop_requested()
+            && authority.job == self.id
+            && table.jobs.get(&self.id).is_some_and(|job| job.state == JobState::Running && job.owned.is_none())
+            && match table.operations.get_mut(&authority.key) {
+                Some(owner) if owner.job == self.id && owner.handoff.is_none() => {
+                    owner.handoff = Some(request);
+                    true
+                }
+                _ => false,
+            };
+        if handed && let Some(job) = table.jobs.get_mut(&self.id) {
+            job.result = Some(Retained(result));
+            job.held = true;
+            job.completed = true;
+        }
+        drop(table);
+        // Locks the table to end an ownership that was not handed over.
+        drop(authority);
+        handed
+    }
+
     /// Whether `coverage` may cover an owned result: ordinary capacity of
     /// this engine, never protected (D3-R1) or another engine's.
     fn foreign(&self, coverage: &Reservation) -> bool {
@@ -5369,8 +5466,30 @@ impl Execution<'_> {
         self.acquire(generation, operation, None)
     }
 
+    /// Whether no background job owns the operation: one that does is asked to
+    /// stop, and waited for until `deadline` at the latest. Says nothing of
+    /// any other owner, which is never asked for anything.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reclaimed_by(&self, generation: &str, operation: &str, deadline: Instant) -> bool {
+        let mut table = self.shared.lock();
+        loop {
+            let key: &dyn OperationKey = &(generation, operation);
+            let owner = table.operations.get(key).map(|owner| owner.job);
+            let Some(background) = owner.and_then(|job| table.background_of(job)) else {
+                return true;
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            table.stop_background(Some(background));
+            self.shared.dispatch.notify_all();
+            table = unpoisoned(self.shared.settled.wait_timeout(table, deadline - now)).0;
+        }
+    }
+
     /// Takes over the ownership that job `from` handed to the outstanding
-    /// request its held record carries ([`Ownership::hand_off`]), or takes it
+    /// request its held record carries ([`Execution::retain_request`]), or takes it
     /// as [`Execution::own`] does if nobody owns the operation any more.
     /// Refused while any other job owns it, including `from` itself while
     /// its body has not handed it off.
@@ -5509,7 +5628,7 @@ impl Execution<'_> {
             return refused(EntryRefused::Foreign, authority, reservation);
         };
         // A parent joins its children holding no project grant (REC-03): a
-        // body handing over gives its grant up as it first waits, but one
+        // job handing over gives its grant up as it next waits, but one
         // keeping its grant would hold up its project's later jobs for as
         // long as its children run, so it enters none.
         if child && granted {
@@ -5753,7 +5872,8 @@ pub enum IssueAction {
 pub enum CleanupAction {
     /// The no-replace restoration of a retained original to its path.
     Restore,
-    /// The authorized disposal of a retained original.
+    /// The authorized disposal of a retained original, or of an adopted
+    /// legacy operation's staged copy (`recovery::legacy`).
     Dispose,
     /// The single removal of an unneeded candidate stage, then its
     /// workspace while empty.
@@ -5961,6 +6081,8 @@ impl Engine {
                 retirement: None,
                 unrecordable: None,
                 operations: HashMap::new(),
+                #[cfg(target_os = "linux")]
+                background: Vec::new(),
                 parked: 0,
                 resuming: 0,
                 threads: 0,
@@ -6132,7 +6254,7 @@ impl Engine {
         let id = table.next_id;
         table.next_id += 1;
         let session = table.nonce;
-        let continuation = work.holds_unit();
+        let continuation = work.continues();
         let handover = continuation && !matches!(work, Work::Continuation(_));
         // Exact operation authority is for gated continuations, whose gate is
         // where they prepare without a grant, and for issuance continuations,
@@ -7186,6 +7308,110 @@ impl Engine {
         Ok(())
     }
 
+    /// Enters `continuation` as a running job of `project` that no client
+    /// submitted (see "Background entry" in the module documentation), or
+    /// refuses at once.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enter_background(&self, project: &str, continuation: Box<dyn Continuation>) -> Result<u64, BackgroundRefused> {
+        let kind = continuation.kind();
+        let needs = [(Resource::Continuations, Need::count(1))];
+        let mut table = self.shared.lock();
+        // A refused continuation is dropped after the table is unlocked.
+        if table.admission != Admission::Open || table.exclusion != Exclusion::None || table.retirement.is_some() || table.retired {
+            drop(table);
+            return Err(BackgroundRefused::Closed);
+        }
+        let granted = table
+            .jobs
+            .iter()
+            .find(|(_, job)| job.state == JobState::Running && job.grant && job.project == project)
+            .map(|(id, _)| *id);
+        if let Some(job) = granted {
+            drop(table);
+            return Err(BackgroundRefused::Occupied { job });
+        }
+        let (blocked, woken) = table.grant_reservations(&self.shared.resources);
+        let unit = match blocked.first(&self.shared.resources, Class::Entry, &needs) {
+            Some(_) => None,
+            None => table.reserve_past(&self.shared.resources, Class::Entry, &needs).ok(),
+        };
+        if woken {
+            self.shared.wake_granted(&mut table);
+        }
+        let Some(unit) = unit else {
+            drop(table);
+            return Err(BackgroundRefused::Capacity);
+        };
+        let id = table.next_id;
+        table.next_id += 1;
+        table.jobs.insert(
+            id,
+            Job {
+                handover: false,
+                parent: None,
+                children: 0,
+                joined: 0,
+                pending: None,
+                kind,
+                project: project.to_owned(),
+                state: JobState::Running,
+                progress: Progress::default(),
+                work: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                settled_at: None,
+                codec: CodecWait::Idle,
+                specification: None,
+                result: None,
+                held: false,
+                owned: None,
+                gate: None,
+                completed: false,
+                continuation: true,
+                step: None,
+                unit: Some(unit),
+                ready_at: 0,
+                write: None,
+                issuing: 0,
+                grant: false,
+                phased: false,
+                footprint: None,
+                released: None,
+            },
+        );
+        table.background_running();
+        table.background.push(id);
+        table.continuations += 1;
+        table.suspended += 1;
+        table.make_ready(id, continuation, Completion::Started);
+        drop(table);
+        self.shared.dispatch.notify_all();
+        Ok(id)
+    }
+
+    /// Asks every background job, and what it entered, to stop at its next
+    /// safe boundary, and waits until `deadline` at the latest for them to
+    /// end: whether none is running. Nothing already issued is interrupted,
+    /// and what a stopped job leaves stays recorded for a later entry.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn background_yielded_by(&self, deadline: Instant) -> bool {
+        let mut table = self.shared.lock();
+        if !table.background_running() {
+            return true;
+        }
+        table.stop_background(None);
+        self.shared.dispatch.notify_all();
+        loop {
+            if !table.background_running() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            table = unpoisoned(self.shared.settled.wait_timeout(table, deadline - now)).0;
+        }
+    }
+
     /// Excludes every new admission for a managed Restore's replacement
     /// (`crate::restore`), if job `id` is the only job of the session that
     /// is queued or running; terminal records, retained results among them,
@@ -7532,7 +7758,7 @@ fn execute(shared: &Shared) {
                         Work::Continuation(continuation) => {
                             continuation.resume(&execution, Completion::Started)
                         }
-                        work => work.run(&execution),
+                        work => Next::Done(work.run_body(&execution)),
                     }
                 }));
                 let panicked = stepped.is_err();
@@ -8266,6 +8492,53 @@ mod tests {
         found
     }
 
+    /// A request retained after its job was asked to stop is given to nobody:
+    /// nothing is held, and its operation is free as soon as the call
+    /// returns, not only once the job ends. One retained before the stop is
+    /// the job's completed work, which the stop leaves as it is.
+    #[test]
+    fn a_stopped_request_retains_nothing_and_ends_its_ownership() {
+        let engine = engine(2, 8);
+        let request = |submission: u64, stop_first: bool| {
+            let (owned_tx, owned) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel::<()>();
+            let (done, done_rx) = mpsc::channel::<()>();
+            let body = work(move |execution| {
+                let authority = execution.own("g", "x").unwrap().into_authority();
+                if stop_first {
+                    owned_tx.send(true).unwrap();
+                    go_rx.recv_timeout(WAIT).unwrap();
+                }
+                let handed = execution.retain_request(Arc::new(()), authority, "reconcile x".to_owned());
+                owned_tx.send(handed).unwrap();
+                done_rx.recv_timeout(WAIT).unwrap();
+                Ok(())
+            });
+            let id = engine.submit(submission, "p", body).unwrap().id;
+            if stop_first {
+                assert!(owned.recv_timeout(WAIT).unwrap());
+                engine.cancel(id).unwrap();
+                go.send(()).unwrap();
+            }
+            let handed = owned.recv_timeout(WAIT).unwrap();
+            let still_owned = engine.owned_operations("g").len();
+            engine.cancel(id).unwrap();
+            done.send(()).unwrap();
+            (id, handed, still_owned)
+        };
+        let (stopped, handed, still_owned) = request(1, true);
+        assert_eq!((handed, still_owned), (false, 0));
+        wait_for_state(&engine, stopped, JobState::Cancelled);
+        assert_eq!(engine.status(stopped).unwrap().result, None);
+
+        let (completed, handed, still_owned) = request(2, false);
+        assert_eq!((handed, still_owned), (true, 1));
+        wait_for_state(&engine, completed, JobState::Succeeded);
+        assert_eq!(engine.owned_operations("g").len(), 1);
+        engine.release(completed).unwrap();
+        assert!(engine.owned_operations("g").is_empty());
+    }
+
     #[test]
     fn an_operation_has_one_owner_until_its_body_ends_or_its_handoff_is_released() {
         let engine = engine(3, 8);
@@ -8322,8 +8595,7 @@ mod tests {
         // release.
         let handed = probe(&engine, 3, "p", |execution| {
             let owned = execution.own("g", "x").unwrap();
-            execution.retain_held(Arc::new(()));
-            owned.hand_off("reconcile x".to_owned());
+            assert!(execution.retain_request(Arc::new(()), owned.into_authority(), "reconcile x".to_owned()));
             execution.id
         });
         let found = probe(&engine, 4, "q", move |execution| {
@@ -8347,8 +8619,7 @@ mod tests {
 
         let handed = probe(&engine, 6, "p", |execution| {
             let owned = execution.own("g", "z").unwrap();
-            execution.retain_held(Arc::new(()));
-            owned.hand_off("reconcile z".to_owned());
+            assert!(execution.retain_request(Arc::new(()), owned.into_authority(), "reconcile z".to_owned()));
             execution.id
         });
         assert_eq!(engine.owned_operations("g"), HashSet::from(["z".to_owned()]));

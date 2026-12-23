@@ -1049,7 +1049,15 @@ async function selectWorkflowPreset(dialog, displayName) {
   await expect(dropdown.locator('[data-cc-dropdown-summary-current]')).toHaveText(displayName);
 }
 
-const RECOVERY_STATUS = 'Manual recovery required. Inspect the project folder, run a manual scan, then run Preview again before applying.';
+const RECOVERY_STATUS = 'Recovery required. Review Recovery Details, then run Preview again before applying.';
+
+// The outgoing gate, once recovery has taken it over: nothing of the
+// application itself removes it.
+function settleGate(fixture) {
+  const gate = createProcessingRecoveryGateRepository(fixture.db);
+  expect(gate.isRecoveryRequired(fixture.project.id)).toBe(true);
+  fixture.db.prepare('DELETE FROM app_meta WHERE key = ?').run(`processing.recovery_required.v1.project.${fixture.project.id}`);
+}
 
 async function previewWorkflow(page, dialog, fixture) {
   const planResponse = page.waitForResponse((response) => (
@@ -1229,7 +1237,7 @@ test('consecutive Workflow Prompt success → failure → retry keeps the same o
   }
 });
 
-test('consecutive Workflow Prompt recovery required failure blocks Apply until a manual scan and a fresh Preview in the same open dialog', async ({ page }) => {
+test('consecutive Workflow Prompt recovery required failure blocks Apply until recovery settles it and a fresh Preview in the same open dialog', async ({ page }) => {
   const fixture = await createFixture(page, async () => ({ convertedCount: 0 }), {
     workflowPresets: [WORKFLOW_PRESET_A],
     executeWorkflowPrompt: async (_projectId, assetIds, _options, _updateProgress, run) => {
@@ -1252,9 +1260,8 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until a
     await previewWorkflow(page, dialog, fixture);
     const jobA = await applyWorkflow(page, dialog, fixture);
     await expect(status).toHaveText(RECOVERY_STATUS);
-    await expect(status).toContainText('run a manual scan');
     await expect(error).toBeVisible();
-    await expect(error).toContainText('Inspect the project folder');
+    await expect(error).toContainText('Review Recovery Details');
     await expect(error).not.toContainText('private');
     expect(fixture.processingJobService.getJob(jobA)?.error?.code).toBe('PROCESSING_RECOVERY_REQUIRED');
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
@@ -1270,7 +1277,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until a
     expect(appliesFor()).toHaveLength(1);
     expect(requests.some(({ path }) => /scan/.test(path))).toBe(false);
 
-    // Preview before the manual scan is refused and cannot unlock Apply.
+    // Preview is refused meanwhile, after a scan too, and cannot unlock Apply.
     const gatedPlan = page.waitForResponse((response) => (
       response.request().method() === 'POST'
       && requestPath(response.request()) === `/projects/${fixture.project.id}/assets/processing/workflow-prompt/plan`
@@ -1280,12 +1287,12 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until a
     await expect(status).toHaveText(RECOVERY_STATUS);
     await expect(applyButton).toBeDisabled();
 
-    // The user's manual scan of the project reconciles it and lifts the gate.
     const scanStatus = await page.evaluate(async ({ projectId, csrf }) => (await fetch(`/projects/${projectId}/scan/manual`, {
       method: 'POST',
       headers: { Accept: 'application/json', 'X-CSRF-Token': csrf },
     })).status, { projectId: fixture.project.id, csrf: await dialog.locator('[data-processing-root]').getAttribute('data-csrf') });
     expect(scanStatus).toBe(200);
+    settleGate(fixture);
     await expect(applyButton).toBeDisabled();
 
     await previewWorkflow(page, dialog, fixture);
@@ -1308,7 +1315,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until a
     expect((await gatedApplyResponse.json()).error?.code).toBe('PROCESSING_RECOVERY_REQUIRED');
     await expect(status).toHaveText(RECOVERY_STATUS);
     await expect(error).toBeVisible();
-    await expect(error).toContainText('Inspect the project folder');
+    await expect(error).toContainText('Review Recovery Details');
     await expect(applyButton).toBeDisabled();
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
@@ -1318,11 +1325,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until a
     expect(appliesFor()).toHaveLength(3);
     expect(fixture.workflowExecutionCalls).toHaveLength(2);
 
-    const rescanStatus = await page.evaluate(async ({ projectId, csrf }) => (await fetch(`/projects/${projectId}/scan/manual`, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'X-CSRF-Token': csrf },
-    })).status, { projectId: fixture.project.id, csrf: await dialog.locator('[data-processing-root]').getAttribute('data-csrf') });
-    expect(rescanStatus).toBe(200);
+    settleGate(fixture);
     await expect(applyButton).toBeDisabled();
     await previewWorkflow(page, dialog, fixture);
     const jobC = await applyWorkflow(page, dialog, fixture);

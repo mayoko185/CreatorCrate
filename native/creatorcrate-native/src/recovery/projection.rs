@@ -672,7 +672,7 @@ impl Builder<'_> {
                     eligibility.actions.push(Action::AcceptCurrentSituation);
                 }
                 if let Some(request) = eligible(legacy::reconciliation_due(
-                    store,
+                    store.generation(),
                     record,
                     items,
                     self.access,

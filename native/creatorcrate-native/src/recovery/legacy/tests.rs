@@ -9,8 +9,11 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use rusqlite::{Connection, params};
 
+mod adoption;
+mod settling;
+
 use super::*;
-use crate::filesystem::workspace::WorkspaceArea;
+use crate::filesystem::workspace::{ContainedRoot, WorkspaceArea};
 use crate::filesystem::workspace::tests::Scratch;
 use crate::persistence::legacy::METADATA_BYTES;
 use crate::jobs::Unsupervised;
@@ -34,10 +37,11 @@ fn migrations_dir() -> PathBuf {
     )
 }
 
-/// Applies every production migration in order exactly as `runMigrations`
-/// (src/db.js) does, then the candidate schema. Migration 034 validates the
-/// project option catalogue through a function the application registers;
-/// a fresh database holds no catalogue for it to validate.
+/// Applies every production migration in order, each file and its ledger row
+/// in one transaction with foreign keys off, as `persistence::initialize`
+/// does, then the candidate schema. Migration 034 validates the project
+/// option catalogue through a function the initializer registers; a fresh
+/// database holds no catalogue for it to validate.
 fn create_database(path: &Path) {
     let conn = Connection::open(path).unwrap();
     let _: String = conn
@@ -382,13 +386,13 @@ fn scan(
     cover: impl Fn(&str) -> Coverage,
 ) -> Result<Settlement, DurableError> {
     let request = reconciliation_request(store, scope, id, Access::default())?;
-    let coverage: Vec<(String, Coverage)> = request
+    let coverage = request
         .items
         .iter()
         .flat_map(|item| item.paths.iter())
-        .map(|path| (path.clone(), cover(path)))
+        .map(|path| cover(path))
         .collect();
-    settle_reconciled(store, scope, &request, &coverage, ProjectCoverage::Complete)
+    settle_reconciled(store, scope, &request, coverage, ProjectCoverage::Complete)
 }
 
 /// A scan that covered every requested path: the settled outcome.
@@ -1966,7 +1970,8 @@ fn reconciliation_settles_only_eligible_items_the_scan_actually_covered() {
     let before = store.items(&id).unwrap();
 
     // Ineligible targets change nothing: an item the records do not ask to
-    // reconcile, another project's grant, and a path never requested.
+    // reconcile, another project's grant, and a coverage of more or fewer
+    // paths than were requested.
     let mut forged = request.clone();
     forged.items.insert(
         0,
@@ -1976,26 +1981,46 @@ fn reconciliation_settles_only_eligible_items_the_scan_actually_covered() {
             paths: vec!["art/a.png".to_owned()],
         },
     );
-    let everything = [
-        ("art/a.png".to_owned(), Coverage::Reconciled),
-        ("art/a-wm.png".to_owned(), Coverage::Reconciled),
-    ];
+    let all = |paths: usize| vec![Coverage::Reconciled; paths];
     let complete = ProjectCoverage::Complete;
     for refused in [
-        settle_reconciled(&mut store, &scope, &forged, &everything, complete),
-        settle_reconciled(
-            &mut store,
-            &fx.scope(other),
-            &request,
-            &everything[1..],
-            complete,
-        ),
-        settle_reconciled(&mut store, &scope, &request, &everything, complete),
+        settle_reconciled(&mut store, &scope, &forged, all(3), complete),
+        settle_reconciled(&mut store, &fx.scope(other), &request, all(2), complete),
+        settle_reconciled(&mut store, &scope, &request, all(3), complete),
+        settle_reconciled(&mut store, &scope, &request, all(1), complete),
+        settle_reconciled(&mut store, &scope, &request, all(0), complete),
     ] {
         assert!(
             matches!(refused, Err(DurableError::Refused(_))),
             "{refused:?}"
         );
+    }
+    // Nor does a request that differs from its records in any one respect.
+    let differing: [fn(&mut ReconciliationRequest); 11] = [
+        |request| request.project_id = None,
+        |request| request.root_label = "elsewhere".to_owned(),
+        |request| request.generation = "0".repeat(32),
+        |request| request.acceptance = true,
+        |request| request.items[0].ordinal = 0,
+        |request| request.items[1].state = ItemState::Applied,
+        |request| request.items[1].paths[0].push('x'),
+        |request| request.items[0].paths.push("art/a.png".to_owned()),
+        |request| request.items.swap(0, 1),
+        |request| drop(request.items.pop()),
+        |request| {
+            request.accepted = vec![Relinquished::Uncertain {
+                ordinal: 0,
+                path: "art/a.png".to_owned(),
+            }]
+        },
+    ];
+    for (n, differ) in differing.into_iter().enumerate() {
+        let mut stale = request.clone();
+        differ(&mut stale);
+        assert_ne!(stale, request, "{n}");
+        let paths = stale.path_count();
+        let refused = settle_reconciled(&mut store, &scope, &stale, all(paths), complete);
+        assert!(matches!(refused, Err(DurableError::Refused(_))), "{n}: {refused:?}");
     }
     assert_eq!(store.items(&id).unwrap(), before);
 
@@ -2005,10 +2030,7 @@ fn reconciliation_settles_only_eligible_items_the_scan_actually_covered() {
         &mut store,
         &scope,
         &request,
-        &[
-            ("art/a-wm.png".to_owned(), Coverage::Reconciled),
-            ("out/b.png".to_owned(), Coverage::Held),
-        ],
+        vec![Coverage::Reconciled, Coverage::Held],
         ProjectCoverage::Incomplete,
     )
     .unwrap();
@@ -2025,19 +2047,17 @@ fn reconciliation_settles_only_eligible_items_the_scan_actually_covered() {
     );
     // The earlier request is no longer current.
     assert!(matches!(
-        settle_reconciled(&mut store, &scope, &request, &[], complete),
+        settle_reconciled(&mut store, &scope, &request, all(2), complete),
         Err(DurableError::Refused(_))
     ));
 
-    // A failed or unavailable scan reports nothing covered: nothing is
-    // released, and the same request is made again.
+    // A scan that established nothing releases nothing, and the same request
+    // is made again.
     let again = reconciliation_request(&store, &scope, &id, Access::default()).unwrap();
     assert_eq!(again.items.len(), 1);
-    for coverage in [
-        vec![],
-        vec![("out/b.png".to_owned(), Coverage::Indeterminate)],
-    ] {
-        let nothing = settle_reconciled(&mut store, &scope, &again, &coverage, complete).unwrap();
+    for coverage in [Coverage::Held, Coverage::Indeterminate] {
+        let nothing =
+            settle_reconciled(&mut store, &scope, &again, vec![coverage], complete).unwrap();
         assert_eq!(nothing.released, Vec::<u32>::new());
     }
     assert_eq!(
@@ -2069,6 +2089,135 @@ fn reconciliation_settles_only_eligible_items_the_scan_actually_covered() {
     );
     assert_eq!(fx.read(p, "out/book.zip").as_deref(), Some("zip bytes"));
     assert_eq!(pending_paths(&store, p), vec!["art/a.png"]);
+}
+
+#[test]
+fn a_repeated_path_is_fulfilled_in_every_item_by_any_of_its_entries() {
+    let mut fx = Fixture::new();
+    let p = fx.project("p");
+    let group = fx.group(p, "watermark", Some("replace"), BEFORE);
+    for output in ["out/r.png", "out/held.png", "out/r.png", "out/done.png"] {
+        fx.evidence(
+            p,
+            &group,
+            "published-output",
+            "watermark-publication-pending",
+            output,
+            (Some("art/a.png"), Some(output)),
+            None,
+            Ident::None,
+            "intent",
+            "unchecked",
+        );
+    }
+    let mut store = fx.store();
+    transfer(&mut store, ROOT_LABEL, FROZEN_AT).unwrap();
+    let (id, scope) = (operation_id(&group), fx.scope(p));
+    pass(&mut store, &scope, Access::default());
+    let request = reconciliation_request(&store, &scope, &id, Access::default()).unwrap();
+    let ordinals = |path: &str| -> Vec<u32> {
+        let named = |item: &&RequestedItem| item.paths == [path];
+        request.items.iter().filter(named).map(|item| item.ordinal).collect()
+    };
+    let repeated = ordinals("out/r.png");
+    assert_eq!((repeated.len(), request.path_count()), (2, 4));
+
+    // Only one entry of the repeated path is fulfilled, by exclusion.
+    let mut entries = [Coverage::Held, Coverage::Excluded].into_iter();
+    let coverage = request
+        .items
+        .iter()
+        .map(|item| match item.paths[0].as_str() {
+            "out/r.png" => entries.next().unwrap(),
+            "out/held.png" => Coverage::Held,
+            _ => Coverage::Reconciled,
+        })
+        .collect();
+    let settled =
+        settle_reconciled(&mut store, &scope, &request, coverage, ProjectCoverage::Complete)
+            .unwrap();
+    let mut released = [repeated.clone(), ordinals("out/done.png")].concat();
+    released.sort_unstable();
+    assert_eq!((settled.released, settled.outcome), (released, None));
+    assert_eq!(pending_paths(&store, p), ["out/held.png"]);
+    let items = store.items(&id).unwrap();
+    let excluded = |ordinal: u32| {
+        let detail = items[ordinal as usize].detail.as_deref().unwrap();
+        detail.contains("provenance is not reconstructed")
+    };
+    assert!(repeated.iter().all(|ordinal| excluded(*ordinal)));
+    assert!(!excluded(ordinals("out/done.png")[0]));
+}
+
+/// [`share_repeated`] against its definition, searched path by path: an
+/// item's footprint is fulfilled once every path of it has some fulfilling
+/// entry, and excluded once one of its paths has an excluded entry.
+#[test]
+fn repeated_paths_share_their_entries_as_a_search_of_every_entry_finds_them() {
+    const HOW: [Coverage; 5] = [
+        Coverage::Reconciled,
+        Coverage::Missing,
+        Coverage::Excluded,
+        Coverage::Held,
+        Coverage::Indeterminate,
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut below = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let mut shared = 0;
+    for _ in 0..4_000 {
+        let alphabet = 1 + below(8);
+        let items = (0..below(8) as u32)
+            .map(|ordinal| RequestedItem {
+                ordinal,
+                state: ItemState::Applied,
+                paths: (0..1 + below(2)).map(|_| format!("p{}", below(alphabet))).collect(),
+            })
+            .collect();
+        let request = ReconciliationRequest {
+            operation_id: OperationId::parse(&"a".repeat(32)).unwrap(),
+            project_id: Some(1),
+            root_label: ROOT_LABEL.to_owned(),
+            generation: "b".repeat(32),
+            items,
+            acceptance: false,
+            accepted: Vec::new(),
+        };
+        let reported: Vec<Coverage> =
+            (0..request.path_count()).map(|_| HOW[below(HOW.len())]).collect();
+        let named: Vec<(&String, Coverage)> = request
+            .items
+            .iter()
+            .flat_map(|item| &item.paths)
+            .zip(reported.iter().copied())
+            .collect();
+        let any = |path: &String, holds: fn(Coverage) -> bool| {
+            named.iter().any(|(named, how)| *named == path && holds(*how))
+        };
+        let mut coverage = reported.clone();
+        share_repeated(&request, &mut coverage);
+        shared += usize::from(coverage != reported);
+        let mut rest = coverage.as_slice();
+        for item in &request.items {
+            let (own, after) = rest.split_at(item.paths.len());
+            rest = after;
+            assert_eq!(
+                own.iter().all(|how| how.fulfils()),
+                item.paths.iter().all(|path| any(path, Coverage::fulfils)),
+                "{request:?} {reported:?}"
+            );
+            assert_eq!(
+                own.contains(&Coverage::Excluded),
+                item.paths.iter().any(|path| any(path, |how| how == Coverage::Excluded)),
+                "{request:?} {reported:?}"
+            );
+        }
+    }
+    assert!(shared > 1_000, "{shared}");
 }
 
 #[test]
@@ -2134,7 +2283,7 @@ fn a_checkpoint_of_unrecognized_entries_only_stays_restricted_until_accepted() {
             &mut store,
             &scope,
             &ordinary,
-            &[],
+            vec![],
             ProjectCoverage::Complete
         ),
         Err(DurableError::Refused(_))
@@ -2148,7 +2297,7 @@ fn a_checkpoint_of_unrecognized_entries_only_stays_restricted_until_accepted() {
             &mut store,
             &scope,
             &request,
-            &[],
+            vec![],
             ProjectCoverage::Incomplete
         )
         .unwrap(),
@@ -2160,7 +2309,7 @@ fn a_checkpoint_of_unrecognized_entries_only_stays_restricted_until_accepted() {
     assert_eq!(phase(&store, &id), (Phase::Attention, None));
     assert!(processing_restricted(&store, Some(p), ROOT_LABEL).unwrap());
     assert_eq!(
-        settle_reconciled(&mut store, &scope, &request, &[], ProjectCoverage::Complete)
+        settle_reconciled(&mut store, &scope, &request, vec![], ProjectCoverage::Complete)
             .unwrap()
             .outcome
             .as_deref(),
@@ -2818,10 +2967,7 @@ mod details {
             &mut store,
             &scope,
             &request,
-            &[
-                ("a.png".into(), Coverage::Held),
-                ("out/a.png".into(), Coverage::Reconciled),
-            ],
+            vec![Coverage::Held, Coverage::Reconciled],
             ProjectCoverage::Complete,
         )
         .unwrap();
@@ -2829,20 +2975,14 @@ mod details {
         let item = &store.items(&id).unwrap()[0];
         assert_eq!((item.state, item.pending), (ItemState::Uncertain, true));
         // That request is now stale.
-        let full = |request: &ReconciliationRequest| -> Vec<(String, Coverage)> {
-            request
-                .items
-                .iter()
-                .flat_map(|item| item.paths.iter())
-                .map(|path| (path.clone(), Coverage::Reconciled))
-                .collect()
-        };
+        let full =
+            |request: &ReconciliationRequest| vec![Coverage::Reconciled; request.path_count()];
         assert!(
             settle_reconciled(
                 &mut store,
                 &scope,
                 &request,
-                &full(&request),
+                full(&request),
                 ProjectCoverage::Complete
             )
             .is_err()
@@ -2858,7 +2998,7 @@ mod details {
             &mut store,
             &scope,
             &request,
-            &full(&request),
+            full(&request),
             ProjectCoverage::Incomplete,
         )
         .unwrap();
@@ -2939,7 +3079,7 @@ mod details {
                 &mut store,
                 &scope_q,
                 &restamped,
-                &full(&restamped),
+                full(&restamped),
                 ProjectCoverage::Complete
             )
             .is_err()
@@ -2949,7 +3089,7 @@ mod details {
             &mut store,
             &scope_q,
             &request,
-            &[("out/q.png".into(), Coverage::Held)],
+            vec![Coverage::Held],
             ProjectCoverage::Complete,
         )
         .unwrap();
@@ -2961,7 +3101,7 @@ mod details {
             &mut store,
             &scope_q,
             &request,
-            &full(&request),
+            full(&request),
             ProjectCoverage::Incomplete,
         )
         .unwrap();
@@ -3036,7 +3176,7 @@ mod details {
         ordinary.acceptance = false;
         for stale in [&restamped, &ordinary] {
             assert!(matches!(
-                settle_reconciled(&mut store, &scope, stale, &[], ProjectCoverage::Complete),
+                settle_reconciled(&mut store, &scope, stale, vec![], ProjectCoverage::Complete),
                 Err(DurableError::Refused(_))
             ));
         }
@@ -3046,7 +3186,7 @@ mod details {
                 &mut store,
                 &scope,
                 &request,
-                &[],
+                vec![],
                 ProjectCoverage::Incomplete
             )
             .unwrap(),
@@ -3057,7 +3197,7 @@ mod details {
         );
         assert!(processing_restricted(&store, Some(p), ROOT_LABEL).unwrap());
         assert_eq!(
-            settle_reconciled(&mut store, &scope, &request, &[], ProjectCoverage::Complete)
+            settle_reconciled(&mut store, &scope, &request, vec![], ProjectCoverage::Complete)
                 .unwrap()
                 .outcome
                 .as_deref(),

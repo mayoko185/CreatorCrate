@@ -175,7 +175,12 @@ const AUTO_RENAME_ERROR_STATUS = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.NO_CHANGES]: 409,
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED]: 500,
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED]: 500,
+  NATIVE_PATH_PENDING: 409,
 });
+
+// Refused before anything was touched: a file the action would change is one
+// recovery still has to settle.
+const NATIVE_PATH_PENDING_MESSAGE = 'One or more affected files have pending recovery, so nothing was changed. Check Recovery Details for this project first, then try again.';
 
 const AUTO_RENAME_PREVIEW_MESSAGES = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.CATEGORY_REQUIRED]: 'Choose one concrete category before previewing Auto Rename.',
@@ -213,6 +218,7 @@ const AUTO_RENAME_APPLY_MESSAGES = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.NO_CHANGES]: 'Auto Rename has no changes to apply.',
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED]: 'Auto Rename failed. No files were renamed.',
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED]: 'Auto Rename could not fully restore the project files. Review the project directory before trying again.',
+  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
 });
 
 const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
@@ -235,9 +241,8 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
  *   GET  /projects/:id/assets — Asset listing page
  *   GET  /projects/:projectId/assets/:assetId — Asset viewer page
  *   POST /projects/:projectId/assets/:assetId/delete — Permanently delete the viewed asset
- *   POST /projects/:id/scan  — Trigger a scan (never touches processing recovery state)
- *   POST /projects/:id/scan/manual — The user's manual scan; accepts current project state and
- *     settles processing recovery evidence, checkpoints and gate
+ *   POST /projects/:id/scan  — Trigger a scan
+ *   POST /projects/:id/scan/manual — The user's manual scan
  *   POST /projects/:id/assets/add-to-release — Bulk-add selected present assets to one release
  *   POST /projects/:id/assets/create-release — Open a release form for selected present assets
  *   POST /projects/:id/assets/move-selected — Batch-move selected present assets to a category
@@ -270,9 +275,6 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
  * @param {object|null} [deps.applicationLogger]
  * @param {Function} [deps.previewProbe]
  *   Application-scoped bounded Krita preview probe used only by the viewer.
- * @param {{ reconcileAfterManualScan(projectId: number, acceptance: object): object }} deps.processingRecoveryEvidenceService
- *   Settles recovery evidence, checkpoints and the processing recovery gate, only after a
- *   completed `/scan/manual` of the project and inside that scan's project operation.
  */
 export function createAssetsRouter({
   appName,
@@ -292,7 +294,6 @@ export function createAssetsRouter({
   applicationLogger = null,
   previewProbe,
   projectImageSettingsService,
-  processingRecoveryEvidenceService,
 } = {}) {
   if (!assetBrowserPreferenceService || typeof assetBrowserPreferenceService.resolveEffectiveCategory !== 'function') {
     throw new Error('createAssetsRouter requires an assetBrowserPreferenceService dependency.');
@@ -316,9 +317,6 @@ export function createAssetsRouter({
   if (!autoRenameService || typeof autoRenameService.buildPlan !== 'function'
     || typeof autoRenameService.applyPlan !== 'function') {
     throw new Error('createAssetsRouter requires an autoRenameService dependency.');
-  }
-  if (!processingRecoveryEvidenceService || typeof processingRecoveryEvidenceService.reconcileAfterManualScan !== 'function') {
-    throw new Error('createAssetsRouter requires a processingRecoveryEvidenceService dependency.');
   }
   // What each reviewed plan's Apply actually did, kept for this process so an
   // Apply whose answer never reached the page can be settled by a read.
@@ -1403,16 +1401,14 @@ export function createAssetsRouter({
     }
   });
 
-  // POST /projects/:id/scan — Scan without recovery authority. Automatic
-  // callers (the Processing dialog's post-Apply refresh, older clients) land
-  // here whatever their request body says.
+  // POST /projects/:id/scan — The Processing dialog's post-Apply refresh.
   // POST /projects/:id/scan/manual — The asset browser's manual scan form.
-  // Only this server action accepts the project's current state for processing
-  // recovery: it may settle evidence and checkpoints and clear the gate.
-  router.post('/:id/scan', (req, res, next) => handleProjectScan(req, res, next, { acceptsProjectState: false }));
-  router.post('/:id/scan/manual', (req, res, next) => handleProjectScan(req, res, next, { acceptsProjectState: true }));
+  // Both only synchronize the asset index and leave every protected path as
+  // recorded. Neither settles recovery: a scan does that only for the
+  // reconciliation native recovery requested.
+  router.post(['/:id/scan', '/:id/scan/manual'], handleProjectScan);
 
-  function handleProjectScan(req, res, next, { acceptsProjectState }) {
+  function handleProjectScan(req, res, next) {
     const wantsJson = isEnhancedAssetRequest(req);
     try {
       const pageDefaultsService = wantsJson ? null : getPageDefaultsService(req);
@@ -1447,20 +1443,7 @@ export function createAssetsRouter({
         ));
       }
 
-      // Only a completed manual scan of this project accepts its current state
-      // after a processing recovery failure; the scheduler never reaches this
-      // route. The settlement runs inside the scan's own project operation and
-      // only after the scan succeeded. A failed settlement rolls back as a
-      // whole (the project stays gated) and throws into the scan failure
-      // response below; the completed scan itself stays committed.
-      let reconciliation = null;
-      const result = acceptsProjectState
-        ? assetScanner.scanProjectAssets(id, {
-          afterScan: (_result, acceptance) => {
-            reconciliation = processingRecoveryEvidenceService.reconcileAfterManualScan(id, acceptance);
-          },
-        })
-        : assetScanner.scanProjectAssets(id);
+      const result = assetScanner.scanProjectAssets(id);
 
       if (wantsJson) {
         return res.json({
@@ -1471,14 +1454,6 @@ export function createAssetsRouter({
             missing: result.removed,
             total: result.total,
           },
-          ...(reconciliation ? {
-            recovery: {
-              publicTrackingRetired: reconciliation.publicTrackingRetired,
-              privateMadeDispensable: reconciliation.privateMadeDispensable,
-              privateRetained: reconciliation.privateRetained,
-              groupsResolved: reconciliation.groupsResolved,
-            },
-          } : {}),
         });
       }
 
@@ -3102,6 +3077,7 @@ async function handleBookPrimaryImageFailure(err, {
 // ─── Phase: asset list actions — batch move ──────────────────────────────
 
 const BATCH_ASSET_ACTION_ERROR_STATUS = {
+  NATIVE_PATH_PENDING: 409,
   NO_ASSETS_SELECTED: 422,
   INVALID_ASSET_SELECTION: 422,
   BATCH_PRECHECK_FAILED: 422,
@@ -3116,6 +3092,7 @@ const BATCH_ASSET_ACTION_ERROR_STATUS = {
 };
 
 const BATCH_ASSET_ACTION_ERROR_MESSAGES = {
+  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
   NO_ASSETS_SELECTED: 'Select at least one asset to move.',
   INVALID_ASSET_SELECTION: 'Invalid asset selection.',
   BATCH_PRECHECK_FAILED: 'One or more selected assets cannot be moved to that destination.',
@@ -3141,6 +3118,7 @@ function describeBatchMoveError(err) {
 }
 
 const COPY_ASSET_ACTION_ERROR_STATUS = {
+  NATIVE_PATH_PENDING: 409,
   COPY_PRECHECK_FAILED: 422,
   COPY_DESTINATION_CONFLICT: 409,
   COPY_DUPLICATE_DESTINATION: 409,
@@ -3153,6 +3131,7 @@ const COPY_ASSET_ACTION_ERROR_STATUS = {
 };
 
 const COPY_ASSET_ACTION_ERROR_MESSAGES = {
+  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
   COPY_PRECHECK_FAILED: 'One or more selected assets cannot be copied to that destination.',
   COPY_DESTINATION_CONFLICT: 'Destination already exists for one or more selected assets.',
   COPY_DUPLICATE_DESTINATION: 'Two or more selected assets have the same filename and would conflict at the destination.',
@@ -3169,6 +3148,7 @@ function describeBatchCopyError(err) {
 }
 
 const DELETE_ASSET_ACTION_ERROR_STATUS = {
+  NATIVE_PATH_PENDING: 409,
   NO_ASSETS_SELECTED: 422,
   INVALID_ASSET_SELECTION: 422,
   DELETE_PUBLISHED_RELEASE_ASSET: 409,
@@ -3189,6 +3169,7 @@ const ASSET_DELETE_REVIEW_FIELD = 'deleteReview';
 const ASSET_REVIEW_FIELD = 'assetReview';
 
 const DELETE_ASSET_ACTION_ERROR_MESSAGES = {
+  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
   NO_ASSETS_SELECTED: 'Select at least one asset to delete.',
   INVALID_ASSET_SELECTION: 'Invalid asset selection.',
   DELETE_PUBLISHED_RELEASE_ASSET: 'One or more selected assets are associated with a published release and cannot be deleted.',
@@ -3227,6 +3208,7 @@ const ASSET_ACTION_ERROR_STATUS = {
   // 409 — state conflicts. The request was well-formed; the current
   // project/asset/filesystem/category state does not allow it right now.
   PROJECT_ARCHIVED: 409,
+  NATIVE_PATH_PENDING: 409,
   ASSET_MISSING: 409,
   SOURCE_MISSING: 409,
   SOURCE_SYMLINK: 409,
@@ -3272,6 +3254,7 @@ const ASSET_ACTION_ERROR_MESSAGES = {
   INVALID_FILENAME: 'Enter a valid filename.',
   INVALID_ORIGIN: 'The requested action origin is not supported.',
   DESTINATION_CATEGORY_MALFORMED: 'Choose a valid destination.',
+  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
   PROJECT_ARCHIVED: 'This project is archived and read-only.',
   ASSET_MISSING: 'This asset is missing from the last scan and cannot be renamed or moved.',
   SOURCE_MISSING: 'The source file is missing from disk.',

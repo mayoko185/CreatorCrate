@@ -34,8 +34,8 @@ pub(crate) fn database(scratch: &Scratch, name: &str, schema: Option<&str>) -> P
 
 /// A disposable database with the real application schema: every
 /// `migrations/*.sql` file of the repository applied in order, each in its
-/// own transaction with foreign keys off, as `src/db.js` applies them, then
-/// the database generation and `schema`. For the catalogue rows a
+/// own transaction with foreign keys off, as the initializer applies them,
+/// then the database generation and `schema`. For the catalogue rows a
 /// generated-output admission reads.
 pub(crate) fn application_database(scratch: &Scratch, name: &str, schema: Option<&str>) -> PathBuf {
     let path = scratch.path.join(name);
@@ -2045,7 +2045,7 @@ fn standings_and_the_round_check_stay_bounded_across_rounds() {
         assert_eq!((extent.round, extent.members, extent.retained), (rounds, 1, 0));
         store.write(|w| w.check_round(&op, rounds, 1, 0)).unwrap();
         assert!(matches!(store.write(|w| w.check_round(&op, rounds, 0, 0)), Err(PersistenceError::Conflict(_))));
-        let structure = crate::generated::registration::needs(&extent)
+        let structure = crate::generated::registration::needs()
             .into_iter()
             .find_map(|(resource, need)| (resource == Resource::Structures).then_some(need.bytes));
         entries.push((structure, std::mem::size_of_val(&standings)));

@@ -24,9 +24,10 @@ use crate::backup::{Backing, GRANT, Managed};
 use crate::category::tests::{connection, terminal};
 use crate::filesystem::workspace::tests::Scratch;
 use crate::jobs::resources::Capacities;
-use crate::jobs::{Declared, Exclusion, Ledger, Snapshot, Work};
+use crate::jobs::{BackgroundRefused, Declared, Exclusion, JobState, Ledger, Snapshot, Work};
 use crate::persistence::identity::IDENTITY_KEY;
 use crate::persistence::initialize::{self, Creation, Installation};
+use crate::persistence::legacy::SOURCES_KEY;
 
 const CURRENT: &str = "00112233445566778899aabbccddeeff";
 const OTHER: &str = "ffeeddccbbaa99887766554433221100";
@@ -78,7 +79,16 @@ impl Fixture {
         Fixture::assemble(None, Arc::new(Engine::new(crate::jobs::Limits::production()).unwrap()))
     }
 
+    /// The installation with a composition that takes over legacy records.
+    fn adopting() -> Fixture {
+        Fixture::composed(None, gated_engine(), LegacyAdoption::Active)
+    }
+
     fn assemble(frontend: Option<libc::pid_t>, engine: Arc<Engine>) -> Fixture {
+        Fixture::composed(frontend, engine, LegacyAdoption::default())
+    }
+
+    fn composed(frontend: Option<libc::pid_t>, engine: Arc<Engine>, legacy: LegacyAdoption) -> Fixture {
         let scratch = Scratch::new();
         let projects = scratch.subdir("projects");
         let database = scratch.path.join("app.db");
@@ -89,7 +99,7 @@ impl Fixture {
         store.close().unwrap();
         let authority = Arc::new(Authority::new(&database, Some(&migrations())));
         let composition =
-            Arc::new(composition.with_backups(Managed::new(&scratch.path, &database, 20)).with_restoration(Arc::clone(&authority)));
+            Arc::new(composition.with_backups(Managed::new(&scratch.path, &database, 20)).with_restoration(Arc::clone(&authority)).with_legacy_adoption(legacy));
         engine.start_writer(&database, &generation).unwrap();
         let ledger = Arc::new(Ledger::new(Capacities::provisional(100, 60_000, 1700, 1, 0), || {}));
         let reads = Arc::new(Reads::start(&database, &generation, ledger).unwrap());
@@ -886,6 +896,181 @@ fn a_failed_installation_returns_the_original() {
     fx.finish();
 }
 
+const LEGACY_GROUP: &str = "00000001-0000-4000-8000-000000000001";
+const LEGACY_ID: &str = "00000001000040008000000000000001";
+const ORIGIN: &str = "SELECT generation || ':' || phase FROM native_operations WHERE label = 'legacy-convert'";
+
+/// Project 5 with a checkpointed legacy group, its public tracking and the
+/// gate of its writer, and project 6 with a gate alone.
+fn seed_legacy(conn: &Connection) {
+    conn.execute_batch(&format!(
+        "INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES
+             (5, 'legacy', '5-legacy', 'tbd', 'images', '5-legacy'), (6, 'gate', '6-gate', 'tbd', 'images', '6-gate');
+         INSERT INTO processing_recovery_mutation_groups
+             (group_id, project_id, operation, run_id, item_key, checkpoint, checkpoint_at, created_at, updated_at)
+             VALUES ('{LEGACY_GROUP}', 5, 'convert', 'run', 'asset:1', 'public-create', '2026-11-20T10:00:00.000Z',
+                     '2026-11-20T10:00:00.000Z', '2026-11-20T10:00:00.000Z');
+         INSERT INTO processing_recovery_evidence
+             (evidence_id, project_id, mutation_group_id, artifact_role, retention_reason, artifact_path, source_path,
+              destination_path, lifecycle, created_at, updated_at)
+             VALUES ('evidence', 5, '{LEGACY_GROUP}', 'published-output', 'conversion-publication-pending', 'b.webp', 'b.png',
+                     'b.webp', 'intent', '2026-11-20T10:00:00.000Z', '2026-11-20T10:00:00.000Z');
+         INSERT INTO app_meta (key, value) VALUES
+             ('processing.recovery_required.v1.project.5', '{{\"version\":1,\"since\":\"2026-11-20T10:00:00.000Z\",\"hold\":\"h\"}}'),
+             ('processing.recovery_required.v1.project.6', '{{\"version\":1,\"since\":\"2026-11-20T10:00:00.000Z\"}}');"
+    ))
+    .unwrap();
+}
+
+fn legacy_left(path: &Path) -> i64 {
+    scalar(
+        path,
+        "SELECT (SELECT count(*) FROM processing_recovery_mutation_groups) + (SELECT count(*) FROM processing_recovery_evidence)
+              + (SELECT count(*) FROM app_meta WHERE key LIKE 'processing.recovery_required.v1.project.%')",
+    )
+}
+
+fn stored(path: &Path, sql: &str) -> Option<String> {
+    read_only(path).query_row(sql, [], |row| row.get(0)).optional().unwrap()
+}
+
+/// The legacy records of a Backup are adopted in its private stage before the
+/// generation is rotated: in the restored database they hold the Backup's
+/// generation, never the new one, and the installation being replaced and the
+/// Backup itself keep theirs until then.
+#[test]
+fn a_restore_adopts_the_backups_legacy_records_in_their_own_generation() {
+    let fx = Fixture::adopting();
+    seed_legacy(&connection(&fx.database));
+    let backup = fx.backup();
+    // The Backup is of an earlier generation than the installation's.
+    let source = "abcdefabcdefabcdefabcdefabcdefab";
+    let file = connection(&fx.backups().join(&backup));
+    file.execute("UPDATE app_meta SET value = ?1 WHERE key = ?2", params![source, GENERATION_KEY]).unwrap();
+    file.close().unwrap();
+    let kept = digest(&fx.backups().join(&backup));
+
+    let prepared = prepare(&fx, &backup);
+    assert_eq!(prepared["outcome"], "prepared", "{prepared}");
+    assert_eq!(legacy_left(&fx.database), 4, "the live installation is untouched by a preparation");
+    let token = prepared["token"].as_str().unwrap().to_owned();
+    let installed = install(&fx, &token);
+    assert_eq!(installed["outcome"], "installed", "{installed}");
+    assert_eq!(settle(&fx, &token)["outcome"], "settled");
+
+    let rotated = fx.composition.generation();
+    assert!(rotated != source && rotated != fx.generation);
+    assert_eq!(meta(&fx.database, GENERATION_KEY).as_deref(), Some(rotated.as_str()));
+    assert_eq!(stored(&fx.database, ORIGIN), Some(format!("{source}:attention")));
+    assert_eq!(
+        scalar(&fx.database, &format!("SELECT count(*) FROM native_operations WHERE origin = 'legacy' AND generation = '{source}'")),
+        2,
+        "the group, and the gate that restricted nothing"
+    );
+    assert_eq!(scalar(&fx.database, "SELECT count(*) FROM native_operation_items WHERE path = 'b.webp' AND pending = 1"), 1);
+    assert_eq!(legacy_left(&fx.database), 0);
+    assert_eq!(meta(&fx.database, SOURCES_KEY).as_deref(), Some("[]"));
+    assert_eq!(digest(&fx.backups().join(&backup)), kept, "the Backup is never written");
+
+    // Restoring a Backup that already holds the adopted records changes
+    // neither their generation nor their number.
+    let again = fx.backup();
+    let [_, installed, settled] = restore(&fx, &again);
+    assert_eq!((installed["outcome"].as_str(), settled["outcome"].as_str()), (Some("installed"), Some("settled")), "{installed}");
+    assert_ne!(fx.composition.generation(), rotated);
+    assert_eq!(stored(&fx.database, ORIGIN), Some(format!("{source}:attention")));
+    assert_eq!(scalar(&fx.database, "SELECT count(*) FROM native_operations WHERE origin = 'legacy'"), 2);
+    fx.finish();
+}
+
+/// The deployment's composition leaves the legacy records where the
+/// application reads them, and records only which generation they came from;
+/// an adoption after that Restore takes them for that generation's.
+#[test]
+fn a_dormant_restore_keeps_the_legacy_records_and_their_source() {
+    let fx = Fixture::new();
+    seed_legacy(&connection(&fx.database));
+    let backup = fx.backup();
+    let [prepared, installed, _] = restore(&fx, &backup);
+    assert_eq!(installed["outcome"], "installed", "{prepared} {installed}");
+    assert_eq!(legacy_left(&fx.database), 4);
+    assert_eq!(scalar(&fx.database, "SELECT count(*) FROM native_operations"), 0);
+    let sources: Value = serde_json::from_str(&meta(&fx.database, SOURCES_KEY).unwrap()).unwrap();
+    assert_eq!((sources.as_array().unwrap().len(), sources[0]["generation"].as_str()), (1, Some(fx.generation.as_str())));
+
+    let mut store = Store::open_expecting(&fx.database, &fx.composition.generation()).unwrap();
+    let (adopted, ended) = adoption::adopt_quiescent(&mut store, crate::recovery::job::PRODUCTION_ROOT_LABEL, &mut || false);
+    ended.unwrap();
+    store.close().unwrap();
+    assert_eq!((adopted.groups, adopted.gates, adopted.historical, adopted.left), (1, 1, 2, 0), "{adopted}");
+    assert_eq!(stored(&fx.database, ORIGIN), Some(format!("{}:attention", fx.generation)));
+    fx.finish();
+}
+
+/// Adoption adds no refusal: a Backup from before the installation adopted
+/// and settled the same group restores as it did, and one that omits the
+/// installation's unsettled record is refused as before.
+#[test]
+fn an_adopted_group_the_installation_already_knows_changes_no_comparison() {
+    let fx = Fixture::adopting();
+    seed_legacy(&connection(&fx.database));
+    let backup = fx.backup();
+    let mut store = Store::open_expecting(&fx.database, &fx.generation).unwrap();
+    let (adopted, ended) = adoption::adopt_quiescent(&mut store, crate::recovery::job::PRODUCTION_ROOT_LABEL, &mut || false);
+    ended.unwrap();
+    store.close().unwrap();
+    assert_eq!(adopted.groups, 1);
+    let refused = prepare(&fx, &backup);
+    assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("unsettled_omitted")), "{refused}");
+    connection(&fx.database)
+        .execute("UPDATE native_operations SET phase = 'settled', outcome = 'kept' WHERE operation_id = ?1", [LEGACY_ID])
+        .unwrap();
+    let [_, installed, _] = restore(&fx, &backup);
+    assert_eq!(installed["outcome"], "installed", "{installed}");
+    assert_eq!(stored(&fx.database, ORIGIN), Some(format!("{}:attention", fx.generation)));
+    assert_eq!(scalar(&fx.database, &format!("SELECT count(*) FROM native_operations WHERE operation_id = '{LEGACY_ID}'")), 0, "a new identifier");
+    assert_eq!(
+        stored(&fx.database, "SELECT json_extract(legacy, '$.group') FROM native_operations WHERE label = 'legacy-convert'").as_deref(),
+        Some(LEGACY_GROUP)
+    );
+    fx.finish();
+}
+
+/// A preparation that fails while it adopts, one that is discarded, and an
+/// installation that is rolled back each leave the installation's own legacy
+/// records and their owner exactly as they were.
+#[test]
+fn a_failed_restore_leaves_the_prior_legacy_authority() {
+    let fx = Fixture::adopting();
+    seed_legacy(&connection(&fx.database));
+    let backup = fx.backup();
+    let failing = fx.derived("creatorcrate-2026-01-01T000000Z.sqlite", |conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail BEFORE DELETE ON processing_recovery_mutation_groups BEGIN SELECT RAISE(ABORT, 'the stage fails'); END",
+        )
+        .unwrap();
+    });
+    let failed = prepare(&fx, &failing);
+    assert_eq!((failed["outcome"].as_str(), failed["stage"].as_str()), (Some("failed"), Some("transformation")), "{failed}");
+    assert!(fx.restore_directories().is_empty());
+
+    let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
+    assert_eq!(discard(&fx, &token)["outcome"], "discarded");
+    assert_eq!(legacy_left(&fx.database), 4);
+
+    let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
+    let stage = connection(&fx.restore_directories().pop().unwrap().join(STAGE));
+    stage.execute("UPDATE app_meta SET value = ?1 WHERE key = ?2", params!["9".repeat(32), GENERATION_KEY]).unwrap();
+    stage.close().unwrap();
+    let recovered = install(&fx, &token);
+    assert_eq!(recovered["outcome"], "recovered", "{recovered}");
+    assert_eq!(settle(&fx, &token)["outcome"], "settled");
+    assert_eq!(meta(&fx.database, GENERATION_KEY), Some(fx.generation.clone()));
+    assert_eq!((legacy_left(&fx.database), scalar(&fx.database, "SELECT count(*) FROM native_operations")), (4, 0));
+    assert_eq!(meta(&fx.database, SOURCES_KEY), None);
+    fx.finish();
+}
+
 /// A preparation's structure reservation is bounded and released.
 #[test]
 fn the_structure_reservation_is_bounded_and_released() {
@@ -1082,6 +1267,82 @@ fn concurrent_submissions_never_enter_a_confirmed_exclusion() {
     assert_eq!(fx.engine.exclusion(), Exclusion::Replacing);
     fx.engine.end_exclusion();
     fx.engine.cancel(restoring).unwrap();
+    fx.finish();
+}
+
+/// The session's own background work: it goes on until it is asked to stop,
+/// or, with a receiver, blocks its worker until that is sent to.
+struct Background(Option<std::sync::mpsc::Receiver<()>>);
+
+impl Continuation for Background {
+    fn kind(&self) -> &'static str {
+        "recovery"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity::default()
+    }
+
+    fn resume(self: Box<Self>, execution: &Execution<'_>, _: Completion) -> Next {
+        if let Some(blocked) = &self.0 {
+            let _ = blocked.recv();
+            return Next::Done(Ok(()));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        if execution.stop_requested() { Next::Done(Ok(())) } else { Next::Await(self, Wait::Yield) }
+    }
+}
+
+/// A Restore is never refused for the session's own background work: that
+/// work stops before the preparation compares the records and before the
+/// installation excludes everything else. While a Restore is held or adopted
+/// none is entered through the authority.
+#[test]
+fn a_restore_is_not_refused_for_background_work_which_stops_for_it() {
+    let fx = Fixture::new();
+    let backup = fx.backup();
+    let enter = || fx.engine.enter_background("7", Box::new(Background(None)));
+    let state = |job: u64| fx.engine.status(job).unwrap().state;
+    let first = fx.authority.while_idle(enter).unwrap().unwrap();
+    assert_eq!(fx.engine.summary().running, 1);
+    let prepared = prepare(&fx, &backup);
+    assert_eq!(prepared["outcome"], "prepared", "{prepared}");
+    assert_eq!(state(first), JobState::Cancelled);
+    assert!(fx.authority.while_idle(enter).is_none(), "none while a preparation is held");
+
+    // Entered around the authority, it still does not cost the installation.
+    let second = enter().unwrap();
+    let token = prepared["token"].as_str().unwrap();
+    let installed = install(&fx, token);
+    assert_eq!(installed["outcome"], "installed", "{installed}");
+    assert_eq!(state(second), JobState::Cancelled);
+    assert_eq!(enter(), Err(BackgroundRefused::Closed), "nor before it is adopted");
+    assert!(fx.authority.while_idle(enter).is_none());
+    assert_eq!(settle(&fx, token)["outcome"], "settled");
+    let third = fx.authority.while_idle(enter).unwrap().unwrap();
+    assert!(fx.engine.background_yielded_by(Instant::now() + WAIT));
+    assert_eq!(state(third), JobState::Cancelled);
+    fx.finish();
+}
+
+/// Background work that cannot stop, such as a physical call on storage that
+/// does not return, is met as any accepted work is: the installation is
+/// refused after a bounded wait and changes nothing.
+#[test]
+fn an_installation_does_not_replace_the_database_under_a_call_that_does_not_return() {
+    let fx = Fixture::new();
+    let backup = fx.backup();
+    let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let job = fx.engine.enter_background("7", Box::new(Background(Some(blocked)))).unwrap();
+    let began = Instant::now();
+    let refused = install(&fx, &token);
+    assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("conflict")), "{refused}");
+    assert!(began.elapsed() < BACKGROUND_YIELD + Duration::from_secs(5));
+    assert_eq!(fx.served_generation().unwrap(), fx.generation);
+    release.send(()).unwrap();
+    assert!(fx.engine.background_yielded_by(Instant::now() + WAIT));
+    assert_eq!(fx.engine.status(job).unwrap().state, JobState::Cancelled);
     fx.finish();
 }
 

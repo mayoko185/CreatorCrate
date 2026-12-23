@@ -110,12 +110,15 @@
 //! as missing.
 //!
 //! **Resources.** Besides its started-continuation unit, the job holds the
-//! database request unit and the outcome capacity it was handed; one outcome
-//! is all one action records at a time, and an operation with no retained
-//! incumbent still needs one, for a candidate, a slot or the settlement. A
-//! live execution hands over at least one (`super::resumable::needs`), so
-//! its cleanup asks for nothing however saturated or closed ordinary
-//! admission is. A capacity short of it (only an entry that sized nothing)
+//! database request unit and the outcome capacity it was handed. One outcome
+//! is all it ever has issued and unrecorded: an action concerns at most one
+//! item, and the next is planned only once the last one's outcome is
+//! committed, whatever the operation records. A recovered entry is therefore
+//! given exactly that (`super::registration::RECOVERED_OUTCOMES`), and an
+//! operation with no retained incumbent still needs it, for a candidate, a
+//! slot or the settlement. A live execution hands over at least one
+//! (`super::resumable::needs`), so its cleanup asks for nothing however
+//! saturated or closed ordinary admission is. A capacity short of it (only an entry that sized nothing)
 //! is reserved as protected capacity before anything is issued, holding
 //! nothing partial, and carried across further rounds, which use it rather
 //! than reserving another; one that could never be reserved ends the job with its
@@ -195,14 +198,14 @@ use crate::recovery::{self, Condition, RESOLVED, RESOLVED_WITH_RESIDUE, RESTORED
 use crate::durable::DurableError;
 
 /// The bytes one diagnostic text keeps: an item's detail column's limit.
-const DIAGNOSTIC_BYTES: usize = MAX_DETAIL_BYTES;
+pub(crate) const DIAGNOSTIC_BYTES: usize = MAX_DETAIL_BYTES;
 /// The bytes of the reason a failed job reports ("cleanup of <id> ended
 /// <end>").
 const FAILURE_BYTES: usize = 96;
 
 /// What one allocation of `bytes` occupies in the allocation model of
 /// `crate::specification::allocation`, usable in a constant.
-const fn allocated(bytes: usize) -> u64 {
+pub(crate) const fn allocated(bytes: usize) -> u64 {
     if bytes == 0 {
         0
     } else {
@@ -247,7 +250,7 @@ pub(crate) const CONDITION_TEXT_BYTES: usize = 4 * 4096 + DIAGNOSTIC_BYTES;
 const ADMITTED_RECORD_BYTES: u64 = ADMITTED_ITEM_BYTES + 2 * allocated(64 << 10) + 4 * allocated(800);
 
 /// The item part of [`ADMITTED_RECORD_BYTES`], at the columns' limits.
-const ADMITTED_ITEM_BYTES: u64 = 2 * allocated(4 * 4096)
+pub(crate) const ADMITTED_ITEM_BYTES: u64 = 2 * allocated(4 * 4096)
     + 2 * allocated(MAX_STAGE_NAME_BYTES)
     + allocated(MAX_DETAIL_BYTES)
     + allocated(16 << 10);
@@ -718,7 +721,7 @@ pub struct Cleanup {
 /// restoration has returned ([`Execution::release_recovered`]); the
 /// restoration's durable protection (its pending item) covers it from its
 /// admission until its outcome is recorded.
-struct Restoring {
+pub(crate) struct Restoring {
     /// The operation's scope, whose root label, project directory and names
     /// are the binding: shared, never copied.
     scope: Arc<Scope>,
@@ -727,6 +730,16 @@ struct Restoring {
     /// record's counted texts (its unused source path's bound).
     path: String,
     held: AtomicBool,
+}
+
+impl Restoring {
+    pub(crate) fn of(scope: &Arc<Scope>, path: String) -> Restoring {
+        Restoring {
+            scope: Arc::clone(scope),
+            path,
+            held: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Footprint for Restoring {
@@ -767,7 +780,7 @@ impl Footprint for Restoring {
 /// project directory its scope records for the binding
 /// (`durable::Scope::directory`), within a path's bound. Counted in
 /// [`SUCCESSOR_BYTES`] beside the one admitted action.
-const RESTORING_BYTES: u64 = allocated(2 * std::mem::size_of::<usize>() + std::mem::size_of::<Restoring>())
+pub(crate) const RESTORING_BYTES: u64 = allocated(2 * std::mem::size_of::<usize>() + std::mem::size_of::<Restoring>())
     + allocated(crate::filesystem::workspace::MAX_PATH_BYTES);
 
 /// What a cleanup carries across a further registration round, moved rather
@@ -866,7 +879,7 @@ impl Further {
 /// with its texts at their columns' capacity, two diagnostic texts and the
 /// item's path. Writing into it never allocates; a text past its storage is
 /// cut.
-struct Storage {
+pub(crate) struct Storage {
     outcome: Option<ItemOutcome>,
     texts: [String; 2],
     path: String,
@@ -875,7 +888,7 @@ struct Storage {
 impl Storage {
     /// The storage of an action on the item at `path` (empty for the
     /// directory), or `None` where it cannot be allocated.
-    fn reserve(path: &str) -> Option<Storage> {
+    pub(crate) fn reserve(path: &str) -> Option<Storage> {
         Some(Storage {
             outcome: Some(reserved_outcome()?),
             texts: [reserved_text(DIAGNOSTIC_BYTES)?, reserved_text(DIAGNOSTIC_BYTES)?],
@@ -885,7 +898,7 @@ impl Storage {
 
     /// `text` in the first diagnostic storage left; an empty text, which
     /// holds nothing, once both are used.
-    fn text(&mut self, text: fmt::Arguments<'_>) -> String {
+    pub(crate) fn text(&mut self, text: fmt::Arguments<'_>) -> String {
         let Some(storage) = self.texts.iter_mut().find(|storage| storage.capacity() > 0) else {
             return String::new();
         };
@@ -895,7 +908,7 @@ impl Storage {
     }
 
     /// The item's path in its storage.
-    fn path(&mut self, path: &str) -> String {
+    pub(crate) fn path(&mut self, path: &str) -> String {
         let mut written = std::mem::take(&mut self.path);
         write_within(&mut written, path.len(), format_args!("{path}"));
         written
@@ -904,7 +917,7 @@ impl Storage {
     /// The facts `from` holds, with `detail` as its detail where given and
     /// `change` applied, written into the reserved outcome. One action makes
     /// one outcome; only a second one, which none makes, would allocate.
-    fn made(&mut self, from: Facts<'_>, detail: Option<fmt::Arguments<'_>>, change: impl FnOnce(&mut ItemOutcome)) -> ItemOutcome {
+    pub(crate) fn made(&mut self, from: Facts<'_>, detail: Option<fmt::Arguments<'_>>, change: impl FnOnce(&mut ItemOutcome)) -> ItemOutcome {
         let mut outcome = self.outcome.take().unwrap_or_else(|| ItemOutcome {
             state: ItemState::NotApplied,
             stage_name: Some(String::with_capacity(MAX_STAGE_NAME_BYTES)),
@@ -935,7 +948,7 @@ impl Storage {
 
 /// The recorded facts an outcome is made from, borrowed.
 #[derive(Clone, Copy)]
-struct Facts<'f> {
+pub(crate) struct Facts<'f> {
     state: ItemState,
     stage_name: Option<&'f str>,
     stage_length: Option<u64>,
@@ -946,7 +959,7 @@ struct Facts<'f> {
 }
 
 impl<'f> Facts<'f> {
-    fn of(outcome: &'f ItemOutcome) -> Facts<'f> {
+    pub(crate) fn of(outcome: &'f ItemOutcome) -> Facts<'f> {
         Facts {
             state: outcome.state,
             stage_name: outcome.stage_name.as_deref(),
@@ -958,7 +971,7 @@ impl<'f> Facts<'f> {
         }
     }
 
-    fn of_item(item: &'f ItemRecord) -> Facts<'f> {
+    pub(crate) fn of_item(item: &'f ItemRecord) -> Facts<'f> {
         Facts {
             state: item.state,
             stage_name: item.stage_name.as_deref(),
@@ -1709,11 +1722,7 @@ impl Cleanup {
             };
             return self.reverse(action, &item, before, Some(IssueRefused::NotOwned), cursor, None);
         };
-        let restoring = Arc::new(Restoring {
-            scope: Arc::clone(&self.scope),
-            path,
-            held: AtomicBool::new(false),
-        });
+        let restoring = Arc::new(Restoring::of(&self.scope, path));
         let footprint: Arc<dyn Footprint> = restoring.clone();
         self.restoring = Some((admitted, restoring));
         Next::Await(self, Wait::Claim { index: 0, footprint: Some(footprint) })
@@ -2669,7 +2678,7 @@ impl Cleanup {
 
 /// `outcome` made unknown: it keeps its slot and kind, and its path stays
 /// protected.
-fn uncertain(outcome: &mut ItemOutcome) {
+pub(crate) fn uncertain(outcome: &mut ItemOutcome) {
     outcome.state = ItemState::Uncertain;
     outcome.pending = true;
 }
@@ -2757,7 +2766,7 @@ impl Acted {
 
 /// `item` with the recorded facts `facts`, as it was read when they were its
 /// facts.
-fn with_facts(item: &mut ItemRecord, facts: &ItemOutcome) {
+pub(crate) fn with_facts(item: &mut ItemRecord, facts: &ItemOutcome) {
     item.state = facts.state;
     item.stage_name.clone_from(&facts.stage_name);
     item.stage_length = facts.stage_length;

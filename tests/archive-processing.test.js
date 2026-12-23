@@ -1,4 +1,4 @@
-import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
+import { processingRecoveryEvidenceDependencies, mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -842,7 +842,7 @@ describe('standalone archive processing', () => {
         })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
         expect(comics.map((comic) => assetRepository.findById(comic.id))).toEqual(comics);
         expect(fs.readFileSync(target).toString()).toBe('foreign output');
-        expect(createProcessingRecoveryEvidenceRepository(db).listUnresolvedEvidenceByProject(project.id))
+        expect(unresolvedEvidence(db, project.id))
           .toEqual(expect.arrayContaining([expect.objectContaining({ lifecycle: 'recovery-critical' })]));
       } finally { hook.restore(); }
     });
@@ -883,8 +883,8 @@ describe('standalone archive processing', () => {
     const options = { setName: 'Evidence', makeCbz: true };
     const progress = (jobId = 'archive-evidence-run') => Object.assign(() => {}, { jobId });
     const repository = () => createProcessingRecoveryEvidenceRepository(db);
-    const rows = () => repository().listUnresolvedEvidenceByProject(project.id);
-    const groups = () => repository().listMutationGroupsByProject(project.id);
+    const rows = () => unresolvedEvidence(db, project.id);
+    const groups = () => mutationGroups(db, project.id);
     const relative = (target) => path.relative(projectDir, target).split(path.sep).join('/');
     const publicPath = () => path.join(projectDir, 'Evidence_jpg_q80.zip');
     const privatePath = (target) => target.includes('.creatorcrate-watermark-staging');
@@ -1600,8 +1600,8 @@ describe('standalone archive processing', () => {
     ];
     const evidence = () => createProcessingRecoveryEvidenceRepository(db);
     const assertSettled = () => {
-      expect(evidence().listUnresolvedEvidenceByProject(project.id)).toEqual([]);
-      expect(evidence().listMutationGroupsByProject(project.id)).toEqual([]);
+      expect(unresolvedEvidence(db, project.id)).toEqual([]);
+      expect(mutationGroups(db, project.id)).toEqual([]);
       expect(stagingWorkspaces(projectDir, '.creatorcrate-watermark-')).toEqual([]);
     };
 
@@ -1868,7 +1868,7 @@ describe('standalone archive processing', () => {
       expect(fs.readFileSync(firstPath, 'utf8')).toBe('foreign archive');
       expect(fs.existsSync(path.join(projectDir, 'WebP_webp_q73.7z'))).toBe(false);
       expect(generatedArtifactRepository.listByProjectId(project.id)).toEqual([]);
-      expect(evidence().listUnresolvedEvidenceByProject(project.id)).toEqual(expect.arrayContaining([
+      expect(unresolvedEvidence(db, project.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ lifecycle: 'recovery-critical', artifactRole: 'archive-stage' }),
       ]));
     });
@@ -1889,8 +1889,8 @@ describe('standalone archive processing', () => {
         expect(row.output_provenance).toBeTruthy();
       }
       expect(progress.at(-1)).toEqual({ completed: 4, total: 5 });
-      expect(evidence().listMutationGroupsByProject(project.id)).toHaveLength(4);
-      expect(evidence().listUnresolvedEvidenceByProject(project.id).filter((row) => row.artifactRole === 'archive-stage')
+      expect(mutationGroups(db, project.id)).toHaveLength(4);
+      expect(unresolvedEvidence(db, project.id).filter((row) => row.artifactRole === 'archive-stage')
         .every((row) => row.lifecycle === 'dispensable')).toBe(true);
     });
   });
@@ -1968,9 +1968,8 @@ describe('standalone archive processing', () => {
     for (const [index, asset] of [first, second].entries()) {
       expect(fs.readFileSync(path.join(projectDir, asset.relative_path))).toEqual(sourceBytes[index]);
     }
-    const evidence = createProcessingRecoveryEvidenceRepository(db);
-    expect(evidence.listUnresolvedEvidenceByProject(project.id)).toEqual([]);
-    expect(evidence.listMutationGroupsByProject(project.id)).toEqual([]);
+    expect(unresolvedEvidence(db, project.id)).toEqual([]);
+    expect(mutationGroups(db, project.id)).toEqual([]);
   });
 
   it('plans selected and project scopes without mutation or WASM initialization', async () => {
@@ -3089,11 +3088,10 @@ describe('standalone archive processing', () => {
       expect(fs.readFileSync(jpgPath)).toEqual(publishedBytes);
       expect(fs.existsSync(webpPath)).toBe(false);
       expect(generatedArtifactRepository.listByProjectId(project.id)).toEqual([]);
-      const evidence = createProcessingRecoveryEvidenceRepository(db);
-      expect(evidence.listMutationGroupsByProject(project.id)).toEqual([
+      expect(mutationGroups(db, project.id)).toEqual([
         expect.objectContaining({ operation: 'archive', checkpoint: 'public-create', itemKey: `archive-jpg:${sha256('Swap_jpg_q80.zip')}` }),
       ]);
-      expect(evidence.listUnresolvedEvidenceByProject(project.id)).toEqual(expect.arrayContaining([
+      expect(unresolvedEvidence(db, project.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ artifactRole: 'published-archive', observation: 'replaced', lifecycle: 'recovery-critical' }),
         expect.objectContaining({ artifactRole: 'archive-stage', lifecycle: 'recovery-critical' }),
       ]));
@@ -4335,10 +4333,9 @@ describe('standalone archive processing', () => {
         expect.objectContaining({ artifactRole: 'archive-backup', check: 'retained-restored-archive-changed' }),
       ]));
       expect(fs.readFileSync(stageArtifact(workspacePath(), 'archive-0.destination'))).toEqual(before);
-      const evidence = createProcessingRecoveryEvidenceRepository(db);
-      const backup = evidence.listUnresolvedEvidenceByProject(project.id).find((row) => row.artifactRole === 'destination-backup');
+      const backup = unresolvedEvidence(db, project.id).find((row) => row.artifactRole === 'destination-backup');
       expect(backup).toMatchObject({ lifecycle: 'recovery-critical', retentionReason: 'archive-restoration-failed' });
-      expect(evidence.listMutationGroupsByProject(project.id)).toEqual([
+      expect(mutationGroups(db, project.id)).toEqual([
         expect.objectContaining({ checkpoint: 'replace', itemKey: `archive-jpg:${sha256('AfterReconcile_jpg_q80.zip')}` }),
       ]);
     });
@@ -4432,9 +4429,8 @@ describe('standalone archive processing', () => {
       expect(loggedEvents(logger, 'warn')).toEqual(['processing.recovery.succeeded']);
       expect(fs.readFileSync(jpgPath)).toEqual(before);
       expect(workspaces()).toEqual([]);
-      const evidence = createProcessingRecoveryEvidenceRepository(db);
-      expect(evidence.listUnresolvedEvidenceByProject(project.id)).toEqual([]);
-      expect(evidence.listMutationGroupsByProject(project.id)).toEqual([]);
+      expect(unresolvedEvidence(db, project.id)).toEqual([]);
+      expect(mutationGroups(db, project.id)).toEqual([]);
     });
 
     it('never overwrites a foreign file that appears before the archive restore', async () => {

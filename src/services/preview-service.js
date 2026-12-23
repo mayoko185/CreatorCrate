@@ -517,6 +517,9 @@ function metaRevision(meta) {
  *   reconciliation, Krita-merged selection eligibility). Normal generated
  *   Thumbnail/Preview serving never reads the ownership marker. Defaults to
  *   one bound to `db`.
+ * @property {Object} [sourceAnimationService] - the application's source
+ *   reconciliation, the only catalogue writer here, under the native
+ *   protection the application gave it; without one, this service makes its own.
  * @property {Object} [nativePendingPaths] - persisted native pending-path
  *   protection (src/native/pending-paths.js). Requires
  *   `projectOperationCoordinator`: the final pointer-and-index publication
@@ -543,7 +546,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   processingConcurrencyService, generatedImagePublicationRepository,
   publicationIndexReady = () => true, onPublicationUnresolved = null,
   projectDirectoryOwnershipRepository, comicSourceProvider, comicAdmissionLimits,
-  nativePendingPaths = null, projectOperationCoordinator = null, _hooks } = {}) {
+  sourceAnimationService = null, nativePendingPaths = null, projectOperationCoordinator = null, _hooks } = {}) {
   // Actual derivative generation is admitted through the shared processing
   // pool; direct callers without one still receive a service-owned pool.
   const processingPool = processingConcurrencyService || createProcessingConcurrencyService();
@@ -565,7 +568,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   const ownershipRepository = projectDirectoryOwnershipRepository
     || createProjectDirectoryOwnershipRepository(db);
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository, projectsRoot });
-  const sourceAnimation = createSourceAnimationService({
+  const sourceAnimation = sourceAnimationService || createSourceAnimationService({
     assetRepository: assetRepo, projectRepository: projectRepo, projectsRoot,
     projectDirectoryOwnershipRepository: ownershipRepository, nativePendingPaths,
   });

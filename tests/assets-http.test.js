@@ -6661,7 +6661,7 @@ describe('asset browser HTTP workflow', () => {
     });
   });
 
-  describe('processing recovery gate is cleared only by a completed manual scan', () => {
+  describe('processing recovery gate', () => {
     const CONVERT = { format: 'webp', quality: 85, originalHandling: 'keep' };
 
     async function createScannedProject(title) {
@@ -6693,11 +6693,11 @@ describe('asset browser HTTP workflow', () => {
       ok: false,
       error: {
         code: 'PROCESSING_RECOVERY_REQUIRED',
-        message: 'Manual recovery required. CreatorCrate could not confirm the project files were restored. Inspect the project folder, run a manual scan, then run Preview again before applying.',
+        message: 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.',
       },
     };
 
-    it('keeps the gate through Preview, Apply, and an automatic scan; a manual scan clears only its own project', async () => {
+    it('keeps the gate of its own project through Preview, Apply and every scan, the user\'s included', async () => {
       const gate = createProcessingRecoveryGateRepository(db);
       const a = await createScannedProject('Recovery Gate A');
       const b = await createScannedProject('Recovery Gate B');
@@ -6708,8 +6708,7 @@ describe('asset browser HTTP workflow', () => {
       expect((await processing(a.id, 'apply', a.body).expect(409)).body).toEqual(RECOVERY_REQUIRED);
       expect(gate.isRecoveryRequired(a.id)).toBe(true);
 
-      // A scheduled cycle scans every eligible project successfully but is
-      // not the user's manual reconciliation.
+      // A scheduled cycle scans every eligible project successfully.
       const scheduler = createAutomaticProjectScanScheduler({
         intervalMinutes: 5,
         getScanDependencies: () => ({
@@ -6724,9 +6723,8 @@ describe('asset browser HTTP workflow', () => {
       expect(gate.isRecoveryRequired(b.id)).toBe(true);
       await processing(a.id, 'plan', a.body).expect(409);
 
-      // The Processing dialog's automatic post-Apply refresh never clears it,
-      // and neither does any other /scan request, marked or not: clearing
-      // authority belongs to the server's manual scan action alone.
+      // Scans only synchronize the index: whatever a request says, the gate
+      // is recovery's to settle.
       await agent.post(`/projects/${a.id}/scan`)
         .set('Accept', 'application/json')
         .set('X-CSRF-Token', csrfToken)
@@ -6743,15 +6741,14 @@ describe('asset browser HTTP workflow', () => {
         .send({ trigger: 'manual' })
         .expect(200);
       await agent.post(`/projects/${a.id}/scan`).type('form').send({ _csrf: csrfToken }).expect(302);
+      await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
       expect(gate.isRecoveryRequired(a.id)).toBe(true);
       await processing(a.id, 'plan', a.body).expect(409);
 
-      await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
-      expect(gate.isRecoveryRequired(a.id)).toBe(false);
-      expect(gate.isRecoveryRequired(b.id)).toBe(true);
+      // Taken over by recovery, a gate that carried nothing restricts nothing:
+      // a fresh Preview is possible and Apply proceeds normally.
+      db.prepare("DELETE FROM app_meta WHERE key = 'processing.recovery_required.v1.project.' || ?").run(String(a.id));
       await processing(b.id, 'plan', b.body).expect(409);
-
-      // A fresh Preview is now possible and Apply proceeds normally.
       const preview = await processing(a.id, 'plan', a.body).expect(200);
       expect(preview.body.plan.assetIds).toEqual([a.assetId]);
       const applied = await processing(a.id, 'apply', a.body).expect(202);
@@ -6774,32 +6771,6 @@ describe('asset browser HTTP workflow', () => {
         .send({ _csrf: csrfToken })
         .expect(409);
       expect(gate.isRecoveryRequired(a.id)).toBe(true);
-    });
-    it('reports a failed gate clear after a successful manual scan and stays gated', async () => {
-      const gate = createProcessingRecoveryGateRepository(db);
-      const a = await createScannedProject('Recovery Gate Clear Failure');
-      gate.markRecoveryRequired(a.id);
-      db.exec(`CREATE TRIGGER fail_gate_clear BEFORE DELETE ON app_meta
-        WHEN OLD.key LIKE 'processing.recovery_required.%'
-        BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
-      try {
-        const form = await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
-        const location = new URL(form.headers.location, 'http://localhost').searchParams;
-        expect(location.get('scan_error')).toBe('filesystem');
-        expect(location.get('scan_result')).toBeNull();
-        const json = await agent.post(`/projects/${a.id}/scan/manual`)
-          .set('Accept', 'application/json')
-          .type('form')
-          .send({ _csrf: csrfToken })
-          .expect(500);
-        expect(json.body).toMatchObject({ ok: false, error: { code: 'SCAN_FAILED' } });
-        expect(gate.isRecoveryRequired(a.id)).toBe(true);
-        await processing(a.id, 'plan', a.body).expect(409);
-      } finally {
-        db.exec('DROP TRIGGER IF EXISTS fail_gate_clear');
-      }
-      await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
-      expect(gate.isRecoveryRequired(a.id)).toBe(false);
     });
   });
 

@@ -1379,9 +1379,9 @@ fn records_of_a_restored_older_generation_are_only_observed() {
     assert_eq!(records(&store), before);
     assert_eq!(pending(&store).len(), 6);
 
-    let settle = |store: &mut Store, request: &legacy::ReconciliationRequest, coverage| {
-        let covered = [("art/p.png".to_owned(), coverage)];
-        legacy::settle_reconciled(store, &scope, request, &covered, ProjectCoverage::Complete)
+    let settle = |store: &mut Store, request: &legacy::ReconciliationRequest, coverage: [_; 2]| {
+        let coverage = coverage.to_vec();
+        legacy::settle_reconciled(store, &scope, request, coverage, ProjectCoverage::Complete)
     };
     // A restamped or plain request is refused.
     let restamped = legacy::ReconciliationRequest {
@@ -1393,17 +1393,20 @@ fn records_of_a_restored_older_generation_are_only_observed() {
         ..request.clone()
     };
     for invalid in [&restamped, &plain] {
-        assert!(refused(settle(&mut store, invalid, Coverage::Missing)));
+        assert!(refused(settle(&mut store, invalid, [Coverage::Missing; 2])));
     }
     // Insufficient coverage, such as a directory now at the path, releases
     // nothing and settles nothing.
-    let partial = settle(&mut store, &request, Coverage::Indeterminate).unwrap();
+    let nothing = [Coverage::Indeterminate, Coverage::Held];
+    let partial = settle(&mut store, &request, nothing).unwrap();
     assert_eq!((partial.released, partial.outcome), (vec![], None));
     assert_eq!(records(&store), before);
 
     // Full coverage settles it, in its own generation and with its items'
-    // recorded states, releasing only its own protection.
-    let settled = settle(&mut store, &request, Coverage::Missing).unwrap();
+    // recorded states, releasing only its own protection. Both items name
+    // the same path, which one fulfilled entry covers for both.
+    let once = [Coverage::Held, Coverage::Missing];
+    let settled = settle(&mut store, &request, once).unwrap();
     assert_eq!(settled.released, [0, 1]);
     assert_eq!(settled.outcome.as_deref(), Some(legacy::ACCEPTED_UNRESOLVED));
     let record = store.operation(&id(1)).unwrap().unwrap();
@@ -1429,9 +1432,9 @@ fn records_of_a_restored_older_generation_are_only_observed() {
     let accepted = legacy::acceptable(&store, &id(2), access).unwrap();
     let request =
         legacy::accept_current_situation(&mut store, &scope, &id(2), &accepted, access).unwrap();
-    let held = [("art/q.png".to_owned(), Coverage::Held)];
+    let held = vec![Coverage::Held; request.path_count()];
     let partial =
-        legacy::settle_reconciled(&mut store, &scope, &request, &held, ProjectCoverage::Incomplete)
+        legacy::settle_reconciled(&mut store, &scope, &request, held, ProjectCoverage::Incomplete)
             .unwrap();
     assert_eq!((partial.released, partial.outcome), (vec![], None));
     assert_eq!(records(&store)[1], before[1]);
@@ -1492,33 +1495,36 @@ fn a_historical_movement_is_accepted_only_with_its_whole_footprint() {
         [vec!["art/m.png".to_owned(), "art/s.png".to_owned()]]
     );
 
-    // Covering only the destination releases and settles nothing.
-    let destination = [("art/m.png".to_owned(), Coverage::Missing)];
-    let partial = legacy::settle_reconciled(
-        &mut store,
-        &scope,
-        &request,
-        &destination,
-        ProjectCoverage::Complete,
-    )
-    .unwrap();
-    assert_eq!((partial.released, partial.outcome), (vec![], None));
-    assert_eq!(store.items(&id(1)).unwrap(), before);
+    // Covering only the destination, or only the source, releases and
+    // settles nothing.
+    for half in [
+        [Coverage::Missing, Coverage::Held],
+        [Coverage::Missing, Coverage::Indeterminate],
+        [Coverage::Held, Coverage::Reconciled],
+    ] {
+        let partial = legacy::settle_reconciled(
+            &mut store,
+            &scope,
+            &request,
+            half.to_vec(),
+            ProjectCoverage::Complete,
+        )
+        .unwrap();
+        assert_eq!((partial.released, partial.outcome), (vec![], None));
+        assert_eq!(store.items(&id(1)).unwrap(), before);
+    }
     assert_eq!(
         pending(&store),
         [(1, "art/m.png".to_owned(), Some("art/s.png".to_owned()))]
     );
 
     // The whole footprint settles it.
-    let whole = [
-        ("art/m.png".to_owned(), Coverage::Missing),
-        ("art/s.png".to_owned(), Coverage::Reconciled),
-    ];
+    let whole = vec![Coverage::Missing, Coverage::Reconciled];
     let settled = legacy::settle_reconciled(
         &mut store,
         &scope,
         &request,
-        &whole,
+        whole,
         ProjectCoverage::Complete,
     )
     .unwrap();

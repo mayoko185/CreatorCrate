@@ -85,6 +85,7 @@ import { createSocialPrepCreationAdapters } from './services/social-prep-creatio
 import { createCreationOperationRepository } from './data/creation-operation-repository.js';
 import { createNativeRequestCreationService } from './services/creation-operation-service.js';
 import { createNativeCreationOperations } from './services/native-creation-operations.js';
+import { createConnectedRecovery } from './native/connected-recovery.js';
 import { nativeJobChannel } from './native/job-delivery.js';
 import { createNativeBackupService } from './native/backup-client.js';
 import { openDatabase, assertMigrationsApplied, closeDatabase } from './db.js';
@@ -121,8 +122,6 @@ import { createAssetScanner } from './services/asset-scanner.js';
 import { createAssetActionService } from './services/asset-action-service.js';
 import { createAssetProcessingService } from './services/asset-processing-service.js';
 import { createProcessingRecoveryEvidenceRecorder } from './services/processing-recovery-evidence-recorder.js';
-import { createProcessingRecoveryEvidenceService } from './services/processing-recovery-evidence-service.js';
-import { createManualScanAcceptanceAuthority } from './services/manual-scan-acceptance.js';
 import { createAssetProcessingScopeService } from './services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner } from './services/asset-processing-planner.js';
 import { createWatermarkService } from './services/watermark-service.js';
@@ -459,9 +458,22 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       ownershipRepository: projectDirectoryOwnershipRepository,
       projectsRoot, maintenanceState, managedUploadTracker, applicationLogger,
     }) : null);
+  // Native recovery of this graph's database over the host's session, built
+  // with every graph so that no client outlives its database. Only the
+  // isolated acceptance composition
+  // (tests/native-qualification/recovery-acceptance.mjs) supplies another
+  // one; when that also offers `createProcessing`, its native processing
+  // client is the graph's one processing job authority (see the processing
+  // router). The application's own never does.
+  const nativeRecoveryComposition = opts.nativeRecoveryComposition
+    || (projectsRoot ? createConnectedRecovery({ connection: nativeConnection, db }) : null);
+  const nativeProcessing = typeof nativeRecoveryComposition?.createProcessing === 'function';
+  // The callers that could invalidate a path native recovery still has to
+  // settle take its protection. Null only where no projects root exists.
+  const nativePendingPaths = nativeRecoveryComposition?.pendingPaths ?? null;
   const sourceAnimationService = createSourceAnimationService({
     assetRepository: createAssetRepository(db), projectRepository, projectsRoot,
-    projectDirectoryOwnershipRepository,
+    projectDirectoryOwnershipRepository, nativePendingPaths,
   });
   app.locals.projectImageSettingsService = opts.projectImageSettingsService
     || createProjectImageSettingsService({ appMetaRepository, sourceAnimationService });
@@ -473,15 +485,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // this fallback only matters for callers (tests, ad-hoc scripts) that
   // construct createApp directly without app-context.
   const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
-  // The isolated native acceptance composition
-  // (tests/native-qualification/recovery-acceptance.mjs); ordinary startup
-  // never supplies it. Native jobs run inside the project's coordination, so
-  // there the project lifecycle takes it too: a project cannot be renamed,
-  // archived or deleted while a native job holds it. When it also offers
-  // `createProcessing`, its native processing client is the graph's one
-  // processing job authority (see the processing router).
-  const nativeRecoveryComposition = opts.nativeRecoveryComposition || null;
-  const nativeProcessing = typeof nativeRecoveryComposition?.createProcessing === 'function';
 
   const tagRepository = opts.tagRepository || createTagRepository(db);
   const projectService = createProjectService(db, projectsRoot, {
@@ -494,7 +497,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     tagRepository,
     projectDirectoryOwnershipRepository,
     onReleaseNotificationStateChanged,
-    ...(nativeRecoveryComposition ? { projectOperationCoordinator } : {}),
+    // Native processing jobs run inside the project's coordination, so with
+    // them the project lifecycle takes it too. Recovery takes none: a project
+    // changed meanwhile is refused when its job is authorized.
+    ...(nativeProcessing ? { projectOperationCoordinator } : {}),
   });
   app.locals.projectService = projectService;
 
@@ -510,7 +516,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const processingJobService = opts.processingJobService
     || createProcessingJobService({ projectOperationCoordinator, applicationLogger });
   // Durable per-project processing gate after an unresolved rollback; set by
-  // the processing routes' job hook, cleared only by a manual project scan.
+  // the processing routes' job hook until native recovery takes it over.
   const processingRecoveryGate = createProcessingRecoveryGateRepository(db, { appMetaRepository });
 
   // PM-1C2A: explicit operator ownership recovery. Only the HTTP route below
@@ -537,9 +543,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     }) : null);
 
   const projectPrimaryImageRepository = createProjectPrimaryImageRepository(db);
-  // WP8B: per-scan, one-shot recovery acceptance. The scanner may only mint it (inside a
-  // successful manual scan's afterScan); the Recovery Evidence service may only consume it.
-  const manualScanAcceptanceAuthority = createManualScanAcceptanceAuthority();
   const assetScanner = createAssetScanner(db, projectsRoot, {
     projectService,
     assetCategoryService,
@@ -547,9 +550,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     previewCategorySettingsService,
     projectPrimaryImageRepository,
     projectDirectoryOwnershipRepository,
-    manualScanAcceptance: manualScanAcceptanceAuthority.grant,
     applicationLogger,
-    ...(nativeRecoveryComposition ? { nativePendingPaths: nativeRecoveryComposition.pendingPaths } : {}),
+    nativePendingPaths,
   });
   app.locals.assetScanner = assetScanner;
 
@@ -629,7 +631,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       ...createSettingsCreationAdapters(),
       ...createProjectOptionCreationAdapters(),
       ...createProcessingPresetCreationAdapters(),
-      ...createSocialPrepCreationAdapters(opts.now ? { now: opts.now } : {}),
+      ...createSocialPrepCreationAdapters({ ...(opts.now ? { now: opts.now } : {}), nativePendingPaths }),
       // ID-07.2c: disabled Project categories (database-only), registered
       // with the Project category routes they serve. In the native
       // composition the worker admits and completes the type (L3-D2).
@@ -686,11 +688,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectDirectoryOwnershipRepository,
       projectsRoot,
       applicationLogger,
-      // In the native composition a category's directory is deleted natively
+      nativePendingPaths,
+      // With native processing a category's directory is deleted natively
       // (WP3-D5); the client is constructed below with the other native clients.
       ...(nativeProcessing ? {
         nativeCategoryDeletion: { deleteCategory: (deletion) => nativeProcessingClient.deleteCategory(deletion) },
-        nativePendingPaths: nativeRecoveryComposition.pendingPaths,
       } : {}),
     })
     : null);
@@ -729,6 +731,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       alreadyCoordinatedCapability: processingJobExecutionCapability,
       projectDirectoryOwnershipRepository,
       applicationLogger,
+      nativePendingPaths,
     })
     : null);
   app.locals.assetActionService = assetActionService;
@@ -822,15 +825,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   });
   app.locals.processingRecoveryEvidenceRepository = processingRecoveryEvidenceRepository;
   app.locals.processingRecoveryEvidenceRecorder = processingRecoveryEvidenceRecorder;
-  app.locals.processingRecoveryEvidenceService = projectsRoot
-    ? createProcessingRecoveryEvidenceService({
-      db, repository: processingRecoveryEvidenceRepository,
-      projectRepository: projectService.repository,
-      projectDirectoryOwnershipRepository, projectsRoot, projectOperationCoordinator,
-      // Cleared only inside the manual scan's settlement transaction (WP8B).
-      processingRecoveryGate,
-      manualScanAcceptance: manualScanAcceptanceAuthority.verifier,
-    }) : null;
   const assetProcessingService = opts.assetProcessingService || (projectsRoot
     ? createAssetProcessingService({
       projectRepository: projectService.repository,
@@ -848,7 +842,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       processingRecoveryEvidenceRecorder,
       processingRecoveryEvidenceRepository,
       applicationLogger,
-      ...(nativeRecoveryComposition ? { nativePendingPaths: nativeRecoveryComposition.pendingPaths } : {}),
+      nativePendingPaths,
     })
     : null);
   // The graph's one native recovery client and, where the composition offers
@@ -856,7 +850,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // coordination and ownership. The worker registers native Archive,
   // Watermark and category deletion rounds itself and presents none, so no
   // domain registration is given to either client.
-  // Recovery Details presents native recovery instead of legacy evidence.
   const nativeCollaborators = nativeRecoveryComposition ? {
     db,
     projectsRoot,
@@ -868,7 +861,28 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const nativeRecovery = nativeRecoveryComposition
     ? nativeRecoveryComposition.createRecovery({ ...nativeCollaborators, scanner: assetScanner })
     : null;
-  app.locals.nativeRecoveryDetails = nativeRecovery !== null;
+  // Hands the evidence a finished outgoing processing writer left to native
+  // recovery, under the authority of the request that started the writer. It
+  // belongs to this graph: once a Restore closed its database it only fails.
+  // Whatever is not taken over keeps its owner and its gate.
+  const handingOver = new Set();
+  const legacyEvidenceHandoff = nativeRecovery && nativeRecoveryComposition.adoptsLegacyRecords
+    ? async (projectId, { hold }) => {
+      const { groups } = processingRecoveryEvidenceRepository.countUnresolvedRecords(projectId);
+      if (groups === 0 && !processingRecoveryGate.isRecoveryRequired(projectId)) return;
+      handingOver.add(projectId);
+      try {
+        const outcome = await nativeRecovery.adoptLegacyRecords(projectId, { hold });
+        if (outcome.state !== 'succeeded') {
+          throw Object.assign(new Error('Native recovery did not take the processing evidence over.'), {
+            code: outcome.refused ? 'handoff_refused' : 'handoff_unsettled',
+          });
+        }
+      } finally {
+        handingOver.delete(projectId);
+      }
+    }
+    : null;
   const nativeProcessingClient = nativeProcessing
     ? nativeRecoveryComposition.createProcessing(nativeCollaborators)
     : null;
@@ -899,6 +913,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectImageSettingsService: app.locals.projectImageSettingsService,
       sourceAnimationService,
       projectDirectoryOwnershipRepository,
+      nativePendingPaths,
     }))
     : null;
   app.locals.autoRenameService = autoRenameService;
@@ -920,6 +935,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
         comicSourceProvider: () => app.locals.comicMediaService,
         comicAdmissionLimits: () => opts.comicRuntime?.admission?.limits,
         projectDirectoryOwnershipRepository,
+        // Carries the native protection of the catalogue rows generation may
+        // reconcile. The service's own `nativePendingPaths` is not given: it
+        // publishes under the project coordination, so any other work of the
+        // project would refuse a preview, while a derivative neither touches a
+        // protected path nor outlives a change of the row it was made from.
+        sourceAnimationService,
         // Runtime publication authority for every reader; also journals each publication.
         generatedImagePublicationRepository,
         publicationIndexReady: generatedImagePublicationLifecycleRepository.isPublicationIndexReady,
@@ -999,6 +1020,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     socialPrepSettingsService,
     releaseService,
     now: opts.now,
+    nativePendingPaths,
   });
   app.locals.socialPrepService = socialPrepService;
   const assetWorkflowMetadataService = opts.assetWorkflowMetadataService || (projectsRoot
@@ -1259,18 +1281,22 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     processingJobService,
     nativeProcessingClient,
     processingRecoveryGate,
+    recoveryRestriction: nativeRecovery && ((projectId) => nativeRecovery.processingRestricted(projectId)),
+    legacyEvidenceHandoff,
     alreadyCoordinatedProcessingExecutor,
     applicationLogger,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
   }));
 
-  app.use('/projects', createProcessingRecoveryRouter({
-    projectService,
-    processingRecoveryEvidenceRepository,
-    processingRecoveryGate,
-    processingRecoveryEvidenceService: app.locals.processingRecoveryEvidenceService,
-    nativeRecovery,
-  }));
+  if (nativeRecovery) {
+    app.use('/projects', createProcessingRecoveryRouter({
+      projectService,
+      processingRecoveryEvidenceRepository,
+      processingRecoveryGate,
+      nativeRecovery,
+      isHandingOver: (projectId) => handingOver.has(projectId),
+    }));
+  }
 
   // Media routes stay before the asset browser/viewer router. The media
   // routes have four path segments under /projects; the viewer route has
@@ -1310,7 +1336,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       // primary-image services' ownership-gated probe.
       previewProbe: previewService?.inspectKritaPreviewPresentation,
       projectImageSettingsService: app.locals.projectImageSettingsService,
-      processingRecoveryEvidenceService: app.locals.processingRecoveryEvidenceService,
     }));
     app.use('/projects', createProjectAssetCategoryManagementRouter({
       appName,

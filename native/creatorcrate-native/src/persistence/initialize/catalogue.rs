@@ -1,6 +1,7 @@
-//! `isProjectOptionCatalogueV1SerializedValid`
-//! (`src/services/project-option-catalogue-v1.js`), the validator migration
-//! 034 applies to the persisted Status catalogue.
+//! The validator migration 034 applies to the persisted Status catalogue: a
+//! serialized document is valid exactly when JavaScript parses it and
+//! `isProjectOptionCatalogueV1DocumentValid`
+//! (`src/services/project-option-catalogue-v1.js`) accepts the result.
 //!
 //! The text is parsed as `JSON.parse` parses it: the same grammar, strings
 //! as UTF-16 code units (a `\u` escape may leave an unpaired surrogate),
@@ -331,7 +332,7 @@ fn color_matches(document: &Document, mut id: usize) -> bool {
     }
 }
 
-/// `isProjectOptionCatalogueV1SerializedValid(serialized)` for a string.
+/// Whether `serialized` is a valid catalogue document.
 pub fn serialized_valid(serialized: &str) -> bool {
     parse(serialized).is_some_and(|document| document_valid(&document))
 }
