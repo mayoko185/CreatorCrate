@@ -9,6 +9,11 @@
   </head>
   <body>
     <main>
+      <div id="link-failure" class="notice" role="alert" aria-label="Open locally error" hidden>
+        <div id="link-failure-text"></div>
+        <button id="link-failure-dismiss" type="button" class="secondary" aria-label="Dismiss Open locally error">Dismiss</button>
+      </div>
+
       <form id="setup" novalidate hidden>
         <h1>Connect to CreatorCrate</h1>
         <p id="notice" class="notice" hidden>
@@ -53,7 +58,7 @@
           <dd id="version"></dd>
         </dl>
         <h3>Reset app</h3>
-        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any folder mappings and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
         <div id="reset-error" class="error" role="alert"></div>
         <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
       </section>
@@ -65,6 +70,7 @@
         <p>This removes from this computer:</p>
         <ul>
           <li>The saved CreatorCrate install URL</li>
+          <li>Any folder mappings for Open locally</li>
           <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
         </ul>
         <p>CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>

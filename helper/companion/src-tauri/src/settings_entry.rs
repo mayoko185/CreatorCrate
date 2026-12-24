@@ -1,90 +1,167 @@
-//! "Companion Settings" in CreatorCrate's own pages.
+//! "Companion Settings" in CreatorCrate's own pages, and messages to them.
 //!
-//! The page can't call Companion. The only thing it can ask for is a reset, by navigating to
-//! a reserved address that Companion recognises and cancels. Companion sends messages to
-//! the page by running a script in it.
+//! The page can't call Companion. The script added here can only navigate to a reserved
+//! address, which Companion recognises and cancels, to ask for what [`Request`] lists.
+//! Companion sends messages to the page by running a script in it.
 
 use std::hash::{BuildHasher, RandomState};
 
+use serde::Serialize;
 use tauri::Url;
 
 use crate::guard;
+use crate::local_settings::{HandlerView, MappingChange, MappingsView, Task};
+use crate::open_locally::failure::Notice;
+use crate::open_locally::mappings::MappingText;
+use crate::open_locally::request::decode;
 use crate::origin::InstallOrigin;
 
 const SCRIPT: &str = include_str!("settings_entry.js");
 /// Never registered with the operating system. An `http` address wouldn't do, because
 /// WebView2 requests it from the server even if the navigation is cancelled.
-const RESET: &str = "creatorcrate-companion:reset";
+const SCHEME: &str = "creatorcrate-companion:";
+/// Enough for three paths of the length that the page accepts, fully escaped.
+const MAX_LENGTH: usize = 32 * 1024;
 
 pub struct SettingsEntry {
     /// Known only to the script in the top-level page. WebKitGTK doesn't tell which frame
     /// a navigation belongs to, and frames of other sites can navigate the top-level page.
-    reset_key: String,
+    key: String,
     /// Names the event that carries messages to the page. Scripts of the page may learn it,
-    /// so it has to differ from the key above. All it can do is open the settings.
+    /// so it has to differ from the key above. All it can do is change what is shown.
     channel: String,
+}
+
+/// What the user can ask for in Companion Settings.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Reset,
+    /// Shows or changes one section, or shows several.
+    Settings(Vec<Task>),
+}
+
+/// The address has the right key but not the right form. Says nothing more, because the
+/// address may contain a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
+/// Everything a page is ever told. Never add secrets, tokens or full paths of programs or
+/// failed links: the page's own scripts can listen.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Message {
+    /// Shows Companion Settings.
+    Open,
+    /// The reset that the user asked for has changed nothing.
+    ResetFailed { message: &'static str },
+    Handler(HandlerView),
+    Mappings(MappingsView),
+    /// An Open locally link didn't work.
+    LinkFailed(Notice),
 }
 
 impl SettingsEntry {
     pub fn new() -> Self {
-        let random = || RandomState::new().hash_one(RESET);
+        let random = || RandomState::new().hash_one(SCHEME);
         let key = || format!("{:016x}{:016x}", random(), random());
         Self {
-            reset_key: key(),
+            key: key(),
             channel: key(),
         }
     }
 
     /// The script that adds Companion Settings to pages of `origin`.
-    pub fn script(&self, origin: &InstallOrigin) -> String {
+    ///
+    /// Strict mode keeps its functions from the page, which could otherwise find them in
+    /// `Function.caller` or `Error.prepareStackTrace` and call them itself.
+    pub fn script(&self, origin: &InstallOrigin, offers_mappings: bool) -> String {
         let config = serde_json::json!({
             "origin": origin.to_string(),
             "version": env!("CARGO_PKG_VERSION"),
             "channel": self.channel,
-            "trigger": self.trigger(),
+            "secret": self.key,
+            "offersMappings": offers_mappings,
         });
-        format!("({SCRIPT})({config});")
+        format!("(() => {{ 'use strict'; ({SCRIPT})({config}); }})();")
     }
 
-    /// Shows Companion Settings in the current page.
-    pub fn open_script(&self, origin: &InstallOrigin) -> String {
-        self.message_script(origin, serde_json::Value::Null)
-    }
-
-    /// Tells the page that the reset it asked for has changed nothing.
-    pub fn reset_failed_script(&self, origin: &InstallOrigin, message: &str) -> String {
-        self.message_script(origin, message.into())
-    }
-
-    fn message_script(&self, origin: &InstallOrigin, detail: serde_json::Value) -> String {
+    pub fn message_script(&self, origin: &InstallOrigin, message: &Message) -> String {
         let origin = serde_json::Value::from(origin.to_string());
         let channel = serde_json::Value::from(self.channel.as_str());
+        let detail = serde_json::json!(message);
         format!(
-            "if (location.origin === {origin}) window.dispatchEvent(new CustomEvent({channel}, {{ detail: {detail} }}));"
+            "if (window === window.top && location.origin === {origin}) window.dispatchEvent(new CustomEvent({channel}, {{ detail: {detail} }}));"
         )
     }
 
-    fn trigger(&self) -> String {
-        format!("{RESET}?{}", self.reset_key)
-    }
-
-    /// Whether a top-level navigation from `document` to `target` is the user's request to
-    /// reset Companion. There is no `origin` before setup or during a reset.
-    pub fn is_reset_request(
+    /// What a top-level navigation from `document` to `target` asks for, or `None` if it
+    /// doesn't come from the script. There is no `origin` before setup or during a reset.
+    pub fn request(
         &self,
         origin: Option<&InstallOrigin>,
         document: Option<&Url>,
         target: &Url,
         redirected: bool,
-    ) -> bool {
-        guard::page_may_activate(origin, document, redirected)
-            && target.as_str() == self.trigger()
+    ) -> Option<Result<Request, Malformed>> {
+        if !guard::page_may_activate(origin, document, redirected) {
+            return None;
+        }
+        let address = target.as_str().split('#').next()?;
+        let (action, parameters) = address.strip_prefix(SCHEME)?.split_once('?')?;
+        let mut parameters = parameters.split('&');
+        if parameters.next() != Some(&self.key) {
+            return None;
+        }
+        if target.as_str().len() > MAX_LENGTH || target.fragment().is_some() {
+            return Some(Err(Malformed));
+        }
+        let parameters: Option<Vec<_>> = parameters.map(decode).collect();
+        Some(
+            parameters
+                .and_then(|parameters| parse(action, parameters))
+                .ok_or(Malformed),
+        )
     }
+}
+
+fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
+    let mapping = |windows_root: &String, linux_mount: &String| MappingText {
+        windows_root: windows_root.clone(),
+        linux_mount: linux_mount.clone(),
+    };
+    let task = match (action, parameters.as_slice()) {
+        ("reset", []) => return Some(Request::Reset),
+        ("refresh", []) => {
+            let sections = vec![Task::Handler(None), Task::Mappings(None)];
+            return Some(Request::Settings(sections));
+        }
+        ("handler-register", [seen]) => {
+            let seen = serde_json::from_value(seen.as_str().into()).ok()?;
+            Task::Handler(Some(seen))
+        }
+        ("mapping-add", [root, mount]) => {
+            Task::Mappings(Some(MappingChange::Add(mapping(root, mount))))
+        }
+        ("mapping-update", [windows_root, root, mount]) => {
+            Task::Mappings(Some(MappingChange::Update {
+                windows_root: windows_root.clone(),
+                mapping: mapping(root, mount),
+            }))
+        }
+        ("mapping-remove", [windows_root]) => Task::Mappings(Some(MappingChange::Remove {
+            windows_root: windows_root.clone(),
+        })),
+        ("mappings-clear", []) => Task::Mappings(Some(MappingChange::Clear)),
+        _ => return None,
+    };
+    Some(Request::Settings(vec![task]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open_locally::failure::Failure;
+    use crate::open_locally::handler::HandlerStatus;
 
     fn origin(value: &str) -> InstallOrigin {
         InstallOrigin::parse(value).unwrap()
@@ -94,79 +171,184 @@ mod tests {
         Url::parse(value).unwrap()
     }
 
-    #[test]
-    fn only_the_configured_origin_can_request_a_reset() {
-        let entry = SettingsEntry::new();
-        let configured = origin("http://cc.example:3000");
-        let page = url("http://cc.example:3000/projects/1?tab=files#companion-settings");
-        let trigger = url(&entry.trigger());
-        assert!(entry.is_reset_request(Some(&configured), Some(&page), &trigger, false));
+    const PAGE: &str = "http://cc.example:3000/projects/1?tab=files#companion-settings";
 
-        // A redirect, an unknown page, and setup or a reset that isn't complete.
-        assert!(!entry.is_reset_request(Some(&configured), Some(&page), &trigger, true));
-        assert!(!entry.is_reset_request(Some(&configured), None, &trigger, false));
-        assert!(!entry.is_reset_request(None, Some(&page), &trigger, false));
+    /// The request in an address with the right key, from the configured page.
+    fn request(entry: &SettingsEntry, action: &str, rest: &str) -> Option<Result<Request, Malformed>> {
+        let target = url(&format!("creatorcrate-companion:{action}?{}{rest}", entry.key));
+        entry.request(
+            Some(&origin("http://cc.example:3000")),
+            Some(&url(PAGE)),
+            &target,
+            false,
+        )
+    }
 
-        for other in [
-            "https://cc.example:3000/",
-            "http://cc.example/",
-            "http://cc.example:3001/",
-            "http://sub.cc.example:3000/",
-            "http://evil.example/",
-            "about:blank",
-        ] {
-            assert!(
-                !entry.is_reset_request(Some(&configured), Some(&url(other)), &trigger, false),
-                "from {other}"
-            );
+    fn text(windows_root: &str, linux_mount: &str) -> MappingText {
+        MappingText {
+            windows_root: windows_root.into(),
+            linux_mount: linux_mount.into(),
         }
     }
 
-    /// Subframes don't know the key, so whatever they request differs from the trigger.
     #[test]
-    fn other_addresses_and_guessed_keys_do_not_reset() {
+    fn every_action_is_recognised() {
+        let entry = SettingsEntry::new();
+        for (action, rest, expected) in [
+            ("reset", "", Request::Reset),
+            (
+                "refresh",
+                "",
+                Request::Settings(vec![Task::Handler(None), Task::Mappings(None)]),
+            ),
+            (
+                "handler-register",
+                "&legacyOpenLocally",
+                Request::Settings(vec![Task::Handler(Some(HandlerStatus::LegacyOpenLocally))]),
+            ),
+            (
+                "mapping-add",
+                "&D%3A%5CGr%C3%B6%C3%9Fe%20%26%20%2523&%2Fmnt%2Fa'(1)",
+                Request::Settings(vec![Task::Mappings(Some(MappingChange::Add(text(
+                    r"D:\Größe & %23",
+                    "/mnt/a'(1)",
+                ))))]),
+            ),
+            (
+                "mapping-update",
+                "&D%3A%5Ca&&",
+                Request::Settings(vec![Task::Mappings(Some(MappingChange::Update {
+                    windows_root: r"D:\a".into(),
+                    mapping: text("", ""),
+                }))]),
+            ),
+            (
+                "mapping-remove",
+                "&D%3A%5Ca",
+                Request::Settings(vec![Task::Mappings(Some(MappingChange::Remove {
+                    windows_root: r"D:\a".into(),
+                }))]),
+            ),
+            (
+                "mappings-clear",
+                "",
+                Request::Settings(vec![Task::Mappings(Some(MappingChange::Clear))]),
+            ),
+        ] {
+            assert_eq!(request(&entry, action, rest), Some(Ok(expected)), "{action}");
+        }
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        let entry = SettingsEntry::new();
+        for (action, rest) in [
+            ("", ""),
+            ("settings", ""),
+            ("Reset", ""),
+            ("reset/", ""),
+            ("//reset", ""),
+            ("reset", "&"),
+            ("reset", "&x"),
+            ("reset", "#x"),
+            ("refresh", "&x"),
+            ("handler-register", ""),
+            ("handler-register", "&"),
+            ("handler-register", "&other"),
+            ("handler-register", "&OtherHandler"),
+            ("handler-register", "&otherHandler&x"),
+            ("handler-unregister", "&companionCurrent"),
+            ("mapping-add", ""),
+            ("mapping-add", "&D%3A%5Ca"),
+            ("mapping-add", "&D%3A%5Ca&%2Fa&x"),
+            ("mapping-add", "&D%3A%5Ca&%2"),
+            ("mapping-add", "&D%3A%5Ca&%zz"),
+            ("mapping-add", "&D%3A%5Ca&%FF"),
+            ("mapping-add", "&D%3A%5Ca&%2Fa#x"),
+            ("mapping-update", "&a&b"),
+            ("mapping-remove", ""),
+            ("mapping-remove", "&a&b"),
+            ("mappings-clear", "&x"),
+        ] {
+            assert_eq!(request(&entry, action, rest), Some(Err(Malformed)), "{action} {rest}");
+        }
+        let long = |length| format!("&D%3A%5C{}", "a".repeat(length));
+        assert!(request(&entry, "mapping-remove", &long(MAX_LENGTH - 100)).unwrap().is_ok());
+        assert_eq!(
+            request(&entry, "mapping-remove", &long(MAX_LENGTH)),
+            Some(Err(Malformed))
+        );
+    }
+
+    #[test]
+    fn only_the_configured_origin_can_request_anything() {
+        let entry = SettingsEntry::new();
+        let configured = origin("http://cc.example:3000");
+        for action in ["reset", "refresh", "mappings-clear"] {
+            let target = url(&format!("creatorcrate-companion:{action}?{}", entry.key));
+            let from = |origin, page: Option<&str>, redirected| {
+                entry.request(origin, page.map(url).as_ref(), &target, redirected)
+            };
+            assert!(from(Some(&configured), Some(PAGE), false).is_some());
+
+            // A redirect, an unknown page, and setup or a reset that isn't complete.
+            assert!(from(Some(&configured), Some(PAGE), true).is_none());
+            assert!(from(Some(&configured), None, false).is_none());
+            assert!(from(None, Some(PAGE), false).is_none());
+
+            for other in [
+                "https://cc.example:3000/",
+                "http://cc.example/",
+                "http://cc.example:3001/",
+                "http://sub.cc.example:3000/",
+                "http://evil.example/",
+                "about:blank",
+            ] {
+                assert!(from(Some(&configured), Some(other), false).is_none(), "from {other}");
+            }
+        }
+    }
+
+    /// Subframes don't know the key, so whatever they request has a wrong one.
+    #[test]
+    fn a_wrong_key_requests_nothing() {
         let entry = SettingsEntry::new();
         let configured = origin("https://cc.example");
         let page = url("https://cc.example/");
-        let (key, channel) = (&entry.reset_key, &entry.channel);
+        let (key, channel) = (&entry.key, &entry.channel);
+        let other_run = SettingsEntry::new().key;
         for target in [
             "https://cc.example/".into(),
-            "https://cc.example/settings".into(),
             "creatorcrate-companion:reset".into(),
             "creatorcrate-companion:reset?".into(),
             "creatorcrate-companion:reset?0123456789abcdef0123456789abcdef".into(),
             format!("creatorcrate-companion:reset?{channel}"),
-            format!("creatorcrate-companion:reset?{key}&x"),
-            format!("creatorcrate-companion:reset?{key}#x"),
-            format!("creatorcrate-companion:reset/?{key}"),
-            format!("creatorcrate-companion://reset?{key}"),
-            format!("creatorcrate-companion:settings?{key}"),
+            format!("creatorcrate-companion:mapping-remove?{other_run}&D%3A%5Ca"),
+            format!("creatorcrate-companion:reset?{key}x"),
+            format!("creatorcrate-companion:reset?x&{key}"),
+            format!("creatorcrate-companion:reset?{}", key.to_uppercase() + "A"),
+            format!("creatorcrate-companion:{key}"),
             format!("creatorcrate-open:reset?{key}"),
             format!("https://cc.example/reset?{key}"),
         ] {
-            let target = url(&target);
-            assert!(
-                !entry.is_reset_request(Some(&configured), Some(&page), &target, false),
-                "{target}"
-            );
+            let found = entry.request(Some(&configured), Some(&page), &url(&target), false);
+            assert_eq!(found, None, "{target}");
         }
-        let other_run = url(&SettingsEntry::new().trigger());
-        assert!(!entry.is_reset_request(Some(&configured), Some(&page), &other_run, false));
     }
 
-    /// Even a link with a wrong key stays inside Companion and never reaches a server.
+    /// Even an address with a wrong key stays inside Companion and never reaches a server.
     #[test]
     fn the_address_is_no_page_and_no_protocol_link() {
-        let trigger = SettingsEntry::new().trigger();
-        assert!(!guard::main_may_navigate(&url(&trigger)));
-        assert!(crate::activation::Activation::parse(&trigger).is_err());
+        let address = format!("creatorcrate-companion:reset?{}", SettingsEntry::new().key);
+        assert!(!guard::main_may_navigate(&url(&address)));
+        assert!(crate::activation::Activation::parse(&address).is_err());
     }
 
     #[test]
     fn every_run_uses_other_keys() {
         let keys: std::collections::HashSet<_> = (0..100)
             .map(|_| SettingsEntry::new())
-            .flat_map(|entry| [entry.reset_key, entry.channel])
+            .flat_map(|entry| [entry.key, entry.channel])
             .collect();
         assert_eq!(keys.len(), 200);
         assert!(keys.iter().all(|key| key.len() == 32));
@@ -203,6 +385,9 @@ mod tests {
             "__TAURI",
             "ipc",
             "'style',",
+            "<style",
+            "adoptedStyleSheets",
+            "insertRule",
             "innerHTML",
             "eval(",
             "light-dark(",
@@ -211,76 +396,207 @@ mod tests {
         ] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
+        for local in [
+            include_str!("../../ui/index.html"),
+            include_str!("../../ui/setup.js"),
+            include_str!("../../ui/style.css"),
+        ] {
+            assert!(!local.contains("<style"));
+            // A comment says why it isn't used.
+            assert_eq!(
+                local.matches("light-dark(").count(),
+                local.matches("lacks light-dark().").count()
+            );
+        }
+    }
+
+    /// Lines of the script that contain `part`, without comments.
+    fn uses(part: &str) -> Vec<&'static str> {
+        SCRIPT
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains(part) && !line.starts_with("//"))
+            .collect()
     }
 
     /// The page could read the key from an element or a request, but not from the script.
     #[test]
-    fn the_script_uses_the_reset_address_only_to_navigate() {
-        let uses: Vec<_> = SCRIPT
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.contains("trigger") && !line.starts_with("//"))
-            .collect();
+    fn the_script_uses_the_key_only_to_navigate() {
         assert_eq!(
-            uses,
+            uses("secret"),
             [
-                "({ origin, version, channel, trigger }) => {",
-                "window.location.assign(trigger);",
+                "({ origin, version, channel, secret, offersMappings }) => {",
+                "let destination = `creatorcrate-companion:${action}?${secret}`;",
+            ]
+        );
+        assert_eq!(
+            uses("destination"),
+            [
+                "let destination = `creatorcrate-companion:${action}?${secret}`;",
+                "destination += `&${encode(parameters[index])}`;",
+                "window.location.assign(destination);",
             ]
         );
         // The browser reports that navigation to the page unless it is stopped.
-        assert!(SCRIPT.contains("if (requesting) apply(stopImmediatePropagation, event, []);"));
-        assert!(SCRIPT.contains("if (event.isTrusted) startReset();"));
+        for part in [
+            "if (requesting) apply(stopImmediatePropagation, event, []);",
+            "window.navigation?.addEventListener('navigate', hideRequest, true);",
+            "window.addEventListener('beforeunload', hideRequest, true);",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
     }
 
     /// Otherwise the page could replace a function, receive a callback and call it itself.
     #[test]
-    fn the_reset_callbacks_go_only_to_functions_the_page_cannot_replace() {
+    fn callbacks_that_lead_to_requests_go_only_to_functions_the_page_cannot_replace() {
         let position = |part: &str| SCRIPT.find(part).unwrap_or_else(|| panic!("{part}"));
-        let first_function = position("function requestReset()");
+        let first_function = position("function request(");
         for captured in [
             "const { apply } = Reflect;",
+            "const { stopImmediatePropagation } = Event.prototype;",
             "const { addEventListener } = EventTarget.prototype;",
             "const defer = window.setTimeout;",
+            "const encodeText = window.encodeURIComponent;",
+            "const hasOwn = Object.hasOwn;",
+            "const isArray = Array.isArray;",
+            "const readTarget = getter(Event, 'target');",
+            "const readLabels = getter(HTMLButtonElement, 'labels');",
+            "const readValue = getter(HTMLInputElement, 'value');",
+            "const readKey = getter(KeyboardEvent, 'key');",
         ] {
             assert!(position(captured) < first_function, "{captured}");
         }
-        position("apply(addEventListener, confirm, ['click', (event) => {");
-        position("apply(defer, window, [requestReset, 100]);");
-        assert!(!SCRIPT.contains("confirm.addEventListener"));
-        assert_eq!(SCRIPT.matches("requestReset").count(), 2);
-        assert_eq!(SCRIPT.matches("startReset").count(), 2);
-        let start = &SCRIPT[position("function startReset()")..];
-        assert!(start.split_once(';').unwrap().0.ends_with("'use strict'"));
+        // Before any listener of the page, which could remove a label again.
+        position("  window.addEventListener('click', (event) => {\n    clicked = apply(readTarget, event, []);");
+        assert_eq!(uses("clicked = ").len(), 3);
+
+        // Every function that leads to a request, with every line that mentions it. A new
+        // line here has to keep the function out of the page's reach.
+        for (function, expected) in [
+            (
+                "onUserClick",
+                &[
+                    "function onUserClick(button, action) {",
+                    "onUserClick(refresh, refreshHandler);",
+                    "onUserClick(register, () => {",
+                    "onUserClick(save, saveMapping);",
+                    "onUserClick(clear, () => {",
+                    "onUserClick(remove, () => removeMapping(entry));",
+                    "onUserClick(confirm, () => {",
+                ][..],
+            ),
+            (
+                "request(",
+                &[
+                    "function request(action, ...parameters) {",
+                    "request('refresh');",
+                    "request('handler-register', seen);",
+                    "if (replaced === null) request('mapping-add', root, mount);",
+                    "else request('mapping-update', replaced, root, mount);",
+                    "request('mapping-remove', entry.windowsRoot);",
+                    "request('mappings-clear');",
+                    "if (document.readyState === 'complete') request('refresh');",
+                    "if (view) request('refresh');",
+                    "request('reset');",
+                ],
+            ),
+        ] {
+            assert_eq!(uses(function), expected, "{function}");
+        }
+        assert!(SCRIPT.contains(
+            "if (event.isTrusted && clicked === button) action();"
+        ));
+        assert!(SCRIPT.contains(
+            "if (event.isTrusted && apply(readKey, event, []) === 'Enter') saveMapping();"
+        ));
+        // Nothing here could be started by a script through a form.
+        for forbidden in ["'submit'", "'form'", "requestSubmit", ".click()", "onclick"] {
+            assert!(!SCRIPT.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    /// The page can forge messages with objects that turn into another text on every use.
+    #[test]
+    fn only_plain_texts_from_messages_can_lead_to_requests() {
+        assert_eq!(
+            uses("isStatus("),
+            [
+                "if (!isStatus(seen) || !HANDLERS[seen][3]) return;",
+                "status = isStatus(received) ? received : null;",
+            ]
+        );
+        for (field, expected) in [
+            ("view.status", "const received = view.status;"),
+            ("view.program", "const registered = asText(view.program);"),
+            ("view.entries", "const received = copyEntries(view.entries);"),
+            ("view.problem", "const unusableText = asText(view.problem);"),
+        ] {
+            assert_eq!(uses(field), [expected], "{field}");
+        }
+        for part in [
+            "const isStatus = (value) => typeof value === 'string' && hasOwn(HANDLERS, value);",
+            "const asText = (value) => (typeof value === 'string' ? value : '');",
+            "if (typeof windowsRoot === 'string' && typeof linuxMount === 'string') {",
+            "if (!isArray(received)) return copies;",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        // These would hand what was checked to functions of the page.
+        for forbidden in ["JSON.", "entries.map(", "] = HANDLERS"] {
+            assert!(!SCRIPT.contains(forbidden), "{forbidden}");
+        }
     }
 
     #[test]
-    fn the_script_receives_the_exact_configured_origin_and_the_version() {
+    fn the_script_is_strict_and_receives_the_configured_origin() {
         let entry = SettingsEntry::new();
         for (configured, expected) in [
             ("https://CC.example:443/", "https://cc.example"),
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("https://bücher.example", "https://xn--bcher-kva.example"),
         ] {
-            let script = entry.script(&origin(configured));
+            let script = entry.script(&origin(configured), true);
+            assert!(script.starts_with("(() => { 'use strict'; ("));
             assert!(script.contains(&format!(r#""origin":"{expected}""#)));
             assert!(script.contains(r#""version":"0.10.0""#));
-            assert!(script.contains(&format!(r#""trigger":"{}""#, entry.trigger())));
+            assert!(script.contains(&format!(r#""secret":"{}""#, entry.key)));
+            assert!(script.contains(r#""offersMappings":true"#));
         }
+        let without = entry.script(&origin("https://cc.example"), false);
+        assert!(without.contains(r#""offersMappings":false"#));
     }
 
     #[test]
-    fn messages_reach_only_the_configured_origin_and_never_carry_the_reset_key() {
+    fn messages_reach_only_the_configured_origin_and_never_carry_the_key() {
         let entry = SettingsEntry::new();
         let configured = origin("https://CC.example/");
-        let open = entry.open_script(&configured);
-        let failed = entry.reset_failed_script(&configured, "\"</script>\n");
-        for script in [&open, &failed] {
-            assert!(script.starts_with(r#"if (location.origin === "https://cc.example") "#));
+        let detail = |message: Message| {
+            let script = entry.message_script(&configured, &message);
+            assert!(script.starts_with(
+                r#"if (window === window.top && location.origin === "https://cc.example") "#
+            ));
             assert!(script.contains(&entry.channel));
-            assert!(!script.contains(&entry.reset_key));
-        }
-        assert!(open.ends_with("{ detail: null }));"));
-        assert!(failed.ends_with(r#"{ detail: "\"</script>\n" }));"#));
+            assert!(!script.contains(&entry.key));
+            let (_, detail) = script.split_once("{ detail: ").unwrap();
+            detail.strip_suffix(" }));").unwrap().to_owned()
+        };
+        assert_eq!(detail(Message::Open), r#"{"type":"open"}"#);
+        let message = "\"</script>\n";
+        assert_eq!(
+            detail(Message::ResetFailed { message }),
+            r#"{"message":"\"</script>\n","type":"resetFailed"}"#
+        );
+        let notice = Failure::NotFound.notice();
+        let failed: serde_json::Value =
+            serde_json::from_str(&detail(Message::LinkFailed(notice))).unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({
+                "type": "linkFailed",
+                "code": "not-found",
+                "message": notice.message,
+            })
+        );
     }
 }

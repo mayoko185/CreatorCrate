@@ -4,8 +4,11 @@ mod config;
 mod connection;
 mod diagnostics;
 mod dispatch;
+mod files;
 mod guard;
+mod local_settings;
 mod login;
+mod open_locally;
 mod origin;
 mod paths;
 mod platform;
@@ -18,6 +21,7 @@ mod test_dir;
 use tauri::{Manager, WindowEvent};
 
 use activation::Activations;
+use open_locally::OpenLocally;
 use paths::Paths;
 use shell::Shell;
 
@@ -47,7 +51,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .setup(move |app| {
             paths.create()?;
+            app.manage(OpenLocally::new(paths.clone()));
             app.manage(Shell::new(paths));
+            let handle = app.handle().clone();
+            app.state::<OpenLocally>()
+                .on_failure(move |notice, external| {
+                    shell::link_failed(&handle, notice, external);
+                });
             // `args` would panic on arguments that aren't valid Unicode.
             let arguments: Vec<_> = std::env::args_os()
                 .map(|argument| argument.to_string_lossy().into_owned())

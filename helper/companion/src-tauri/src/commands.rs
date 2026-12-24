@@ -24,6 +24,15 @@ pub struct SetupView {
     resetting: bool,
     /// What an unfinished reset left behind.
     reset_leftovers: Option<Vec<LeftoverView>>,
+    link_failure: Option<LinkFailureView>,
+}
+
+/// Why the latest Open locally link didn't work.
+#[derive(Serialize)]
+pub struct LinkFailureView {
+    /// Tells it from an earlier one with the same text, which may have been dismissed.
+    id: u64,
+    message: &'static str,
 }
 
 /// `failure` is `None` when `main` has taken over and this window is closing.
@@ -77,7 +86,8 @@ pub async fn get_setup_state(
     window: WebviewWindow,
 ) -> Result<SetupView, CommandError> {
     authorize(&window)?;
-    let state = app.state::<Shell>().setup_state();
+    let shell = app.state::<Shell>();
+    let state = shell.setup_state();
     Ok(SetupView {
         install_url: state.origin.map(|origin| origin.to_string()),
         version: env!("CARGO_PKG_VERSION"),
@@ -87,6 +97,10 @@ pub async fn get_setup_state(
         reset_leftovers: state
             .leftovers
             .map(|leftovers| leftovers.into_iter().map(LeftoverView::from).collect()),
+        link_failure: shell.link_failure_for_setup().map(|(id, notice)| LinkFailureView {
+            id,
+            message: notice.message,
+        }),
     })
 }
 

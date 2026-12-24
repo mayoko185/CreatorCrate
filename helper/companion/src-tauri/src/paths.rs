@@ -68,6 +68,11 @@ impl Paths {
         self.config_directory().join("companion.json")
     }
 
+    /// Where the user's Windows folders are on this Linux computer.
+    pub fn open_locally_mappings(&self) -> PathBuf {
+        self.config_directory().join("open-locally-mappings.json")
+    }
+
     /// Exists while a reset is unfinished.
     pub fn reset_marker(&self) -> PathBuf {
         self.config_directory().join("reset-unfinished")
@@ -169,6 +174,7 @@ mod tests {
         let main = paths.main_profile();
         for path in [
             paths.config_file(),
+            paths.open_locally_mappings(),
             paths.reset_marker(),
             paths.legacy_import_marker(),
         ] {

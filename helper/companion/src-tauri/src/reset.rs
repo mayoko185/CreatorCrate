@@ -10,7 +10,7 @@ use std::{fs, io};
 
 use tokio::sync::oneshot;
 
-use crate::config;
+use crate::files;
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
 
@@ -26,6 +26,8 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leftover {
     InstallUrl,
+    /// Where Open locally finds files on Linux.
+    FolderMappings,
     Profile,
     /// The window of `main` or, on Linux, session data in a process that keeps running.
     Session,
@@ -36,6 +38,7 @@ impl Leftover {
     pub fn text(self) -> &'static str {
         match self {
             Self::InstallUrl => "The saved install URL",
+            Self::FolderMappings => "The folder mappings for Open locally",
             Self::Profile => "CreatorCrate’s cookies, cache and other browser data",
             Self::Session => "CreatorCrate browser data that Companion is still using",
             Self::Marker => "The file that marks this reset as unfinished",
@@ -45,6 +48,7 @@ impl Leftover {
     pub fn path(self, paths: &Paths) -> Option<PathBuf> {
         match self {
             Self::InstallUrl => Some(paths.config_file()),
+            Self::FolderMappings => Some(paths.open_locally_mappings()),
             Self::Profile => Some(paths.main_profile()),
             Self::Session => None,
             Self::Marker => Some(paths.reset_marker()),
@@ -67,8 +71,8 @@ pub fn is_unfinished(paths: &Paths) -> bool {
     paths.reset_marker().try_exists().unwrap_or(true)
 }
 
-/// Deletes the install URL and the profile of `main`, trying again until `patience` runs
-/// out. Returns what is left.
+/// Deletes the install URL, the folder mappings and the profile of `main`, trying again
+/// until `patience` runs out. Returns what is left.
 pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftover> {
     let deadline = Instant::now() + patience;
     let mut was_clean = false;
@@ -76,7 +80,13 @@ pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftov
         let target = paths.clone();
         let leftovers = tauri::async_runtime::spawn_blocking(move || remove_once(&target))
             .await
-            .unwrap_or_else(|_| vec![Leftover::InstallUrl, Leftover::Profile]);
+            .unwrap_or_else(|_| {
+                vec![
+                    Leftover::InstallUrl,
+                    Leftover::FolderMappings,
+                    Leftover::Profile,
+                ]
+            });
         // The second pass catches what a WebView process wrote while it was ending.
         if leftovers.is_empty() && was_clean {
             return leftovers;
@@ -91,8 +101,11 @@ pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftov
 
 fn remove_once(paths: &Paths) -> Vec<Leftover> {
     let mut leftovers = Vec::new();
-    if config::remove(&paths.config_file()).is_err() {
+    if files::remove(&paths.config_file()).is_err() {
         leftovers.push(Leftover::InstallUrl);
+    }
+    if files::remove(&paths.open_locally_mappings()).is_err() {
+        leftovers.push(Leftover::FolderMappings);
     }
     if remove_tree(&paths.main_profile()).is_err() {
         leftovers.push(Leftover::Profile);
@@ -184,6 +197,7 @@ pub async fn sign_out_result(answer: oneshot::Receiver<String>, limit: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
     use crate::test_dir::TempDir;
     use tauri::async_runtime::block_on;
 
@@ -206,6 +220,7 @@ mod tests {
             &InstallOrigin::parse("https://cc.example").unwrap(),
         )
         .unwrap();
+        write(&paths.open_locally_mappings(), "{}");
         write(&cookies(&paths), "session");
         write(&paths.main_profile().join("storage/deep/er/file"), "x");
         let config = paths.config_file();
@@ -213,6 +228,7 @@ mod tests {
             paths.legacy_import_marker(),
             paths.local_profile().join("EBWebView/Local State"),
             config.with_file_name("companion.json.bak"),
+            config.with_file_name("open-locally-mappings.json.bak"),
             config.with_file_name("other.json.1.tmp"),
             paths.main_profile().with_file_name("main-other").join("file"),
             paths.main_profile().with_file_name("file"),
@@ -230,15 +246,19 @@ mod tests {
     }
 
     #[test]
-    fn removes_the_url_and_profile_and_nothing_else() {
+    fn removes_the_url_mappings_and_profile_and_nothing_else() {
         let dir = TempDir::new("reset-all");
         let (paths, kept) = installed(&dir);
-        let interrupted_save = paths.config_file().with_file_name("companion.json.42.tmp");
-        write(&interrupted_save, "{");
+        let interrupted_saves = ["companion.json.42.tmp", "open-locally-mappings.json.42.tmp"]
+            .map(|name| paths.config_file().with_file_name(name));
+        for path in &interrupted_saves {
+            write(path, "{");
+        }
 
         assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
         assert!(!paths.config_file().exists());
-        assert!(!interrupted_save.exists());
+        assert!(!paths.open_locally_mappings().exists());
+        assert!(!interrupted_saves.iter().any(|path| path.exists()));
         assert!(!paths.main_profile().exists());
         assert_kept(&kept);
 
@@ -359,6 +379,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn folder_mappings_that_cannot_be_deleted_are_reported_until_they_are_gone() {
+        let dir = TempDir::new("reset-mappings");
+        let (paths, kept) = installed(&dir);
+        let mappings = paths.open_locally_mappings();
+        fs::remove_file(&mappings).unwrap();
+        write(&mappings.join("occupied"), "x");
+        assert_eq!(
+            block_on(remove_local_state(&paths, SHORT)),
+            [Leftover::FolderMappings]
+        );
+        assert!(!paths.config_file().exists() && !paths.main_profile().exists());
+        fs::remove_dir_all(&mappings).unwrap();
+        assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+        assert_kept(&kept);
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_in_the_profile_are_removed_but_not_followed() {
@@ -378,7 +415,12 @@ mod tests {
     #[test]
     fn every_leftover_file_names_its_place() {
         let dir = TempDir::new("reset-texts");
-        for leftover in [Leftover::InstallUrl, Leftover::Profile, Leftover::Marker] {
+        for leftover in [
+            Leftover::InstallUrl,
+            Leftover::FolderMappings,
+            Leftover::Profile,
+            Leftover::Marker,
+        ] {
             assert!(leftover.path(&dir.paths()).is_some());
         }
         assert_eq!(Leftover::Session.path(&dir.paths()), None);

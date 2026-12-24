@@ -20,6 +20,8 @@ let state = {};
 // The state on screen, so that hearing of it twice doesn't move the focus again.
 let shown = '';
 let busy = false;
+let linkFailure = null;
+let dismissedLinkFailure = 0;
 
 function show(name) {
   shown = '';
@@ -85,8 +87,26 @@ function showUnfinished(leftovers) {
   element('retry-reset').focus();
 }
 
+/** Shows why an Open locally link didn't work, next to whatever the user is doing. */
+function showLinkFailure(failure) {
+  if (failure?.id === linkFailure?.id) return;
+  linkFailure = failure;
+  const banner = element('link-failure');
+  banner.hidden = !failure || failure.id === dismissedLinkFailure;
+  if (banner.hidden) return;
+  const title = document.createElement('p');
+  const strong = document.createElement('strong');
+  strong.textContent = 'Open locally didn’t work';
+  title.append(strong);
+  const text = document.createElement('p');
+  text.textContent = failure.message;
+  // New elements, so that the same text is read out again.
+  element('link-failure-text').replaceChildren(title, text);
+}
+
 async function refresh() {
-  const next = await invoke('get_setup_state');
+  const { linkFailure: failure, ...next } = await invoke('get_setup_state');
+  showLinkFailure(failure);
   const key = JSON.stringify(next);
   if (key === shown) return;
   state = next;
@@ -167,7 +187,21 @@ resetDialog.addEventListener('keydown', (event) => {
   (document.activeElement === cancel ? element('reset-confirm') : cancel).focus();
 });
 
+let beforeDismiss = null;
+element('link-failure').addEventListener('focusin', ({ relatedTarget }) => {
+  beforeDismiss = relatedTarget;
+});
+element('link-failure-dismiss').addEventListener('click', () => {
+  dismissedLinkFailure = linkFailure.id;
+  element('link-failure').hidden = true;
+  beforeDismiss?.focus();
+});
+
 // Sent by Companion.
+window.addEventListener('companion:link-failed', () => {
+  // Rendering the rest again would discard what the user has typed.
+  invoke('get_setup_state').then((next) => showLinkFailure(next.linkFailure)).catch(() => {});
+});
 window.addEventListener('companion:changed', () => {
   refresh().catch(() => {});
 });

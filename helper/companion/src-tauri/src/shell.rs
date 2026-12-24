@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::oneshot;
 
@@ -28,12 +29,15 @@ use crate::connection::{
 use crate::diagnostics::note;
 use crate::dispatch;
 use crate::guard::{self, MAIN, SETUP};
+use crate::local_settings::LocalSettings;
 use crate::login::{self, Credentials, SavedLogin};
+use crate::open_locally::OpenLocally;
+use crate::open_locally::failure::Notice;
 use crate::origin::InstallOrigin;
 use crate::paths::{DATA_DIR_VAR, Paths};
 use crate::platform::{self, Event};
 use crate::reset::{self, Leftover, SignOut};
-use crate::settings_entry::SettingsEntry;
+use crate::settings_entry::{Message, Request, SettingsEntry};
 
 const TITLE: &str = "CreatorCrate Companion";
 /// A host that drops packets can keep the WebView waiting for minutes.
@@ -47,6 +51,7 @@ const LOGIN_PROBE_VAR: &str = "CREATORCRATE_COMPANION_LOGIN_PROBE";
 pub struct Shell {
     paths: Paths,
     settings_entry: SettingsEntry,
+    local_settings: LocalSettings,
     state: Mutex<State>,
 }
 
@@ -58,6 +63,18 @@ struct State {
     login: SavedLogin,
     /// The origin `main` was created for. Its script can't be changed afterwards.
     main_origin: Option<InstallOrigin>,
+    link_failure: Option<LinkFailure>,
+    link_failures: u64,
+}
+
+/// The latest link that didn't work, until `main` has shown it.
+struct LinkFailure {
+    id: u64,
+    notice: Notice,
+    /// Another app followed the link, so the window that shows this has to come forward.
+    external: bool,
+    /// Then `main` doesn't have to repeat it.
+    seen_in_setup: bool,
 }
 
 enum Phase {
@@ -116,6 +133,8 @@ enum SetupEvent {
     Changed,
     /// The user pressed the shortcut for Companion Settings.
     SettingsRequested,
+    /// An Open locally link didn't work. Nothing else has changed.
+    LinkFailed,
 }
 
 impl SetupEvent {
@@ -123,6 +142,7 @@ impl SetupEvent {
         match self {
             Self::Changed => "window.dispatchEvent(new Event('companion:changed'))",
             Self::SettingsRequested => "window.dispatchEvent(new Event('companion:settings'))",
+            Self::LinkFailed => "window.dispatchEvent(new Event('companion:link-failed'))",
         }
     }
 }
@@ -145,6 +165,7 @@ impl Shell {
         Self {
             paths,
             settings_entry: SettingsEntry::new(),
+            local_settings: LocalSettings::from_environment(),
             state: Mutex::new(State {
                 origin,
                 config_unusable,
@@ -156,6 +177,8 @@ impl Shell {
                 },
                 login,
                 main_origin: None,
+                link_failure: None,
+                link_failures: 0,
             }),
         }
     }
@@ -193,6 +216,63 @@ impl Shell {
         state.origin = Some(origin);
         state.config_unusable = false;
         Ok(())
+    }
+
+    /// Returns whether there is something to show now or later. A new failure replaces one
+    /// that hasn't been shown yet.
+    fn record_link_failure(&self, notice: Notice, external: bool) -> bool {
+        let mut state = self.state();
+        if matches!(state.phase, Phase::Resetting | Phase::ResetUnfinished(_)) {
+            return false;
+        }
+        state.link_failures += 1;
+        state.link_failure = Some(LinkFailure {
+            id: state.link_failures,
+            notice,
+            external,
+            seen_in_setup: false,
+        });
+        true
+    }
+
+    /// The failure to show in `main`, once, if CreatorCrate is open there, and whether `main`
+    /// has to come forward for it. `document` is the page in it.
+    fn link_failure_for_main(
+        &self,
+        document: Option<&Url>,
+    ) -> Option<(InstallOrigin, Notice, bool)> {
+        let mut state = self.state();
+        let origin = state.origin.clone()?;
+        if !matches!(state.phase, Phase::Connected)
+            || !document.is_some_and(|document| origin.is_origin_of(document))
+        {
+            return None;
+        }
+        let failure = state.link_failure.take()?;
+        (!failure.seen_in_setup).then_some((origin, failure.notice, failure.external))
+    }
+
+    /// The failure to show in `setup` while that is the window in use. Stays the same until
+    /// the next failure or until CreatorCrate opens.
+    pub fn link_failure_for_setup(&self) -> Option<(u64, Notice)> {
+        let mut state = self.state();
+        if !matches!(state.phase, Phase::Idle) {
+            return None;
+        }
+        let failure = state.link_failure.as_mut()?;
+        failure.seen_in_setup = true;
+        Some((failure.id, failure.notice))
+    }
+
+    /// Whether `setup`, if it is the window in use, has to come forward for the latest
+    /// failure. Only once for each.
+    fn setup_comes_forward(&self) -> bool {
+        let mut state = self.state();
+        matches!(state.phase, Phase::Idle)
+            && state
+                .link_failure
+                .as_mut()
+                .is_some_and(|failure| std::mem::take(&mut failure.external))
     }
 
     /// Reserves the only connection attempt. Every way to open `main` goes through here.
@@ -244,6 +324,7 @@ impl Shell {
         let before = std::mem::replace(&mut state.phase, Phase::Resetting);
         activations.block();
         state.failure = None;
+        state.link_failure = None;
         state.config_unusable = false;
         state.login = SavedLogin::default();
         let origin = state.origin.take();
@@ -378,8 +459,75 @@ async fn reset_from_main(app: &AppHandle, origin: &InstallOrigin) {
         && let Some(main) = app.get_webview_window(MAIN)
     {
         let entry = &app.state::<Shell>().settings_entry;
-        let _ = main.eval(entry.reset_failed_script(origin, error.message()));
+        let message = Message::ResetFailed {
+            message: error.message(),
+        };
+        let _ = main.eval(entry.message_script(origin, &message));
     }
+}
+
+/// Does what the user asked for in Companion Settings in `main`, without making the caller,
+/// other links or other sections wait. The page then shows the result.
+fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
+    let tasks = match request {
+        Request::Reset => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { reset_from_main(&app, &origin).await });
+            return;
+        }
+        Request::Settings(tasks) => tasks,
+    };
+    for task in tasks {
+        let (app, origin) = (app.clone(), origin.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            let shell = app.state::<Shell>();
+            let open_locally = app.state::<OpenLocally>();
+            shell.local_settings.perform(&origin, &open_locally, task, |message| {
+                if let Some(main) = app.get_webview_window(MAIN) {
+                    let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+                }
+            });
+        });
+    }
+}
+
+/// An Open locally link didn't work. `external` says whether another app followed it. Called
+/// on a background thread.
+pub fn link_failed(app: &AppHandle, notice: Notice, external: bool) {
+    if app.state::<Shell>().record_link_failure(notice, external) {
+        show_link_failure(app);
+    }
+}
+
+/// Tells the user in the visible window. If CreatorCrate isn't open there yet, this runs again
+/// when it is.
+///
+/// After a link from another app that window may be minimized or covered. It comes forward
+/// only for this, never for a link that worked or one in the page itself.
+fn show_link_failure(app: &AppHandle) {
+    on_main_thread(app, |app| {
+        let shell = app.state::<Shell>();
+        let main = app.get_webview_window(MAIN);
+        let document = main.as_ref().and_then(|main| main.url().ok());
+        match (main, shell.link_failure_for_main(document.as_ref())) {
+            (Some(main), Some((origin, notice, external))) => {
+                let message = Message::LinkFailed(notice);
+                let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+                if external {
+                    call_attention(&main);
+                }
+            }
+            _ => {
+                notify_setup(app, SetupEvent::LinkFailed);
+                if let Some(setup) = app.get_webview_window(SETUP)
+                    && setup.is_visible().unwrap_or(false)
+                    && shell.setup_comes_forward()
+                {
+                    call_attention(&setup);
+                }
+            }
+        }
+    });
 }
 
 /// Asks the server to end the session of the page shown in `main`.
@@ -511,6 +659,13 @@ fn bring_forward(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+/// The system may refuse to put a window in front of the one in use. Then its entry in the
+/// taskbar still stands out.
+fn call_attention(window: &WebviewWindow) {
+    bring_forward(window);
+    let _ = window.request_user_attention(Some(UserAttentionType::Informational));
+}
+
 /// Shows the window `label` in place of the other one, so that there is never more than one
 /// on screen.
 fn switch_to(app: &AppHandle, label: &str) {
@@ -537,7 +692,7 @@ fn open_settings(app: &AppHandle) {
         };
         match (connected, app.get_webview_window(MAIN)) {
             (Some(origin), Some(main)) => {
-                let _ = main.eval(shell.settings_entry.open_script(&origin));
+                let _ = main.eval(shell.settings_entry.message_script(&origin, &Message::Open));
             }
             _ => notify_setup(app, SetupEvent::SettingsRequested),
         }
@@ -593,15 +748,14 @@ impl platform::Observer for MainObserver {
     fn takes_over(&self, document: Option<&Url>, target: &Url, redirected: bool) -> bool {
         let shell = self.0.state::<Shell>();
         let origin = shell.state().origin.clone();
-        if !shell
-            .settings_entry
-            .is_reset_request(origin.as_ref(), document, target, redirected)
-        {
-            return false;
-        }
-        if let Some(origin) = origin {
-            let app = self.0.clone();
-            tauri::async_runtime::spawn(async move { reset_from_main(&app, &origin).await });
+        let request =
+            shell
+                .settings_entry
+                .request(origin.as_ref(), document, target, redirected);
+        match (origin, request) {
+            (Some(origin), Some(Ok(request))) => follow_request(&self.0, origin, request),
+            (_, Some(_)) => note(format_args!("Companion Settings sent a malformed request")),
+            (_, None) => return false,
         }
         true
     }
@@ -640,6 +794,9 @@ impl platform::Observer for MainObserver {
             Event::Ready => {
                 if let Some(credentials) = self.update_login(|login, _| login.page_ready()) {
                     on_main_thread(&self.0, move |app| submit_login(app, &credentials));
+                }
+                if self.0.state::<Shell>().state().link_failure.is_some() {
+                    show_link_failure(&self.0);
                 }
             }
         }
@@ -805,7 +962,11 @@ fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
         .center()
         .visible(visible)
         .data_directory(shell.paths.main_profile())
-        .initialization_script(shell.settings_entry.script(origin))
+        .initialization_script(
+            shell
+                .settings_entry
+                .script(origin, shell.local_settings.offers_mappings(origin)),
+        )
         // Tauri's handler would send local file paths to the page and break HTML file drops.
         .disable_drag_drop_handler()
         // Companion offers its own saved login, and two password managers would compete.
@@ -861,6 +1022,7 @@ mod tests {
 
     use super::*;
     use crate::activation::Outcome;
+    use crate::open_locally::failure::Failure;
     use crate::test_dir::TempDir;
 
     fn configured(dir: &TempDir) -> (Shell, Activations) {
@@ -1061,6 +1223,97 @@ mod tests {
         let state = shell.setup_state();
         assert!(!state.resetting && state.leftovers.is_some());
         assert_blocked(&shell, &activations);
+    }
+
+    fn notice(failure: Failure) -> Notice {
+        failure.notice()
+    }
+
+    #[test]
+    fn a_failed_link_is_shown_once_in_main_on_the_configured_origin() {
+        let dir = TempDir::new("shell-link-main");
+        let (shell, _) = configured(&dir);
+        shell.state().phase = Phase::Connected;
+        let page = Url::parse("https://cc.example/projects/1").unwrap();
+        assert!(shell.link_failure_for_main(Some(&page)).is_none());
+
+        assert!(shell.record_link_failure(notice(Failure::NotFound), true));
+        assert!(shell.record_link_failure(notice(Failure::NotAFile), false));
+        // Neither another site nor the hidden setup may take it.
+        for other in ["https://evil.example/", "http://cc.example/", "about:blank"] {
+            let other = Url::parse(other).unwrap();
+            assert!(shell.link_failure_for_main(Some(&other)).is_none());
+        }
+        assert!(shell.link_failure_for_main(None).is_none());
+        assert!(shell.link_failure_for_setup().is_none());
+
+        let (origin, shown, external) = shell.link_failure_for_main(Some(&page)).unwrap();
+        assert_eq!(origin.to_string(), "https://cc.example");
+        assert_eq!(shown, notice(Failure::NotAFile), "only the latest");
+        assert!(!external);
+        assert!(shell.link_failure_for_main(Some(&page)).is_none());
+    }
+
+    #[test]
+    fn only_a_failed_link_from_another_app_brings_the_window_in_use_forward_once() {
+        let dir = TempDir::new("shell-link-external");
+        let (shell, _) = configured(&dir);
+        let page = Url::parse("https://cc.example/").unwrap();
+        let other = Url::parse("https://evil.example/").unwrap();
+        assert!(!shell.setup_comes_forward());
+        shell.record_link_failure(notice(Failure::NotFound), false);
+        assert!(!shell.setup_comes_forward());
+        shell.record_link_failure(notice(Failure::NotFound), true);
+        assert!(shell.setup_comes_forward());
+        assert!(!shell.setup_comes_forward());
+        assert!(shell.link_failure_for_setup().is_some(), "it still shows it");
+
+        shell.state().phase = Phase::Connected;
+        for external in [true, false] {
+            shell.record_link_failure(notice(Failure::NotFound), external);
+            // Not while the failure can't be shown, and then not in the hidden setup.
+            assert!(shell.link_failure_for_main(Some(&other)).is_none());
+            assert!(!shell.setup_comes_forward());
+            let shown = shell.link_failure_for_main(Some(&page)).unwrap();
+            assert_eq!(shown.2, external);
+        }
+    }
+
+    #[test]
+    fn without_main_a_failed_link_is_shown_in_setup_and_not_again_later() {
+        let dir = TempDir::new("shell-link-setup");
+        let (shell, _) = configured(&dir);
+        let page = Url::parse("https://cc.example/").unwrap();
+        shell.record_link_failure(notice(Failure::NotFound), true);
+        assert!(shell.link_failure_for_main(Some(&page)).is_none());
+        let first = shell.link_failure_for_setup().unwrap();
+        assert_eq!(first.1, notice(Failure::NotFound));
+        assert_eq!(shell.link_failure_for_setup(), Some(first));
+        // The same failure again is a new one.
+        shell.record_link_failure(notice(Failure::NotFound), true);
+        assert_ne!(shell.link_failure_for_setup().unwrap().0, first.0);
+        shell.state().phase = Phase::Connected;
+        assert!(shell.link_failure_for_main(Some(&page)).is_none());
+
+        // While connecting it waits for whichever window comes next.
+        shell.state().phase = Phase::Idle;
+        let _attempt = shell.begin_connecting().unwrap();
+        shell.record_link_failure(notice(Failure::NotAFolder), true);
+        assert!(shell.link_failure_for_setup().is_none());
+        assert!(shell.link_failure_for_main(Some(&page)).is_none());
+        shell.state().phase = Phase::Connected;
+        assert!(shell.link_failure_for_main(Some(&page)).is_some());
+    }
+
+    #[test]
+    fn a_reset_forgets_failed_links() {
+        let dir = TempDir::new("shell-link-reset");
+        let (shell, activations) = configured(&dir);
+        shell.record_link_failure(notice(Failure::NotFound), true);
+        shell.begin_reset(&activations).unwrap();
+        assert!(!shell.record_link_failure(notice(Failure::NotFound), true));
+        assert!(shell.end_reset(&activations, Vec::new()));
+        assert!(shell.link_failure_for_setup().is_none());
     }
 
     #[test]

@@ -6,9 +6,23 @@ use tauri::{AppHandle, Manager};
 
 use crate::activation::{Activation, Activations, Kind, Outcome, Rejection, Source};
 use crate::diagnostics::note;
+use crate::open_locally::OpenLocally;
 
 /// Returns whether the user has to finish setup or a reset before links work.
 pub fn deliver(app: &AppHandle, source: Source, link: Result<Activation, Rejection>) -> bool {
+    route(&app.state::<Activations>(), source, link, |activation| {
+        dispatch(app, activation, source.is_external());
+    })
+}
+
+/// The part of [`deliver`] that is the same for every source: `start` is only called for a
+/// link that may be acted on now.
+pub fn route(
+    activations: &Activations,
+    source: Source,
+    link: Result<Activation, Rejection>,
+    start: impl FnOnce(Activation),
+) -> bool {
     let activation = match link {
         Ok(activation) => activation,
         Err(rejection) => {
@@ -17,13 +31,10 @@ pub fn deliver(app: &AppHandle, source: Source, link: Result<Activation, Rejecti
         }
     };
     let label = activation.to_string();
-    let outcome = app
-        .state::<Activations>()
-        .accept(activation, Instant::now());
-    match outcome {
+    match activations.accept(activation, Instant::now()) {
         Outcome::Dispatch(activation) => {
             note(format_args!("link from {source:?} accepted: {label}"));
-            dispatch(activation);
+            start(activation);
             false
         }
         Outcome::Held => {
@@ -44,24 +55,24 @@ pub fn deliver(app: &AppHandle, source: Source, link: Result<Activation, Rejecti
 /// Acts on links from now on, starting with those that waited for setup.
 pub fn open(app: &AppHandle) {
     for activation in app.state::<Activations>().open(Instant::now()) {
-        dispatch(activation);
+        // Until then there was no page in view that the user could have clicked in.
+        dispatch(app, activation, true);
     }
 }
 
 /// Every link runs in its own task, so that neither WebView event handlers nor other links
 /// wait for it. Handlers that block have to use `spawn_blocking`.
-fn dispatch(activation: Activation) {
-    tauri::async_runtime::spawn(async move {
-        match activation.kind() {
-            Kind::OpenLocally => open_locally(activation).await,
-            Kind::SocialPoster => social_poster(activation).await,
+///
+/// `external` as in [`Source::is_external`].
+fn dispatch(app: &AppHandle, activation: Activation, external: bool) {
+    match activation.kind() {
+        Kind::OpenLocally => {
+            app.state::<OpenLocally>().start(activation, external);
         }
-    });
-}
-
-/// Opening files and folders is not available yet.
-async fn open_locally(activation: Activation) {
-    note(format_args!("Open locally received {activation}"));
+        Kind::SocialPoster => {
+            tauri::async_runtime::spawn(social_poster(activation));
+        }
+    }
 }
 
 /// Social Poster is not available yet. Several sessions may run at the same time.

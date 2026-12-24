@@ -1,11 +1,11 @@
 //! Persisted installation address.
 
-use std::io::{self, Write};
 use std::path::Path;
-use std::{fs, process};
+use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::files::{self, Access};
 use crate::origin::InstallOrigin;
 
 const VERSION: u32 = 1;
@@ -42,58 +42,12 @@ pub fn load(path: &Path) -> Loaded {
 
 /// Replaces the config in one step, so an interrupted save leaves the old file intact.
 pub fn save(path: &Path, origin: &InstallOrigin) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(directory)?;
     let contents = serde_json::to_vec_pretty(&ConfigFile {
         version: VERSION,
         install_origin: origin.to_string(),
     })?;
 
-    let temporary = path.with_extension(format!("json.{}.tmp", process::id()));
-    let result = write_synced(&temporary, &contents).and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-/// Deletes the config and what interrupted saves left behind. Other files stay.
-pub fn remove(path: &Path) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let entries = match fs::read_dir(directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    let mut result = Ok(());
-    for entry in entries {
-        let found = entry?.path();
-        if (found == path || is_temporary(path, &found))
-            && let Err(error) = fs::remove_file(&found)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            result = Err(error);
-        }
-    }
-    result
-}
-
-/// Whether [`save`] of any process could have created `path` for `config`.
-fn is_temporary(config: &Path, path: &Path) -> bool {
-    let process = path
-        .extension()
-        .filter(|extension| *extension == "tmp")
-        .and_then(|_| Path::new(path.file_stem()?).extension())
-        .and_then(|process| process.to_str());
-    process.is_some_and(|process| {
-        process.bytes().all(|byte| byte.is_ascii_digit())
-            && path == config.with_extension(format!("json.{process}.tmp"))
-    })
-}
-
-fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(contents)?;
-    file.sync_all()
+    files::replace(path, &contents, Access::Default)
 }
 
 #[cfg(test)]

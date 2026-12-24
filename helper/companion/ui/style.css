@@ -117,6 +117,32 @@ button[aria-disabled='true'] {
   background: var(--notice);
 }
 
+/* Above a page of any length, without moving what the user is doing below. */
+#link-failure {
+  position: sticky;
+  top: 0.75rem;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+  border-color: var(--error);
+  background: var(--background);
+}
+
+#link-failure-text {
+  flex: 1;
+  min-width: 0;
+}
+
+#link-failure-text p {
+  margin: 0;
+}
+
+#link-failure button {
+  padding: 0.25rem 0.75rem;
+}
+
 #companion {
   margin-top: 1.5rem;
   padding-top: 1.5rem;

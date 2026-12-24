@@ -54,6 +54,16 @@ pub enum Source {
     SecondLaunch,
 }
 
+impl Source {
+    /// Whether another app followed the link, so that Companion may not be in view.
+    pub fn is_external(self) -> bool {
+        match self {
+            Self::Page => false,
+            Self::Startup | Self::SecondLaunch => true,
+        }
+    }
+}
+
 /// A link with a supported scheme and shape. Its parameters are not validated yet.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Activation {
@@ -84,7 +94,15 @@ impl Activation {
             .ok_or(Rejection::UnsupportedScheme)?;
 
         // The URL parser would drop or repair these characters instead of refusing them.
-        if link.len() > MAX_LENGTH || link.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        if link.len() > MAX_LENGTH || !link.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Rejection::Malformed);
+        }
+        // It would also resolve `open/x/..` and accept an empty user name or port.
+        let address = link.split('?').next().unwrap_or(link);
+        let host = address
+            .split_once("://")
+            .map(|(_, rest)| rest.strip_suffix('/').unwrap_or(rest));
+        if host != Some(kind.action()) {
             return Err(Rejection::Malformed);
         }
         let url = Url::parse(link).map_err(|_| Rejection::Malformed)?;
@@ -105,6 +123,11 @@ impl Activation {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Contains private data, so it must not be logged or shown.
+    pub fn query(&self) -> &str {
+        &self.query
     }
 }
 
