@@ -1,0 +1,323 @@
+use std::rc::Rc;
+
+use tauri::Url;
+use tauri::webview::PlatformWebview;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    ServerCertificateErrorDetectedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+};
+use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN, VK_SHIFT,
+};
+use windows::core::{Interface, PWSTR, Result, w};
+
+use super::{Event, Observer};
+use crate::connection::{LoadFailure, LoadOutcome};
+use crate::diagnostics::note;
+use crate::guard;
+use crate::login::Credentials;
+
+/// Far more than CreatorCrate's login form needs.
+const MAX_FORM_LENGTH: usize = 64 * 1024;
+
+/// Must run on the main thread in the same turn that created the WebView, before the
+/// message loop can deliver the first navigation result.
+pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()> {
+    let observer = Rc::new(observer);
+    unsafe {
+        let core = webview.controller().CoreWebView2()?;
+
+        let settings = core.Settings()?.cast::<ICoreWebView2Settings4>()?;
+        // WebView2's own error page would flash up before recovery replaces it.
+        settings.SetIsBuiltInErrorPageEnabled(false)?;
+        settings.SetIsPasswordAutosaveEnabled(false)?;
+        let (mut passwords, mut forms) = (true.into(), true.into());
+        settings.IsPasswordAutosaveEnabled(&mut passwords)?;
+        settings.IsGeneralAutofillEnabled(&mut forms)?;
+        note(format_args!(
+            "WebView2 password saving: {}, form autofill: {}",
+            passwords.as_bool(),
+            forms.as_bool()
+        ));
+
+        // The default action shows a warning page that lets the user continue to the
+        // unverified server. Cancelling removes that choice.
+        core.cast::<ICoreWebView2_14>()?
+            .add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+
+        let requests = observer.clone();
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let target = text(|value| args.Uri(value))?;
+                let (mut id, mut redirected) = (0, Default::default());
+                args.NavigationId(&mut id)?;
+                args.IsRedirected(&mut redirected)?;
+                let redirected = redirected.as_bool();
+                let document = source(&sender)?;
+                match Url::parse(&target) {
+                    // wry's handler ran before this one and can't undo the refusal.
+                    Ok(url) if requests.takes_over(document.as_ref(), &url, redirected) => {
+                        return args.SetCancel(true);
+                    }
+                    Ok(_) => {}
+                    // Tauri allows addresses it can't parse without asking its handler.
+                    Err(_) => args.SetCancel(true)?,
+                }
+                requests.on_event(Event::Requested {
+                    id,
+                    document,
+                    target,
+                    redirected,
+                });
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+
+        // Refusing a top-level navigation already keeps its address from the operating
+        // system. Frames don't raise that event, so this covers them.
+        core.cast::<ICoreWebView2_18>()?
+            .add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        let target = text(|value| args.Uri(value))?;
+                        if !Url::parse(&target).is_ok_and(|url| guard::main_may_navigate(&url)) {
+                            args.SetCancel(true)?;
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+
+        // Navigation events don't tell the HTTP method. The filters keep every other
+        // request out of this handler.
+        for filter in [w!("*/login"), w!("*/logout")] {
+            core.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)?;
+        }
+        let forms = observer.clone();
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let request = args.Request()?;
+                let target = Url::parse(&text(|value| request.Uri(value))?);
+                let (Ok(target), "POST") = (target, text(|value| request.Method(value))?.as_str())
+                else {
+                    return Ok(());
+                };
+                let readable = forms.may_read_credentials(&target);
+                forms.on_event(Event::Submitted { target });
+                if readable && let Some(credentials) = credentials(&request.Content()?)? {
+                    forms.on_event(Event::Credentials(credentials));
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                observer.on_event(Event::Ended {
+                    id,
+                    url: source(&sender)?,
+                    outcome: outcome(&args)?,
+                });
+                observer.on_event(Event::Ready);
+                Ok(())
+            })),
+            &mut 0,
+        )
+    }
+}
+
+/// WebView2 keeps the session in a process of its own that ends with the window, and holds
+/// its files open until then. Deleting them is therefore enough.
+pub fn forget_session(done: impl FnOnce(bool) + Send + 'static) {
+    done(true);
+}
+
+pub fn on_settings_shortcut(
+    webview: &PlatformWebview,
+    activated: impl Fn() + 'static,
+) -> Result<()> {
+    unsafe {
+        webview.controller().add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+                let pressed = |key: VIRTUAL_KEY| GetKeyState(key.0.into()) < 0;
+                // AltGr counts as Ctrl+Alt and types characters.
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && key == u32::from(VK_OEM_COMMA.0)
+                    && pressed(VK_CONTROL)
+                    && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(pressed)
+                {
+                    args.SetHandled(true)?;
+                    activated();
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )
+    }
+}
+
+fn text(read: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
+    let mut value = PWSTR::null();
+    read(&mut value)?;
+    Ok(take_pwstr(value))
+}
+
+fn source(view: &ICoreWebView2) -> Result<Option<Url>> {
+    let source = text(|value| unsafe { view.Source(value) })?;
+    Ok(Url::parse(&source).ok())
+}
+
+/// Reads a submitted form and rewinds it, so that the server still receives it whole.
+fn credentials(body: &IStream) -> Result<Option<Credentials>> {
+    let mut form = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let mut read = 0;
+        unsafe {
+            body.Read(
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                Some(&mut read),
+            )
+            .ok()?;
+        }
+        if read == 0 || form.len() > MAX_FORM_LENGTH {
+            break;
+        }
+        form.extend_from_slice(&buffer[..read as usize]);
+    }
+    unsafe { body.Seek(0, STREAM_SEEK_SET, None)? };
+    Ok(Credentials::from_fields(url::form_urlencoded::parse(&form)))
+}
+
+fn outcome(args: &ICoreWebView2NavigationCompletedEventArgs) -> Result<LoadOutcome> {
+    unsafe {
+        let mut http_status = 0;
+        args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?
+            .HttpStatusCode(&mut http_status)?;
+        let mut succeeded = Default::default();
+        args.IsSuccess(&mut succeeded)?;
+        let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        args.WebErrorStatus(&mut error)?;
+        Ok(classify(succeeded.as_bool(), http_status, error))
+    }
+}
+
+fn classify(
+    succeeded: bool,
+    http_status: i32,
+    error: COREWEBVIEW2_WEB_ERROR_STATUS,
+) -> LoadOutcome {
+    let status = u16::try_from(http_status).ok().filter(|s| *s != 0);
+    if succeeded {
+        return LoadOutcome::Responded(status);
+    }
+    #[allow(non_upper_case_globals)]
+    let failure = match error {
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => return LoadOutcome::Cancelled,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => LoadFailure::Certificate,
+        // WebView2 also marks 4xx and 5xx answers as unsuccessful.
+        _ if status.is_some() => return LoadOutcome::Responded(status),
+        COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => LoadFailure::Offline,
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => LoadFailure::HostNotFound,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => LoadFailure::Unreachable,
+        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => LoadFailure::TimedOut,
+        _ => LoadFailure::Unexpected,
+    };
+    LoadOutcome::Failed(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_webview2_results() {
+        use LoadFailure::*;
+        for (error, expected) in [
+            (COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED, Offline),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+                HostNotFound,
+            ),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT, Unreachable),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+                Unreachable,
+            ),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET, Unreachable),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, TimedOut),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED, Certificate),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+                Certificate,
+            ),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+                Certificate,
+            ),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED, Certificate),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, Unexpected),
+        ] {
+            assert_eq!(classify(false, 0, error), LoadOutcome::Failed(expected));
+        }
+    }
+
+    #[test]
+    fn http_error_pages_count_as_answers_but_certificate_errors_never_do() {
+        assert_eq!(
+            classify(false, 404, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN),
+            LoadOutcome::Responded(Some(404))
+        );
+        assert_eq!(
+            classify(
+                false,
+                200,
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+            ),
+            LoadOutcome::Failed(LoadFailure::Certificate)
+        );
+        assert_eq!(
+            classify(false, 0, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED),
+            LoadOutcome::Cancelled
+        );
+    }
+}

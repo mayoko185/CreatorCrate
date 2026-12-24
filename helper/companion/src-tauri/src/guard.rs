@@ -1,0 +1,180 @@
+//! Privilege boundary between the remote `main` window and Companion's local one.
+
+use tauri::Url;
+
+use crate::origin::InstallOrigin;
+
+/// Shows the CreatorCrate server. Holds no Tauri capability.
+pub const MAIN: &str = "main";
+/// Shows Companion's bundled UI: setup, connection recovery and the progress of a reset.
+pub const SETUP: &str = "setup";
+
+/// Whether `url` belongs to Companion's own bundled UI.
+///
+/// WebView2 cannot serve custom schemes as secure origins, so Tauri maps `tauri://` to
+/// `http://tauri.localhost` there.
+pub fn is_local_ui(url: &Url) -> bool {
+    let (scheme, host) = if cfg!(windows) {
+        ("http", "tauri.localhost")
+    } else {
+        ("tauri", "localhost")
+    };
+    url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none()
+}
+
+/// Hosts that Tauri answers inside the app instead of over the network.
+pub fn is_reserved_host(host: &str) -> bool {
+    ["tauri", "ipc", "asset"]
+        .iter()
+        .any(|name| host.strip_suffix(".localhost") == Some(name))
+}
+
+/// Whether a WebView shows `url` itself instead of passing it to another application.
+pub fn is_web_page(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "about" | "blob" | "data")
+}
+
+/// `main` may browse the web but never Companion's own pages or local files.
+///
+/// `mailto:` is the only address other applications may receive, because notes can contain
+/// such links. Companion handles its own protocol links itself and drops all others.
+pub fn main_may_navigate(url: &Url) -> bool {
+    (is_web_page(url) || url.scheme() == "mailto")
+        && !url.host_str().is_some_and(is_reserved_host)
+}
+
+/// Whether a protocol link followed in `main` may be acted on.
+///
+/// `document` is the page shown at that moment. A redirect can come from any server the
+/// navigation passed through, so the page shown doesn't vouch for its target.
+pub fn page_may_activate(
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+    redirected: bool,
+) -> bool {
+    match (origin, document) {
+        (Some(origin), Some(document)) => !redirected && origin.is_origin_of(document),
+        _ => false,
+    }
+}
+
+/// Authorises a command by the window that called it and the page shown there. Only `setup`
+/// has any.
+///
+/// This repeats what the Tauri capability already enforces so that a capability mistake
+/// alone cannot expose a command to a remote page.
+pub fn is_authorized_caller(label: &str, url: &Url) -> bool {
+    label == SETUP && is_local_ui(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(value: &str) -> Url {
+        Url::parse(value).unwrap()
+    }
+
+    fn local() -> Url {
+        url(if cfg!(windows) {
+            "http://tauri.localhost/index.html"
+        } else {
+            "tauri://localhost/index.html"
+        })
+    }
+
+    const REMOTE: [&str; 14] = [
+        "https://cc.example/",
+        "http://localhost/",
+        "http://localhost:3000/",
+        "https://tauri.localhost/",
+        "http://tauri.localhost:8080/",
+        "http://tauri.localhost.evil.example/",
+        "http://evil.tauri.localhost/",
+        "about:blank",
+        "data:text/html,hi",
+        "file:///C:/Windows/win.ini",
+        "javascript:alert(1)",
+        "creatorcrate-open://open?v=2",
+        "asset://localhost/secret",
+        "mailto:someone@cc.example",
+    ];
+
+    #[test]
+    fn the_local_window_rejects_every_other_address() {
+        assert!(is_local_ui(&local()));
+        for value in REMOTE {
+            assert!(!is_local_ui(&url(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn only_setup_may_call_commands() {
+        assert!(is_authorized_caller(SETUP, &local()));
+        for label in [SETUP, MAIN, "settings", "other", ""] {
+            if label != SETUP {
+                assert!(!is_authorized_caller(label, &local()), "{label}");
+            }
+            for value in REMOTE {
+                assert!(
+                    !is_authorized_caller(label, &url(value)),
+                    "{label} from {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn main_cannot_open_companion_pages_or_local_files() {
+        for value in [
+            "http://tauri.localhost/index.html",
+            "https://tauri.localhost/",
+            "http://ipc.localhost/save_install_url",
+            "http://asset.localhost/C:/secret",
+            "tauri://localhost/",
+            "asset://localhost/secret",
+            "file:///C:/Windows/win.ini",
+            "creatorcrate-open://open?v=2",
+            "creatorcrate-social://prepare?v=2",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+        ] {
+            assert!(!main_may_navigate(&url(value)), "{value}");
+        }
+        for value in [
+            "https://cc.example/projects",
+            "http://localhost:3000/",
+            "about:blank",
+            "blob:https://cc.example/1",
+            "mailto:someone@cc.example",
+        ] {
+            assert!(main_may_navigate(&url(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn only_the_configured_origin_may_activate_protocol_links() {
+        let origin = InstallOrigin::parse("https://cc.example").unwrap();
+        let page = url("https://cc.example/projects/1?tab=files");
+        assert!(page_may_activate(Some(&origin), Some(&page), false));
+        assert!(!page_may_activate(Some(&origin), Some(&page), true));
+        assert!(!page_may_activate(Some(&origin), None, false));
+        assert!(!page_may_activate(None, Some(&page), false));
+        for value in REMOTE.into_iter().chain([
+            "https://evil.example/",
+            "http://cc.example/",
+            "https://cc.example:8443/",
+            "https://sub.cc.example/",
+            "https://cc.example.evil.example/",
+            "https://cc.example@evil.example/",
+        ]) {
+            if value == "https://cc.example/" {
+                continue;
+            }
+            assert!(
+                !page_may_activate(Some(&origin), Some(&url(value)), false),
+                "{value}"
+            );
+        }
+    }
+}

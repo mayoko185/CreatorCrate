@@ -1,0 +1,64 @@
+//! Reports what happens to the top-level page in `main`.
+//!
+//! Tauri's own events leave out what Companion needs: which page a navigation came from,
+//! whether a server redirected it, its HTTP method and how it ended. Each platform module
+//! observes its native WebView directly and exposes the same `observe`. Tauri's navigation
+//! handler still decides what `main` may load, except for navigations Companion acts on
+//! itself.
+//!
+//! `on_settings_shortcut` calls back when Ctrl+, is pressed while the WebView has keyboard
+//! focus. The page never receives that key.
+//!
+//! `forget_session` clears what `main` left in memory after it closed. It must run on the
+//! main thread, and calls back with whether nothing is left.
+
+use tauri::Url;
+
+use crate::connection::LoadOutcome;
+use crate::login::Credentials;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+pub use linux::{forget_session, observe, on_settings_shortcut};
+#[cfg(windows)]
+pub use windows::{forget_session, observe, on_settings_shortcut};
+
+/// Events arrive on the main thread, inside a WebView event handler.
+pub enum Event {
+    /// A page or link is about to be opened, or its server redirected to `target`.
+    /// Refused navigations are reported too.
+    Requested {
+        /// Stays the same across redirects.
+        id: u64,
+        /// The page shown at this moment.
+        document: Option<Url>,
+        /// Not parsed, because it may not be a valid URL.
+        target: String,
+        redirected: bool,
+    },
+    /// The latest navigation sends a form with POST.
+    Submitted { target: Url },
+    /// The login form being sent, if [`Observer::may_read_credentials`] allowed reading it.
+    Credentials(Credentials),
+    /// The server answered navigation `id`, or it failed.
+    Ended {
+        id: u64,
+        url: Option<Url>,
+        outcome: LoadOutcome,
+    },
+    /// The latest document has been parsed.
+    Ready,
+}
+
+pub trait Observer: 'static {
+    /// Asked before anything else about a top-level navigation. If Companion acts on it,
+    /// the WebView has to cancel it, which leaves the page shown as it is.
+    fn takes_over(&self, document: Option<&Url>, target: &Url, redirected: bool) -> bool;
+    fn on_event(&self, event: Event);
+    /// Asked before form fields sent from or to `page` are read.
+    fn may_read_credentials(&self, page: &Url) -> bool;
+}

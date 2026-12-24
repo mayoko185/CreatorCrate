@@ -1,0 +1,12 @@
+{
+  "identifier": "setup",
+  "description": "Local window for setup, connection recovery and unfinished resets. The main window shows remote pages and must never be listed in any capability.",
+  "local": true,
+  "windows": ["setup"],
+  "permissions": [
+    "allow-get-setup-state",
+    "allow-save-install-url",
+    "allow-retry-connection",
+    "allow-reset-app"
+  ]
+}

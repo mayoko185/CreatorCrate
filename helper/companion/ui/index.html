@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CreatorCrate Companion</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="setup.js" type="module"></script>
+  </head>
+  <body>
+    <main>
+      <form id="setup" novalidate hidden>
+        <h1>Connect to CreatorCrate</h1>
+        <p id="notice" class="notice" hidden>
+          Your saved settings couldn’t be read. Enter your CreatorCrate address to continue.
+        </p>
+        <label for="url">CreatorCrate install URL</label>
+        <input id="url" type="text" inputmode="url" autocomplete="off" autocapitalize="none"
+          spellcheck="false" required aria-describedby="hint status">
+        <p id="hint" class="hint">For example: https://creatorcrate.example or http://192.168.1.20:3000</p>
+        <button id="connect" type="submit">Connect</button>
+      </form>
+
+      <section id="recovery" aria-labelledby="failure-title" hidden>
+        <h1 id="failure-title"></h1>
+        <p id="failure-message"></p>
+        <div class="actions">
+          <button id="retry" type="button" aria-describedby="failure-title failure-message">Retry</button>
+          <button id="change" type="button" class="secondary">Change Install URL</button>
+        </div>
+      </section>
+
+      <section id="resetting" aria-labelledby="resetting-title" hidden>
+        <h1 id="resetting-title" tabindex="-1">Reset app</h1>
+      </section>
+
+      <section id="unfinished" aria-labelledby="unfinished-title" hidden>
+        <h1 id="unfinished-title">Reset incomplete</h1>
+        <div id="unfinished-details" class="error" role="alert"></div>
+        <p>Another program may be using these files, or Companion may not be allowed to delete them. Close other programs that could be using them, then retry. If that doesn’t help, restart your computer and open Companion again.</p>
+        <p>Until the reset is finished, Companion won’t open CreatorCrate.</p>
+        <button id="retry-reset" type="button" aria-describedby="unfinished-details">Retry reset</button>
+      </section>
+
+      <p id="status" role="status" aria-live="polite"></p>
+
+      <section id="companion" aria-labelledby="companion-title" hidden>
+        <h2 id="companion-title">Companion Settings</h2>
+        <dl>
+          <dt>CreatorCrate install URL</dt>
+          <dd id="install-url"></dd>
+          <dt>Companion version</dt>
+          <dd id="version"></dd>
+        </dl>
+        <h3>Reset app</h3>
+        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+        <div id="reset-error" class="error" role="alert"></div>
+        <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
+      </section>
+    </main>
+
+    <dialog id="reset-dialog" role="alertdialog" aria-modal="true" aria-labelledby="reset-dialog-title" aria-describedby="reset-dialog-text">
+      <h2 id="reset-dialog-title">Reset Companion?</h2>
+      <div id="reset-dialog-text">
+        <p>This removes from this computer:</p>
+        <ul>
+          <li>The saved CreatorCrate install URL</li>
+          <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
+        </ul>
+        <p>CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>
+        <p>Data on the server and your original project files stay as they are.</p>
+      </div>
+      <div class="actions">
+        <button id="reset-cancel" type="button" class="secondary" autofocus>Cancel</button>
+        <button id="reset-confirm" type="button">Confirm reset</button>
+      </div>
+    </dialog>
+  </body>
+</html>
