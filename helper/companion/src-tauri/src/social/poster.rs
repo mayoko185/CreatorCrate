@@ -15,6 +15,7 @@ use super::transport::{Cancellation, Lookup, system_lookup};
 use super::trust::TrustStore;
 use crate::activation::Activation;
 use crate::diagnostics::note;
+use crate::lifecycle::Work;
 use crate::paths::Paths;
 use crate::reset;
 
@@ -96,19 +97,20 @@ impl SocialPoster {
         *self.0.presenter.lock().unwrap() = Some(presenter);
     }
 
-    /// Acts on a link without making the caller or other sessions wait.
-    pub fn start(&self, activation: Activation) -> JoinHandle<()> {
+    /// Acts on a link without making the caller or other sessions wait. `work` ends once there is
+    /// a window, which then keeps Companion running, or once it is clear that there won't be one.
+    pub fn start(&self, activation: Activation, work: Work) -> JoinHandle<()> {
         let this = self.clone();
-        spawn_blocking(move || this.run(Request::parse(&activation)))
+        spawn_blocking(move || this.run(Request::parse(&activation), work))
     }
 
     /// Tells the user about a Social Poster link that is too damaged to be an [`Activation`].
-    pub fn refuse_damaged(&self) -> JoinHandle<()> {
+    pub fn refuse_damaged(&self, work: Work) -> JoinHandle<()> {
         let this = self.clone();
-        spawn_blocking(move || this.run(Err(LinkError::MalformedParameter)))
+        spawn_blocking(move || this.run(Err(LinkError::MalformedParameter), work))
     }
 
-    fn run(&self, request: Result<Request, LinkError>) {
+    fn run(&self, request: Result<Request, LinkError>, work: Work) {
         let registration = self.0.sessions.register();
         // A reset may have begun since the link was accepted. From here on it would find the
         // session itself.
@@ -136,6 +138,7 @@ impl SocialPoster {
             }
             return;
         }
+        drop(work);
         match request {
             Ok(request) => session::run(&self.0.services, &*presenter, registration, &request),
             Err(failure) => presenter.failed(registration.id(), failure, None),
@@ -155,25 +158,30 @@ impl SocialPoster {
         }
     }
 
+    /// Waits until all sessions have ended, but not longer than `patience`. Returns whether they
+    /// have. Without a window, all they do is tell their servers that they are cancelled.
+    pub fn wind_down(&self, patience: Duration) -> bool {
+        let (sessions, changed) = &*self.0.sessions.0;
+        let sessions = sessions.lock().unwrap();
+        let (sessions, _) =
+            changed.wait_timeout_while(sessions, patience, |it| !it.is_empty()).unwrap();
+        sessions.is_empty()
+    }
+
     /// Ends all sessions for a reset and waits until none uses a file any more and all windows
     /// are gone, but not longer than `patience`. Returns whether that is so. If not, the next
     /// call tries again with everything that is left. New links have to be blocked before.
     pub fn stop_all(&self, patience: Duration) -> bool {
         let until = Instant::now() + patience;
-        let (sessions, changed) = &*self.0.sessions.0;
         // Cancelling only closes connections. It never waits for a session.
-        for cancellation in sessions.lock().unwrap().values() {
+        for cancellation in self.0.sessions.0.0.lock().unwrap().values() {
             cancellation.cancel();
         }
         let presenter = self.0.presenter.lock().unwrap().clone();
         if let Some(presenter) = &presenter {
             presenter.close_all();
         }
-        let left = until.saturating_duration_since(Instant::now());
-        let sessions = sessions.lock().unwrap();
-        let (sessions, _) = changed.wait_timeout_while(sessions, left, |it| !it.is_empty()).unwrap();
-        let ended = sessions.is_empty();
-        drop(sessions);
+        let ended = self.wind_down(until.saturating_duration_since(Instant::now()));
         // Only now, because a session may have got its window while it was ending.
         let all_closed = || presenter.as_ref().is_none_or(|presenter| presenter.all_closed());
         let mut closed = all_closed();

@@ -12,6 +12,7 @@ use tauri::async_runtime::{JoinHandle, spawn_blocking};
 use crate::activation::Activation;
 use crate::diagnostics::note;
 use crate::files;
+use crate::lifecycle::Work;
 use crate::paths::Paths;
 use crate::reset;
 
@@ -73,10 +74,14 @@ impl OpenLocally {
     }
 
     /// Acts on a link without making the caller or other links wait. `external` says
-    /// whether another app followed it, and only matters if it fails.
-    pub fn start(&self, activation: Activation, external: bool) -> JoinHandle<()> {
+    /// whether another app followed it, and only matters if it fails. `work` ends once the link
+    /// has worked or its failure was reported.
+    pub fn start(&self, activation: Activation, external: bool, work: Work) -> JoinHandle<()> {
         let this = self.clone();
-        spawn_blocking(move || this.run(&activation, external))
+        spawn_blocking(move || {
+            this.run(&activation, external);
+            drop(work);
+        })
     }
 
     fn run(&self, activation: &Activation, external: bool) {
@@ -214,7 +219,9 @@ mod tests {
     use crate::activation::{Activations, from_arguments};
     use crate::activation::Source::{self, Page, SecondLaunch, Startup};
     use crate::diagnostics::logged;
+    use crate::alert::Alerts;
     use crate::dispatch::route;
+    use crate::lifecycle::{Lifecycle, Verdict};
     use crate::test_dir::TempDir;
 
     const LIMIT: Duration = Duration::from_secs(20);
@@ -297,7 +304,8 @@ mod tests {
             };
             let mut started = None;
             route(&self.activations, source, activation, |activation| {
-                started = Some(self.open_locally.start(activation, source.is_external()));
+                let external = source.is_external();
+                started = Some(self.open_locally.start(activation, external, Work::unobserved()));
             });
             started
         }
@@ -381,7 +389,7 @@ mod tests {
         for source in [Page, Startup, SecondLaunch] {
             assert!(setup.deliver(source, &link(r"D:\Art", 0)).is_none());
         }
-        block_on(setup.open_locally.start(accepted, true)).unwrap();
+        block_on(setup.open_locally.start(accepted, true, Work::unobserved())).unwrap();
         assert_eq!(setup.launched.try_iter().count(), 0);
         assert_eq!(setup.notices.try_iter().count(), 0);
         assert_eq!(
@@ -527,5 +535,49 @@ mod tests {
             }
         });
         assert_eq!(setup.open_locally.mappings().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_link_without_a_window_keeps_companion_running_until_it_has_worked() {
+        let setup = setup("open-alone", anywhere, Ok(()));
+        let lifecycle = Lifecycle::default();
+        lifecycle.started();
+        let activation = Activation::parse(&link(r"D:\slow", 0)).unwrap();
+        let running = setup.open_locally.start(activation, true, lifecycle.begin());
+        assert_eq!(lifecycle.ask_to_end(false, false), Verdict::Stay);
+        setup.release.send(()).unwrap();
+        block_on(running).unwrap();
+        assert_eq!(lifecycle.ask_to_end(false, false), Verdict::End);
+    }
+
+    /// On Linux without a mapping, the most likely failure of a first link.
+    #[test]
+    fn a_failure_without_a_window_keeps_companion_running_until_it_is_dismissed() {
+        const SECRET: &str = "Zq7PrivateClient";
+        fn unmapped(_: &Paths, _: &WindowsPath, _: Mode) -> Result<PathBuf, Failure> {
+            Err(Failure::NoMapping)
+        }
+        let setup = setup("open-alone-failed", unmapped, Ok(()));
+        let lifecycle = Lifecycle::default();
+        lifecycle.started();
+        let (sender, shown) = mpsc::channel();
+        let alerts = Alerts::with(lifecycle.clone(), move |title, text, work| {
+            sender.send((title, text, work)).unwrap();
+        });
+        setup.open_locally.on_failure(move |notice, external| {
+            assert!(external);
+            alerts.show("title", notice.standalone_text());
+        });
+        let activation = Activation::parse(&link(&format!(r"D:\{SECRET}"), 0)).unwrap();
+        block_on(setup.open_locally.start(activation, true, lifecycle.begin())).unwrap();
+
+        let (_, text, on_screen) = shown.try_recv().unwrap();
+        assert!(text.contains("add a folder mapping") && text.ends_with("Code: mapping-missing"));
+        assert!(!text.contains(SECRET) && !text.contains(r"D:\Projects"), "{text}");
+        assert!(shown.try_recv().is_err(), "only once");
+        assert_eq!(setup.launched.try_iter().count(), 0, "no path was guessed");
+        assert_eq!(lifecycle.ask_to_end(false, false), Verdict::Stay);
+        drop(on_screen);
+        assert_eq!(lifecycle.ask_to_end(false, false), Verdict::End);
     }
 }

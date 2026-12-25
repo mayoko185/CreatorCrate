@@ -7,6 +7,8 @@
     "allow-get-setup-state",
     "allow-save-install-url",
     "allow-retry-connection",
-    "allow-reset-app"
+    "allow-reset-app",
+    "allow-get-browser-link",
+    "allow-register-browser-link"
   ]
 }

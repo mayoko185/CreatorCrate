@@ -36,7 +36,7 @@ pub fn remove(path: &Path) -> io::Result<()> {
     let mut result = Ok(());
     for entry in entries {
         let found = entry?.path();
-        if (found == path || is_temporary(path, &found))
+        if belongs_to(path, &found)
             && let Err(error) = fs::remove_file(&found)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -44,6 +44,21 @@ pub fn remove(path: &Path) -> io::Result<()> {
         }
     }
     result
+}
+
+/// Whether [`remove`] would find anything. If that can't be told, it counts as found.
+pub fn exists(path: &Path) -> bool {
+    match path.parent().map(fs::read_dir) {
+        Some(Ok(mut entries)) => {
+            entries.any(|entry| entry.map_or(true, |entry| belongs_to(path, &entry.path())))
+        }
+        Some(Err(error)) => error.kind() != io::ErrorKind::NotFound,
+        None => false,
+    }
+}
+
+fn belongs_to(path: &Path, found: &Path) -> bool {
+    found == path || is_temporary(path, found)
 }
 
 fn temporary(path: &Path, process: u32) -> Option<PathBuf> {

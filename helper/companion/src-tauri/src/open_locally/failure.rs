@@ -43,6 +43,19 @@ pub struct Notice {
     pub message: &'static str,
 }
 
+impl Notice {
+    /// The text for a message outside of Companion's windows, where nothing shows the way to the
+    /// settings that the message may name.
+    pub fn standalone_text(&self) -> String {
+        let way = if self.message.contains("Companion Settings") {
+            "\n\nTo open Companion Settings, start CreatorCrate Companion, connect it to your CreatorCrate server and press Ctrl+,."
+        } else {
+            ""
+        };
+        format!("{}{way}\n\nCode: {}", self.message, self.code)
+    }
+}
+
 impl Failure {
     pub fn notice(self) -> Notice {
         let (code, message) = match self {
@@ -154,5 +167,23 @@ mod tests {
         let codes: std::collections::HashSet<_> =
             failures.iter().map(|failure| failure.notice().code).collect();
         assert_eq!(codes.len(), failures.len());
+    }
+
+    #[test]
+    fn a_message_without_a_window_explains_the_way_to_the_settings() {
+        for failure in [
+            Failure::NoMapping,
+            Failure::MappingsUnusable,
+            Failure::MappingsOverlap,
+            Failure::MountUnavailable,
+        ] {
+            let notice = failure.notice();
+            let text = notice.standalone_text();
+            assert!(text.starts_with(notice.message));
+            assert!(text.contains("press Ctrl+,."), "{text}");
+            assert!(text.ends_with(&format!("Code: {}", notice.code)));
+        }
+        let text = Failure::NotFound.notice().standalone_text();
+        assert!(!text.contains("Companion Settings") && text.ends_with("Code: not-found"));
     }
 }

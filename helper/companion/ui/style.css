@@ -9,6 +9,8 @@
   --on-accent: #ffffff;
   --error: #a8201a;
   --notice: #fff3d6;
+  --good: #17633a;
+  --warning: #7a4a00;
 }
 
 /* WebKitGTK before 2.46 lacks light-dark(). */
@@ -23,6 +25,8 @@
     --on-accent: #10131c;
     --error: #ffb0a8;
     --notice: #3a2f14;
+    --good: #93dcae;
+    --warning: #f2c879;
   }
 }
 
@@ -93,6 +97,11 @@ button.secondary {
   color: var(--accent);
 }
 
+button.small {
+  padding: 0.25rem 0.75rem;
+  font-size: 0.875rem;
+}
+
 button:disabled,
 button[aria-disabled='true'] {
   opacity: 0.6;
@@ -143,6 +152,7 @@ button[aria-disabled='true'] {
   padding: 0.25rem 0.75rem;
 }
 
+#browser-links,
 #companion {
   margin-top: 1.5rem;
   padding-top: 1.5rem;
@@ -159,6 +169,63 @@ h3 {
   margin: 0 0 0.375rem;
   font-size: 1rem;
   line-height: 1.25;
+}
+
+.heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.75rem;
+}
+
+.heading > :is(h2, h3) {
+  margin: 0;
+}
+
+#links-status:empty,
+.link :is(.explanation, .answer, .error):empty {
+  margin: 0;
+}
+
+.link {
+  margin-bottom: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  overflow-wrap: anywhere;
+}
+
+.link p,
+.link .error {
+  margin: 0.375rem 0 0;
+  font-size: 0.875rem;
+}
+
+.link button {
+  margin-top: 0.625rem;
+}
+
+.scheme {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.badge {
+  padding: 0.0625rem 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.badge--success {
+  color: var(--good);
+}
+
+.badge--warning {
+  color: var(--warning);
 }
 
 dl {

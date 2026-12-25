@@ -89,8 +89,8 @@ impl Companion {
     }
 
     fn connected(self) -> Self {
-        self.shell.begin_connecting().unwrap();
-        assert!(self.shell.end_connecting(Ok(())));
+        let attempt = self.shell.begin_connecting().unwrap();
+        assert!(self.shell.end_connecting(attempt.id, Ok(())));
         self
     }
 
@@ -289,14 +289,14 @@ fn a_page_that_arrives_after_the_time_limit_signs_nobody_in() {
     for failure in [LoadFailure::TimedOut, LoadFailure::Unreachable] {
         // Before the server has answered, and after it has but before the page is complete.
         for answered in [false, true] {
-            app.shell.begin_connecting().unwrap();
+            let attempt = app.shell.begin_connecting().unwrap();
             app.navigation += 1;
             let page = Companion::url("/login");
             app.request(&page);
             if answered {
                 app.end(&page, LoadOutcome::Responded(Some(200)));
             }
-            assert!(app.shell.end_connecting(Err(failure)));
+            assert!(app.shell.end_connecting(attempt.id, Err(failure)));
             app.end(&page, LoadOutcome::Responded(Some(200)));
             assert!(!app.shell.page_ready());
             // The hidden page may even go on by itself.

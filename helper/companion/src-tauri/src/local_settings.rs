@@ -2,13 +2,15 @@
 //! for Open locally and Social Poster links, what the user allowed Social Poster and, on Linux,
 //! the folder mappings.
 //!
+//! `setup` shows the handlers as well, through [`LocalSettings::handler_in_setup`].
+//!
 //! The registry and files may answer slowly, so [`LocalSettings::perform`] must not run on
 //! the main thread. The page in `main` only learns what [`HandlerView`], [`MappingsView`] and
 //! [`TrustView`] contain.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 
@@ -190,19 +192,43 @@ impl LocalSettings {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_stand_in(directory: PathBuf) -> Self {
+        Self::new(Some(directory.into()), true)
+    }
+
     /// A stand-in needs a debug build, an isolated data directory and a server on this
-    /// computer. If any of them is missing, the real registration isn't used either.
-    fn store(&self, origin: &InstallOrigin) -> Store {
+    /// computer, or none at all. If anything is missing, the real registration isn't used either.
+    fn store(&self, origin: Option<&InstallOrigin>) -> Store {
         match StandIn::new(self.stand_in.as_ref(), self.isolated) {
             StandIn::None => Store::CurrentUser,
-            StandIn::Directory(directory) if origin.is_loopback() => Store::StandIn(directory),
+            StandIn::Directory(directory) if origin.is_none_or(InstallOrigin::is_loopback) => {
+                Store::StandIn(directory)
+            }
             StandIn::Directory(_) | StandIn::Unusable => Store::Refused,
         }
     }
 
     /// Only Linux needs folder mappings.
     pub fn offers_mappings(&self, origin: &InstallOrigin) -> bool {
-        cfg!(target_os = "linux") || matches!(self.store(origin), Store::StandIn(_))
+        cfg!(target_os = "linux") || matches!(self.store(Some(origin)), Store::StandIn(_))
+    }
+
+    /// Like [`Task::Handler`] and [`Task::SocialHandler`], but for `setup`, where there may be no
+    /// server. `origin` can still refuse at the last moment, when no other change of the same
+    /// registration is under way any more. May block.
+    pub fn handler_in_setup<E>(
+        &self,
+        kind: Kind,
+        seen: Option<HandlerStatus>,
+        origin: impl FnOnce() -> Result<Option<InstallOrigin>, E>,
+    ) -> Result<HandlerView, E> {
+        let section = match kind {
+            Kind::OpenLocally => &self.handler,
+            Kind::SocialPoster => &self.social_handler,
+        };
+        let _latest = section.lock().unwrap();
+        Ok(handler(&self.store(origin()?.as_ref()), kind, seen))
     }
 
     /// Does what the user asked for and passes the section as it is now to `show`. May block.
@@ -217,11 +243,12 @@ impl LocalSettings {
         match task {
             Task::Handler(seen) => {
                 let _latest = self.handler.lock().unwrap();
-                show(Message::Handler(handler(&self.store(origin), Kind::OpenLocally, seen)));
+                let view = handler(&self.store(Some(origin)), Kind::OpenLocally, seen);
+                show(Message::Handler(view));
             }
             Task::SocialHandler(seen) => {
                 let _latest = self.social_handler.lock().unwrap();
-                let view = handler(&self.store(origin), Kind::SocialPoster, seen);
+                let view = handler(&self.store(Some(origin)), Kind::SocialPoster, seen);
                 show(Message::SocialHandler(view));
             }
             Task::SocialTrust(change) => {
@@ -237,7 +264,12 @@ impl LocalSettings {
     }
 }
 
+/// On Linux both protocols are in the same `mimeapps.list`, which is read, changed and replaced.
+/// Without this, two registrations at once could lose one of them.
+static REGISTERING: Mutex<()> = Mutex::new(());
+
 pub fn handler(store: &Store, kind: Kind, seen: Option<HandlerStatus>) -> HandlerView {
+    let _alone = seen.map(|_| REGISTERING.lock().unwrap_or_else(PoisonError::into_inner));
     let [unavailable, registered_text] = match kind {
         Kind::OpenLocally => [
             "Companion couldn’t read which app opens Open locally links, so nothing was changed.",
@@ -402,7 +434,7 @@ mod tests {
         let dir = TempDir::new(name);
         let store = dir.path().join("handler");
         Setup {
-            settings: LocalSettings::new(Some(store.clone().into()), true),
+            settings: LocalSettings::with_stand_in(store.clone()),
             open_locally: OpenLocally::new(dir.paths()),
             trust: trust_store(&dir),
             store,
@@ -490,14 +522,20 @@ mod tests {
         let dir = TempDir::new("local-store");
         let absolute = || Some(OsString::from(dir.path()));
         let store = |stand_in, isolated, origin: &str| {
-            LocalSettings::new(stand_in, isolated).store(&InstallOrigin::parse(origin).unwrap())
+            let settings = LocalSettings::new(stand_in, isolated);
+            settings.store(Some(&InstallOrigin::parse(origin).unwrap()))
         };
+        // Before setup is complete there is no server.
+        let without_server = |stand_in, isolated| LocalSettings::new(stand_in, isolated).store(None);
         let local = "http://127.0.0.1:3000";
         assert_eq!(
             store(absolute(), true, local),
             Store::StandIn(dir.path().to_owned())
         );
+        assert_eq!(without_server(absolute(), true), Store::StandIn(dir.path().to_owned()));
         for refused in [
+            without_server(absolute(), false),
+            without_server(Some("relative".into()), true),
             store(absolute(), false, local),
             store(absolute(), true, "https://cc.example"),
             store(Some("relative".into()), true, local),
@@ -508,6 +546,7 @@ mod tests {
         }
         for isolated in [false, true] {
             assert_eq!(store(None, isolated, local), Store::CurrentUser);
+            assert_eq!(without_server(None, isolated), Store::CurrentUser);
         }
         assert!(Store::CurrentUser.handler(Kind::SocialPoster).is_err(), "tests must not reach it");
     }
@@ -557,6 +596,36 @@ mod tests {
         assert_eq!(view.status, Some(CompanionCurrent));
         assert!(view.result.unwrap().ok);
         assert_eq!(setup.handler(None).status, Some(CompanionCurrent));
+    }
+
+    /// Both windows go through the same code, and neither gets more than the name of the program.
+    #[test]
+    fn setup_reclaims_only_what_the_user_saw_and_names_only_the_file() {
+        let setup = setup("local-setup-window");
+        let ask = |seen| {
+            let done = setup.settings.handler_in_setup(Kind::OpenLocally, seen, || Ok::<_, ()>(None));
+            done.unwrap()
+        };
+        setup.register("/home/Zq9Someone/other-app");
+        let view = ask(None);
+        assert_eq!(view, setup.handler(None));
+        assert_eq!(view.program.as_deref(), Some("other-app"));
+        for seen in [Unregistered, LegacyOpenLocally, CompanionOtherPath, CompanionCurrent] {
+            let view = ask(Some(seen));
+            assert_eq!(view.status, Some(OtherHandler), "{seen:?}");
+            assert!(view.result.unwrap().text.starts_with("The registration has changed"));
+        }
+
+        // A reset has begun since.
+        let refused = setup.settings.handler_in_setup(Kind::OpenLocally, Some(OtherHandler), || Err("reset"));
+        assert_eq!(refused, Err("reset"));
+        assert_eq!(ask(None).status, Some(OtherHandler));
+
+        let view = ask(Some(OtherHandler));
+        assert_eq!(view.status, Some(CompanionCurrent));
+        assert!(view.result.unwrap().ok);
+        assert_eq!(setup.handler(None).status, Some(CompanionCurrent));
+        assert!(logged().iter().all(|line| !line.contains("Zq9Someone")));
     }
 
     #[test]
@@ -671,6 +740,27 @@ mod tests {
         // What the user saw has changed.
         let refused = setup.social_handler(Some(OtherHandler)).result.unwrap();
         assert!(!refused.ok);
+    }
+
+    /// The stand-in is one file for both protocols, like `mimeapps.list`.
+    #[test]
+    fn both_protocols_can_be_registered_at_once() {
+        let setup = setup("settings-both-handlers");
+        for _ in 0..20 {
+            let register = |kind| {
+                let settings = &setup.settings;
+                move || settings.handler_in_setup(kind, Some(Unregistered), || Ok::<_, ()>(None)).unwrap()
+            };
+            std::thread::scope(|scope| {
+                for thread in Kind::ALL.map(|kind| scope.spawn(register(kind))) {
+                    let view = thread.join().unwrap();
+                    assert!(view.result.unwrap().ok);
+                }
+            });
+            assert_eq!(setup.handler(None).status, Some(CompanionCurrent));
+            assert_eq!(setup.social_handler(None).status, Some(CompanionCurrent));
+            fs::remove_dir_all(&setup.store).unwrap();
+        }
     }
 
     #[test]

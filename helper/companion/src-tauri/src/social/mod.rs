@@ -39,7 +39,7 @@ mod report;
 mod request;
 pub mod secret;
 mod session;
-mod staging;
+pub mod staging;
 mod state;
 mod transport;
 pub mod trust;
@@ -68,11 +68,6 @@ pub fn add_windows(app: &AppHandle, poster: &SocialPoster, paths: &Paths) {
     app.manage(window::Drags::default());
     app.manage(preview::Previews::default());
     poster.attach(Arc::new(views));
-}
-
-/// Whether any window of Social Poster is open.
-pub fn has_windows(app: &AppHandle) -> bool {
-    app.state::<Views>().any()
 }
 
 #[cfg(windows)]

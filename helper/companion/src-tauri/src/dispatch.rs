@@ -6,14 +6,25 @@ use tauri::{AppHandle, Manager};
 
 use crate::activation::{Activation, Activations, Kind, Outcome, Rejection, Source};
 use crate::diagnostics::note;
+use crate::lifecycle::Lifecycle;
 use crate::open_locally::OpenLocally;
+use crate::shell;
 use crate::social::poster::SocialPoster;
 
-/// Returns whether the user has to finish setup or a reset before links work.
+/// Returns whether the user has to finish a reset before links work.
 pub fn deliver(app: &AppHandle, source: Source, link: Result<Activation, Rejection>) -> bool {
-    // Nobody would learn otherwise why nothing happens. Open locally has its own notices.
-    if let Err(Rejection::Malformed(Kind::SocialPoster) | Rejection::Ambiguous { social: true }) = link {
-        app.state::<SocialPoster>().refuse_damaged();
+    // Nobody would learn otherwise why nothing happens.
+    match link {
+        Err(Rejection::Malformed(Kind::SocialPoster) | Rejection::Ambiguous { social: true }) => {
+            let work = app.state::<Lifecycle>().begin();
+            app.state::<SocialPoster>().refuse_damaged(work);
+        }
+        Err(Rejection::Malformed(Kind::OpenLocally) | Rejection::Ambiguous { social: false })
+            if source.is_external() =>
+        {
+            shell::damaged_link(app);
+        }
+        _ => {}
     }
     route(&app.state::<Activations>(), source, link, |activation| {
         dispatch(app, activation, source.is_external());
@@ -43,7 +54,7 @@ pub fn route(
             false
         }
         Outcome::Held => {
-            note(format_args!("link from {source:?} waits for setup: {label}"));
+            note(format_args!("link from {source:?} waits for the start: {label}"));
             true
         }
         Outcome::Duplicate => {
@@ -57,10 +68,10 @@ pub fn route(
     }
 }
 
-/// Acts on links from now on, starting with those that waited for setup.
+/// Acts on links from now on, starting with those that came too early.
 pub fn open(app: &AppHandle) {
     for activation in app.state::<Activations>().open(Instant::now()) {
-        // Until then there was no page in view that the user could have clicked in.
+        // There was no page yet that the user could have clicked in.
         dispatch(app, activation, true);
     }
 }
@@ -70,12 +81,14 @@ pub fn open(app: &AppHandle) {
 ///
 /// `external` as in [`Source::is_external`].
 fn dispatch(app: &AppHandle, activation: Activation, external: bool) {
+    // No window may be open, so nothing else would keep Companion running.
+    let work = app.state::<Lifecycle>().begin();
     match activation.kind() {
         Kind::OpenLocally => {
-            app.state::<OpenLocally>().start(activation, external);
+            app.state::<OpenLocally>().start(activation, external, work);
         }
         Kind::SocialPoster => {
-            app.state::<SocialPoster>().start(activation);
+            app.state::<SocialPoster>().start(activation, work);
         }
     }
 }

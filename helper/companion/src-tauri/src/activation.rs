@@ -9,18 +9,21 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use url::Url;
 
 /// Links that repeat an accepted one within this time are the same delivery: a double
 /// click, or one click reported by both the page and the operating system.
 const REPEAT_WINDOW: Duration = Duration::from_secs(1);
 const MAX_RECENT: usize = 64;
-/// How long a link waits for setup. Later the user no longer expects anything to open.
+/// How long a link waits for Companion to start. Later the user no longer expects anything to
+/// open.
 const HOLD_TIME: Duration = Duration::from_secs(5 * 60);
 const MAX_HELD: usize = 8;
 const MAX_LENGTH: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Kind {
     OpenLocally,
     SocialPoster,
@@ -147,12 +150,16 @@ impl fmt::Debug for Activation {
 }
 
 /// Finds the link in a process's arguments, the first of which is the program itself.
-/// `None` means an ordinary launch.
+/// `None` means an ordinary launch, and so does [`Rejection::UnsupportedScheme`] when Companion
+/// starts.
 pub fn from_arguments(arguments: &[String]) -> Option<Result<Activation, Rejection>> {
     let links: Vec<_> = arguments.iter().skip(1).filter(|value| has_scheme(value)).collect();
     match links.as_slice() {
         [] => None,
         [link] => Some(Activation::parse(link)),
+        links if links.iter().all(|link| Kind::of(link).is_none()) => {
+            Some(Err(Rejection::UnsupportedScheme))
+        }
         links => {
             let social = links.iter().any(|link| Kind::of(link) == Some(Kind::SocialPoster));
             Some(Err(Rejection::Ambiguous { social }))
@@ -173,7 +180,7 @@ fn has_scheme(value: &str) -> bool {
 pub enum Outcome {
     /// To be acted on now.
     Dispatch(Activation),
-    /// Kept until setup is complete.
+    /// Kept until Companion has started.
     Held,
     Duplicate,
     /// Companion is being reset.
@@ -189,7 +196,7 @@ pub struct Activations(Mutex<Inner>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Gate {
-    /// Setup isn't complete, so links are held.
+    /// Companion is still starting, so links are held.
     #[default]
     Waiting,
     Open,
@@ -239,15 +246,18 @@ impl Activations {
         };
     }
 
-    /// Returns to the state before setup.
+    /// The reset is complete, so links are acted on again. They don't need an install URL.
     pub fn restart(&self) {
-        *self.0.lock().unwrap() = Inner::default();
+        *self.0.lock().unwrap() = Inner {
+            gate: Gate::Open,
+            ..Inner::default()
+        };
     }
 
-    /// Records that setup is complete and returns the links that waited for it.
+    /// Acts on links from now on and returns those that waited for it. Whether an install URL is
+    /// known doesn't matter, but a reset that is running or unfinished does.
     pub fn open(&self, now: Instant) -> Vec<Activation> {
         let mut inner = self.0.lock().unwrap();
-        // The connection was established just before the reset began.
         if inner.gate == Gate::Blocked {
             return Vec::new();
         }
@@ -391,9 +401,15 @@ mod tests {
             Some(Err(Rejection::Ambiguous { social: true }))
         );
         assert_eq!(
-            from_arguments(&arguments(&["companion", "other-app://x"])),
-            Some(Err(Rejection::UnsupportedScheme))
+            from_arguments(&arguments(&["companion", &link, "other-app://x"])),
+            Some(Err(Rejection::Ambiguous { social: false }))
         );
+        for foreign in [&["companion", "other-app://x"][..], &["companion", "x-y://x", "other-app://x"]] {
+            assert_eq!(
+                from_arguments(&arguments(foreign)),
+                Some(Err(Rejection::UnsupportedScheme))
+            );
+        }
     }
 
     #[test]
@@ -434,14 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn links_wait_for_setup_and_are_released_once() {
+    fn early_links_wait_and_are_released_once() {
         let activations = Activations::default();
         let start = Instant::now();
         let first = parse(&open("a"));
         let second = parse(&social(TOKEN));
         assert_eq!(activations.accept(first.clone(), start), Outcome::Held);
         assert_eq!(activations.accept(first.clone(), start), Outcome::Duplicate);
-        // Clicking again while setup is open must not open the folder twice afterwards.
+        // Clicking again meanwhile must not open the folder twice afterwards.
         let later = start + Duration::from_secs(10);
         assert_eq!(activations.accept(first.clone(), later), Outcome::Held);
         assert_eq!(activations.accept(second.clone(), later), Outcome::Held);
@@ -468,8 +484,10 @@ mod tests {
             assert_eq!(activations.accept(second.clone(), now), Outcome::Blocked);
 
             activations.restart();
-            assert_eq!(activations.accept(second.clone(), now), Outcome::Held);
-            assert_eq!(activations.open(now), [second.clone()]);
+            assert_eq!(
+                activations.accept(second.clone(), now),
+                Outcome::Dispatch(second.clone())
+            );
         }
     }
 

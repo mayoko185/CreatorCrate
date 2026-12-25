@@ -76,6 +76,15 @@ impl Staging {
     }
 }
 
+/// Whether any session has left something behind that is Companion's own.
+pub fn has_any(paths: &Paths) -> bool {
+    let root = paths.social_staging();
+    is_plain_directory(&root)
+        && fs::read_dir(&root).into_iter().flatten().flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(is_session_name) && has_marker(&entry.path())
+        })
+}
+
 /// 32 lowercase hexadecimal digits.
 pub fn is_session_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f'))
@@ -439,6 +448,34 @@ mod tests {
         let restarted = Staging::new(&dir.paths());
         restarted.sweep(now + 25 * HOUR);
         assert!(!active_file.exists());
+    }
+
+    #[test]
+    fn only_what_a_session_left_behind_counts_as_something_to_reset() {
+        let dir = TempDir::new("staging-any");
+        let (paths, root) = (dir.paths(), dir.paths().social_staging());
+        assert!(!has_any(&paths));
+        fs::create_dir_all(root.join(TWO)).unwrap();
+        assert!(!has_any(&paths), "nothing was downloaded");
+        fs::create_dir(root.join("backup")).unwrap();
+        fs::write(root.join("backup").join(MARKER), MARKER_TEXT).unwrap();
+        fs::write(root.join(TWO).join("notes.txt"), "someone else's").unwrap();
+        fs::write(root.join(ONE), MARKER_TEXT).unwrap();
+        assert!(!has_any(&paths));
+        fs::remove_file(root.join(ONE)).unwrap();
+
+        let files = Staging::new(&paths).open(ONE);
+        assert!(!has_any(&paths));
+        store(&files, &asset(7, "a.png", 5), "12345").unwrap();
+        assert!(has_any(&paths), "while it is in use");
+        drop(files);
+        assert!(has_any(&paths), "and later");
+
+        // Not Companion's own directory, although a session is in it.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&root, &elsewhere).unwrap();
+        link_folder(&elsewhere, &root);
+        assert!(!has_any(&paths));
     }
 
     #[test]

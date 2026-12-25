@@ -158,7 +158,7 @@ fn setup(name: &str) -> Setup {
 
 impl Setup {
     fn start(&self, link: &str) -> JoinHandle<()> {
-        self.poster.start(Activation::parse(link).unwrap())
+        self.poster.start(Activation::parse(link).unwrap(), Work::unobserved())
     }
 
     /// Runs a link to its end and returns what the window was told, without the progress.
@@ -474,7 +474,7 @@ fn without_a_window_a_link_stays_unused() {
     let (cc, _) = post(&setup.dir);
     let poster = SocialPoster::new(setup.dir.paths(), setup.trust.clone());
     setup.trust.trust_server(&cc.server.origin()).unwrap();
-    block_on(poster.start(Activation::parse(&cc.link()).unwrap())).unwrap();
+    block_on(poster.start(Activation::parse(&cc.link()).unwrap(), Work::unobserved())).unwrap();
     assert!(cc.log().is_empty());
     assert_eq!(setup.finish(&cc.link()).last(), Some(&Event::Ready));
 }
@@ -519,11 +519,11 @@ fn a_link_is_not_used_if_its_window_never_appears() {
 #[test]
 fn a_link_that_cannot_be_read_at_all_is_reported() {
     let setup = setup("poster-damaged");
-    block_on(setup.poster.refuse_damaged()).unwrap();
+    block_on(setup.poster.refuse_damaged(Work::unobserved())).unwrap();
     let failure = Failure::Link(LinkError::MalformedParameter);
     assert_eq!(setup.events.try_iter().collect::<Vec<_>>(), [Event::Failed(failure)]);
     reset::mark(&setup.dir.paths(), &[]).unwrap();
-    block_on(setup.poster.refuse_damaged()).unwrap();
+    block_on(setup.poster.refuse_damaged(Work::unobserved())).unwrap();
     assert!(setup.events.try_iter().next().is_none(), "no window opens during a reset");
 }
 

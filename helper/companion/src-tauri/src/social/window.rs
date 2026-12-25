@@ -15,6 +15,7 @@ use super::drag::{DragOutcome, InvalidSelection, ValidatedFiles};
 use super::poster::SocialPoster;
 use super::session::SessionId;
 use super::views::{Host, Views};
+use crate::alert::Alerts;
 use crate::diagnostics::note;
 use crate::guard;
 use crate::paths::create_private;
@@ -64,6 +65,8 @@ impl Host for Windows {
         if let Some(window) = self.window(session) {
             let _ = window.eval("window.dispatchEvent(new Event('social:changed'))");
         }
+        // Between two steps, the session may have saved a permission or a download.
+        shell::local_state_changed(&self.app);
     }
 
     fn rename(&self, session: &SessionId, title: &str) {
@@ -84,7 +87,7 @@ impl Host for Windows {
     }
 
     fn alert(&self, text: &str) {
-        alert(&self.app, text);
+        self.app.state::<Alerts>().show("CreatorCrate Social Poster", text.to_owned());
     }
 }
 
@@ -144,6 +147,7 @@ fn closed(app: &AppHandle, session: &SessionId) {
     // First, so that the session knows why nobody answers any more.
     app.state::<SocialPoster>().cancel(session);
     app.state::<Views>().closed(session);
+    shell::local_state_changed(app);
     #[cfg(target_os = "linux")]
     app.state::<Drags>().sources.lock().unwrap().remove(session);
 }
@@ -302,49 +306,6 @@ fn on_wayland() -> bool {
     use gtk::gdk::{self, prelude::DisplayExtManual};
 
     gdk::Display::default().is_some_and(|display| display.backend().is_wayland())
-}
-
-/// Shows a message without any WebView, for when there is no other way.
-#[cfg(windows)]
-fn alert(_: &AppHandle, text: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
-    };
-    use windows::core::{HSTRING, w};
-
-    let text = HSTRING::from(text);
-    // It blocks until the user has closed it.
-    std::thread::spawn(move || {
-        let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
-        let shown = unsafe { MessageBoxW(None, &text, w!("CreatorCrate Social Poster"), style) };
-        if shown.0 == 0 {
-            note(format_args!("Windows can't show messages here"));
-        }
-    });
-}
-
-#[cfg(target_os = "linux")]
-fn alert(app: &AppHandle, text: &str) {
-    use gtk::prelude::{DialogExt, GtkWindowExt, WidgetExt};
-
-    let text = text.to_owned();
-    let _ = app.run_on_main_thread(move || {
-        if !gtk::is_initialized_main_thread() || gtk::gdk::Display::default().is_none() {
-            note(format_args!("the desktop can't show messages here"));
-            return;
-        }
-        let dialog = gtk::MessageDialog::new(
-            None::<&gtk::Window>,
-            gtk::DialogFlags::empty(),
-            gtk::MessageType::Error,
-            gtk::ButtonsType::Close,
-            &text,
-        );
-        dialog.set_title("CreatorCrate Social Poster");
-        dialog.connect_response(|dialog, _| dialog.close());
-        dialog.show_all();
-        dialog.present();
-    });
 }
 
 #[cfg(test)]

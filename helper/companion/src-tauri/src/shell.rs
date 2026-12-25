@@ -5,6 +5,9 @@
 //! because closing its WebView would end CreatorCrate's session cookies. It is replaced when
 //! the install URL changes.
 //!
+//! A launch for a link opens neither of them. `lifecycle` keeps Companion running until the link
+//! has been dealt with, and [`exiting`] is the only place where Companion decides to end.
+//!
 //! Companion Settings is a part of both: `settings_entry` adds it to CreatorCrate's pages in
 //! `main`, and `setup` contains it during recovery.
 //!
@@ -14,6 +17,7 @@
 mod saved_login;
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,7 +28,8 @@ use tauri::{
 };
 use tokio::sync::oneshot;
 
-use crate::activation::{self, Activation, Activations, Source};
+use crate::activation::{self, Activation, Activations, Kind, Rejection, Source};
+use crate::alert::Alerts;
 use crate::config::{self, Config, Loaded};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
@@ -33,16 +38,19 @@ use crate::credentials::Credentials;
 use crate::diagnostics::note;
 use crate::dispatch;
 use crate::guard::{self, MAIN, SETUP};
-use crate::local_settings::{LocalSettings, Task};
+use crate::lifecycle::{Lifecycle, Verdict, Work};
+use crate::local_settings::{HandlerView, LocalSettings, Task};
 use crate::login::{self, SavedLogin};
 use crate::open_locally::OpenLocally;
-use crate::open_locally::failure::Notice;
+use crate::open_locally::failure::{Failure, Notice};
+use crate::open_locally::handler::HandlerStatus;
+use crate::open_locally::request::LinkError;
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
 use crate::platform::{self, Event};
 use crate::reset::{self, Leftover, SignOut, VaultTarget};
 use crate::settings_entry::{Message, Request, SavedLoginAction, SettingsEntry};
-use crate::social::{self, poster::SocialPoster};
+use crate::social::poster::SocialPoster;
 use crate::social::trust::TrustStore;
 use crate::vault::{Vault, VaultError};
 pub use saved_login::ActionResult;
@@ -65,21 +73,10 @@ pub struct Shell {
     settings_entry: SettingsEntry,
     local_settings: LocalSettings,
     state: Mutex<State>,
-    ending: Mutex<Ending>,
     vault: Vault,
     /// See `saved_login` for the order in which these are locked.
     gate: Mutex<()>,
     notifier: Mutex<Notifier>,
-}
-
-/// Whether Companion is about to end. See [`exiting`].
-#[derive(Default)]
-enum Ending {
-    #[default]
-    No,
-    /// For Social Poster.
-    Waiting,
-    Now,
 }
 
 struct State {
@@ -103,6 +100,8 @@ struct State {
     marker_unusable: bool,
     /// The origin `main` was created for. Its script can't be changed afterwards.
     main_origin: Option<InstallOrigin>,
+    /// How many connection attempts there have been.
+    attempts: u64,
     link_failure: Option<LinkFailure>,
     link_failures: u64,
 }
@@ -120,12 +119,22 @@ struct LinkFailure {
 enum Phase {
     /// Setup or recovery is waiting for the user.
     Idle,
-    /// Dropping the sender ends the attempt.
-    Connecting(oneshot::Sender<Result<(), LoadFailure>>),
+    Connecting(Pending),
     Connected,
     Resetting,
     /// The last reset left something behind, so `main` must not open.
     ResetUnfinished(Vec<Leftover>),
+}
+
+/// The connection attempt under way.
+struct Pending {
+    /// Tells it from every other attempt, see [`State::attempts`].
+    id: u64,
+    /// `main` has been told to load the server for this attempt. What it reports before that
+    /// belongs to an older one.
+    loading: bool,
+    /// Dropping it abandons the attempt.
+    sender: oneshot::Sender<Result<(), LoadFailure>>,
 }
 
 /// How everything went that a reset has to do before it deletes files.
@@ -144,6 +153,10 @@ pub enum ConnectError {
     Resetting,
     Failed(LoadFailure),
 }
+
+/// Nothing else may be changed until the reset is complete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResetInProgress;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResetError {
@@ -166,6 +179,50 @@ impl ResetError {
     }
 }
 
+/// What the task that connects needs. The attempt may be over at any time, and another one
+/// under way.
+#[derive(Debug)]
+struct Attempt {
+    /// See [`Pending::id`].
+    id: u64,
+    /// The server to connect to.
+    origin: InstallOrigin,
+    /// Tells how it went, or closes if nobody waits for that any more.
+    receiver: oneshot::Receiver<Result<(), LoadFailure>>,
+}
+
+/// What this process was launched for.
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// First the last reset has to be finished, whatever else the launch was meant for.
+    Reset,
+    /// Neither `main` nor `setup` opens. Companion ends once the link has been dealt with.
+    Link(Result<Activation, Rejection>),
+    Ordinary,
+}
+
+/// The window that an ordinary launch leads to.
+#[derive(Debug)]
+enum Home {
+    /// `main`, or recovery if the connection fails.
+    Main(Attempt),
+    /// Without an install URL, or for a reset that is unfinished.
+    Setup,
+    /// An attempt to connect is under way and leads to a window by itself.
+    Soon,
+}
+
+/// Who tells the user that a link didn't work.
+#[derive(Debug, PartialEq, Eq)]
+enum FailureRoute {
+    /// `main` or `setup`, now or once it can.
+    Window,
+    /// The operating system, because neither is open.
+    Alert,
+    /// Companion is being reset.
+    Nobody,
+}
+
 pub struct SetupState {
     pub origin: Option<InstallOrigin>,
     pub config_unusable: bool,
@@ -173,6 +230,9 @@ pub struct SetupState {
     pub resetting: bool,
     /// What the last reset couldn't remove and where that is, or `None` if it succeeded.
     pub leftovers: Option<Vec<(Leftover, Option<PathBuf>)>>,
+    /// There is no install URL, and yet there is something to reset. With an install URL,
+    /// Companion Settings always offers that.
+    pub resettable: bool,
 }
 
 /// Tells the page in `setup` about something it didn't start itself.
@@ -184,6 +244,8 @@ enum SetupEvent {
     SettingsRequested,
     /// An Open locally link didn't work. Nothing else has changed.
     LinkFailed,
+    /// There may be something to reset now, or nothing any more.
+    LocalStateChanged,
 }
 
 impl SetupEvent {
@@ -192,6 +254,7 @@ impl SetupEvent {
             Self::Changed => "window.dispatchEvent(new Event('companion:changed'))",
             Self::SettingsRequested => "window.dispatchEvent(new Event('companion:settings'))",
             Self::LinkFailed => "window.dispatchEvent(new Event('companion:link-failed'))",
+            Self::LocalStateChanged => "window.dispatchEvent(new Event('companion:local-state'))",
         }
     }
 }
@@ -225,7 +288,6 @@ impl Shell {
             paths,
             settings_entry: SettingsEntry::new(),
             local_settings: LocalSettings::from_environment(),
-            ending: Mutex::default(),
             vault,
             gate: Mutex::default(),
             notifier: Mutex::default(),
@@ -252,6 +314,7 @@ impl Shell {
                 reset_targets,
                 marker_unusable,
                 main_origin: None,
+                attempts: 0,
                 link_failure: None,
                 link_failures: 0,
             }),
@@ -268,7 +331,8 @@ impl Shell {
     pub fn setup_state(&self) -> SetupState {
         let state = self.state();
         let with_path = |leftover: &Leftover| (*leftover, leftover.path(&self.paths));
-        SetupState {
+        let first_launch = state.origin.is_none() && matches!(state.phase, Phase::Idle);
+        let mut setup = SetupState {
             origin: state.origin.clone(),
             config_unusable: state.config_unusable,
             failure: state.failure,
@@ -279,7 +343,28 @@ impl Shell {
                 }
                 _ => None,
             },
-        }
+            resettable: false,
+        };
+        drop(state);
+        setup.resettable = first_launch && reset::has_local_state(&self.paths);
+        setup
+    }
+
+    /// Which app opens the links of `kind`, for `setup`, which also exists without a server. With
+    /// `seen` Companion becomes that app first, if the current one still is what the user saw.
+    /// Does nothing during a reset or while one is unfinished. May block.
+    pub fn browser_link(
+        &self,
+        kind: Kind,
+        seen: Option<HandlerStatus>,
+    ) -> Result<HandlerView, ResetInProgress> {
+        self.local_settings.handler_in_setup(kind, seen, || {
+            let state = self.state();
+            match state.phase {
+                Phase::Resetting | Phase::ResetUnfinished(_) => Err(ResetInProgress),
+                _ => Ok(state.origin.clone()),
+            }
+        })
     }
 
     pub fn save_origin(&self, origin: InstallOrigin) -> std::io::Result<()> {
@@ -313,6 +398,46 @@ impl Shell {
         drop(state);
         self.saved_login_changed();
         Ok(())
+    }
+
+    fn launch(&self, arguments: &[String]) -> Launch {
+        // Links are refused then, including one this launch was meant for.
+        if matches!(self.state().phase, Phase::Resetting) {
+            return Launch::Reset;
+        }
+        match activation::from_arguments(arguments) {
+            None => Launch::Ordinary,
+            Some(Err(rejection @ Rejection::UnsupportedScheme)) => {
+                note(format_args!("link from {:?} refused: {rejection:?}", Source::Startup));
+                Launch::Ordinary
+            }
+            Some(link) => Launch::Link(link),
+        }
+    }
+
+    /// Reserves the connection attempt if this leads to `main`.
+    fn home(&self) -> Home {
+        match self.begin_connecting() {
+            Ok(attempt) => Home::Main(attempt),
+            Err(ConnectError::Busy) => Home::Soon,
+            Err(_) => Home::Setup,
+        }
+    }
+
+    /// `open` says whether `main` or `setup` is. Then the failure is recorded for it.
+    fn route_link_failure(&self, notice: Notice, external: bool, open: bool) -> FailureRoute {
+        if !open {
+            let state = self.state();
+            return match state.phase {
+                Phase::Resetting | Phase::ResetUnfinished(_) => FailureRoute::Nobody,
+                _ => FailureRoute::Alert,
+            };
+        }
+        if self.record_link_failure(notice, external) {
+            FailureRoute::Window
+        } else {
+            FailureRoute::Nobody
+        }
     }
 
     /// Returns whether there is something to show now or later. A new failure replaces one
@@ -373,9 +498,7 @@ impl Shell {
     }
 
     /// Reserves the only connection attempt. Every way to open `main` goes through here.
-    fn begin_connecting(
-        &self,
-    ) -> Result<(InstallOrigin, oneshot::Receiver<Result<(), LoadFailure>>), ConnectError> {
+    fn begin_connecting(&self) -> Result<Attempt, ConnectError> {
         let mut state = self.state();
         match state.phase {
             Phase::Connecting(_) => return Err(ConnectError::Busy),
@@ -388,18 +511,62 @@ impl Shell {
         }
         let origin = state.origin.clone().ok_or(ConnectError::NotConfigured)?;
         let (sender, receiver) = oneshot::channel();
-        state.phase = Phase::Connecting(sender);
+        state.attempts += 1;
+        let id = state.attempts;
+        state.phase = Phase::Connecting(Pending {
+            id,
+            loading: false,
+            sender,
+        });
         // The window may be a new one, which numbers its navigations from the start.
         state.login.abandon();
         drop(state);
         self.saved_login_changed();
-        Ok((origin, receiver))
+        Ok(Attempt {
+            id,
+            origin,
+            receiver,
+        })
     }
 
-    /// Ends the current connection attempt. Returns whether there was one.
-    fn end_connecting(&self, result: Result<(), LoadFailure>) -> bool {
+    /// Returns whether `main` may load the server for the attempt `id`. If not, that attempt is
+    /// over, even if another one is under way.
+    fn begin_loading(&self, id: u64) -> bool {
+        match &mut self.state().phase {
+            Phase::Connecting(pending) if pending.id == id => {
+                pending.loading = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The attempt that `main` is loading the server for.
+    fn loading(&self) -> Option<u64> {
+        match &self.state().phase {
+            Phase::Connecting(pending) if pending.loading => Some(pending.id),
+            _ => None,
+        }
+    }
+
+    /// The user has closed the window that showed the connection attempt. That isn't a failure,
+    /// and no window may follow. Returns whether there was an attempt.
+    fn abandon_connecting(&self) -> bool {
         let mut state = self.state();
         if !matches!(state.phase, Phase::Connecting(_)) {
+            return false;
+        }
+        state.phase = Phase::Idle;
+        state.login.abandon();
+        drop(state);
+        self.saved_login_changed();
+        true
+    }
+
+    /// Ends the connection attempt `id`. Returns whether it still was under way.
+    fn end_connecting(&self, id: u64, result: Result<(), LoadFailure>) -> bool {
+        let mut state = self.state();
+        if !matches!(&state.phase, Phase::Connecting(pending) if pending.id == id) {
             return false;
         }
         let before = match result {
@@ -409,8 +576,8 @@ impl Shell {
             }
             Err(failure) => state.recover(failure),
         };
-        if let Phase::Connecting(sender) = before {
-            let _ = sender.send(result);
+        if let Phase::Connecting(pending) = before {
+            let _ = pending.sender.send(result);
         }
         drop(state);
         self.saved_login_changed();
@@ -548,48 +715,81 @@ impl State {
     }
 }
 
-/// Opens the first window. Must run on the main thread.
+/// Opens the first window or acts on the link in `arguments`. Must run on the main thread.
 pub fn start(app: &AppHandle, arguments: &[String]) -> tauri::Result<()> {
-    let (configured, resetting) = {
-        let shell = app.state::<Shell>();
-        let state = shell.state();
-        (
-            state.origin.is_some(),
-            matches!(state.phase, Phase::Resetting),
-        )
-    };
-    if resetting {
-        // Links are refused, including one this launch was meant for.
-        app.state::<Activations>().block();
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = finish_reset(&app, reset::LAUNCH_PATIENCE).await;
-        });
-        return Ok(());
+    let lifecycle = app.state::<Lifecycle>();
+    let starting = lifecycle.begin();
+    match app.state::<Shell>().launch(arguments) {
+        Launch::Reset => {
+            app.state::<Activations>().block();
+            let (app, work) = (app.clone(), lifecycle.begin());
+            tauri::async_runtime::spawn(async move {
+                let _ = finish_reset(&app, reset::LAUNCH_PATIENCE).await;
+                drop(work);
+            });
+        }
+        Launch::Link(link) => {
+            dispatch::open(app);
+            dispatch::deliver(app, Source::Startup, link);
+        }
+        Launch::Ordinary => {
+            dispatch::open(app);
+            show_home(app, lifecycle.begin())?;
+        }
     }
-    // Protocol links don't depend on the server being reachable. Before setup they wait
-    // until Companion has connected to a server for the first time.
-    if configured {
-        dispatch::open(app);
+    for arguments in lifecycle.started() {
+        relaunched(app, &arguments);
     }
-    if let Some(link) = activation::from_arguments(arguments) {
-        dispatch::deliver(app, Source::Startup, link);
-    }
-    if !configured {
-        open_setup(app)?;
-        switch_to(app, SETUP);
-        return Ok(());
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = connect(&app).await;
-    });
+    drop(starting);
     Ok(())
 }
 
-/// Loads the configured server in `main` and shows whichever window matches the result.
+/// Opens the window that an ordinary launch leads to. `work` ends once there is one. Must run on
+/// the main thread, outside of WebView event handlers.
+fn show_home(app: &AppHandle, work: Work) -> tauri::Result<()> {
+    let shell = app.state::<Shell>();
+    // `closing` abandons an attempt together with its window. This is for a window that is gone
+    // without that. An attempt that isn't loading yet still gets its window.
+    if shell.loading().is_some() && !has_main_or_setup(app) {
+        shell.abandon_connecting();
+    }
+    match shell.home() {
+        Home::Main(attempt) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = finish_connecting(&app, attempt, Some(work)).await;
+            });
+        }
+        Home::Setup => {
+            if app.get_webview_window(SETUP).is_none() {
+                open_setup(app)?;
+            }
+            switch_to(app, SETUP);
+        }
+        Home::Soon => {}
+    }
+    Ok(())
+}
+
+/// Loads the configured server in `main` and shows whichever window matches the result. Only for
+/// `setup`, which stays open meanwhile.
 pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
-    let (origin, mut receiver) = app.state::<Shell>().begin_connecting()?;
+    let attempt = app.state::<Shell>().begin_connecting()?;
+    finish_connecting(app, attempt, None).await
+}
+
+/// `opening` keeps Companion running until there is a window. From then on closing that window
+/// ends Companion, even if it is still loading.
+async fn finish_connecting(
+    app: &AppHandle,
+    attempt: Attempt,
+    opening: Option<Work>,
+) -> Result<(), ConnectError> {
+    let Attempt {
+        id,
+        origin,
+        mut receiver,
+    } = attempt;
     if origin.is_https() {
         // Companion Settings shows whether there is a login.
         update_login(app, |login, _| login.want_vault());
@@ -597,21 +797,21 @@ pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
 
     close_outdated_main(app, &origin).await;
     on_main_thread(app, move |app| {
-        // A reset may have ended the attempt since. It closes `main` on this thread, so it
-        // also catches a window that is being created right now.
-        let current = matches!(
-            app.state::<Shell>().state().phase,
-            Phase::Connecting(_)
-        );
-        if current && load_main(app, &origin).is_err() {
-            settle(app, Err(LoadFailure::Unexpected));
+        // The user or a reset may have ended the attempt since. A reset closes `main` on this
+        // thread, so it also catches a window that is being created right now.
+        if app.state::<Shell>().begin_loading(id) && load_main(app, &origin).is_err() {
+            settle(app, id, Err(LoadFailure::Unexpected));
+            show_current(app);
         }
+        drop(opening);
     });
 
     let result = match tokio::time::timeout(CONNECT_TIMEOUT, &mut receiver).await {
-        Ok(result) => result.unwrap_or(Err(LoadFailure::Unexpected)),
+        Ok(Ok(result)) => result,
+        // Whoever abandoned the attempt decides which window there is, if any.
+        Ok(Err(_)) => return Err(ConnectError::Failed(LoadFailure::Unexpected)),
         Err(_) => {
-            settle(app, Err(LoadFailure::TimedOut));
+            settle(app, id, Err(LoadFailure::TimedOut));
             on_main_thread(app, stop_hidden_load);
             // A result that arrived just before the time limit still counts.
             receiver
@@ -619,7 +819,13 @@ pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
                 .unwrap_or(Err(LoadFailure::TimedOut))
         }
     };
-    on_main_thread(app, show_current);
+    on_main_thread(app, |app| {
+        // If the user has closed it, Companion only runs for other things, and no window may
+        // appear by itself.
+        if has_main_or_setup(app) {
+            show_current(app);
+        }
+    });
     result.map_err(ConnectError::Failed)
 }
 
@@ -734,16 +940,44 @@ pub fn show_saved_login(app: &AppHandle, result: Option<ActionResult>) {
     });
 }
 
-/// An Open locally link didn't work. `external` says whether another app followed it. Called
-/// on a background thread.
+/// An Open locally link didn't work. `external` says whether another app followed it.
 pub fn link_failed(app: &AppHandle, notice: Notice, external: bool) {
-    if app.state::<Shell>().record_link_failure(notice, external) {
-        if [MAIN, SETUP].iter().any(|label| app.get_webview_window(label).is_some()) {
-            show_link_failure(app);
-        } else {
-            // It appears there once the page has loaded.
-            reopen(app);
+    let work = app.state::<Lifecycle>().begin();
+    // There no window can open or close in between.
+    on_main_thread(app, move |app| {
+        report_link_failure(app, notice, external);
+        drop(work);
+    });
+}
+
+/// Another app followed an Open locally link that is too damaged to be an [`Activation`]. An open
+/// window doesn't mention that, but without one nothing at all would happen.
+pub fn damaged_link(app: &AppHandle) {
+    let work = app.state::<Lifecycle>().begin();
+    on_main_thread(app, move |app| {
+        if !is_open(app) {
+            let failure = Failure::Link(LinkError::MalformedParameter);
+            report_link_failure(app, failure.notice(), true);
         }
+        drop(work);
+    });
+}
+
+/// Something that a reset removes may have appeared or gone. Only `setup` without an install URL
+/// has to know. May be called on any thread and inside of window events.
+pub fn local_state_changed(app: &AppHandle) {
+    on_main_thread(app, |app| notify_setup(app, SetupEvent::LocalStateChanged));
+}
+
+/// Must run on the main thread.
+fn report_link_failure(app: &AppHandle, notice: Notice, external: bool) {
+    match app.state::<Shell>().route_link_failure(notice, external, is_open(app)) {
+        FailureRoute::Window => show_link_failure(app),
+        FailureRoute::Alert => {
+            note(format_args!("Open locally failure shown without a window: {}", notice.code));
+            app.state::<Alerts>().show(TITLE, notice.standalone_text());
+        }
+        FailureRoute::Nobody => {}
     }
 }
 
@@ -801,6 +1035,7 @@ async fn sign_out(app: &AppHandle, origin: &InstallOrigin) -> SignOut {
 
 /// The part of a reset that a later launch has to repeat if it was interrupted.
 async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetError> {
+    let _work = app.state::<Lifecycle>().begin();
     let shell = app.state::<Shell>();
     let (sender, shown) = oneshot::channel();
     on_main_thread(app, |app| {
@@ -869,8 +1104,9 @@ fn show_reset_progress(app: &AppHandle) {
     }
     match open_setup(app) {
         Ok(()) => switch_to(app, SETUP),
-        // Without it nothing usable is left on screen. The next launch continues the reset.
-        Err(_) => app.exit(1),
+        // Companion ends when the reset does. If something is left behind, the next launch
+        // continues it.
+        Err(_) => note(format_args!("the progress of the reset can't be shown")),
     }
 }
 
@@ -899,29 +1135,61 @@ async fn close_window(app: &AppHandle, label: &'static str) -> bool {
     )
 }
 
-/// Handles a second launch of Companion.
+/// Handles a second launch of Companion. The single-instance plugin calls this on the main thread
+/// on Windows and on another one on Linux.
 pub fn relaunched(app: &AppHandle, arguments: &[String]) {
+    // From here on Companion can't end before this launch has been dealt with.
+    let Some(arriving) = app.state::<Lifecycle>().arrive(arguments) else {
+        return;
+    };
     // The file manager or Social Poster window a link opens should stay in front, so only
-    // an ordinary launch or an unfinished setup or reset brings Companion forward.
+    // an ordinary launch or an unfinished reset brings Companion forward.
     let show = match activation::from_arguments(arguments) {
         Some(link) => dispatch::deliver(app, Source::SecondLaunch, link),
         None => true,
     };
     if show {
-        match visible_window(app) {
+        let handle = app.clone();
+        // At once if this is the main thread, because Windows only lets Companion take the
+        // focus for a moment.
+        let _ = app.run_on_main_thread(move || match visible_window(&handle) {
             Some(window) => bring_forward(&window),
-            None => reopen(app),
-        }
+            None => reopen(&handle, arriving),
+        });
     }
 }
 
-/// Only windows of Social Poster are left, which keep Companion running. Does nothing while
-/// Companion is starting or connecting, because a window is about to appear then.
-fn reopen(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = connect(&app).await;
+/// Only links, windows of Social Poster or messages keep Companion running.
+fn reopen(app: &AppHandle, arriving: Work) {
+    on_main_thread(app, move |app| {
+        if show_home(app, arriving).is_err() {
+            note(format_args!("the setup window couldn't be opened"));
+        }
     });
+}
+
+/// Whether one of them exists, even if it is hidden.
+fn has_main_or_setup(app: &AppHandle) -> bool {
+    [MAIN, SETUP].iter().any(|label| app.get_webview_window(label).is_some())
+}
+
+/// Whether `main` or `setup` is there for the user. Without `setup`, a hidden `main` is only a
+/// leftover.
+fn is_open(app: &AppHandle) -> bool {
+    app.get_webview_window(SETUP).is_some() || visible_window(app).is_some()
+}
+
+/// Whether the user has any window, including those of Social Poster.
+fn has_window(app: &AppHandle) -> bool {
+    app.webview_windows()
+        .iter()
+        // If a window can't tell, it is closing, which leads here again.
+        .any(|(label, window)| counts_as_open(label, || window.is_visible().unwrap_or(true)))
+}
+
+/// See [`is_open`].
+fn counts_as_open(label: &str, is_visible: impl FnOnce() -> bool) -> bool {
+    label != MAIN || is_visible()
 }
 
 fn visible_window(app: &AppHandle) -> Option<WebviewWindow> {
@@ -994,56 +1262,87 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
         // Social Poster may keep Companion running for hours.
         update_login(app, |login, _| login.abandon());
     }
+    if label == MAIN || label == SETUP {
+        // Only one of them is visible, so nobody waits for the attempt any more. The next launch
+        // begins another one.
+        app.state::<Shell>().abandon_connecting();
+    }
     if label == SETUP {
-        // `main` may exist hidden and would keep the process running.
-        if social::has_windows(app) {
-            on_main_thread(app, |app| {
-                if let Some(main) = app.get_webview_window(MAIN) {
-                    let _ = main.destroy();
-                }
-            });
-        } else {
-            app.exit(0);
-        }
+        // `main` may exist hidden. That doesn't keep Companion running, but Social Poster may,
+        // and the page would go on unseen.
+        let attempts = app.state::<Shell>().state().attempts;
+        on_main_thread(app, move |app| {
+            // A launch that has arrived since uses it again.
+            if app.state::<Shell>().state().attempts == attempts
+                && let Some(main) = app.get_webview_window(MAIN)
+            {
+                let _ = main.destroy();
+            }
+        });
     }
     true
 }
 
-/// Companion is about to end. If Social Poster is still preparing something, this holds that up
-/// until its servers know that it is cancelled, for a few seconds at most.
-pub fn exiting(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+/// A window has closed or the last work has ended. May be called on any thread and doesn't block.
+pub fn end_if_unused(app: &AppHandle) {
+    // Only asks: the event loop then calls `exiting`, which decides.
+    app.exit(0);
+}
+
+/// Companion could end, because its last window has closed or it asked for this itself. This only
+/// lets it if nothing needs it any more, including launches that have arrived since. What Social
+/// Poster has to tell its servers about cancelled posts holds that up for a few seconds at most.
+///
+/// Runs on the main thread, where also every window opens and closes.
+pub fn exiting(app: &AppHandle, api: &ExitRequestApi) {
     // They don't exist yet if Companion couldn't start.
     let (Some(shell), Some(social_poster)) =
         (app.try_state::<Shell>(), app.try_state::<SocialPoster>())
     else {
         return;
     };
-    // The process ends without dropping anything.
-    shell.update_login(|login, _| login.forget_transient());
-    let mut ending = shell.ending.lock().unwrap();
-    match *ending {
-        Ending::No if social_poster.is_active() => {
-            *ending = Ending::Waiting;
-            let (app, social_poster) = (app.clone(), social_poster.inner().clone());
+    let lifecycle = app.state::<Lifecycle>();
+    match lifecycle.ask_to_end(has_window(app), social_poster.is_active()) {
+        // The process ends without dropping anything.
+        Verdict::End => {
+            shell.update_login(|login, _| login.forget_transient());
+            return;
+        }
+        Verdict::Stay => {}
+        Verdict::Settle => {
+            let app = app.clone();
+            let (lifecycle, social_poster) =
+                (lifecycle.inner().clone(), social_poster.inner().clone());
             tauri::async_runtime::spawn_blocking(move || {
-                let stopped = social_poster.stop_all(SOCIAL_TIMEOUT);
-                note(format_args!("Social Poster stopped before the end: {stopped}"));
-                *app.state::<Shell>().ending.lock().unwrap() = Ending::Now;
-                app.exit(code.unwrap_or(0));
+                let ended = social_poster.wind_down(SOCIAL_TIMEOUT);
+                note(format_args!("Social Poster stopped before the end: {ended}"));
+                lifecycle.settled();
+                end_if_unused(&app);
             });
         }
-        // Closing the last window asks again.
-        Ending::Waiting => {}
-        Ending::No | Ending::Now => return,
     }
     api.prevent_exit();
 }
 
-/// Ends the current connection attempt, if there is one.
-fn settle(app: &AppHandle, result: Result<(), LoadFailure>) {
-    if app.state::<Shell>().end_connecting(result) && result.is_ok() {
-        dispatch::open(app);
+/// The event loop has ended, and the process is about to. Launches that were still passed on to
+/// this process instead of starting one of their own are repeated.
+pub fn ended(app: &AppHandle) {
+    // These have been sent, but the event loop no longer receives them.
+    #[cfg(windows)]
+    platform::receive_sent_messages();
+    // From now on launches start their own process, and so must the repeated ones.
+    tauri_plugin_single_instance::destroy(app);
+    for arguments in app.state::<Lifecycle>().missed() {
+        let repeated = std::env::current_exe()
+            .and_then(|program| Command::new(program).args(arguments.iter().skip(1)).spawn());
+        // The error may contain a path.
+        note(format_args!("a launch during the end was repeated: {}", repeated.is_ok()));
     }
+}
+
+/// Ends the connection attempt `id` if it still is under way.
+fn settle(app: &AppHandle, id: u64, result: Result<(), LoadFailure>) {
+    app.state::<Shell>().end_connecting(id, result);
 }
 
 /// Receives what the native WebView of `main` reports. Runs inside its event handlers, so
@@ -1177,12 +1476,12 @@ fn submit_login(app: &AppHandle, credentials: &Credentials) {
 
 fn on_load_ended(app: &AppHandle, url: Option<Url>, outcome: LoadOutcome) {
     let shell = app.state::<Shell>();
-    let connecting = matches!(shell.state().phase, Phase::Connecting(_));
-    if connecting {
+    let loading = shell.loading();
+    if let Some(id) = loading {
         match react_while_connecting(outcome) {
             Reaction::Ignore => {}
-            Reaction::Connected => settle(app, Ok(())),
-            Reaction::Fail(failure) => settle(app, Err(failure)),
+            Reaction::Connected => settle(app, id, Ok(())),
+            Reaction::Fail(failure) => settle(app, id, Err(failure)),
         }
     } else if shell.load_ended_while_connected(url.as_ref(), outcome) {
         on_main_thread(app, show_current);
@@ -1214,7 +1513,12 @@ fn show_current(app: &AppHandle) {
     match open_setup(app) {
         Ok(()) => switch_to(app, SETUP),
         // Without a recovery window nothing usable is left on screen.
-        Err(_) => app.exit(1),
+        Err(_) => {
+            if let Some(main) = app.get_webview_window(MAIN) {
+                let _ = main.hide();
+            }
+            app.exit(1);
+        }
     }
 }
 
@@ -1246,14 +1550,17 @@ async fn close_outdated_main(app: &AppHandle, origin: &InstallOrigin) {
 
 fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
     let url = origin.url().clone();
+    // While setup is open it reports progress, and `main` appears once it has loaded.
+    let visible = app.get_webview_window(SETUP).is_none();
     if let Some(main) = app.get_webview_window(MAIN) {
+        if visible {
+            bring_forward(&main);
+        }
         return main.navigate(url);
     }
 
     let shell = app.state::<Shell>();
     shell.paths.create()?;
-    // While setup is open it reports progress, and `main` appears once it has loaded.
-    let visible = app.get_webview_window(SETUP).is_none();
     let main = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
         .title(TITLE)
         .inner_size(1280.0, 860.0)
@@ -1292,8 +1599,10 @@ fn observe_loads(main: &WebviewWindow) -> tauri::Result<()> {
         platform::remember_session(&webview);
         let observed = platform::observe(&webview, MainObserver(app.clone()));
         // Unobserved failures would leave the user on a blank page.
-        if observed.is_err() {
-            settle(&app, Err(LoadFailure::Unexpected));
+        if observed.is_err()
+            && let Some(id) = app.state::<Shell>().loading()
+        {
+            settle(&app, id, Err(LoadFailure::Unexpected));
         }
     })
 }
@@ -1322,7 +1631,6 @@ mod tests {
 
     use super::*;
     use crate::activation::Outcome;
-    use crate::open_locally::failure::Failure;
     use crate::social::Stuck;
     use crate::test_dir::TempDir;
     use crate::vault::fake::FakeStore;
@@ -1375,13 +1683,13 @@ mod tests {
     fn a_reset_ends_the_connection_attempt_and_blocks_everything_else() {
         let dir = TempDir::new("shell-blocks");
         let (shell, activations) = configured(&dir);
-        let (_, mut attempt) = shell.begin_connecting().unwrap();
+        let mut attempt = shell.begin_connecting().unwrap();
         assert_eq!(shell.begin_connecting().unwrap_err(), ConnectError::Busy);
 
         // Not connected yet, so there is no session to end on the server.
         assert_eq!(shell.begin_reset(&activations), Ok(None));
         assert!(
-            matches!(attempt.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+            matches!(attempt.receiver.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
             "the time limit of the attempt must not stay active"
         );
         assert!(reset::is_unfinished(&dir.paths()));
@@ -1445,7 +1753,11 @@ mod tests {
                 ConnectError::NotConfigured
             );
         }
-        assert_eq!(activations.accept(link(), Instant::now()), Outcome::Held);
+        assert_eq!(
+            activations.accept(link(), Instant::now()),
+            Outcome::Dispatch(link()),
+            "links don't need an install URL"
+        );
         shell.save_origin(other_origin()).unwrap();
         assert!(shell.begin_connecting().is_ok());
     }
@@ -1560,7 +1872,11 @@ mod tests {
     fn assert_reset(dir: &TempDir, shell: &Shell, activations: &Activations) {
         assert!(!reset::is_unfinished(&dir.paths()));
         assert!(shell.setup_state().leftovers.is_none());
-        assert_eq!(activations.accept(link(), Instant::now()), Outcome::Held);
+        assert_eq!(
+            activations.accept(link(), Instant::now()),
+            Outcome::Dispatch(link()),
+            "links don't need an install URL"
+        );
         shell.save_origin(other_origin()).unwrap();
         assert!(shell.begin_connecting().is_ok());
     }
@@ -1605,6 +1921,113 @@ mod tests {
         assert_eq!(social.windows(), 1, "only the retry closes it");
         assert!(finish(&shell, &activations, &social));
         assert_eq!(social.windows(), 0);
+        assert_reset(&dir, &shell, &activations);
+    }
+
+    /// What Social Poster and Open locally store without an install URL.
+    fn store_standalone_state(dir: &TempDir) -> [PathBuf; 3] {
+        let paths = dir.paths();
+        let session = paths.social_staging().join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(session.join("7")).unwrap();
+        fs::write(session.join("7/image.png"), "image").unwrap();
+        fs::write(session.join(".companion-social-staging"), "companion-social-staging-v1").unwrap();
+        paths.create_config_directory().unwrap();
+        fs::write(paths.social_trust(), "{}").unwrap();
+        fs::write(paths.open_locally_mappings(), "{}").unwrap();
+        [paths.social_staging(), paths.social_trust(), paths.open_locally_mappings()]
+    }
+
+    #[test]
+    fn only_the_first_launch_with_something_to_reset_offers_that() {
+        let dir = TempDir::new("shell-resettable");
+        let (shell, activations) = first_launch(&dir);
+        assert!(!shell.setup_state().resettable);
+        fs::create_dir_all(dir.paths().legacy_import_marker().parent().unwrap()).unwrap();
+        fs::write(dir.paths().legacy_import_marker(), "").unwrap();
+        assert!(!shell.setup_state().resettable);
+        // While setup is open.
+        store_standalone_state(&dir);
+        assert!(shell.setup_state().resettable);
+
+        shell.begin_reset(&activations).unwrap();
+        assert!(!shell.setup_state().resettable, "it is being reset");
+        assert!(!shell.end_reset(&activations, vec![Leftover::SocialStaging]));
+        assert!(!shell.setup_state().resettable, "there is already a button to try again");
+        shell.begin_reset(&activations).unwrap();
+        assert!(shell.end_reset(&activations, Vec::new()));
+        assert!(shell.setup_state().resettable);
+
+        // From then on Companion Settings offers it.
+        shell.save_origin(other_origin()).unwrap();
+        assert!(!shell.setup_state().resettable);
+        let _attempt = shell.begin_connecting().unwrap();
+        assert!(!shell.setup_state().resettable);
+    }
+
+    #[test]
+    fn a_reset_without_an_install_url_removes_what_links_left_behind() {
+        let dir = TempDir::new("shell-standalone-reset");
+        let (shell, activations) = first_launch(&dir);
+        activations.open(Instant::now());
+        let stored = store_standalone_state(&dir);
+        fs::write(dir.paths().legacy_import_marker(), "imported").unwrap();
+        // A window of Social Poster is open and doesn't close at first.
+        let mut social = Stuck::while_closing(&dir);
+
+        assert_eq!(shell.begin_reset(&activations), Ok(None), "no server to sign out from");
+        assert!(!finish(&shell, &activations, &social));
+        assert!(stored.iter().all(|path| !path.exists()));
+        assert_held_up_by_social_poster(&dir, &shell, &activations);
+        assert!(!shell.setup_state().resettable);
+
+        // Another launch before that has worked has to finish the reset first.
+        assert_eq!(launch(&launched(&dir), &[SOCIAL]), Launch::Reset);
+
+        shell.begin_reset(&activations).unwrap();
+        social.release();
+        assert!(finish(&shell, &activations, &social));
+        let kept = fs::read_to_string(dir.paths().legacy_import_marker()).unwrap();
+        assert_eq!(kept, "imported");
+        for shell in [&shell, &first_launch(&dir).0] {
+            let state = shell.setup_state();
+            assert!(state.origin.is_none() && state.leftovers.is_none() && !state.resettable);
+        }
+        assert_reset(&dir, &shell, &activations);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_download_keeps_a_reset_without_an_install_url_unfinished() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("shell-standalone-locked");
+        let (shell, activations) = first_launch(&dir);
+        activations.open(Instant::now());
+        let [staging, trust, _] = store_standalone_state(&dir);
+        let image = staging.join("0123456789abcdef0123456789abcdef/7/image.png");
+        let reading = fs::OpenOptions::new().read(true).share_mode(0).open(image).unwrap();
+        let conclude = || {
+            shell.begin_reset(&activations).unwrap();
+            let ended = Ended {
+                social_poster: true,
+                session: true,
+                saved_logins: shell.remove_saved_logins(),
+            };
+            tauri::async_runtime::block_on(shell.conclude_reset(
+                &activations,
+                Duration::ZERO,
+                ended,
+            ))
+        };
+        assert!(!conclude());
+        let left = shell.setup_state().leftovers.unwrap();
+        assert_eq!(left, [(Leftover::SocialStaging, Some(staging.clone()))]);
+        assert!(!trust.exists(), "everything else is gone");
+        assert_blocked(&shell, &activations);
+
+        drop(reading);
+        assert!(conclude());
+        assert!(!staging.exists() && !shell.setup_state().resettable);
         assert_reset(&dir, &shell, &activations);
     }
 
@@ -1727,5 +2150,375 @@ mod tests {
         assert_eq!(stage(), (false, true, false));
         assert!(shell.end_reset(&activations, Vec::new()));
         assert_eq!(stage(), (false, false, false));
+    }
+
+    const OPEN: &str = "creatorcrate-open://open?v=2&path=D%3A%5CArt&select=0";
+    const SOCIAL: &str =
+        "creatorcrate-social://prepare?v=2&server=https%3A%2F%2Fcc.example&intent=abc";
+
+    /// The files that [`Shell::browser_link`] could change are only ever those of a test.
+    fn with_stand_in(mut shell: Shell, dir: &TempDir) -> Shell {
+        shell.local_settings = LocalSettings::with_stand_in(dir.path().join("handler"));
+        shell
+    }
+
+    #[test]
+    fn setup_registers_each_browser_link_without_a_server() {
+        let dir = TempDir::new("shell-links");
+        let shell = with_stand_in(first_launch(&dir).0, &dir);
+        assert!(shell.setup_state().origin.is_none());
+        let status = |kind, seen| {
+            let view = shell.browser_link(kind, seen).unwrap();
+            serde_json::to_value(view).unwrap()
+        };
+        for kind in Kind::ALL {
+            let view = status(kind, None);
+            assert_eq!(view["status"], "unregistered");
+            assert_eq!(view["result"], serde_json::Value::Null);
+        }
+        assert!(!dir.path().join("handler").exists(), "looking changes nothing");
+
+        // The user saw something else than there is now.
+        let view = status(Kind::OpenLocally, Some(HandlerStatus::LegacyOpenLocally));
+        assert_eq!((&view["status"], &view["result"]["ok"]), (&"unregistered".into(), &false.into()));
+
+        let view = status(Kind::OpenLocally, Some(HandlerStatus::Unregistered));
+        assert_eq!((&view["status"], &view["result"]["ok"]), (&"companionCurrent".into(), &true.into()));
+        let program = view["program"].as_str().unwrap();
+        assert!(!program.is_empty() && !program.contains(['/', '\\']), "{program}");
+        assert_eq!(status(Kind::SocialPoster, None)["status"], "unregistered");
+        assert!(!shell.setup_state().resettable, "a registration is nothing to reset");
+    }
+
+    #[test]
+    fn a_reset_keeps_setup_away_from_browser_links() {
+        let dir = TempDir::new("shell-links-reset");
+        let (shell, activations) = configured(&dir);
+        let shell = with_stand_in(shell, &dir);
+        let assert_refused = |shell: &Shell| {
+            for kind in Kind::ALL {
+                for seen in [None, Some(HandlerStatus::Unregistered)] {
+                    assert_eq!(shell.browser_link(kind, seen), Err(ResetInProgress));
+                }
+            }
+            assert!(!dir.path().join("handler").exists());
+        };
+        shell.begin_reset(&activations).unwrap();
+        assert_refused(&shell);
+        assert!(!shell.end_reset(&activations, vec![Leftover::Profile]));
+        assert_refused(&shell);
+        // The next launch continues that reset.
+        assert_refused(&with_stand_in(launched(&dir), &dir));
+
+        shell.begin_reset(&activations).unwrap();
+        assert!(shell.end_reset(&activations, Vec::new()));
+        let view = shell.browser_link(Kind::OpenLocally, Some(HandlerStatus::Unregistered));
+        assert_eq!(serde_json::to_value(view.unwrap()).unwrap()["status"], "companionCurrent");
+    }
+
+    /// As when the user closes the loading window and starts Companion again at once.
+    #[test]
+    fn an_abandoned_attempt_cannot_touch_the_next_one() {
+        let dir = TempDir::new("shell-attempts");
+        let (shell, _) = configured(&dir);
+        let closed = Err(oneshot::error::TryRecvError::Closed);
+        let mut old = shell.begin_connecting().unwrap();
+        // Before and after `main` was told to load the server.
+        for loading in [false, true] {
+            if loading {
+                assert!(shell.begin_loading(old.id));
+            }
+            assert!(shell.abandon_connecting());
+            assert_eq!(old.receiver.try_recv(), closed, "its task ends at once, without a window");
+            assert!(matches!(shell.state().phase, Phase::Idle));
+            assert!(shell.setup_state().failure.is_none(), "closing a window is no failure");
+
+            let mut new = shell.begin_connecting().unwrap();
+            assert_ne!(new.id, old.id);
+            assert!(!shell.begin_loading(old.id), "it must not load anything");
+            assert_eq!(shell.loading(), None, "what main reports now isn't about the new one");
+            for result in [Ok(()), Err(LoadFailure::TimedOut), Err(LoadFailure::Unexpected)] {
+                assert!(!shell.end_connecting(old.id, result));
+            }
+            assert_eq!(new.receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            assert!(matches!(shell.home(), Home::Soon));
+            old = new;
+        }
+
+        assert!(shell.begin_loading(old.id));
+        assert_eq!(shell.loading(), Some(old.id));
+        assert!(shell.end_connecting(old.id, Ok(())));
+        assert_eq!(old.receiver.try_recv(), Ok(Ok(())));
+        // Neither its own time limit nor closing the window changes that any more.
+        assert!(!shell.end_connecting(old.id, Err(LoadFailure::TimedOut)));
+        assert!(!shell.abandon_connecting());
+        assert!(matches!(shell.state().phase, Phase::Connected));
+    }
+
+    #[test]
+    fn launches_that_follow_each_other_share_one_attempt() {
+        let dir = TempDir::new("shell-double-launch");
+        let (shell, _) = configured(&dir);
+        let Home::Main(mut attempt) = shell.home() else {
+            panic!("no attempt");
+        };
+        // The window of the first launch doesn't exist yet, so `show_home` must not take the
+        // attempt for one whose window is gone.
+        for _ in 0..3 {
+            assert_eq!(shell.loading(), None);
+            assert!(matches!(shell.home(), Home::Soon));
+        }
+        assert!(shell.begin_loading(attempt.id), "it still opens the window");
+        assert!(matches!(shell.home(), Home::Soon));
+        assert_eq!(attempt.receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        // Many at once, each with its window closed again.
+        assert!(shell.abandon_connecting());
+        let ids: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| match shell.home() {
+                        Home::Main(attempt) => {
+                            shell.begin_loading(attempt.id);
+                            shell.abandon_connecting();
+                            Some(attempt.id)
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
+            threads.into_iter().filter_map(|thread| thread.join().unwrap()).collect()
+        });
+        assert!(!ids.is_empty() && !ids.contains(&attempt.id));
+        assert!(ids.iter().all(|id| ids.iter().filter(|it| *it == id).count() == 1));
+        assert!(matches!(shell.home(), Home::Main(_)), "nothing is left behind");
+    }
+
+    /// The state of [`Shell`] before the first window, with links as [`start`] treats them.
+    fn first_launch(dir: &TempDir) -> (Shell, Activations) {
+        dir.paths().create().unwrap();
+        (launched(dir), Activations::default())
+    }
+
+    fn launch(shell: &Shell, arguments: &[&str]) -> Launch {
+        let arguments: Vec<_> =
+            ["companion"].iter().chain(arguments).map(ToString::to_string).collect();
+        shell.launch(&arguments)
+    }
+
+    /// Which handler a link reaches now, if any, and whether a window is asked for instead.
+    fn deliver(activations: &Activations, source: Source, link: &str) -> (Option<Kind>, bool) {
+        let mut started = None;
+        let show = dispatch::route(activations, source, Activation::parse(link), |activation| {
+            started = Some(activation.kind());
+        });
+        (started, show)
+    }
+
+    #[test]
+    fn a_launch_for_a_link_opens_no_window_with_or_without_an_install_url() {
+        for (name, is_configured) in [("shell-cold-yes", true), ("shell-cold-no", false)] {
+            for (link, kind) in [(OPEN, Kind::OpenLocally), (SOCIAL, Kind::SocialPoster)] {
+                let dir = TempDir::new(name);
+                let shell = if is_configured { configured(&dir).0 } else { first_launch(&dir).0 };
+                let activations = Activations::default();
+                assert_eq!(shell.setup_state().origin.is_some(), is_configured);
+                let expected = Launch::Link(Ok(Activation::parse(link).unwrap()));
+                assert_eq!(launch(&shell, &[link]), expected);
+
+                assert!(activations.open(Instant::now()).is_empty());
+                assert_eq!(deliver(&activations, Source::Startup, link), (Some(kind), false));
+                // The browser may deliver the same click twice.
+                assert_eq!(deliver(&activations, Source::SecondLaunch, link), (None, false));
+                assert!(matches!(shell.state().phase, Phase::Idle), "nothing connects");
+            }
+        }
+    }
+
+    #[test]
+    fn a_launch_for_a_refused_link_opens_no_window_either() {
+        let dir = TempDir::new("shell-cold-refused");
+        let (shell, _) = configured(&dir);
+        for (arguments, expected) in [
+            (&["creatorcrate-open://open"][..], Rejection::Malformed(Kind::OpenLocally)),
+            (&["creatorcrate-social://x?v=2"], Rejection::Malformed(Kind::SocialPoster)),
+            (&[OPEN, OPEN], Rejection::Ambiguous { social: false }),
+            (&[OPEN, SOCIAL], Rejection::Ambiguous { social: true }),
+        ] {
+            assert_eq!(launch(&shell, arguments), Launch::Link(Err(expected)));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_launch_opens_main_or_setup() {
+        let ordinary: [&[&str]; 5] =
+            [&[], &["--flag"], &[r"C:\Projects"], &["other-app://x"], &["a-b://x", "other-app://x"]];
+        for arguments in ordinary {
+            let dir = TempDir::new("shell-ordinary");
+            let (shell, _) = first_launch(&dir);
+            assert_eq!(launch(&shell, arguments), Launch::Ordinary);
+            assert!(matches!(shell.home(), Home::Setup));
+
+            let (shell, _) = configured(&dir);
+            assert_eq!(launch(&shell, arguments), Launch::Ordinary);
+            match shell.home() {
+                Home::Main(attempt) => assert_eq!(attempt.origin.to_string(), "https://cc.example"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_reset_comes_before_links_at_every_launch() {
+        let dir = TempDir::new("shell-cold-reset");
+        let (shell, activations) = configured(&dir);
+        shell.begin_reset(&activations).unwrap();
+        let assert_setup_only = |shell: &Shell, activations: &Activations| {
+            for link in [OPEN, SOCIAL] {
+                for source in [Source::Startup, Source::SecondLaunch] {
+                    // The window that is asked for is the one that shows the reset.
+                    assert_eq!(deliver(activations, source, link), (None, true));
+                }
+            }
+            assert!(matches!(shell.home(), Home::Setup));
+        };
+        // While it runs, and when it is incomplete.
+        assert_setup_only(&shell, &activations);
+        assert!(!shell.end_reset(&activations, vec![Leftover::Profile]));
+        assert_setup_only(&shell, &activations);
+        assert!(shell.setup_state().leftovers.is_some());
+
+        for arguments in [&[OPEN][..], &[SOCIAL], &["creatorcrate-open://open"], &[]] {
+            let shell = launched(&dir);
+            assert_eq!(launch(&shell, arguments), Launch::Reset);
+            // As in `start`.
+            let activations = Activations::default();
+            activations.block();
+            assert_setup_only(&shell, &activations);
+            assert!(!shell.end_reset(&activations, vec![Leftover::Profile]));
+            assert!(shell.setup_state().leftovers.is_some());
+            assert_setup_only(&shell, &activations);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_launch_beside_social_poster_opens_the_right_window() {
+        let dir = TempDir::new("shell-reopen");
+        let (shell, activations) = first_launch(&dir);
+        assert_eq!(shell.begin_connecting().unwrap_err(), ConnectError::NotConfigured);
+        assert!(matches!(shell.home(), Home::Setup), "it must not fail silently");
+
+        shell.save_origin(other_origin()).unwrap();
+        let attempt = shell.home();
+        assert!(matches!(attempt, Home::Main(_)));
+        assert!(matches!(shell.home(), Home::Soon), "only one attempt at a time");
+        // As in `closing` when the user closes the window of that attempt.
+        assert!(shell.abandon_connecting());
+        assert!(matches!(shell.home(), Home::Main(_)));
+        // `main` was closed while Social Poster was open.
+        shell.state().phase = Phase::Connected;
+        assert!(matches!(shell.home(), Home::Main(_)));
+
+        shell.begin_reset(&activations).unwrap();
+        assert!(!shell.end_reset(&activations, vec![Leftover::Profile]));
+        assert!(matches!(shell.home(), Home::Setup));
+    }
+
+    #[test]
+    fn a_failed_link_is_told_by_the_system_only_without_a_window() {
+        let dir = TempDir::new("shell-link-route");
+        let page = Url::parse("https://cc.example/").unwrap();
+        for is_configured in [true, false] {
+            let shell = if is_configured { configured(&dir).0 } else { first_launch(&dir).0 };
+            let failed = notice(Failure::NoMapping);
+            for external in [true, false] {
+                assert_eq!(shell.route_link_failure(failed, external, false), FailureRoute::Alert);
+            }
+            assert!(shell.link_failure_for_setup().is_none(), "nothing repeats it later");
+
+            assert_eq!(shell.route_link_failure(failed, true, true), FailureRoute::Window);
+            assert_eq!(shell.link_failure_for_setup().unwrap().1, failed);
+            assert!(shell.setup_comes_forward());
+            if is_configured {
+                shell.state().phase = Phase::Connected;
+                assert_eq!(shell.route_link_failure(failed, true, true), FailureRoute::Window);
+                assert_eq!(shell.link_failure_for_main(Some(&page)).unwrap().1, failed);
+                fs::remove_file(dir.paths().config_file()).unwrap();
+            }
+        }
+
+        let (shell, activations) = configured(&dir);
+        shell.begin_reset(&activations).unwrap();
+        for open in [true, false] {
+            let failed = notice(Failure::NotFound);
+            assert_eq!(shell.route_link_failure(failed, true, open), FailureRoute::Nobody);
+        }
+    }
+
+    #[test]
+    fn a_hidden_main_alone_does_not_count_as_a_window() {
+        assert!(counts_as_open(MAIN, || true));
+        assert!(!counts_as_open(MAIN, || false));
+        // `setup` and Social Poster are created before they become visible.
+        for label in [SETUP, "social-0123456789abcdef0123456789abcdef"] {
+            assert!(counts_as_open(label, || panic!("not asked")));
+        }
+    }
+
+    /// Links, windows, messages and launches as they follow each other. `windows` stands for
+    /// what [`has_window`] sees.
+    #[test]
+    fn companion_ends_after_the_last_of_everything() {
+        use std::sync::mpsc;
+
+        let lifecycle = Lifecycle::default();
+        let windows = Mutex::new(Vec::<&str>::new());
+        let ask = || {
+            let open = windows.lock().unwrap().iter().any(|label| counts_as_open(label, || true));
+            lifecycle.ask_to_end(open, false)
+        };
+        let close = |label: &str| {
+            windows.lock().unwrap().retain(|open| *open != label);
+            ask()
+        };
+        // Like GTK, this returns while the message is still on screen.
+        let (sender, messages) = mpsc::channel();
+        let alerts = Alerts::with(lifecycle.clone(), move |title, text, work| {
+            sender.send((title, text, work)).unwrap();
+        });
+
+        // A launch for a Social Poster link, whose window takes a while.
+        let starting = lifecycle.begin();
+        let opening = lifecycle.begin();
+        lifecycle.started();
+        drop(starting);
+        assert_eq!(ask(), Verdict::Stay);
+        windows.lock().unwrap().push("social-1");
+        drop(opening);
+        assert_eq!(ask(), Verdict::Stay);
+
+        // The user opens and closes the other windows meanwhile.
+        for label in [SETUP, MAIN] {
+            let arriving = lifecycle.arrive(&["companion".into()]).unwrap();
+            windows.lock().unwrap().push(label);
+            drop(arriving);
+            assert_eq!(close(label), Verdict::Stay);
+        }
+
+        // An Open locally link fails after the last window has closed.
+        let arriving = lifecycle.arrive(&["companion".into(), OPEN.into()]).unwrap();
+        let running = lifecycle.begin();
+        drop(arriving);
+        assert_eq!(close("social-1"), Verdict::Stay);
+        alerts.show(TITLE, notice(Failure::NotFound).standalone_text());
+        drop(running);
+        let (title, text, on_screen) = messages.try_recv().unwrap();
+        assert_eq!(title, "CreatorCrate Companion");
+        assert!(text.contains("Code: not-found"));
+        for _ in 0..3 {
+            assert_eq!(ask(), Verdict::Stay, "the user hasn't read it yet");
+        }
+        drop(on_screen);
+        assert_eq!(ask(), Verdict::End);
     }
 }

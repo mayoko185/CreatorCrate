@@ -202,6 +202,7 @@ impl Views {
     }
 
     /// Whether any window is open.
+    #[cfg(test)]
     pub fn any(&self) -> bool {
         !self.views().is_empty()
     }
@@ -498,10 +499,11 @@ impl Presenter for Views {
         }
         drop(released);
         if failure == Failure::NotPresented {
-            // The page doesn't work, so it can't show this either.
+            // The page doesn't work, so it can't show this either. The message comes first, because
+            // Companion could end with its last window.
+            self.alert(failure);
             self.closed(session);
             self.0.host.close(session);
-            self.alert(failure);
             return;
         }
         self.0.host.changed(session);

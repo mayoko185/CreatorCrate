@@ -1,4 +1,5 @@
 mod activation;
+mod alert;
 mod commands;
 mod config;
 mod connection;
@@ -7,6 +8,7 @@ mod diagnostics;
 mod dispatch;
 mod files;
 mod guard;
+mod lifecycle;
 mod local_settings;
 mod login;
 mod maintenance;
@@ -37,6 +39,8 @@ use tauri::ipc::Invoke;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use activation::Activations;
+use alert::Alerts;
+use lifecycle::Lifecycle;
 pub use maintenance::maintain;
 use open_locally::OpenLocally;
 use paths::Paths;
@@ -54,21 +58,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }))
         // A second launch can call the plugin before `setup` has run.
         .manage(Activations::default())
+        .manage(Lifecycle::default())
         .invoke_handler(commands())
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && !shell::closing(window.app_handle(), window.label())
-            {
-                api.prevent_close();
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if !shell::closing(window.app_handle(), window.label()) {
+                    api.prevent_close();
+                }
             }
+            WindowEvent::Destroyed => shell::end_if_unused(window.app_handle()),
+            // Catches whatever has happened to the files while the user was elsewhere.
+            WindowEvent::Focused(true) if window.label() == guard::SETUP => {
+                shell::local_state_changed(window.app_handle());
+            }
+            _ => {}
         })
         .setup(move |app| {
             paths.create()?;
+            let lifecycle = app.state::<Lifecycle>().inner().clone();
+            let handle = app.handle().clone();
+            lifecycle.on_idle(move || shell::end_if_unused(&handle));
+            app.manage(Alerts::new(app.handle(), lifecycle.clone()));
             let open_locally = OpenLocally::new(paths.clone());
             let (social_poster, trust) = social::new(&paths, &open_locally);
             // Before a link can ask whether its server is trusted.
             let imported = trust.clone();
-            tauri::async_runtime::spawn_blocking(move || imported.prepare());
+            // A link that is dealt with quickly must not cut the import off.
+            let importing = lifecycle.begin();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                imported.prepare();
+                shell::local_state_changed(&handle);
+                drop(importing);
+            });
             social::add_windows(app.handle(), &social_poster, &paths);
             app.manage(open_locally);
             app.manage(social_poster);
@@ -90,10 +112,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .build(context())?
-        .run(|app, event| {
-            if let RunEvent::ExitRequested { code, api, .. } = event {
-                shell::exiting(app, code, &api);
-            }
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, .. } => shell::exiting(app, &api),
+            RunEvent::Exit => shell::ended(app),
+            _ => {}
         });
     Ok(())
 }
@@ -105,6 +127,8 @@ fn commands() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         commands::save_install_url,
         commands::retry_connection,
         commands::reset_app,
+        commands::get_browser_link,
+        commands::register_browser_link,
         social::commands::get_social_view,
         social::commands::confirm_social_view,
         social::commands::answer_social_question,
@@ -136,11 +160,13 @@ mod tests {
 
     /// Every session has one like it.
     const SOCIAL: &str = "social-0123456789abcdef0123456789abcdef";
-    const COMMANDS: [(&str, &str); 20] = [
+    const COMMANDS: [(&str, &str); 22] = [
         (SETUP, "get_setup_state"),
         (SETUP, "save_install_url"),
         (SETUP, "retry_connection"),
         (SETUP, "reset_app"),
+        (SETUP, "get_browser_link"),
+        (SETUP, "register_browser_link"),
         (SOCIAL, "get_social_view"),
         (SOCIAL, "confirm_social_view"),
         (SOCIAL, "answer_social_question"),

@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+use crate::activation::Kind;
 use crate::connection::{FailureText, LoadFailure};
 use crate::guard;
+use crate::local_settings::HandlerView;
+use crate::open_locally::handler::HandlerStatus;
 use crate::origin::InstallOrigin;
 use crate::reset::Leftover;
-use crate::shell::{self, ConnectError, ResetError, Shell};
+use crate::shell::{self, ConnectError, ResetError, ResetInProgress, Shell};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +27,8 @@ pub struct SetupView {
     resetting: bool,
     /// What an unfinished reset left behind.
     reset_leftovers: Option<Vec<LeftoverView>>,
+    /// See [`shell::SetupState::resettable`].
+    resettable: bool,
     link_failure: Option<LinkFailureView>,
 }
 
@@ -59,6 +64,8 @@ impl From<(Leftover, Option<PathBuf>)> for LeftoverView {
         }
     }
 }
+
+const RESET_FIRST: &str = "Finish resetting Companion first.";
 
 #[derive(Debug, Serialize)]
 pub struct CommandError {
@@ -101,6 +108,7 @@ pub async fn get_setup_state(
         reset_leftovers: state
             .leftovers
             .map(|leftovers| leftovers.into_iter().map(LeftoverView::from).collect()),
+        resettable: state.resettable,
         link_failure: shell.link_failure_for_setup().map(|(id, notice)| LinkFailureView {
             id,
             message: notice.message,
@@ -146,6 +154,45 @@ pub async fn reset_app(app: AppHandle, window: WebviewWindow) -> Result<(), Comm
     }
 }
 
+/// Which app opens the links of `link`. Changes nothing.
+#[tauri::command]
+pub async fn get_browser_link(
+    app: AppHandle,
+    window: WebviewWindow,
+    link: Kind,
+) -> Result<HandlerView, CommandError> {
+    authorize(&window)?;
+    browser_link(app, link, None).await
+}
+
+/// Makes Companion the app that opens the links of `link`, because the user asked for it. `seen`
+/// is what they agreed to replace. If that has changed, nothing else does.
+#[tauri::command]
+pub async fn register_browser_link(
+    app: AppHandle,
+    window: WebviewWindow,
+    link: Kind,
+    seen: HandlerStatus,
+) -> Result<HandlerView, CommandError> {
+    authorize(&window)?;
+    browser_link(app, link, Some(seen)).await
+}
+
+/// The registry and files may answer slowly, and nothing else should have to wait for them.
+async fn browser_link(
+    app: AppHandle,
+    link: Kind,
+    seen: Option<HandlerStatus>,
+) -> Result<HandlerView, CommandError> {
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Shell>().browser_link(link, seen)
+    });
+    match done.await {
+        Ok(view) => view.map_err(|ResetInProgress| CommandError::general(RESET_FIRST)),
+        Err(_) => Err(CommandError::general("Something went wrong. Try again.")),
+    }
+}
+
 async fn connect(app: &AppHandle) -> Result<ConnectView, CommandError> {
     let failure = match shell::connect(app).await {
         Ok(()) => None,
@@ -154,7 +201,7 @@ async fn connect(app: &AppHandle) -> Result<ConnectView, CommandError> {
             return Err(CommandError::general("Companion is already connecting."));
         }
         Err(ConnectError::Resetting) => {
-            return Err(CommandError::general("Finish resetting Companion first."));
+            return Err(CommandError::general(RESET_FIRST));
         }
         Err(ConnectError::NotConfigured) => {
             return Err(CommandError::general("Enter an address first."));
@@ -167,6 +214,55 @@ async fn connect(app: &AppHandle) -> Result<ConnectView, CommandError> {
 mod tests {
     use super::*;
     use crate::vault::VaultError;
+
+    /// The capability alone would keep other windows out, but a mistake there must not be enough.
+    #[test]
+    fn every_command_checks_its_caller_before_anything_else() {
+        let source = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
+        let commands: Vec<_> = source.split("#[tauri::command]").skip(1).collect();
+        assert_eq!(commands.len(), 6);
+        for command in commands {
+            let (signature, body) = command.split_once('{').unwrap();
+            assert!(signature.contains("window: WebviewWindow"), "{signature}");
+            assert!(body.trim_start().starts_with("authorize(&window)?;"), "{signature}");
+        }
+    }
+
+    /// What `setup.js` sends.
+    #[test]
+    fn browser_links_are_named_as_in_the_page() {
+        let read = |name: &str| serde_json::from_value::<Kind>(name.into());
+        assert_eq!(read("openLocally").unwrap(), Kind::OpenLocally);
+        assert_eq!(read("socialPoster").unwrap(), Kind::SocialPoster);
+        for unknown in ["", "OpenLocally", "creatorcrate-open", "https"] {
+            assert!(read(unknown).is_err(), "{unknown}");
+        }
+        let script = include_str!("../../ui/setup.js");
+        for part in [
+            "createBrowserLink('openLocally', 'Open locally', 'creatorcrate-open://')",
+            "createBrowserLink('socialPoster', 'Social Poster', 'creatorcrate-social://')",
+            "invoke('get_browser_link', { link: link.name })",
+            "invoke('register_browser_link', { link: link.name, seen })",
+        ] {
+            assert!(script.contains(part), "{part}");
+        }
+    }
+
+    /// `setup` and Companion Settings in `main` can't share a script, but must say the same.
+    #[test]
+    fn browser_links_are_described_as_in_companion_settings() {
+        let block = |script: &str| {
+            let start = script.find("const createHandlers = (links) => ({").unwrap();
+            let rest = &script[start..];
+            let end = rest.find("const UNKNOWN_HANDLER = ").unwrap();
+            let end = end + rest[end..].find(';').unwrap();
+            rest[..end].lines().map(str::trim).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            block(include_str!("../../ui/setup.js")),
+            block(include_str!("settings_entry.js"))
+        );
+    }
 
     /// `setup.js` shows other advice for the password storage than for files.
     #[test]

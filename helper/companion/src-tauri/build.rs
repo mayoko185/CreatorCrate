@@ -6,6 +6,8 @@ fn main() {
         "save_install_url",
         "retry_connection",
         "reset_app",
+        "get_browser_link",
+        "register_browser_link",
         "get_social_view",
         "confirm_social_view",
         "answer_social_question",

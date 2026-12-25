@@ -21,6 +21,7 @@ use crate::diagnostics::note;
 use crate::files::{self, Access};
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
+use crate::social::staging;
 use crate::vault::VaultError;
 
 /// The server is only asked to end its session. The local reset never depends on the answer.
@@ -250,6 +251,32 @@ pub fn unmark(paths: &Paths) -> io::Result<()> {
 /// Whether a reset has begun and not finished. If that can't be told, it counts as begun.
 pub fn is_unfinished(paths: &Paths) -> bool {
     paths.reset_marker().try_exists().unwrap_or(true)
+}
+
+/// Whether [`remove_local_state`] would remove anything the user could miss. Without an install
+/// URL, Social Poster and Open locally still work and store something.
+///
+/// What a reset keeps doesn't count, and neither do the empty directories that every launch
+/// creates. Otherwise setup would offer another reset right after one.
+pub fn has_local_state(paths: &Paths) -> bool {
+    [
+        paths.config_file(),
+        paths.login_pause(),
+        paths.open_locally_mappings(),
+        paths.social_trust(),
+    ]
+    .iter()
+    .any(|file| files::exists(file))
+        || staging::has_any(paths)
+        || has_entries(&paths.main_profile())
+}
+
+/// If that can't be told, it counts as yes.
+fn has_entries(directory: &Path) -> bool {
+    match fs::read_dir(directory) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 /// Deletes the install URL, the folder mappings, what Social Poster stored and the profile of
@@ -482,6 +509,55 @@ mod tests {
 
         // Nothing to remove isn't an error.
         assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+    }
+
+    #[test]
+    fn only_what_a_reset_removes_is_something_to_reset() {
+        let dir = TempDir::new("reset-any");
+        let paths = dir.paths();
+        assert!(!has_local_state(&paths), "nothing at all");
+        // As every launch does.
+        paths.create().unwrap();
+        paths.create_config_directory().unwrap();
+        assert!(!has_local_state(&paths));
+
+        let config = paths.config_file();
+        for kept in [
+            paths.legacy_import_marker(),
+            paths.local_profile().join("EBWebView/Local State"),
+            paths.reset_marker(),
+            config.with_file_name("companion.json.bak"),
+            config.with_file_name("other.json.1.tmp"),
+        ] {
+            write(&kept, "keep");
+            assert!(!has_local_state(&paths), "{kept:?}");
+        }
+        fs::create_dir(paths.social_staging()).unwrap();
+        write(&paths.social_staging().join("notes.txt"), "someone else's");
+        assert!(!has_local_state(&paths));
+
+        let session = paths.social_staging().join("0123456789abcdef0123456789abcdef");
+        write(&session.join("7/image.png"), "image");
+        for removed in [
+            paths.social_trust(),
+            config.with_file_name("social-trust.json.42.tmp"),
+            paths.open_locally_mappings(),
+            paths.login_pause(),
+            paths.config_file(),
+            cookies(&paths),
+            session.join(".companion-social-staging"),
+        ] {
+            write(&removed, "companion-social-staging-v1");
+            assert!(has_local_state(&paths), "{removed:?}");
+            assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+            assert!(!removed.exists());
+            assert!(!has_local_state(&paths), "{removed:?}");
+            // As the next launch does.
+            paths.create().unwrap();
+            assert!(!has_local_state(&paths), "{removed:?}");
+            write(&session.join("7/image.png"), "image");
+        }
+        assert!(paths.legacy_import_marker().exists());
     }
 
     #[test]

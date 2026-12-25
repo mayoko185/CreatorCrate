@@ -12,6 +12,7 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW};
 use windows::core::{Interface, PWSTR, Result, w};
 
 use super::{Event, Observer};
@@ -158,6 +159,12 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
 pub fn stop_loading(webview: &PlatformWebview) {
     // A navigation that can't be stopped doesn't matter: nothing acts on its result.
     let _ = unsafe { webview.controller().CoreWebView2().and_then(|core| core.Stop()) };
+}
+
+pub fn receive_sent_messages() {
+    // Looking for a message delivers the sent ones, and the flags keep all others in the queue.
+    let mut message = MSG::default();
+    let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
 }
 
 /// Nothing to do, see [`forget_session`].

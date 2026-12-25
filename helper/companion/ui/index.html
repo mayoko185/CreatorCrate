@@ -50,16 +50,30 @@
 
       <p id="status" role="status" aria-live="polite"></p>
 
+      <section id="browser-links" aria-labelledby="browser-links-title" hidden>
+        <div class="heading">
+          <h2 id="browser-links-title">Browser links</h2>
+          <button id="links-refresh" type="button" class="secondary small" aria-label="Refresh browser links">Refresh</button>
+        </div>
+        <p class="hint">Which app this computer starts for CreatorCrate links in your browser and other apps. This works without a connection to a server.</p>
+        <p id="links-status" class="hint" role="status"></p>
+        <div id="links"></div>
+        <p class="hint">These are the registrations for your user account. If you chose an app for these links in your system’s settings, that choice may take precedence and isn’t shown here.</p>
+      </section>
+
       <section id="companion" aria-labelledby="companion-title" hidden>
         <h2 id="companion-title">Companion Settings</h2>
         <dl>
-          <dt>CreatorCrate install URL</dt>
-          <dd id="install-url"></dd>
+          <dt id="install-url-label" data-install-url="set">CreatorCrate install URL</dt>
+          <dd id="install-url" data-install-url="set"></dd>
           <dt>Companion version</dt>
           <dd id="version"></dd>
         </dl>
         <h3>Reset app</h3>
-        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any saved login in this computer’s password storage, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+        <div id="reset-hint">
+          <p class="hint" data-install-url="set">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any saved login in this computer’s password storage, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+          <p class="hint" data-install-url="none">Clears Companion’s local data and settings on this computer and starts over with setup. This removes any folder mappings, Social Poster’s permissions and downloads, and any sign-in, cookies and cache that Companion stored. Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
+        </div>
         <div id="reset-error" class="error" role="alert"></div>
         <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
       </section>
@@ -68,21 +82,57 @@
     <dialog id="reset-dialog" role="alertdialog" aria-modal="true" aria-labelledby="reset-dialog-title" aria-describedby="reset-dialog-text">
       <h2 id="reset-dialog-title">Reset Companion?</h2>
       <div id="reset-dialog-text">
-        <p>This removes from this computer:</p>
-        <ul>
-          <li>The saved CreatorCrate install URL</li>
-          <li>Any saved login in this computer’s password storage</li>
-          <li>Any folder mappings for Open locally</li>
-          <li>Social Poster’s permissions and downloads</li>
-          <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
-        </ul>
-        <p>CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>
-        <p>Data on the server and your original project files stay as they are.</p>
+        <div data-install-url="set">
+          <p>This removes from this computer:</p>
+          <ul>
+            <li>The saved CreatorCrate install URL</li>
+            <li>Any saved login in this computer’s password storage</li>
+            <li>Any folder mappings for Open locally</li>
+            <li>Social Poster’s permissions and downloads</li>
+            <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
+          </ul>
+          <p id="reset-offline">CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>
+          <p>Data on the server and your original project files stay as they are.</p>
+        </div>
+        <div data-install-url="none">
+          <p>This clears Companion’s local data and settings on this computer:</p>
+          <ul>
+            <li>Any settings that Companion saved</li>
+            <li>Any folder mappings for Open locally</li>
+            <li>Social Poster’s permissions and downloads</li>
+            <li>Any sign-in, cookies and cache that Companion stored</li>
+          </ul>
+          <p>Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
+        </div>
       </div>
       <div class="actions">
         <button id="reset-cancel" type="button" class="secondary" autofocus>Cancel</button>
         <button id="reset-confirm" type="button">Confirm reset</button>
       </div>
     </dialog>
+
+    <dialog id="link-dialog" role="alertdialog" aria-modal="true" aria-labelledby="link-dialog-title" aria-describedby="link-dialog-text">
+      <h2 id="link-dialog-title">Let Companion open these links?</h2>
+      <p id="link-dialog-text"></p>
+      <div class="actions">
+        <button id="link-cancel" type="button" class="secondary" autofocus>Cancel</button>
+        <button id="link-confirm" type="button">Reclaim handler</button>
+      </div>
+    </dialog>
+
+    <template id="browser-link">
+      <div class="link" role="group">
+        <div class="heading">
+          <h3></h3>
+          <span class="badge badge--neutral">Checking…</span>
+        </div>
+        <code class="scheme"></code>
+        <p class="explanation hint"></p>
+        <p class="program hint" hidden>Registered program: <code></code></p>
+        <div class="error" role="alert"></div>
+        <p class="answer" role="status"></p>
+        <button type="button" class="secondary small" hidden></button>
+      </div>
+    </template>
   </body>
 </html>

@@ -15,6 +15,9 @@
 //! nothing is left.
 //!
 //! `stop_loading` ends the navigation in progress and leaves the page shown as it is.
+//!
+//! `receive_sent_messages` exists on Windows only. It lets the windows of the calling thread
+//! receive what other processes are waiting for them to receive.
 
 use tauri::Url;
 
@@ -32,7 +35,8 @@ pub use linux::{
 };
 #[cfg(windows)]
 pub use windows::{
-    forget_session, observe, on_settings_shortcut, remember_session, stop_loading,
+    forget_session, observe, on_settings_shortcut, receive_sent_messages, remember_session,
+    stop_loading,
 };
 
 /// Events arrive on the main thread, inside a WebView event handler.

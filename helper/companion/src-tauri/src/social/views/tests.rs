@@ -9,6 +9,7 @@ use tauri::async_runtime::{JoinHandle, block_on};
 
 use super::*;
 use crate::activation::Activation;
+use crate::lifecycle::{Lifecycle, Verdict, Work};
 use crate::reset;
 use crate::social::media::tests::project;
 use crate::social::mock_server::{CreatorCrate, INTENT, SESSION, TOKEN, Trouble, asset};
@@ -184,7 +185,7 @@ impl Stuck {
         system.0.lock().unwrap().opens = opens;
         let poster = SocialPoster::new(dir.paths(), Arc::new(store(dir)));
         poster.attach(Arc::new(Views::new(system.clone())));
-        let running = Some(poster.refuse_damaged());
+        let running = Some(poster.refuse_damaged(Work::unobserved()));
         let windows = system.0.lock().unwrap();
         let waiting = |it: &mut StuckWindows| if opens { it.open.is_empty() } else { !it.asked };
         let (windows, late) = system.1.wait_timeout_while(windows, LIMIT, waiting).unwrap();
@@ -219,7 +220,7 @@ pub fn json_of(views: &Views, session: &SessionId) -> Value {
 
 impl Setup {
     pub fn start(&self, link: &str) -> JoinHandle<()> {
-        self.poster.start(Activation::parse(link).unwrap())
+        self.poster.start(Activation::parse(link).unwrap(), Work::unobserved())
     }
 
     /// The latest window.
@@ -637,4 +638,52 @@ fn a_window_that_a_reset_no_longer_wants_is_not_created() {
     *late.0.lock().unwrap() = Some(views.clone());
     assert_eq!(views.open(&SessionId::random(), None), Err(Failure::Cancelled));
     assert!(!views.any());
+}
+
+/// What `shell::exiting` asks, with these windows.
+fn ask(setup: &Setup, lifecycle: &Lifecycle) -> Verdict {
+    lifecycle.ask_to_end(setup.views.any(), setup.poster.is_active())
+}
+
+#[test]
+fn a_link_keeps_companion_running_until_its_window_does() {
+    let setup = setup("views-alone");
+    let (cc, _) = post(&setup.dir);
+    let lifecycle = Lifecycle::default();
+    lifecycle.started();
+    let link = Activation::parse(&cc.link()).unwrap();
+    let running = setup.poster.start(link, lifecycle.begin());
+    assert_eq!(ask(&setup, &lifecycle), Verdict::Stay);
+    setup.wait_for("question");
+    assert_eq!(ask(&setup, &lifecycle), Verdict::Stay);
+    // The session goes on, but only the window counts from here.
+    let begun = Instant::now();
+    while lifecycle.ask_to_end(false, true) != Verdict::Settle {
+        assert!(begun.elapsed() < LIMIT, "the work must end when there is a window");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lifecycle.settled();
+    assert_eq!(ask(&setup, &lifecycle), Verdict::Stay, "the window is still open");
+
+    setup.close(&setup.session());
+    assert!(setup.poster.wind_down(LIMIT));
+    assert_eq!(ask(&setup, &lifecycle), Verdict::End);
+    block_on(running).unwrap();
+    assert!(cc.log().is_empty());
+}
+
+#[test]
+fn a_link_whose_window_never_works_does_not_leave_companion_behind() {
+    for page in [Page::Missing, Page::Blank] {
+        let setup = setup_with("views-alone-missing", page, Duration::from_millis(100));
+        let (cc, _) = post(&setup.dir);
+        let lifecycle = Lifecycle::default();
+        lifecycle.started();
+        let link = Activation::parse(&cc.link()).unwrap();
+        block_on(setup.poster.start(link, lifecycle.begin())).unwrap();
+        let alerts = setup.seen.lock().unwrap().alerts.clone();
+        assert_eq!(alerts.len(), 1);
+        assert!(!alerts[0].contains(INTENT));
+        assert_eq!(ask(&setup, &lifecycle), Verdict::End);
+    }
 }
