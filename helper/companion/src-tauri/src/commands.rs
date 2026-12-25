@@ -46,7 +46,7 @@ pub struct ConnectView {
 pub struct LeftoverView {
     text: &'static str,
     path: Option<String>,
-    /// It isn't a file but the login in the password storage.
+    /// A login may still be in the password storage. Otherwise other programs may be in the way.
     saved_login: bool,
 }
 
@@ -55,7 +55,7 @@ impl From<(Leftover, Option<PathBuf>)> for LeftoverView {
         Self {
             text: leftover.text(),
             path: path.map(|path| path.display().to_string()),
-            saved_login: matches!(leftover, Leftover::SavedLogin(_)),
+            saved_login: matches!(leftover, Leftover::SavedLogin(_) | Leftover::LoginRecord),
         }
     }
 }
@@ -181,7 +181,14 @@ mod tests {
                 serde_json::json!({ "text": leftover.text(), "path": null, "savedLogin": true })
             );
         }
-        for leftover in [Leftover::Profile, Leftover::Session, Leftover::InstallUrl] {
+        assert_eq!(view(Leftover::LoginRecord, Some("x"))["savedLogin"], true);
+        for leftover in [
+            Leftover::Profile,
+            Leftover::Session,
+            Leftover::InstallUrl,
+            Leftover::LoginPause,
+            Leftover::SocialPoster,
+        ] {
             assert_eq!(view(leftover, Some("x"))["savedLogin"], false);
         }
         let script = include_str!("../../ui/setup.js");

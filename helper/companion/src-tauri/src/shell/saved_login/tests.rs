@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use crate::connection::{LoadFailure, LoadOutcome};
 use crate::login::{State as LoginState, Suppression};
 use crate::paths::Paths;
 use crate::reset::{self, Leftover, VaultTarget};
-use crate::shell::ConnectError;
+use crate::shell::{ConnectError, Ended};
 use crate::test_dir::TempDir;
 use crate::vault::fake::FakeStore;
 use crate::vault::{CredentialStore, Payload, Vault, VaultKey};
@@ -542,10 +542,116 @@ fn a_logout_that_could_not_be_recorded_is_recorded_later() {
     app.sign_out();
     let snapshot = app.snapshot();
     assert!(snapshot.auto_login_paused && snapshot.last_error.is_some());
+    assert!(app.paths.login_pause().exists());
     fs::remove_dir_all(app.paths.config_file()).unwrap();
     app.get("/login");
     assert!(app.config().auto_login_paused);
     assert_eq!(app.snapshot().last_error, None);
+    assert!(!app.paths.login_pause().exists());
+}
+
+/// Keeps the configuration from being replaced while it can still be read, until the returned
+/// directory is deleted.
+fn protect_config(paths: &Paths) -> PathBuf {
+    let file = paths.config_file();
+    let mut name = file.file_name().unwrap().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let in_the_way = file.with_file_name(name);
+    fs::create_dir_all(in_the_way.join("occupied")).unwrap();
+    in_the_way
+}
+
+/// Saved a login, then logged out while the configuration couldn't be replaced.
+fn logged_out_unsaved(dir: &TempDir) -> (Companion, PathBuf) {
+    let mut app = Companion::new(dir, HTTPS);
+    app.save();
+    assert_eq!(app.get("/login"), Some(login()));
+    app.sign_in(&login());
+    let in_the_way = protect_config(&app.paths);
+    // Not even the answer of the server is needed.
+    app.submit("/logout", &login());
+    assert!(!app.config().auto_login_paused, "the file would allow signing in");
+    assert!(app.paths.login_pause().exists());
+    (app, in_the_way)
+}
+
+#[test]
+fn a_logout_that_could_not_be_saved_lasts_across_an_immediate_restart() {
+    let dir = TempDir::new("login-pause-restart");
+    let (mut app, in_the_way) = logged_out_unsaved(&dir);
+    for _ in 0..2 {
+        app = app.relaunch();
+        assert!(app.snapshot().auto_login_paused);
+        app = app.connected();
+        assert_eq!(app.get("/login"), None);
+        assert!(app.paths.login_pause().exists() && !app.config().auto_login_paused);
+        assert_eq!(app.store.origins(), [HTTPS], "logging out keeps the saved login");
+    }
+
+    // The next launch that can write catches up at once.
+    fs::remove_dir_all(in_the_way).unwrap();
+    let app = app.relaunch();
+    assert!(app.config().auto_login_paused && !app.paths.login_pause().exists());
+    assert_eq!(app.snapshot().last_error, None);
+    let mut app = app.relaunch().connected();
+    assert_eq!(app.get("/login"), None);
+    app.sign_in(&login());
+    assert_eq!(app.relaunch().connected().get("/login"), Some(login()));
+}
+
+#[test]
+fn signing_in_by_hand_ends_a_logout_that_could_not_be_saved() {
+    for writable in [true, false] {
+        let dir = TempDir::new("login-pause-end");
+        let (app, in_the_way) = logged_out_unsaved(&dir);
+        let mut app = app.relaunch().connected();
+        if writable {
+            fs::remove_dir_all(&in_the_way).unwrap();
+        }
+        // What the file still says is right again, so it needn't be written.
+        app.sign_in(&login());
+        assert!(!app.snapshot().auto_login_paused && !app.config().auto_login_paused);
+        assert!(!app.paths.login_pause().exists());
+        assert_eq!(app.relaunch().connected().get("/login"), Some(login()));
+    }
+}
+
+#[test]
+fn a_noted_logout_counts_even_if_it_cannot_be_read_or_the_configuration_is_lost() {
+    let dir = TempDir::new("login-pause-lost");
+    let mut app = Companion::new(&dir, HTTPS);
+    app.save();
+    // It can't be deleted either.
+    fs::create_dir_all(app.paths.login_pause().join("occupied")).unwrap();
+    let mut app = app.relaunch().connected();
+    assert!(app.config().auto_login_paused);
+    assert_eq!(app.get("/login"), None);
+    app.sign_in(&login());
+    assert!(!app.config().auto_login_paused);
+    let app = app.relaunch();
+    assert!(app.snapshot().auto_login_paused);
+
+    fs::remove_file(app.paths.config_file()).unwrap();
+    let app = app.relaunch();
+    app.shell.save_origin(origin(HTTPS)).unwrap();
+    assert!(app.config().auto_login_paused);
+    assert_eq!(app.connected().get("/login"), None);
+}
+
+#[test]
+fn a_reset_forgets_a_noted_logout() {
+    let dir = TempDir::new("login-pause-reset");
+    let (app, in_the_way) = logged_out_unsaved(&dir);
+    let app = app.relaunch();
+    app.shell.begin_reset(&Activations::default()).unwrap();
+    // Nothing notes it again while the reset is running.
+    app.shell.update_login(|login, _| login.forget());
+    fs::remove_dir_all(in_the_way).unwrap();
+    assert!(finish_reset(&app));
+    assert!(!app.paths.login_pause().exists());
+    let app = app.relaunch();
+    app.shell.save_origin(origin(HTTPS)).unwrap();
+    assert!(!app.snapshot().auto_login_paused && !app.config().auto_login_paused);
 }
 
 #[test]
@@ -701,12 +807,12 @@ fn write(path: &Path, contents: &str) {
 
 /// The parts of `finish_reset` that don't need windows.
 fn finish_reset(app: &Companion) -> bool {
-    let removed = app.shell.remove_saved_logins();
-    let mut leftovers = block_on(reset::remove_local_state(&app.paths, Duration::ZERO));
-    if let Err(error) = removed {
-        leftovers.push(Leftover::SavedLogin(error));
-    }
-    app.shell.end_reset(&Activations::default(), leftovers)
+    let ended = Ended {
+        social_poster: true,
+        session: true,
+        saved_logins: app.shell.remove_saved_logins(),
+    };
+    block_on(app.shell.conclude_reset(&Activations::default(), Duration::ZERO, ended))
 }
 
 #[test]
@@ -778,7 +884,9 @@ fn a_saved_login_that_stays_keeps_the_reset_unfinished_until_it_is_deleted() {
             );
             assert!(!app.paths.config_file().exists());
             assert!(reset::is_unfinished(&app.paths));
-            assert_eq!(reset::vault_targets(&app.paths), std::slice::from_ref(&target));
+            let unfinished = reset::unfinished(&app.paths);
+            assert_eq!(unfinished.targets, std::slice::from_ref(&target));
+            assert!(!unfinished.marker_unusable);
             assert_eq!(app.shell.begin_connecting().unwrap_err(), ConnectError::Resetting);
             assert!(app.shell.save_origin(origin(HTTPS)).is_err());
             assert_eq!(app.shell.read_vault(), None);
@@ -819,17 +927,76 @@ fn a_computer_without_a_vault_can_still_be_reset() {
 /// A version without saved logins may have been interrupted while it was resetting.
 #[test]
 fn an_empty_marker_takes_the_server_from_the_configuration_before_it_is_deleted() {
-    let dir = TempDir::new("login-reset-old-marker");
-    let mut app = Companion::new(&dir, HTTPS);
-    app.save();
-    fs::write(app.paths.reset_marker(), "").unwrap();
-    let app = app.relaunch();
-    app.store.set_status(VaultStatus::Locked);
-    assert!(!finish_reset(&app));
-    let app = app.relaunch();
-    app.store.set_status(VaultStatus::Available);
-    assert!(finish_reset(&app));
-    assert_eq!(app.store.origins(), [""; 0]);
+    for empty in ["", " \r\n", r#"{"savedLogins":[]}"#] {
+        let dir = TempDir::new("login-reset-old-marker");
+        let mut app = Companion::new(&dir, HTTPS);
+        app.save();
+        fs::write(app.paths.reset_marker(), empty).unwrap();
+        let app = app.relaunch();
+        app.store.set_status(VaultStatus::Locked);
+        assert!(!finish_reset(&app));
+        // The configuration is gone, so now the marker has to know the server.
+        assert!(!app.paths.config_file().exists());
+        let app = app.relaunch();
+        app.store.set_status(VaultStatus::Available);
+        assert!(finish_reset(&app));
+        assert_eq!(app.store.origins(), [""; 0]);
+        assert!(!reset::is_unfinished(&app.paths));
+    }
+}
+
+/// A reset was interrupted while the vault was locked, and then its marker was damaged.
+#[test]
+fn a_marker_that_cannot_be_used_keeps_the_reset_unfinished_and_is_never_replaced() {
+    let invalid_neighbour = format!(
+        r#"{{"savedLogins":[{{"origin":"nonsense","recorded":true}},{{"origin":"{HTTPS}","recorded":true}}]}}"#
+    );
+    let truncated = format!(r#"{{"savedLogins":[{{"origin":"{HTTPS}""#);
+    // Whether the login of the server is found nevertheless.
+    for (damaged, found) in [
+        (truncated.as_bytes(), false),
+        (b"\xff\0".as_slice(), false),
+        (invalid_neighbour.as_bytes(), true),
+    ] {
+        let dir = TempDir::new("login-reset-damaged-marker");
+        let mut app = Companion::new(&dir, HTTPS);
+        app.save();
+        write(&app.paths.legacy_import_marker(), "keep");
+        app.store.set_status(VaultStatus::Locked);
+        app.shell.begin_reset(&Activations::default()).unwrap();
+        assert!(!finish_reset(&app));
+        fs::write(app.paths.reset_marker(), damaged).unwrap();
+
+        let app = app.relaunch();
+        app.store.set_status(VaultStatus::Available);
+        let assert_unfinished = |app: &Companion| {
+            assert_eq!(fs::read(app.paths.reset_marker()).unwrap(), damaged);
+            let marker = Some(app.paths.reset_marker());
+            assert_eq!(app.shell.setup_state().leftovers.unwrap(), [(Leftover::LoginRecord, marker)]);
+            assert_eq!(app.store.origins().is_empty(), found);
+            assert_eq!(app.shell.begin_connecting().unwrap_err(), ConnectError::Resetting);
+            assert!(app.shell.save_origin(origin(HTTPS)).is_err());
+        };
+        assert_eq!(fs::read(app.paths.reset_marker()).unwrap(), damaged, "starting changes nothing");
+        assert!(!finish_reset(&app));
+        assert_unfinished(&app);
+        app.shell.begin_reset(&Activations::default()).unwrap();
+        assert_eq!(fs::read(app.paths.reset_marker()).unwrap(), damaged);
+        assert!(!finish_reset(&app));
+        assert_unfinished(&app);
+        let app = app.relaunch();
+        assert!(!finish_reset(&app));
+        assert_unfinished(&app);
+
+        // The user follows the advice.
+        app.shell.vault.remove(HTTPS, true).unwrap();
+        fs::remove_file(app.paths.reset_marker()).unwrap();
+        app.shell.begin_reset(&Activations::default()).unwrap();
+        assert!(finish_reset(&app));
+        assert!(!reset::is_unfinished(&app.paths));
+        let kept = fs::read_to_string(app.paths.legacy_import_marker()).unwrap();
+        assert_eq!(kept, "keep");
+    }
 }
 
 /// Holds up saving until the test allows it.

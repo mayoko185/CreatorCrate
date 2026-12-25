@@ -71,9 +71,24 @@ Manager or, on Linux, in the Secret Service of your desktop, for example GNOME K
 is locked or missing, you sign in by hand as usual.
 
 Companion submits a saved login only once until a login has succeeded, also if you go to other
-pages in between. A wrong password is therefore never sent repeatedly. After you sign out,
-automatic sign-in stays off until you have signed in by hand. **Forget saved login** in
+pages in between. A wrong password is therefore never sent repeatedly. **Forget saved login** in
 Companion Settings deletes the login.
+
+After you sign out, automatic sign-in stays off until you have signed in by hand, even if you
+restart Companion right away. If `companion.json` can't be replaced at that moment, Companion
+notes the logout in a file of its own next to it. It can't remember the logout after a restart if
+the whole `config` folder is read-only. The saved login itself stays until you delete it.
+
+How the login is handled:
+
+- Companion reads it natively from the form that you submit on the server's `https://` login
+  page, and keeps it in memory until the sign-in has failed or you have decided whether to save it.
+- It is saved only in the password storage of the operating system. It never appears in Companion
+  Settings, in messages between Companion and its pages, in its files or in diagnostics.
+- To sign in, a script fills in and submits CreatorCrate's own form at `/login`, only on exactly
+  the configured `https://` address. The CSRF token and the `HttpOnly` session cookie stay with
+  the WebView. While this happens, the script and the fields of the form contain the login, so
+  the server's login page could read it, as it can when you type it.
 
 ## Reset
 
@@ -86,8 +101,15 @@ Companion Settings deletes the login.
 5. deletes the settings, permissions, folder mappings, downloads, and CreatorCrate's cookies
    and cache.
 
-If anything can't be deleted, Companion says what it is and doesn't open CreatorCrate until a
-retry succeeds, even after a restart. Then setup starts again.
+If anything can't be deleted, Companion shows **Reset incomplete**, says what is left and doesn't
+open CreatorCrate or links until **Retry reset** succeeds, even after a restart. Then setup starts
+again. The same applies if:
+
+- a post in Social Poster doesn't end, or one of its windows doesn't close, within a few seconds.
+- the list of saved logins that an interrupted reset has to delete can't be read or is damaged.
+  Companion then keeps that file, `config/reset-unfinished`, as it is. If retrying doesn't help,
+  delete the logins of CreatorCrate Companion in the password storage yourself, then the file, and
+  retry.
 
 Of the settings, only the note that the permissions of OpenLocally were imported stays. Without
 it, the next launch would import them again. A reset doesn't change which application opens the
@@ -172,10 +194,11 @@ Everything except saved logins is kept in one directory:
 | Path | Content |
 | --- | --- |
 | `config/companion.json` | The install URL, for which servers a login is saved, and whether automatic sign-in is paused |
+| `config/auto-login-paused` | Exists if you signed out and `companion.json` couldn't be changed |
 | `config/open-locally-mappings.json` | Folder mappings on Linux |
 | `config/social-trust.json` | Servers and folders that Social Poster may use |
 | `config/legacy-windows-trust-import-completed` | Exists once the permissions of OpenLocally were imported |
-| `config/reset-unfinished` | Exists while a reset is unfinished |
+| `config/reset-unfinished` | Exists while a reset is unfinished, and lists the servers whose saved login it has to delete |
 | `social-staging` | Files that Social Poster downloaded. Finished ones are kept for 24 hours |
 | `webview/main` | Cookies, storage and cache of CreatorCrate's pages |
 | `webview/local` | WebView data of Companion's own windows. A reset keeps it |

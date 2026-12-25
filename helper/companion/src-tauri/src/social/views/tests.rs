@@ -79,6 +79,11 @@ impl Host for Windows {
         self.seen.lock().unwrap().closed.push(session.clone());
     }
 
+    fn windows(&self) -> Vec<SessionId> {
+        let seen = self.seen.lock().unwrap();
+        seen.opened.iter().filter(|session| !seen.closed.contains(session)).cloned().collect()
+    }
+
     fn alert(&self, text: &str) {
         self.seen.lock().unwrap().alerts.push(text.into());
     }
@@ -110,6 +115,96 @@ fn setup_with(name: &str, page: Page, time: Duration) -> Setup {
         trust,
         dir,
         seen: windows.seen,
+    }
+}
+
+/// One session whose window can't be created, or not be closed, before [`Self::release`]. It
+/// never sends or stores anything.
+pub struct Stuck {
+    pub poster: SocialPoster,
+    system: Arc<StuckSystem>,
+    running: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct StuckSystem(Mutex<StuckWindows>, Condvar);
+
+#[derive(Default)]
+struct StuckWindows {
+    opens: bool,
+    closes: bool,
+    asked: bool,
+    open: Vec<SessionId>,
+}
+
+impl Host for Arc<StuckSystem> {
+    fn open(&self, session: &SessionId, wanted: Box<dyn Fn() -> bool + Send>) -> bool {
+        self.0.lock().unwrap().asked = true;
+        self.1.notify_all();
+        let windows = self.0.lock().unwrap();
+        let mut windows = self.1.wait_while(windows, |windows| !windows.opens).unwrap();
+        let opened = wanted();
+        windows.open.extend(opened.then(|| session.clone()));
+        self.1.notify_all();
+        opened
+    }
+
+    fn changed(&self, _: &SessionId) {}
+
+    fn rename(&self, _: &SessionId, _: &str) {}
+
+    fn close(&self, session: &SessionId) {
+        let mut windows = self.0.lock().unwrap();
+        if windows.closes {
+            windows.open.retain(|open| open != session);
+        }
+    }
+
+    fn windows(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().open.clone()
+    }
+
+    fn alert(&self, _: &str) {
+        panic!("the user has reset Companion");
+    }
+}
+
+impl Stuck {
+    pub fn while_opening(dir: &TempDir) -> Self {
+        Self::new(dir, false)
+    }
+
+    pub fn while_closing(dir: &TempDir) -> Self {
+        Self::new(dir, true)
+    }
+
+    /// Returns once the session has got that far.
+    fn new(dir: &TempDir, opens: bool) -> Self {
+        let system = Arc::new(StuckSystem::default());
+        system.0.lock().unwrap().opens = opens;
+        let poster = SocialPoster::new(dir.paths(), Arc::new(store(dir)));
+        poster.attach(Arc::new(Views::new(system.clone())));
+        let running = Some(poster.refuse_damaged());
+        let windows = system.0.lock().unwrap();
+        let waiting = |it: &mut StuckWindows| if opens { it.open.is_empty() } else { !it.asked };
+        let (windows, late) = system.1.wait_timeout_while(windows, LIMIT, waiting).unwrap();
+        assert!(!late.timed_out());
+        drop(windows);
+        Self { poster, system, running }
+    }
+
+    /// From now on the system does what it is told. Waits until the session has ended, which a
+    /// reset must have asked for.
+    pub fn release(&mut self) {
+        let mut windows = self.system.0.lock().unwrap();
+        (windows.opens, windows.closes) = (true, true);
+        drop(windows);
+        self.system.1.notify_all();
+        block_on(self.running.take().unwrap()).unwrap();
+    }
+
+    pub fn windows(&self) -> usize {
+        self.system.windows().len()
     }
 }
 
@@ -530,6 +625,9 @@ fn a_window_that_a_reset_no_longer_wants_is_not_created() {
         fn changed(&self, _: &SessionId) {}
         fn rename(&self, _: &SessionId, _: &str) {}
         fn close(&self, _: &SessionId) {}
+        fn windows(&self) -> Vec<SessionId> {
+            Vec::new()
+        }
         fn alert(&self, _: &str) {
             panic!("the user has reset Companion");
         }

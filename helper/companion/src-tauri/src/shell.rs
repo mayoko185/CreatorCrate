@@ -95,8 +95,12 @@ struct State {
     /// What the configuration file contains.
     on_disk: Option<Config>,
     config_unsaved: bool,
+    /// Whether [`Paths::login_pause`] exists.
+    pause_noted: bool,
     /// What the current reset, or the one that is unfinished, has to delete from the vault.
     reset_targets: Vec<VaultTarget>,
+    /// See [`reset::Unfinished`]. As long as this is so, that reset can't finish.
+    marker_unusable: bool,
     /// The origin `main` was created for. Its script can't be changed afterwards.
     main_origin: Option<InstallOrigin>,
     link_failure: Option<LinkFailure>,
@@ -122,6 +126,15 @@ enum Phase {
     Resetting,
     /// The last reset left something behind, so `main` must not open.
     ResetUnfinished(Vec<Leftover>),
+}
+
+/// How everything went that a reset has to do before it deletes files.
+struct Ended {
+    /// All sessions of Social Poster are over and all its windows are gone.
+    social_poster: bool,
+    /// The same for `main` and what its WebView kept in memory.
+    session: bool,
+    saved_logins: Result<(), VaultError>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -192,20 +205,23 @@ impl Shell {
         } else {
             config::load(&paths.config_file())
         };
-        let reset_targets = if resetting {
-            let targets = reset::vault_targets(&paths);
-            // The configuration may be deleted before the vault can be used.
-            let _ = reset::mark(&paths, &targets);
-            targets
+        let (reset_targets, marker_unusable) = if resetting {
+            let unfinished = reset::unfinished(&paths);
+            if !unfinished.marker_unusable {
+                // The configuration may be deleted before the vault can be used.
+                let _ = reset::mark(&paths, &unfinished.targets);
+            }
+            (unfinished.targets, unfinished.marker_unusable)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
+        let pause_noted = !resetting && saved_login::is_pause_noted(&paths);
         let (config, config_unusable) = match loaded {
             Loaded::Configured(config) => (Some(config), false),
             Loaded::Missing => (None, false),
             Loaded::Unusable => (None, true),
         };
-        Self {
+        let shell = Self {
             paths,
             settings_entry: SettingsEntry::new(),
             local_settings: LocalSettings::from_environment(),
@@ -223,7 +239,7 @@ impl Shell {
                     Phase::Idle
                 },
                 login: SavedLogin::new(
-                    config.as_ref().is_some_and(|config| config.auto_login_paused),
+                    pause_noted || config.as_ref().is_some_and(|config| config.auto_login_paused),
                 ),
                 saved_logins: config
                     .as_ref()
@@ -232,12 +248,17 @@ impl Shell {
                 epoch: 0,
                 on_disk: config,
                 config_unsaved: false,
+                pause_noted,
                 reset_targets,
+                marker_unusable,
                 main_origin: None,
                 link_failure: None,
                 link_failures: 0,
             }),
-        }
+        };
+        // Catches up on a logout that the last run could only note.
+        shell.sync_config(&mut shell.state());
+        shell
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -268,8 +289,9 @@ impl Shell {
         }
         let changed = state.origin.as_ref() != Some(&origin);
         let paused = if changed {
-            // Whether the user had logged out of an earlier server isn't known any more.
-            state.saved_logins.contains(&origin)
+            // Whether the user had logged out of an earlier server isn't known any more. If
+            // the configuration was lost, the noted logout may have been from this one.
+            state.saved_logins.contains(&origin) || (state.origin.is_none() && state.pause_noted)
         } else {
             state.login.is_paused()
         };
@@ -285,6 +307,7 @@ impl Shell {
         }
         state.on_disk = Some(config);
         state.config_unsaved = false;
+        self.remove_pause_note(&mut state);
         state.origin = Some(origin);
         state.config_unusable = false;
         drop(state);
@@ -428,17 +451,22 @@ impl Shell {
             Phase::ResetUnfinished(_) => true,
             _ => false,
         };
+        let unfinished = reset::unfinished(&self.paths);
         let mut targets = state.reset_targets.clone();
         if retrying {
-            reset::add_targets(&mut targets, reset::vault_targets(&self.paths));
+            reset::add_targets(&mut targets, unfinished.targets);
         }
         if let Some(config) = state.config() {
             reset::add_targets(&mut targets, reset::vault_targets_of(&config));
         }
         // The marker of the reset that is repeated serves as well as a new one.
-        if reset::mark(&self.paths, &targets).is_err()
-            && !(retrying && reset::is_unfinished(&self.paths))
-        {
+        let marked = if unfinished.marker_unusable {
+            retrying
+        } else {
+            reset::mark(&self.paths, &targets).is_ok()
+                || (retrying && reset::is_unfinished(&self.paths))
+        };
+        if !marked {
             // After an earlier attempt it would be wrong to say that nothing was changed.
             return Err(if retrying {
                 ResetError::Unfinished
@@ -457,18 +485,47 @@ impl Shell {
         state.epoch += 1;
         state.on_disk = None;
         state.config_unsaved = false;
+        // The reset deletes the file.
+        state.pause_noted = false;
         state.reset_targets = targets;
+        state.marker_unusable = unfinished.marker_unusable;
         let origin = state.origin.take();
         drop(state);
         self.saved_login_changed();
         Ok(origin.filter(|_| matches!(before, Phase::Connected)))
     }
 
+    /// The part of a reset that needs no windows: deletes the files and ends the reset. Returns
+    /// whether it is complete.
+    async fn conclude_reset(
+        &self,
+        activations: &Activations,
+        patience: Duration,
+        ended: Ended,
+    ) -> bool {
+        let mut leftovers = reset::remove_local_state(&self.paths, patience).await;
+        if !ended.session {
+            leftovers.push(Leftover::Session);
+        }
+        if !ended.social_poster {
+            leftovers.push(Leftover::SocialPoster);
+        }
+        if let Err(error) = ended.saved_logins {
+            leftovers.push(Leftover::SavedLogin(error));
+        }
+        self.end_reset(activations, leftovers)
+    }
+
     /// Ends the reset. Only if nothing is left can Companion be set up again.
     fn end_reset(&self, activations: &Activations, mut leftovers: Vec<Leftover>) -> bool {
+        // Here, so that nothing can delete a marker that nobody understood.
+        if self.state().marker_unusable {
+            leftovers.push(Leftover::LoginRecord);
+        }
         if leftovers.is_empty() && reset::unmark(&self.paths).is_err() {
             leftovers.push(Leftover::Marker);
         }
+        note(format_args!("reset: left behind: {leftovers:?}"));
         let mut state = self.state();
         if !leftovers.is_empty() {
             state.phase = Phase::ResetUnfinished(leftovers);
@@ -754,9 +811,8 @@ async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetEr
 
     let social_poster = app.state::<SocialPoster>().inner().clone();
     let stopped = tauri::async_runtime::spawn_blocking(move || social_poster.stop_all(SOCIAL_TIMEOUT));
-    // Files that are still open are reported below.
-    let stopped = stopped.await.unwrap_or(false);
-    note(format_args!("reset: Social Poster stopped: {stopped}"));
+    let social_poster = stopped.await.unwrap_or(false);
+    note(format_args!("reset: Social Poster stopped: {social_poster}"));
 
     let mut session_ended = close_window(app, MAIN).await;
     if session_ended {
@@ -785,15 +841,14 @@ async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetEr
         Err(_) => Err(VaultError::Unavailable),
     };
 
-    let mut leftovers = reset::remove_local_state(&shell.paths, patience).await;
-    if !session_ended {
-        leftovers.push(Leftover::Session);
-    }
-    if let Err(error) = removed {
-        leftovers.push(Leftover::SavedLogin(error));
-    }
-    note(format_args!("reset: left behind: {leftovers:?}"));
-    let complete = shell.end_reset(&app.state::<Activations>(), leftovers);
+    let ended = Ended {
+        social_poster,
+        session: session_ended,
+        saved_logins: removed,
+    };
+    let complete = shell
+        .conclude_reset(&app.state::<Activations>(), patience, ended)
+        .await;
     on_main_thread(app, move |app| {
         notify_setup(app, SetupEvent::Changed);
         if complete && let Some(setup) = app.get_webview_window(SETUP) {
@@ -1268,6 +1323,7 @@ mod tests {
     use super::*;
     use crate::activation::Outcome;
     use crate::open_locally::failure::Failure;
+    use crate::social::Stuck;
     use crate::test_dir::TempDir;
     use crate::vault::fake::FakeStore;
 
@@ -1478,6 +1534,89 @@ mod tests {
         let state = shell.setup_state();
         assert!(!state.resetting && state.leftovers.is_some());
         assert_blocked(&shell, &activations);
+    }
+
+    /// Like `finish_reset` with this Social Poster and without other windows.
+    fn finish(shell: &Shell, activations: &Activations, social: &Stuck) -> bool {
+        let ended = Ended {
+            social_poster: social.poster.stop_all(Duration::from_millis(200)),
+            session: true,
+            saved_logins: shell.remove_saved_logins(),
+        };
+        tauri::async_runtime::block_on(shell.conclude_reset(activations, Duration::ZERO, ended))
+    }
+
+    /// Everything on disk is gone, and yet Social Poster alone keeps the reset unfinished.
+    fn assert_held_up_by_social_poster(dir: &TempDir, shell: &Shell, activations: &Activations) {
+        assert_eq!(
+            shell.setup_state().leftovers.unwrap(),
+            [(Leftover::SocialPoster, None)]
+        );
+        assert!(!dir.paths().config_file().exists());
+        assert!(reset::is_unfinished(&dir.paths()));
+        assert_blocked(shell, activations);
+    }
+
+    fn assert_reset(dir: &TempDir, shell: &Shell, activations: &Activations) {
+        assert!(!reset::is_unfinished(&dir.paths()));
+        assert!(shell.setup_state().leftovers.is_none());
+        assert_eq!(activations.accept(link(), Instant::now()), Outcome::Held);
+        shell.save_origin(other_origin()).unwrap();
+        assert!(shell.begin_connecting().is_ok());
+    }
+
+    #[test]
+    fn a_social_poster_session_that_does_not_end_keeps_the_reset_unfinished() {
+        let dir = TempDir::new("shell-social-session");
+        let (shell, activations) = configured(&dir);
+        let mut social = Stuck::while_opening(&dir);
+        shell.begin_reset(&activations).unwrap();
+        assert!(!finish(&shell, &activations, &social));
+        assert!(social.poster.is_active());
+        assert_held_up_by_social_poster(&dir, &shell, &activations);
+        // "Retry reset" while nothing has changed.
+        shell.begin_reset(&activations).unwrap();
+        assert!(!finish(&shell, &activations, &social));
+        assert_held_up_by_social_poster(&dir, &shell, &activations);
+
+        social.release();
+        assert!(!social.poster.is_active());
+        assert_held_up_by_social_poster(&dir, &shell, &activations);
+        shell.begin_reset(&activations).unwrap();
+        assert!(finish(&shell, &activations, &social));
+        assert_reset(&dir, &shell, &activations);
+    }
+
+    #[test]
+    fn a_social_poster_window_that_does_not_close_keeps_the_reset_unfinished() {
+        let dir = TempDir::new("shell-social-window");
+        let (shell, activations) = configured(&dir);
+        let mut social = Stuck::while_closing(&dir);
+        shell.begin_reset(&activations).unwrap();
+        for _ in 0..2 {
+            assert!(!finish(&shell, &activations, &social));
+            // The session itself is over, and nothing else knows of the window any more.
+            assert!(!social.poster.is_active());
+            assert_eq!(social.windows(), 1);
+            assert_held_up_by_social_poster(&dir, &shell, &activations);
+            shell.begin_reset(&activations).unwrap();
+        }
+        social.release();
+        assert_eq!(social.windows(), 1, "only the retry closes it");
+        assert!(finish(&shell, &activations, &social));
+        assert_eq!(social.windows(), 0);
+        assert_reset(&dir, &shell, &activations);
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_used_is_not_replaced_by_a_new_reset() {
+        let dir = TempDir::new("shell-marker-unusable");
+        let (shell, activations) = configured(&dir);
+        fs::write(dir.paths().reset_marker(), "{").unwrap();
+        assert_eq!(shell.begin_reset(&activations), Err(ResetError::NotStarted));
+        assert_eq!(fs::read(dir.paths().reset_marker()).unwrap(), b"{");
+        assert!(shell.setup_state().origin.is_some());
+        assert!(matches!(launched(&dir).state().phase, Phase::Resetting));
     }
 
     fn notice(failure: Failure) -> Notice {

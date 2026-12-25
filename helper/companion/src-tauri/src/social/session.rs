@@ -177,6 +177,9 @@ pub trait Presenter: Send + Sync + 'static {
     fn failed(&self, session: &SessionId, failure: Failure, platform: Option<Platform>);
     /// Companion is being reset. Closes all windows and drops every [`Prepared`].
     fn close_all(&self);
+    /// Whether no window exists any more, which takes a moment after [`Self::close_all`]. Asks
+    /// every window that is left to close again.
+    fn all_closed(&self) -> bool;
 }
 
 /// What all sessions share.

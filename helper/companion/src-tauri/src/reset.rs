@@ -6,7 +6,8 @@
 //!
 //! The marker also names the servers whose login has to be deleted from the vault. The
 //! configuration that says so is deleted even if the vault is locked, and a later attempt has
-//! to find the login again.
+//! to find the login again. If the marker can't be read or understood, nobody knows what is
+//! left in the vault. Then it stays as it is, and the reset can't finish.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::config::{self, Config, Loaded};
+use crate::diagnostics::note;
 use crate::files::{self, Access};
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
@@ -35,6 +37,8 @@ pub const VAULT_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leftover {
     InstallUrl,
+    /// See [`Paths::login_pause`].
+    LoginPause,
     /// Where Open locally finds files on Linux.
     FolderMappings,
     /// The servers and folders that Social Poster may use.
@@ -44,8 +48,12 @@ pub enum Leftover {
     Profile,
     /// The window of `main` or, on Linux, session data in a process that keeps running.
     Session,
+    /// A session of Social Poster that hasn't ended, or a window of it that is still open.
+    SocialPoster,
     /// In the vault, which said why.
     SavedLogin(VaultError),
+    /// The marker is there but doesn't tell which logins have to be deleted.
+    LoginRecord,
     Marker,
 }
 
@@ -53,11 +61,13 @@ impl Leftover {
     pub fn text(self) -> &'static str {
         match self {
             Self::InstallUrl => "The saved install URL",
+            Self::LoginPause => "The note that automatic sign-in is paused",
             Self::FolderMappings => "The folder mappings for Open locally",
             Self::SocialTrust => "The servers and folders allowed for Social Poster",
             Self::SocialStaging => "The files that Social Poster downloaded",
             Self::Profile => "CreatorCrate’s cookies, cache and other browser data",
             Self::Session => "CreatorCrate browser data that Companion is still using",
+            Self::SocialPoster => "Social Poster, which is still busy or has a window open",
             Self::SavedLogin(VaultError::Locked) => {
                 "Your saved login, because this computer’s password storage is locked. Unlock it, then try again"
             }
@@ -65,6 +75,9 @@ impl Leftover {
                 "Your saved login, because this computer’s password storage isn’t available"
             }
             Self::SavedLogin(_) => "Your saved login in this computer’s password storage",
+            Self::LoginRecord => {
+                "Your saved logins, because the list of them can’t be read. Try again. If that doesn’t help, delete the logins of CreatorCrate Companion in this computer’s password storage yourself, then this file, and try again"
+            }
             Self::Marker => "The file that marks this reset as unfinished",
         }
     }
@@ -72,12 +85,13 @@ impl Leftover {
     pub fn path(self, paths: &Paths) -> Option<PathBuf> {
         match self {
             Self::InstallUrl => Some(paths.config_file()),
+            Self::LoginPause => Some(paths.login_pause()),
             Self::FolderMappings => Some(paths.open_locally_mappings()),
             Self::SocialTrust => Some(paths.social_trust()),
             Self::SocialStaging => Some(paths.social_staging()),
             Self::Profile => Some(paths.main_profile()),
-            Self::Session | Self::SavedLogin(_) => None,
-            Self::Marker => Some(paths.reset_marker()),
+            Self::Session | Self::SocialPoster | Self::SavedLogin(_) => None,
+            Self::LoginRecord | Self::Marker => Some(paths.reset_marker()),
         }
     }
 }
@@ -128,28 +142,90 @@ pub fn add_targets(targets: &mut Vec<VaultTarget>, more: impl IntoIterator<Item 
     }
 }
 
-/// What an interrupted reset still has to delete from the vault. The configuration only
-/// counts for a marker that says nothing, as earlier versions wrote it, but it may be there.
-pub fn vault_targets(paths: &Paths) -> Vec<VaultTarget> {
-    let marker = fs::read(paths.reset_marker())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<MarkerFile>(&bytes).ok());
-    let mut targets = Vec::new();
-    if let Some(marker) = marker {
-        add_targets(
-            &mut targets,
-            marker.saved_logins.into_iter().filter_map(|login| {
-                Some(VaultTarget {
-                    origin: InstallOrigin::parse(&login.origin).ok()?,
-                    recorded: login.recorded,
-                })
-            }),
-        );
+/// What the marker says about the vault.
+enum Marker {
+    Missing,
+    /// Nothing if no login could have been saved. Earlier versions, which couldn't save any,
+    /// wrote an empty file.
+    Recorded(Vec<VaultTarget>),
+    /// More logins may be in the vault than those that are `known`.
+    Unusable {
+        known: Vec<VaultTarget>,
+        problem: &'static str,
+    },
+}
+
+fn read_marker(paths: &Paths) -> Marker {
+    let unusable = |problem| Marker::Unusable {
+        known: Vec::new(),
+        problem,
+    };
+    let bytes = match fs::read(paths.reset_marker()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Marker::Missing,
+        Err(_) => return unusable("the file can't be read"),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return unusable("the file isn't text");
+    };
+    if matches!(text.trim(), "" | "[]") {
+        return Marker::Recorded(Vec::new());
     }
+    let Ok(file) = serde_json::from_str::<MarkerFile>(text) else {
+        return unusable("the file is malformed");
+    };
+    let mut all_valid = true;
+    let mut known = Vec::new();
+    for login in file.saved_logins {
+        // Only for these can there be one. See [`vault_targets_of`].
+        match InstallOrigin::parse(&login.origin) {
+            Ok(origin) if origin.is_https() => add_targets(
+                &mut known,
+                [VaultTarget {
+                    origin,
+                    recorded: login.recorded,
+                }],
+            ),
+            _ => all_valid = false,
+        }
+    }
+    if all_valid {
+        Marker::Recorded(known)
+    } else {
+        Marker::Unusable {
+            known,
+            problem: "it contains an invalid address",
+        }
+    }
+}
+
+/// What an interrupted reset still has to delete from the vault.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unfinished {
+    pub targets: Vec<VaultTarget>,
+    /// The marker can't be used, so `targets` may be incomplete. The marker must not be
+    /// replaced then, because the next attempt would take the new one for complete.
+    pub marker_unusable: bool,
+}
+
+/// The configuration only counts for a marker that says nothing, as earlier versions wrote it,
+/// but it may be there.
+pub fn unfinished(paths: &Paths) -> Unfinished {
+    let (mut targets, marker_unusable) = match read_marker(paths) {
+        Marker::Missing => (Vec::new(), false),
+        Marker::Recorded(targets) => (targets, false),
+        Marker::Unusable { known, problem } => {
+            note(format_args!("reset: the list of saved logins can't be used: {problem}"));
+            (known, true)
+        }
+    };
     if let Loaded::Configured(config) = config::load(&paths.config_file()) {
         add_targets(&mut targets, vault_targets_of(&config));
     }
-    targets
+    Unfinished {
+        targets,
+        marker_unusable,
+    }
 }
 
 /// Records that a reset has begun, and what it has to delete from the vault. Must succeed
@@ -188,6 +264,7 @@ pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftov
             .unwrap_or_else(|_| {
                 vec![
                     Leftover::InstallUrl,
+                    Leftover::LoginPause,
                     Leftover::FolderMappings,
                     Leftover::SocialTrust,
                     Leftover::SocialStaging,
@@ -210,6 +287,9 @@ fn remove_once(paths: &Paths) -> Vec<Leftover> {
     let mut leftovers = Vec::new();
     if files::remove(&paths.config_file()).is_err() {
         leftovers.push(Leftover::InstallUrl);
+    }
+    if files::remove(&paths.login_pause()).is_err() {
+        leftovers.push(Leftover::LoginPause);
     }
     if files::remove(&paths.open_locally_mappings()).is_err() {
         leftovers.push(Leftover::FolderMappings);
@@ -345,6 +425,7 @@ mod tests {
             },
         )
         .unwrap();
+        write(&paths.login_pause(), "");
         write(&paths.open_locally_mappings(), "{}");
         write(&paths.social_trust(), "{}");
         write(&staged(&paths), "image");
@@ -380,6 +461,7 @@ mod tests {
         let (paths, kept) = installed(&dir);
         let interrupted_saves = [
             "companion.json.42.tmp",
+            "auto-login-paused.42.tmp",
             "open-locally-mappings.json.42.tmp",
             "social-trust.json.42.tmp",
         ]
@@ -390,6 +472,7 @@ mod tests {
 
         assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
         assert!(!paths.config_file().exists());
+        assert!(!paths.login_pause().exists());
         assert!(!paths.open_locally_mappings().exists());
         assert!(!paths.social_trust().exists());
         assert!(!paths.social_staging().exists());
@@ -447,24 +530,74 @@ mod tests {
         let paths = dir.paths();
         let targets = [target(b, true), target(a, false)];
         mark(&paths, &targets).unwrap();
-        assert_eq!(vault_targets(&paths), targets);
+        let complete = |targets: &[VaultTarget]| Unfinished {
+            targets: targets.to_vec(),
+            marker_unusable: false,
+        };
+        assert_eq!(unfinished(&paths), complete(&targets));
         // The configuration may know more, and what is known once isn't forgotten.
         config::save(&paths.config_file(), &config("https://c.example", &[a])).unwrap();
         assert_eq!(
-            vault_targets(&paths),
-            [target(b, true), target(a, true), target("https://c.example", false)]
+            unfinished(&paths),
+            complete(&[target(b, true), target(a, true), target("https://c.example", false)])
         );
         // Earlier versions wrote an empty marker.
-        for unknown in ["", "{", "[]"] {
-            fs::write(paths.reset_marker(), unknown).unwrap();
+        for empty in ["", " \r\n", "[]", r#"{"savedLogins":[]}"#] {
+            fs::write(paths.reset_marker(), empty).unwrap();
             assert!(is_unfinished(&paths));
             assert_eq!(
-                vault_targets(&paths),
-                [target(a, true), target("https://c.example", false)]
+                unfinished(&paths),
+                complete(&[target(a, true), target("https://c.example", false)]),
+                "{empty:?}"
             );
         }
         unmark(&paths).unwrap();
         assert!(!is_unfinished(&paths));
+        fs::remove_file(paths.config_file()).unwrap();
+        assert_eq!(unfinished(&paths), complete(&[]));
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_used_is_told_from_an_empty_one() {
+        let dir = TempDir::new("reset-marker-unusable");
+        let paths = dir.paths();
+        let valid = r#"{"origin":"https://unusable-marker.example","recorded":true}"#;
+        let known = VaultTarget {
+            origin: InstallOrigin::parse("https://unusable-marker.example").unwrap(),
+            recorded: true,
+        };
+        let with = |entry: &str| format!(r#"{{"savedLogins":[{entry},{valid}]}}"#).into_bytes();
+        let cases = [
+            (b"{".to_vec(), None),
+            (b"{}".to_vec(), None),
+            (b"null".to_vec(), None),
+            (b"\0\0\0\0".to_vec(), None),
+            (b"\xff\xfe{}".to_vec(), None),
+            (format!(r#"{{"savedLogins":[{valid}"#).into_bytes(), None),
+            (with(r#"{"origin":"https://unusable-marker.example"}"#), None),
+            (with(r#"{"origin":"","recorded":true}"#), Some(&known)),
+            (with(r#"{"origin":"https://a.example/path","recorded":true}"#), Some(&known)),
+            (with(r#"{"origin":"https://user:secret@a.example","recorded":false}"#), Some(&known)),
+            // No login is ever saved for it, so Companion can't have written this.
+            (with(r#"{"origin":"http://a.example","recorded":true}"#), Some(&known)),
+        ];
+        paths.create_config_directory().unwrap();
+        for (contents, known) in cases {
+            fs::write(paths.reset_marker(), &contents).unwrap();
+            let found = unfinished(&paths);
+            assert!(found.marker_unusable, "{contents:?}");
+            assert_eq!(found.targets.first(), known, "{contents:?}");
+            assert!(is_unfinished(&paths));
+            assert_eq!(fs::read(paths.reset_marker()).unwrap(), contents);
+        }
+        // Something that can't even be read.
+        fs::remove_file(paths.reset_marker()).unwrap();
+        fs::create_dir(paths.reset_marker()).unwrap();
+        assert!(unfinished(&paths).marker_unusable);
+
+        let messages = crate::diagnostics::logged();
+        assert!(messages.iter().any(|line| line.ends_with("it contains an invalid address")));
+        assert!(!messages.iter().any(|line| line.contains("unusable-marker")));
     }
 
     /// Keeps a file in the profile from being deleted for as long as the value lives.
@@ -559,6 +692,21 @@ mod tests {
     }
 
     #[test]
+    fn a_noted_logout_that_cannot_be_deleted_is_reported_until_it_is_gone() {
+        let dir = TempDir::new("reset-pause");
+        let (paths, kept) = installed(&dir);
+        fs::remove_file(paths.login_pause()).unwrap();
+        write(&paths.login_pause().join("occupied"), "x");
+        assert_eq!(
+            block_on(remove_local_state(&paths, SHORT)),
+            [Leftover::LoginPause]
+        );
+        fs::remove_dir_all(paths.login_pause()).unwrap();
+        assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+        assert_kept(&kept);
+    }
+
+    #[test]
     fn folder_mappings_that_cannot_be_deleted_are_reported_until_they_are_gone() {
         let dir = TempDir::new("reset-mappings");
         let (paths, kept) = installed(&dir);
@@ -632,15 +780,18 @@ mod tests {
         let dir = TempDir::new("reset-texts");
         for leftover in [
             Leftover::InstallUrl,
+            Leftover::LoginPause,
             Leftover::FolderMappings,
             Leftover::SocialTrust,
             Leftover::SocialStaging,
             Leftover::Profile,
+            Leftover::LoginRecord,
             Leftover::Marker,
         ] {
             assert!(leftover.path(&dir.paths()).is_some());
         }
         assert_eq!(Leftover::Session.path(&dir.paths()), None);
+        assert_eq!(Leftover::SocialPoster.path(&dir.paths()), None);
         for error in [VaultError::Locked, VaultError::Unavailable, VaultError::Failed] {
             let leftover = Leftover::SavedLogin(error);
             assert_eq!(leftover.path(&dir.paths()), None);

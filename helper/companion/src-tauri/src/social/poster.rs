@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tauri::async_runtime::{JoinHandle, spawn_blocking};
@@ -16,6 +17,9 @@ use crate::activation::Activation;
 use crate::diagnostics::note;
 use crate::paths::Paths;
 use crate::reset;
+
+/// How often [`SocialPoster::stop_all`] looks whether the windows have closed.
+const CLOSE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Clones share everything.
 #[derive(Clone)]
@@ -151,8 +155,9 @@ impl SocialPoster {
         }
     }
 
-    /// Ends all sessions for a reset and waits until none uses a file any more, but not longer
-    /// than `patience`. Returns whether that is so. New links have to be blocked before.
+    /// Ends all sessions for a reset and waits until none uses a file any more and all windows
+    /// are gone, but not longer than `patience`. Returns whether that is so. If not, the next
+    /// call tries again with everything that is left. New links have to be blocked before.
     pub fn stop_all(&self, patience: Duration) -> bool {
         let until = Instant::now() + patience;
         let (sessions, changed) = &*self.0.sessions.0;
@@ -161,13 +166,25 @@ impl SocialPoster {
             cancellation.cancel();
         }
         let presenter = self.0.presenter.lock().unwrap().clone();
-        if let Some(presenter) = presenter {
+        if let Some(presenter) = &presenter {
             presenter.close_all();
         }
         let left = until.saturating_duration_since(Instant::now());
         let sessions = sessions.lock().unwrap();
         let (sessions, _) = changed.wait_timeout_while(sessions, left, |it| !it.is_empty()).unwrap();
-        sessions.is_empty()
+        let ended = sessions.is_empty();
+        drop(sessions);
+        // Only now, because a session may have got its window while it was ending.
+        let all_closed = || presenter.as_ref().is_none_or(|presenter| presenter.all_closed());
+        let mut closed = all_closed();
+        while !closed && Instant::now() < until {
+            thread::sleep(CLOSE_INTERVAL);
+            closed = all_closed();
+        }
+        if !(ended && closed) {
+            note(format_args!("Social Poster: sessions ended: {ended}, windows closed: {closed}"));
+        }
+        ended && closed
     }
 }
 

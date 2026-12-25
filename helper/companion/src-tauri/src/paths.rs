@@ -68,6 +68,12 @@ impl Paths {
         self.config_directory().join("companion.json")
     }
 
+    /// Exists if the user has logged out and that couldn't be saved in [`Self::config_file`].
+    /// Only that it exists counts.
+    pub fn login_pause(&self) -> PathBuf {
+        self.config_directory().join("auto-login-paused")
+    }
+
     /// Where the user's Windows folders are on this Linux computer.
     pub fn open_locally_mappings(&self) -> PathBuf {
         self.config_directory().join("open-locally-mappings.json")
@@ -184,6 +190,7 @@ mod tests {
         let main = paths.main_profile();
         for path in [
             paths.config_file(),
+            paths.login_pause(),
             paths.open_locally_mappings(),
             paths.social_trust(),
             paths.social_staging(),

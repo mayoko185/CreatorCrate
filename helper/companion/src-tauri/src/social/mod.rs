@@ -45,6 +45,8 @@ mod transport;
 pub mod trust;
 mod views;
 mod window;
+#[cfg(test)]
+pub use views::tests::Stuck;
 
 /// Social Poster and what the user allowed it. Trust in a folder ends with the mapping that
 /// led to it.

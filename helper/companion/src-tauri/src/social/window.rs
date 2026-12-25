@@ -78,6 +78,11 @@ impl Host for Windows {
         }
     }
 
+    fn windows(&self) -> Vec<SessionId> {
+        let windows = self.app.webview_windows();
+        windows.keys().filter_map(|label| SessionId::of_window(label)).collect()
+    }
+
     fn alert(&self, text: &str) {
         alert(&self.app, text);
     }

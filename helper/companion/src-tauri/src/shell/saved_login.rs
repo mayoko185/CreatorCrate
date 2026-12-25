@@ -4,8 +4,8 @@
 //! by a background thread, and taken before the state, which is never locked meanwhile. What
 //! the vault answers counts only if the install URL is still the same and no reset has begun.
 
-use std::fmt;
 use std::sync::{MutexGuard, PoisonError};
+use std::{fmt, fs, io};
 
 use serde::Serialize;
 use tauri::Url;
@@ -14,8 +14,10 @@ use super::{Phase, Shell, State};
 use crate::config::{self, Config};
 use crate::credentials::Credentials;
 use crate::diagnostics::note;
+use crate::files::{self, Access};
 use crate::login::{PendingSaveOffer, SavedLogin};
 use crate::origin::InstallOrigin;
+use crate::paths::Paths;
 use crate::settings_entry::SavedLoginAction;
 use crate::vault::{VaultError, VaultStatus};
 
@@ -106,6 +108,15 @@ impl fmt::Display for SavedLoginError {
 }
 
 const CONFIG_ERROR: &str = "Companion couldn’t save its settings. Make sure that it may write to its data folder.";
+
+/// Whether the user logged out in an earlier run that couldn't save it in the configuration.
+/// If that can't be told, it counts as noted.
+pub(super) fn is_pause_noted(paths: &Paths) -> bool {
+    match fs::symlink_metadata(paths.login_pause()) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
 
 type Listener = Box<dyn Fn(&SavedLoginSnapshot) + Send>;
 
@@ -212,25 +223,41 @@ impl Shell {
 
     /// Writes the configuration if it has changed. After a failure every later call tries
     /// again. Returns whether the file is up to date.
-    fn sync_config(&self, state: &mut State) -> bool {
+    ///
+    /// If it can't be replaced, the old one may still allow signing in automatically. So that
+    /// this doesn't happen after a restart, a logout is noted in a file of its own then.
+    pub(super) fn sync_config(&self, state: &mut State) -> bool {
         if matches!(state.phase, Phase::Resetting | Phase::ResetUnfinished(_)) {
             return false;
         }
         let Some(config) = state.config() else {
             return false;
         };
-        if state.on_disk.as_ref() == Some(&config) {
-            state.config_unsaved = false;
-            return true;
-        }
-        let saved = config::save(&self.paths.config_file(), &config).is_ok();
+        let saved = state.on_disk.as_ref() == Some(&config)
+            || config::save(&self.paths.config_file(), &config).is_ok();
         if saved {
             state.on_disk = Some(config);
-        } else if !state.config_unsaved {
-            note(format_args!("the configuration can't be saved"));
+            self.remove_pause_note(state);
+        } else {
+            if !state.config_unsaved {
+                note(format_args!("the configuration can't be saved"));
+            }
+            if config.auto_login_paused && !state.pause_noted {
+                let noted = files::replace(&self.paths.login_pause(), b"", Access::Default);
+                state.pause_noted = noted.is_ok();
+                note(format_args!("the logout is noted separately: {}", state.pause_noted));
+            }
         }
         state.config_unsaved = !saved;
         saved
+    }
+
+    /// The configuration is up to date, so it alone decides. If the note can't be deleted, the
+    /// next launch doesn't sign in automatically, and every later call tries again.
+    pub(super) fn remove_pause_note(&self, state: &mut State) {
+        if state.pause_noted {
+            state.pause_noted = files::remove(&self.paths.login_pause()).is_err();
+        }
     }
 
     /// The document of `main` is complete. It only counts while CreatorCrate is shown: a page

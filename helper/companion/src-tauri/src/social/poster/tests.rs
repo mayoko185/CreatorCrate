@@ -102,6 +102,10 @@ impl Presenter for Window {
         self.open.lock().unwrap().clear();
         self.events.send(Event::ClosedAll).unwrap();
     }
+
+    fn all_closed(&self) -> bool {
+        self.open.lock().unwrap().is_empty()
+    }
 }
 
 struct Setup {

@@ -39,8 +39,10 @@ pub trait Host: Send + Sync + 'static {
     /// The page has to ask for its [`Snapshot`] again.
     fn changed(&self, session: &SessionId);
     fn rename(&self, session: &SessionId, title: &str);
-    /// Must not wait for the window.
+    /// Must not wait for the window. Only [`Self::windows`] tells whether it has closed.
     fn close(&self, session: &SessionId);
+    /// The sessions of all windows that exist, also of those that should have closed.
+    fn windows(&self) -> Vec<SessionId>;
     /// Shows this without a window of Companion.
     fn alert(&self, text: &str);
 }
@@ -511,6 +513,15 @@ impl Presenter for Views {
         for session in views.keys() {
             self.0.host.close(session);
         }
+    }
+
+    fn all_closed(&self) -> bool {
+        // `views` has forgotten them, whether or not they could be closed.
+        let windows = self.0.host.windows();
+        for session in &windows {
+            self.0.host.close(session);
+        }
+        windows.is_empty()
     }
 }
 
