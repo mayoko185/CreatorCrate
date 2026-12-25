@@ -1,0 +1,658 @@
+/* The frame of windows without a title bar, and everything that their pages have in common, in the
+   look of CreatorCrate's dialogs: headings, cards, buttons and fields. For the native side see
+   `src-tauri/src/chrome`, which repeats a few of these colours. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0d0f13;
+  --surface: #171b22;
+  --surface-card: #1d222b;
+  --surface-hover: #232a38;
+  --border: #262c37;
+  --border-strong: #3a4353;
+  --text: #e8ecf1;
+  --muted: #8b93a3;
+  --accent: #22d3ee;
+  --accent-2: #a78bfa;
+  /* Only for the marker next to the heading of a section. */
+  --accent-gradient: linear-gradient(135deg, var(--accent), var(--accent-2));
+  --accent-tint: rgb(34 211 238 / 0.1);
+  --on-accent: #06131a;
+  --selected: #132a34;
+  --focus-ring: #58a6ff;
+  --focus-shadow: 0 0 0 3px rgb(34 211 238 / 0.22);
+  --primary-border: #3a4353;
+  --danger: #fb7185;
+  --danger-text: #ff8a94;
+  --danger-tint: rgb(251 113 133 / 0.1);
+  --danger-tint-hover: rgb(251 113 133 / 0.18);
+  --danger-border: rgb(251 113 133 / 0.45);
+  --success: #34d399;
+  --notice: #241f38;
+  --notice-edge: #a78bfa;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.45);
+  --transition-fast: 120ms ease;
+  /* The space on both sides of the page. */
+  --inset: 1rem;
+  /* The same as `RESIZE_EDGE` in `geometry.rs`. */
+  --resize-edge: 4px;
+  /* What a transparent window has around its header and its body, see `html.floating-card`. */
+  --card-top: 0px;
+  --card-side: 0px;
+  --card-bottom: 0px;
+  --card-border: 0px;
+}
+
+/* CreatorCrate itself is always dark. This keeps its hues. */
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f8f9fb;
+    --surface: #f1f4f8;
+    --surface-card: #ffffff;
+    --surface-hover: #e3e8ef;
+    --border: #d5dbe4;
+    --border-strong: #b3bcca;
+    --text: #171b22;
+    --muted: #525c6d;
+    --accent: #0e7490;
+    --accent-2: #6d28d9;
+    --accent-tint: rgb(14 116 144 / 0.1);
+    --on-accent: #ffffff;
+    --selected: #d9f1f7;
+    --focus-ring: #2563eb;
+    --focus-shadow: 0 0 0 3px rgb(14 116 144 / 0.22);
+    /* Light fills hardly differ from each other, so this has to. */
+    --primary-border: #6f7a8c;
+    --danger: #be123c;
+    --danger-text: #9f1239;
+    --danger-tint: rgb(190 18 60 / 0.08);
+    --danger-tint-hover: rgb(190 18 60 / 0.15);
+    --danger-border: rgb(190 18 60 / 0.45);
+    --success: #047857;
+    --notice: #f1ecfd;
+    --notice-edge: #6d28d9;
+    --shadow-lg: 0 8px 24px rgb(23 27 34 / 0.22);
+  }
+}
+
+/* The user's contrast theme. */
+@media (forced-colors: active) {
+  :root {
+    --bg: Field;
+    --surface: Canvas;
+    --surface-card: Canvas;
+    --surface-hover: Canvas;
+    --border: CanvasText;
+    --border-strong: CanvasText;
+    --text: CanvasText;
+    --muted: CanvasText;
+    --accent: Highlight;
+    --accent-2: Highlight;
+    --accent-gradient: Highlight;
+    --accent-tint: Canvas;
+    --on-accent: ButtonText;
+    --selected: Canvas;
+    --focus-ring: Highlight;
+    --primary-border: ButtonBorder;
+    --danger: CanvasText;
+    --danger-text: ButtonText;
+    --danger-tint: ButtonFace;
+    --danger-tint-hover: ButtonFace;
+    --danger-border: ButtonBorder;
+    --success: CanvasText;
+    --notice: Canvas;
+    --notice-edge: CanvasText;
+  }
+}
+
+@media (max-width: 540px) {
+  :root {
+    --inset: 0.75rem;
+  }
+}
+
+/* The same width of the card. */
+@media (max-width: 588px) {
+  html.floating-card {
+    --inset: 0.75rem;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  overflow: hidden;
+  background: var(--surface-card);
+  color: var(--text);
+  font: 0.875rem/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+/* Everything that can be seen of the window. */
+.dialog-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-card);
+}
+
+/* ---- A transparent window, on Windows only. Companion sets both classes before the page is
+   drawn. While the window is maximized, it only has the first one, and the card fills it. */
+
+html.transparent-window,
+html.transparent-window body {
+  background: transparent;
+}
+
+/* The space around the card is that of `Margins::CARD` in `geometry.rs`. The shadow ends exactly
+   there: its blur reaches 24px far, and it lies 8px lower. */
+html.floating-card {
+  --card-top: 16px;
+  --card-side: 24px;
+  --card-bottom: 32px;
+  --card-border: 1px;
+}
+
+html.floating-card body {
+  padding: var(--card-top) var(--card-side) var(--card-bottom);
+}
+
+html.floating-card .dialog-shell {
+  border: var(--card-border) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+
+/* Strips for resizing, created by `chrome.js`. They cover the border of the card and 5px outside
+   of it, so nothing in the card is ever below them. Dialogs have their own, because everything
+   outside of an open dialog is inert. */
+.card-edge {
+  position: fixed;
+  z-index: 2;
+  display: none;
+  touch-action: none;
+}
+
+html.floating-card:not(.fixed-size) .card-edge {
+  display: block;
+}
+
+.card-edge:is([data-direction='North'], [data-direction='South']) {
+  right: calc(var(--card-side) + 12px);
+  left: calc(var(--card-side) + 12px);
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.card-edge:is([data-direction='East'], [data-direction='West']) {
+  top: calc(var(--card-top) + 12px);
+  bottom: calc(var(--card-bottom) + 12px);
+  width: 6px;
+  cursor: ew-resize;
+}
+
+/* The corners follow the curve of the border. This is the one at the top left. */
+.card-edge:is([data-direction='NorthEast'], [data-direction='NorthWest'], [data-direction='SouthEast'], [data-direction='SouthWest']) {
+  width: 17px;
+  height: 17px;
+  clip-path: path('M0 0H17V6A11 11 0 0 0 6 17H0Z');
+}
+
+.card-edge:is([data-direction='NorthWest'], [data-direction='SouthEast']) {
+  cursor: nwse-resize;
+}
+
+.card-edge:is([data-direction='NorthEast'], [data-direction='SouthWest']) {
+  cursor: nesw-resize;
+}
+
+.card-edge[data-direction^='North'] {
+  top: calc(var(--card-top) - 5px);
+}
+
+.card-edge[data-direction^='South'] {
+  bottom: calc(var(--card-bottom) - 5px);
+}
+
+.card-edge[data-direction$='West'] {
+  left: calc(var(--card-side) - 5px);
+}
+
+.card-edge[data-direction$='East'] {
+  right: calc(var(--card-side) - 5px);
+}
+
+.card-edge[data-direction='NorthEast'] {
+  transform: scaleX(-1);
+}
+
+.card-edge[data-direction='SouthWest'] {
+  transform: scaleY(-1);
+}
+
+.card-edge[data-direction='SouthEast'] {
+  transform: scale(-1);
+}
+
+/* ---- The frame of an opaque window */
+
+/* What the system doesn't draw, above everything and without taking any space. */
+html:is(.page-border, .page-corners) body::after {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  content: '';
+  pointer-events: none;
+}
+
+html.page-border body::after {
+  border: 1px solid var(--border-strong);
+}
+
+/* The window itself stays square and opaque there. This only draws a rounded card into it, and
+   gives what is left of its corners the colour behind that card. */
+html.page-corners body::after {
+  border-radius: var(--radius-lg);
+  box-shadow: 0 0 0 var(--radius-lg) var(--bg);
+}
+
+/* Lies in the space above the button, so it never covers it. */
+.resize-north {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2;
+  height: var(--resize-edge);
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+html:is(.fixed-size, .transparent-window) .resize-north {
+  display: none;
+}
+
+/* ---- The header and the body */
+
+.app-dialog-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  /* Those of dialogs inside of the page have no button. */
+  min-height: calc(3rem + 1px);
+  padding: 0.5rem 0.5rem 0.5rem var(--inset);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-card);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-dialog-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-dialog-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.app-dialog-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.app-dialog-close:active {
+  transform: translateY(1px);
+}
+
+.app-dialog-close:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.app-dialog-close svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentcolor;
+  stroke-linecap: round;
+  stroke-width: 2;
+}
+
+/* Only this part scrolls, so the header stays where it is. */
+.app-dialog-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+/* ---- Dialogs inside of a page. The `<dialog>` around the card is transparent. */
+
+.app-dialog-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-card);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+}
+
+.app-dialog-card > .app-dialog-header > .app-dialog-title {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.app-dialog-card > .app-dialog-body {
+  flex: auto;
+  padding: 0.75rem var(--inset);
+}
+
+.app-dialog-footer {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  padding: 0.5rem var(--inset);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* ---- Texts */
+
+/* The title of a window or a dialog, and what the page is about at the moment. */
+.app-dialog-title,
+main h1 {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+/* A section or a card. */
+main h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  color: var(--text);
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+main h2::before {
+  flex: none;
+  width: 0.1875rem;
+  height: 0.875rem;
+  border-radius: 999px;
+  background: var(--accent-gradient);
+  content: '';
+}
+
+/* Something inside of a section. */
+main h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+main :is(h1, h2, h3) {
+  overflow-wrap: anywhere;
+}
+
+label {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.card {
+  padding: 0.75rem 1rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.notice {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--notice-edge);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  background: var(--notice);
+}
+
+.badge {
+  padding: 0 0.5rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 1rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+/* ---- Buttons. A plain one is the primary action. That of the header isn't one of these.
+   They stay focusable while they can't be used, so `aria-disabled` counts like `disabled`. */
+
+:where(main, dialog) button {
+  --button-border: var(--primary-border);
+  --button-fill: var(--bg);
+  --button-text: var(--text);
+  --button-border-hover: var(--accent);
+  --button-fill-hover: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: 2.25rem;
+  margin: 0;
+  padding: 0 0.75rem;
+  border: 1px solid var(--button-border);
+  border-radius: var(--radius-sm);
+  background: var(--button-fill);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+:where(main, dialog) button:is(.secondary, .danger) {
+  padding: 0 0.875rem;
+  border-radius: var(--radius-md);
+  font-weight: 500;
+}
+
+:where(main, dialog) button.secondary {
+  --button-border: var(--border-strong);
+  --button-fill: transparent;
+  --button-border-hover: var(--border-strong);
+  --button-fill-hover: var(--surface-hover);
+}
+
+:where(main, dialog) button.danger {
+  --button-border: var(--danger-border);
+  --button-fill: var(--danger-tint);
+  --button-text: var(--danger-text);
+  --button-border-hover: var(--danger);
+  --button-fill-hover: var(--danger-tint-hover);
+}
+
+:where(main, dialog) button.small {
+  min-height: 1.875rem;
+  padding: 0 0.625rem;
+  font-size: 0.8125rem;
+}
+
+:where(main, dialog) button:hover {
+  border-color: var(--button-border-hover);
+  background: var(--button-fill-hover);
+}
+
+:where(main, dialog) button:active {
+  transform: translateY(1px);
+}
+
+:where(main, dialog) button:is(:disabled, [aria-disabled='true']) {
+  border-color: var(--border);
+  background: var(--surface-card);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+  text-decoration: line-through;
+  transform: none;
+}
+
+/* ---- Fields */
+
+:where(main, dialog) :is(input, textarea) {
+  display: block;
+  width: 100%;
+  min-height: 2.25rem;
+  margin: 0;
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+:where(main, dialog) textarea {
+  min-height: 4.75rem;
+  resize: vertical;
+}
+
+:where(main, dialog) :is(input, textarea)::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+:where(main, dialog) :is(input, textarea):hover {
+  border-color: var(--border-strong);
+}
+
+/* ---- The keyboard focus */
+
+:where(main, dialog) :focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+:where(main, dialog) :is(input, textarea):focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-shadow);
+}
+
+/* Also while it has the focus. */
+:where(main, dialog) :is(input, textarea)[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+/* Focused so that it is read aloud. It can't be used. */
+main h1:focus-visible {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-dialog-close,
+  :where(main, dialog) :is(button, input, textarea) {
+    transition: none;
+  }
+
+  .app-dialog-close:active,
+  :where(main, dialog) button:active {
+    transform: none;
+  }
+}
+
+/* The system's own colours replace backgrounds and shadows, so these need another sign. */
+@media (forced-colors: active) {
+  .app-dialog-close {
+    border-color: ButtonBorder;
+    color: ButtonText;
+  }
+
+  .app-dialog-close:hover,
+  :where(main, dialog) button:hover {
+    border-color: Highlight;
+  }
+
+  .app-dialog-body {
+    scrollbar-color: auto;
+  }
+
+  .app-dialog-card {
+    border-width: 2px;
+  }
+
+  main h2::before {
+    forced-color-adjust: none;
+  }
+
+  :where(main, dialog) button:is(:disabled, [aria-disabled='true']) {
+    border-color: GrayText;
+    color: GrayText;
+  }
+
+  :where(main, dialog) :is(input, textarea):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

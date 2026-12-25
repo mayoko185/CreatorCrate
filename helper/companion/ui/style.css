@@ -1,129 +1,66 @@
-:root {
-  color-scheme: light dark;
-  --background: #f7f7f8;
-  --text: #1c1d21;
-  --muted: #55575f;
-  --border: #7a7d87;
-  --field: #ffffff;
-  --accent: #2f54c8;
-  --on-accent: #ffffff;
-  --error: #a8201a;
-  --notice: #fff3d6;
-  --good: #17633a;
-  --warning: #7a4a00;
-}
+/* Colours, the frame, headings, cards, buttons and fields are in `chrome.css`. */
 
-/* WebKitGTK before 2.46 lacks light-dark(). */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #17181b;
-    --text: #f0f0f2;
-    --muted: #b3b5bd;
-    --border: #8a8d97;
-    --field: #202226;
-    --accent: #a9bdff;
-    --on-accent: #10131c;
-    --error: #ffb0a8;
-    --notice: #3a2f14;
-    --good: #93dcae;
-    --warning: #f2c879;
-  }
-}
-
-* {
-  box-sizing: border-box;
-}
-
-[hidden] {
-  display: none !important;
-}
-
-body {
-  margin: 0;
-  background: var(--background);
-  color: var(--text);
-  font: 1rem/1.5 system-ui, sans-serif;
-}
-
-main {
-  max-width: 34rem;
+/* Has the padding, because that of `main` would also move `#link-failure`. */
+.content {
+  max-width: 40rem;
   margin: 0 auto;
-  padding: 2rem 1.5rem;
+  padding: var(--inset);
 }
 
-h1 {
-  margin: 0 0 1rem;
-  font-size: 1.5rem;
-  line-height: 1.25;
+p,
+ul,
+dl {
+  margin: 0;
 }
 
-p {
-  margin: 0 0 1rem;
+ul {
+  padding-left: 1.25rem;
+}
+
+li + li {
+  margin-top: 0.25rem;
 }
 
 label {
   display: block;
-  margin-bottom: 0.375rem;
-  font-weight: 600;
 }
 
-input {
-  width: 100%;
-  padding: 0.625rem 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 0.375rem;
-  background: var(--field);
-  color: inherit;
-  font: inherit;
+/* The distance between two parts. Those without a text take no space. */
+:is(#setup, #recovery, #unfinished, .card, .error, #reset-dialog-text > div) > * + :not(:empty) {
+  margin-top: 0.75rem;
 }
 
-input[aria-invalid='true'] {
-  border-color: var(--error);
-}
-
-button {
-  padding: 0.625rem 1.25rem;
-  border: 1px solid var(--accent);
-  border-radius: 0.375rem;
-  background: var(--accent);
-  color: var(--on-accent);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-button.secondary {
-  background: transparent;
-  color: var(--accent);
-}
-
-button.small {
-  padding: 0.25rem 0.75rem;
-  font-size: 0.875rem;
-}
-
-button:disabled,
-button[aria-disabled='true'] {
-  opacity: 0.6;
-  cursor: default;
-}
-
-:focus-visible {
-  outline: 3px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.hint {
+#setup :is(label + input, input + .hint) {
   margin-top: 0.375rem;
-  color: var(--muted);
-  font-size: 0.875rem;
 }
 
-.notice {
-  padding: 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 0.375rem;
-  background: var(--notice);
+.link > * + :not(:empty) {
+  margin-top: 0.25rem;
+}
+
+.content > .card {
+  margin-top: 1rem;
+}
+
+#status:not(:empty) {
+  margin-top: 0.75rem;
+}
+
+#status.error {
+  font-weight: 600;
+}
+
+.error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.actions,
+.heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 /* Above a page of any length, without moving what the user is doing below. */
@@ -133,106 +70,70 @@ button[aria-disabled='true'] {
   z-index: 1;
   display: flex;
   align-items: flex-start;
-  gap: 1rem;
-  margin-bottom: 1.5rem;
-  border-color: var(--error);
-  background: var(--background);
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  border-left-color: var(--danger);
 }
 
 #link-failure-text {
   flex: 1;
   min-width: 0;
-}
-
-#link-failure-text p {
-  margin: 0;
-}
-
-#link-failure button {
-  padding: 0.25rem 0.75rem;
-}
-
-#browser-links,
-#companion {
-  margin-top: 1.5rem;
-  padding-top: 1.5rem;
-  border-top: 1px solid var(--border);
-}
-
-h2 {
-  margin: 0 0 0.75rem;
-  font-size: 1.125rem;
-  line-height: 1.25;
-}
-
-h3 {
-  margin: 0 0 0.375rem;
-  font-size: 1rem;
-  line-height: 1.25;
-}
-
-.heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.375rem 0.75rem;
-}
-
-.heading > :is(h2, h3) {
-  margin: 0;
-}
-
-#links-status:empty,
-.link :is(.explanation, .answer, .error):empty {
-  margin: 0;
-}
-
-.link {
-  margin-bottom: 0.75rem;
-  padding: 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 0.375rem;
   overflow-wrap: anywhere;
 }
 
-.link p,
-.link .error {
-  margin: 0.375rem 0 0;
-  font-size: 0.875rem;
+/* Browser links */
+
+.heading {
+  justify-content: space-between;
 }
 
-.link button {
+.link {
+  padding: 0.625rem 0.75rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  overflow-wrap: anywhere;
+}
+
+.link + .link {
+  margin-top: 0.5rem;
+}
+
+.link :is(.error, .answer, .scheme) {
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.link > .scheme {
+  display: block;
+  color: var(--muted);
+}
+
+.link > .answer + button {
   margin-top: 0.625rem;
 }
 
-.scheme {
-  color: var(--muted);
-  font-size: 0.875rem;
-}
-
+/* The word in it has the colour. */
 .badge {
-  padding: 0.0625rem 0.5rem;
-  border: 1px solid currentColor;
-  border-radius: 1rem;
+  border-color: currentcolor;
   color: var(--muted);
-  font-size: 0.8125rem;
-  font-weight: 600;
 }
 
 .badge--success {
-  color: var(--good);
+  color: var(--success);
 }
 
+/* CreatorCrate has no yellow. */
 .badge--warning {
-  color: var(--warning);
+  color: var(--notice-edge);
 }
+
+/* Companion Settings */
 
 dl {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
-  gap: 0.375rem 1.25rem;
-  margin: 0 0 1.5rem;
+  gap: 0.25rem 1rem;
 }
 
 dt {
@@ -244,47 +145,79 @@ dd {
   overflow-wrap: anywhere;
 }
 
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-}
-
-#status {
-  min-height: 1.5rem;
-  margin: 1rem 0 0;
-}
-
-#status.error {
-  color: var(--error);
-  font-weight: 600;
-}
-
-.error {
-  color: var(--error);
-  overflow-wrap: anywhere;
-}
-
-#reset-error:not(:empty) {
-  margin-bottom: 1rem;
-}
-
-ul {
-  margin: 0 0 1rem;
-  padding-left: 1.25rem;
-}
-
+/* Only holds the card, whose shadow reaches out of it. In the middle of what is below the header
+   of the window. That stays free, because presses there move the window. */
 dialog {
-  width: min(28rem, calc(100% - 2rem));
-  max-height: calc(100% - 2rem);
-  overflow: auto;
-  padding: 1.5rem;
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  background: var(--background);
+  top: calc(var(--card-top) + var(--card-border) + 3rem + 1px);
+  bottom: calc(var(--card-bottom) + var(--card-border));
+  width: min(28rem, calc(100% - 2 * (var(--card-side) + var(--card-border)) - 2rem));
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: inherit;
 }
 
+dialog > .app-dialog-card {
+  max-height: calc(100vh - var(--card-top) - var(--card-bottom) - 2 * var(--card-border) - 5rem - 1px);
+}
+
+/* There it fills the card below the header, so that the shadow of what is in it ends where the
+   card does. The strips of `chrome.js` in it are fixed, so they aren't cut off. */
+html.floating-card dialog[open] {
+  right: calc(var(--card-side) + var(--card-border));
+  left: calc(var(--card-side) + var(--card-border));
+  display: grid;
+  grid-template-columns: min(28rem, calc(100% - 2rem));
+  place-content: center;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: clip;
+  border-radius: 0 0 11px 11px;
+}
+
+/* Covers everything, but shows the header, see `keepHeaderUsable` in `setup.js`. The colour is
+   that of CreatorCrate. WebKitGTK before 2.46 has no custom properties here. */
 dialog::backdrop {
-  background: rgb(0 0 0 / 0.5);
+  background: linear-gradient(transparent calc(3rem + 1px), rgb(13 15 19 / 0.78) 0);
+}
+
+/* Only covers the card. The space around it has to stay transparent. */
+html.floating-card dialog::backdrop {
+  inset: 16px 24px 32px;
+  border-radius: 12px;
+  background: linear-gradient(transparent calc(3rem + 2px), rgb(13 15 19 / 0.78) 0);
+}
+
+@media (max-width: 30rem) {
+  dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  dd:not(:last-child) {
+    margin-bottom: 0.5rem;
+  }
+}
+
+/* The same width of the card. */
+@media (max-width: 33rem) {
+  html.floating-card dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  html.floating-card dd:not(:last-child) {
+    margin-bottom: 0.5rem;
+  }
+}
+
+/* Only darkens, which works with any contrast theme. */
+@media (forced-colors: active) {
+  dialog::backdrop {
+    forced-color-adjust: none;
+  }
 }

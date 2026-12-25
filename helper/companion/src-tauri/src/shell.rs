@@ -30,6 +30,7 @@ use tokio::sync::oneshot;
 
 use crate::activation::{self, Activation, Activations, Kind, Rejection, Source};
 use crate::alert::Alerts;
+use crate::chrome;
 use crate::config::{self, Config, Loaded};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
@@ -1610,16 +1611,18 @@ fn observe_loads(main: &WebviewWindow) -> tauri::Result<()> {
 /// Creates the window for Companion's bundled page, which it can never leave for another
 /// site. The caller has to show it with [`switch_to`].
 fn open_setup(app: &AppHandle) -> tauri::Result<()> {
-    let setup = WebviewWindowBuilder::new(app, SETUP, WebviewUrl::App("index.html".into()))
+    let page = WebviewUrl::App("index.html".into());
+    let setup = WebviewWindowBuilder::new(app, SETUP, page);
+    // Including the header of the page.
+    let setup = chrome::dialog(setup, (600.0, 690.0), (360.0, 400.0))
         .title(TITLE)
-        .inner_size(600.0, 640.0)
-        .min_inner_size(360.0, 360.0)
         .center()
         .visible(false)
         .data_directory(app.state::<Shell>().paths.local_profile())
         .on_navigation(guard::is_local_ui)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
+    chrome::attach(&setup, chrome::Style::DIALOG)?;
     listen_for_shortcut(&setup);
     Ok(())
 }

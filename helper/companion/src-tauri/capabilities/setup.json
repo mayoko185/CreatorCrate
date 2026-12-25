@@ -9,6 +9,11 @@
     "allow-retry-connection",
     "allow-reset-app",
     "allow-get-browser-link",
-    "allow-register-browser-link"
+    "allow-register-browser-link",
+    "allow-sync-window-chrome",
+    "allow-start-window-drag",
+    "allow-start-window-resize",
+    "allow-toggle-window-maximize",
+    "allow-close-window"
   ]
 }

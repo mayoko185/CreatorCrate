@@ -19,6 +19,11 @@
     "allow-resolve-social-link-conflict",
     "allow-check-social-posting",
     "allow-confirm-social-posted",
-    "allow-retry-social-confirmation"
+    "allow-retry-social-confirmation",
+    "allow-sync-window-chrome",
+    "allow-start-window-drag",
+    "allow-start-window-resize",
+    "allow-toggle-window-maximize",
+    "allow-close-window"
   ]
 }

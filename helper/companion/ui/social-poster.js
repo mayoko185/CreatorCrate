@@ -192,6 +192,13 @@ for (const button of document.querySelectorAll('.close')) {
   button.addEventListener('click', () => invoke('close_social_window').catch(console.error));
 }
 
+// Only where nothing can be lost: elsewhere this would cancel the preparation, or discard
+// texts that were entered. During a drag Escape belongs to Windows.
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
+  if (view?.phase === 'failed') invoke('close_social_window').catch(console.error);
+});
+
 /** The button copies with `copy` and tells the result next to it. */
 function connectCopy(button, status, label, copy) {
   button.textContent = label;

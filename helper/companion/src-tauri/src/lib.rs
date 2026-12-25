@@ -1,5 +1,6 @@
 mod activation;
 mod alert;
+mod chrome;
 mod commands;
 mod config;
 mod connection;
@@ -59,6 +60,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         // A second launch can call the plugin before `setup` has run.
         .manage(Activations::default())
         .manage(Lifecycle::default())
+        .manage(chrome::Frames::default())
         .invoke_handler(commands())
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
@@ -145,6 +147,11 @@ fn commands() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         social::commands::check_social_posting,
         social::commands::confirm_social_posted,
         social::commands::retry_social_confirmation,
+        chrome::commands::sync_window_chrome,
+        chrome::commands::start_window_drag,
+        chrome::commands::start_window_resize,
+        chrome::commands::toggle_window_maximize,
+        chrome::commands::close_window,
     ]
 }
 
@@ -184,6 +191,14 @@ mod tests {
         (SOCIAL, "confirm_social_posted"),
         (SOCIAL, "retry_social_confirmation"),
     ];
+    /// Of every window with a header of its own.
+    const CHROME: [&str; 5] = [
+        "sync_window_chrome",
+        "start_window_drag",
+        "start_window_resize",
+        "toggle_window_maximize",
+        "close_window",
+    ];
     /// The last one belonged to a window that no longer exists.
     const LABELS: [&str; 6] = [MAIN, SETUP, SOCIAL, "settings", "social", "main-social-1"];
 
@@ -202,11 +217,13 @@ mod tests {
                 .is_some()
         };
 
-        for (owner, command) in COMMANDS {
+        let own = COMMANDS.map(|(owner, command)| (vec![owner], command));
+        let shared = CHROME.map(|command| (vec![SETUP, SOCIAL], command));
+        for (owners, command) in own.into_iter().chain(shared) {
             for label in LABELS {
                 assert_eq!(
                     allowed(command, label, &Origin::Local),
-                    label == owner,
+                    owners.contains(&label),
                     "{label}: {command}"
                 );
                 assert!(!allowed(command, label, &remote), "{label}: {command}");

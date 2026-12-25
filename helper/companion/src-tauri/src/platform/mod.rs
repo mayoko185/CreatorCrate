@@ -17,7 +17,9 @@
 //! `stop_loading` ends the navigation in progress and leaves the page shown as it is.
 //!
 //! `receive_sent_messages` exists on Windows only. It lets the windows of the calling thread
-//! receive what other processes are waiting for them to receive.
+//! receive what other processes are waiting for them to receive. `is_down` and
+//! `primary_button_is_down` exist there only as well. They tell the state of the keyboard and
+//! the mouse at this moment.
 
 use tauri::Url;
 
@@ -35,8 +37,8 @@ pub use linux::{
 };
 #[cfg(windows)]
 pub use windows::{
-    forget_session, observe, on_settings_shortcut, receive_sent_messages, remember_session,
-    stop_loading,
+    forget_session, is_down, observe, on_settings_shortcut, primary_button_is_down,
+    receive_sent_messages, remember_session, stop_loading,
 };
 
 /// Events arrive on the main thread, inside a WebView event handler.

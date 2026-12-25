@@ -24,6 +24,11 @@ fn main() {
         "check_social_posting",
         "confirm_social_posted",
         "retry_social_confirmation",
+        "sync_window_chrome",
+        "start_window_drag",
+        "start_window_resize",
+        "toggle_window_maximize",
+        "close_window",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");

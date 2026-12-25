@@ -16,14 +16,12 @@ use windows::Win32::System::Ole::{
     IDropSource_Impl, OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 use windows::core::{BOOL, HRESULT, Ref, Result, implement};
 
 use super::{DragOutcome, ValidatedFiles, drop_files};
+use crate::platform::{is_down, primary_button_is_down};
 use crate::social::global_memory;
 
 /// Drags the files from where the pointer is now, and returns when the drag has ended.
@@ -80,17 +78,6 @@ impl Drop for Ole {
         // SAFETY: balances the successful call above, on the same thread.
         unsafe { OleUninitialize() };
     }
-}
-
-fn is_down(key: VIRTUAL_KEY) -> bool {
-    // The highest bit, which is the sign.
-    unsafe { GetAsyncKeyState(key.0.into()) < 0 }
-}
-
-fn primary_button_is_down() -> bool {
-    // `GetAsyncKeyState` tells physical buttons apart, whatever the user has assigned to them.
-    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    is_down(if swapped { VK_RBUTTON } else { VK_LBUTTON })
 }
 
 /// Belongs to the thread that drags, so OLE has to call it there.

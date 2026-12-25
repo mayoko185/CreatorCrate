@@ -10,8 +10,9 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Url};
 
+use crate::guard;
 use crate::open_locally::OpenLocally;
 use crate::paths::Paths;
 
@@ -59,6 +60,11 @@ pub fn new(paths: &Paths, open_locally: &OpenLocally) -> (SocialPoster, Arc<Trus
     let forgetful = trust.clone();
     open_locally.before_mapping_change(move |mapped| forgetful.forget_mounted(mapped).is_ok());
     (SocialPoster::new(paths.clone(), trust.clone()), trust)
+}
+
+/// Whether `label` is the window of a session, and `url` the page that belongs there.
+pub fn is_session_page(label: &str, url: &Url) -> bool {
+    session::SessionId::of_window(label).is_some() && guard::is_social_poster_page(url)
 }
 
 /// Lets links open windows from now on.

@@ -10,9 +10,12 @@ use webview2_com::{
 };
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU,
+    VK_OEM_COMMA, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, SM_SWAPBUTTON,
+};
 use windows::core::{Interface, PWSTR, Result, w};
 
 use super::{Event, Observer};
@@ -165,6 +168,18 @@ pub fn receive_sent_messages() {
     // Looking for a message delivers the sent ones, and the flags keep all others in the queue.
     let mut message = MSG::default();
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
+}
+
+/// Whether the key is down right now, whichever window has the keyboard focus.
+pub fn is_down(key: VIRTUAL_KEY) -> bool {
+    // The highest bit, which is the sign.
+    unsafe { GetAsyncKeyState(key.0.into()) < 0 }
+}
+
+pub fn primary_button_is_down() -> bool {
+    // `GetAsyncKeyState` tells physical buttons apart, whatever the user has assigned to them.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    is_down(if swapped { VK_RBUTTON } else { VK_LBUTTON })
 }
 
 /// Nothing to do, see [`forget_session`].

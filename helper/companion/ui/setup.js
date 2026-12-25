@@ -18,6 +18,13 @@ const views = {
   resetting: [element('resetting')],
   unfinished: [element('unfinished')],
 };
+/** What the header says about each of them. */
+const headerTitles = {
+  setup: 'Companion – Setup',
+  recovery: 'Companion – Offline recovery',
+  resetting: 'Companion – Resetting',
+  unfinished: 'Companion – Reset incomplete',
+};
 
 let state = {};
 // The state on screen, so that hearing of it twice doesn't move the focus again.
@@ -30,6 +37,7 @@ let dismissedLinkFailure = 0;
 function show(name) {
   shown = '';
   for (const section of Object.values(views).flat()) section.hidden = !views[name].includes(section);
+  element('header-title').textContent = headerTitles[name];
   if (linkDialog.open) linkDialog.close();
   if (!linksSection.hidden) readLinks({ renew: true });
 }
@@ -46,8 +54,9 @@ function setStatus(text, { invalid = false } = {}) {
 // Buttons stay focusable while busy; disabling the focused one would drop keyboard focus.
 function setBusy(value) {
   busy = value;
-  // Browser links have nothing to do with the server.
-  for (const button of document.querySelectorAll('button:not(#browser-links *, #link-dialog *)')) {
+  // The window can always be closed, and Browser links have nothing to do with the server.
+  const independent = '.app-dialog-header *, #browser-links *, #link-dialog *';
+  for (const button of document.querySelectorAll(`button:not(${independent})`)) {
     button.setAttribute('aria-disabled', String(value));
   }
   input.readOnly = value;
@@ -358,7 +367,7 @@ async function reset() {
   }
 }
 
-/** A dialog that opens on Cancel and keeps the focus inside. `onClose` has to put it back. */
+/** A dialog that opens on Cancel and keeps the focus on its buttons. `onClose` has to put it back. */
 function setUpDialog(name, { onClose, onConfirm }) {
   const dialog = element(`${name}-dialog`);
   const cancel = element(`${name}-cancel`);
@@ -376,12 +385,47 @@ function setUpDialog(name, { onClose, onConfirm }) {
     event.preventDefault();
     close();
   });
+  const text = dialog.querySelector('.app-dialog-body');
   dialog.addEventListener('keydown', (event) => {
+    // The text can be longer than the window, but never has the focus.
+    const page = text.clientHeight;
+    const distance = { ArrowUp: -40, ArrowDown: 40, PageUp: -page, PageDown: page }[event.key];
+    const chord = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+    if (distance && !chord) {
+      event.preventDefault();
+      text.scrollBy(0, distance);
+    }
     if (event.key !== 'Tab') return;
     event.preventDefault();
     (document.activeElement === cancel ? confirm : cancel).focus();
   });
+  keepHeaderUsable(dialog);
   return dialog;
+}
+
+/**
+ * While a dialog is open, nothing outside of it reacts, and its backdrop gets the presses there.
+ * This passes on those in the header, so that the window can still be moved and closed.
+ */
+function keepHeaderUsable(dialog) {
+  const parts = ['.resize-north', '.app-dialog-close', '.app-dialog-header'];
+  const partBelow = ({ target, clientX: x, clientY: y }) => {
+    if (target !== dialog) return undefined;
+    return parts.map((part) => document.querySelector(part)).find((part) => {
+      const { left, right, top, bottom } = part.getBoundingClientRect();
+      return x >= left && x < right && y >= top && y < bottom;
+    });
+  };
+  let pressed;
+  dialog.addEventListener('mousedown', (event) => {
+    pressed = partBelow(event);
+    // The focus stays on its button.
+    if (event.target === dialog) event.preventDefault();
+    if (pressed) pressed.dispatchEvent(new MouseEvent('mousedown', event));
+  });
+  dialog.addEventListener('click', (event) => {
+    if (pressed?.matches('.app-dialog-close') && partBelow(event) === pressed) pressed.click();
+  });
 }
 
 const resetDialog = setUpDialog('reset', {

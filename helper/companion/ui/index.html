@@ -4,119 +4,141 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>CreatorCrate Companion</title>
+    <link rel="stylesheet" href="chrome.css">
     <link rel="stylesheet" href="style.css">
+    <script src="chrome.js" type="module"></script>
     <script src="setup.js" type="module"></script>
   </head>
   <body>
-    <main>
-      <div id="link-failure" class="notice" role="alert" aria-label="Open locally error" hidden>
-        <div id="link-failure-text"></div>
-        <button id="link-failure-dismiss" type="button" class="secondary" aria-label="Dismiss Open locally error">Dismiss</button>
-      </div>
+    <div class="resize-north"></div>
+    <div class="dialog-shell">
+      <header class="app-dialog-header">
+        <span id="header-title" class="app-dialog-title">CreatorCrate Companion</span>
+        <button class="app-dialog-close" type="button" aria-label="Close" title="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+        </button>
+      </header>
 
-      <form id="setup" novalidate hidden>
-        <h1>Connect to CreatorCrate</h1>
-        <p id="notice" class="notice" hidden>
-          Your saved settings couldn’t be read. Enter your CreatorCrate address to continue.
-        </p>
-        <label for="url">CreatorCrate install URL</label>
-        <input id="url" type="text" inputmode="url" autocomplete="off" autocapitalize="none"
-          spellcheck="false" required aria-describedby="hint status">
-        <p id="hint" class="hint">For example: https://creatorcrate.example or http://192.168.1.20:3000</p>
-        <button id="connect" type="submit">Connect</button>
-      </form>
+      <main class="app-dialog-body">
+        <div class="content">
+          <div id="link-failure" class="notice" role="alert" aria-label="Open locally error" hidden>
+            <div id="link-failure-text"></div>
+            <button id="link-failure-dismiss" type="button" class="secondary" aria-label="Dismiss Open locally error">Dismiss</button>
+          </div>
 
-      <section id="recovery" aria-labelledby="failure-title" hidden>
-        <h1 id="failure-title"></h1>
-        <p id="failure-message"></p>
-        <div class="actions">
-          <button id="retry" type="button" aria-describedby="failure-title failure-message">Retry</button>
-          <button id="change" type="button" class="secondary">Change Install URL</button>
+          <form id="setup" novalidate hidden>
+            <h1>Connect to CreatorCrate</h1>
+            <p id="notice" class="notice" hidden>
+              Your saved settings couldn’t be read. Enter your CreatorCrate address to continue.
+            </p>
+            <label for="url">CreatorCrate install URL</label>
+            <input id="url" type="text" inputmode="url" autocomplete="off" autocapitalize="none"
+              spellcheck="false" required aria-describedby="hint status">
+            <p id="hint" class="hint">For example: https://creatorcrate.example or http://192.168.1.20:3000</p>
+            <button id="connect" type="submit">Connect</button>
+          </form>
+
+          <section id="recovery" aria-labelledby="failure-title" hidden>
+            <h1 id="failure-title"></h1>
+            <p id="failure-message"></p>
+            <div class="actions">
+              <button id="retry" type="button" aria-describedby="failure-title failure-message">Retry</button>
+              <button id="change" type="button" class="secondary">Change Install URL</button>
+            </div>
+          </section>
+
+          <section id="resetting" aria-labelledby="resetting-title" hidden>
+            <h1 id="resetting-title" tabindex="-1">Reset app</h1>
+          </section>
+
+          <section id="unfinished" aria-labelledby="unfinished-title" hidden>
+            <h1 id="unfinished-title">Reset incomplete</h1>
+            <div id="unfinished-details" class="error" role="alert"></div>
+            <p id="unfinished-login" hidden>Your saved login could still be in this computer’s password storage. Make sure that the storage is available and unlocked, then retry.</p>
+            <p id="unfinished-files">Another program may be using these files, or Companion may not be allowed to delete them. Close other programs that could be using them, then retry. If that doesn’t help, restart your computer and open Companion again.</p>
+            <p>Until the reset is finished, Companion won’t open CreatorCrate.</p>
+            <button id="retry-reset" type="button" aria-describedby="unfinished-details">Retry reset</button>
+          </section>
+
+          <p id="status" role="status" aria-live="polite"></p>
+
+          <section id="browser-links" class="card" aria-labelledby="browser-links-title" hidden>
+            <div class="heading">
+              <h2 id="browser-links-title">Browser links</h2>
+              <button id="links-refresh" type="button" class="secondary small" aria-label="Refresh browser links">Refresh</button>
+            </div>
+            <p class="hint">Which app this computer starts for CreatorCrate links in your browser and other apps. This works without a connection to a server.</p>
+            <p id="links-status" class="hint" role="status"></p>
+            <div id="links"></div>
+            <p class="hint">These are the registrations for your user account. If you chose an app for these links in your system’s settings, that choice may take precedence and isn’t shown here.</p>
+          </section>
+
+          <section id="companion" class="card" aria-labelledby="companion-title" hidden>
+            <h2 id="companion-title">Companion Settings</h2>
+            <dl>
+              <dt id="install-url-label" data-install-url="set">CreatorCrate install URL</dt>
+              <dd id="install-url" data-install-url="set"></dd>
+              <dt>Companion version</dt>
+              <dd id="version"></dd>
+            </dl>
+            <h3>Reset app</h3>
+            <div id="reset-hint">
+              <p class="hint" data-install-url="set">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any saved login in this computer’s password storage, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+              <p class="hint" data-install-url="none">Clears Companion’s local data and settings on this computer and starts over with setup. This removes any folder mappings, Social Poster’s permissions and downloads, and any sign-in, cookies and cache that Companion stored. Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
+            </div>
+            <div id="reset-error" class="error" role="alert"></div>
+            <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
+          </section>
         </div>
-      </section>
-
-      <section id="resetting" aria-labelledby="resetting-title" hidden>
-        <h1 id="resetting-title" tabindex="-1">Reset app</h1>
-      </section>
-
-      <section id="unfinished" aria-labelledby="unfinished-title" hidden>
-        <h1 id="unfinished-title">Reset incomplete</h1>
-        <div id="unfinished-details" class="error" role="alert"></div>
-        <p id="unfinished-login" hidden>Your saved login could still be in this computer’s password storage. Make sure that the storage is available and unlocked, then retry.</p>
-        <p id="unfinished-files">Another program may be using these files, or Companion may not be allowed to delete them. Close other programs that could be using them, then retry. If that doesn’t help, restart your computer and open Companion again.</p>
-        <p>Until the reset is finished, Companion won’t open CreatorCrate.</p>
-        <button id="retry-reset" type="button" aria-describedby="unfinished-details">Retry reset</button>
-      </section>
-
-      <p id="status" role="status" aria-live="polite"></p>
-
-      <section id="browser-links" aria-labelledby="browser-links-title" hidden>
-        <div class="heading">
-          <h2 id="browser-links-title">Browser links</h2>
-          <button id="links-refresh" type="button" class="secondary small" aria-label="Refresh browser links">Refresh</button>
-        </div>
-        <p class="hint">Which app this computer starts for CreatorCrate links in your browser and other apps. This works without a connection to a server.</p>
-        <p id="links-status" class="hint" role="status"></p>
-        <div id="links"></div>
-        <p class="hint">These are the registrations for your user account. If you chose an app for these links in your system’s settings, that choice may take precedence and isn’t shown here.</p>
-      </section>
-
-      <section id="companion" aria-labelledby="companion-title" hidden>
-        <h2 id="companion-title">Companion Settings</h2>
-        <dl>
-          <dt id="install-url-label" data-install-url="set">CreatorCrate install URL</dt>
-          <dd id="install-url" data-install-url="set"></dd>
-          <dt>Companion version</dt>
-          <dd id="version"></dd>
-        </dl>
-        <h3>Reset app</h3>
-        <div id="reset-hint">
-          <p class="hint" data-install-url="set">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any saved login in this computer’s password storage, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
-          <p class="hint" data-install-url="none">Clears Companion’s local data and settings on this computer and starts over with setup. This removes any folder mappings, Social Poster’s permissions and downloads, and any sign-in, cookies and cache that Companion stored. Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
-        </div>
-        <div id="reset-error" class="error" role="alert"></div>
-        <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
-      </section>
-    </main>
+      </main>
+    </div>
 
     <dialog id="reset-dialog" role="alertdialog" aria-modal="true" aria-labelledby="reset-dialog-title" aria-describedby="reset-dialog-text">
-      <h2 id="reset-dialog-title">Reset Companion?</h2>
-      <div id="reset-dialog-text">
-        <div data-install-url="set">
-          <p>This removes from this computer:</p>
-          <ul>
-            <li>The saved CreatorCrate install URL</li>
-            <li>Any saved login in this computer’s password storage</li>
-            <li>Any folder mappings for Open locally</li>
-            <li>Social Poster’s permissions and downloads</li>
-            <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
-          </ul>
-          <p id="reset-offline">CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>
-          <p>Data on the server and your original project files stay as they are.</p>
+      <div class="app-dialog-card">
+        <header class="app-dialog-header">
+          <h2 id="reset-dialog-title" class="app-dialog-title">Reset Companion?</h2>
+        </header>
+        <div id="reset-dialog-text" class="app-dialog-body">
+          <div data-install-url="set">
+            <p>This removes from this computer:</p>
+            <ul>
+              <li>The saved CreatorCrate install URL</li>
+              <li>Any saved login in this computer’s password storage</li>
+              <li>Any folder mappings for Open locally</li>
+              <li>Social Poster’s permissions and downloads</li>
+              <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>
+            </ul>
+            <p id="reset-offline">CreatorCrate can’t be reached, so you aren’t signed out on the server.</p>
+            <p>Data on the server and your original project files stay as they are.</p>
+          </div>
+          <div data-install-url="none">
+            <p>This clears Companion’s local data and settings on this computer:</p>
+            <ul>
+              <li>Any settings that Companion saved</li>
+              <li>Any folder mappings for Open locally</li>
+              <li>Social Poster’s permissions and downloads</li>
+              <li>Any sign-in, cookies and cache that Companion stored</li>
+            </ul>
+            <p>Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
+          </div>
         </div>
-        <div data-install-url="none">
-          <p>This clears Companion’s local data and settings on this computer:</p>
-          <ul>
-            <li>Any settings that Companion saved</li>
-            <li>Any folder mappings for Open locally</li>
-            <li>Social Poster’s permissions and downloads</li>
-            <li>Any sign-in, cookies and cache that Companion stored</li>
-          </ul>
-          <p>Your browser links, data on any CreatorCrate server and your original project files stay as they are.</p>
-        </div>
-      </div>
-      <div class="actions">
-        <button id="reset-cancel" type="button" class="secondary" autofocus>Cancel</button>
-        <button id="reset-confirm" type="button">Confirm reset</button>
+        <footer class="app-dialog-footer">
+          <button id="reset-cancel" type="button" class="secondary" autofocus>Cancel</button>
+          <button id="reset-confirm" type="button" class="danger">Confirm reset</button>
+        </footer>
       </div>
     </dialog>
 
     <dialog id="link-dialog" role="alertdialog" aria-modal="true" aria-labelledby="link-dialog-title" aria-describedby="link-dialog-text">
-      <h2 id="link-dialog-title">Let Companion open these links?</h2>
-      <p id="link-dialog-text"></p>
-      <div class="actions">
-        <button id="link-cancel" type="button" class="secondary" autofocus>Cancel</button>
-        <button id="link-confirm" type="button">Reclaim handler</button>
+      <div class="app-dialog-card">
+        <header class="app-dialog-header">
+          <h2 id="link-dialog-title" class="app-dialog-title">Let Companion open these links?</h2>
+        </header>
+        <p id="link-dialog-text" class="app-dialog-body"></p>
+        <footer class="app-dialog-footer">
+          <button id="link-cancel" type="button" class="secondary" autofocus>Cancel</button>
+          <button id="link-confirm" type="button">Reclaim handler</button>
+        </footer>
       </div>
     </dialog>
 

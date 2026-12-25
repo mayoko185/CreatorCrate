@@ -16,6 +16,7 @@ use super::poster::SocialPoster;
 use super::session::SessionId;
 use super::views::{Host, Views};
 use crate::alert::Alerts;
+use crate::chrome;
 use crate::diagnostics::note;
 use crate::guard;
 use crate::paths::create_private;
@@ -102,10 +103,11 @@ fn create(
     let label = session.window_label();
     let first = !app.webview_windows().keys().any(|label| SessionId::of_window(label).is_some());
     let page = WebviewUrl::App("social-poster.html".into());
-    let mut builder = WebviewWindowBuilder::new(app, &label, page)
+    let builder = WebviewWindowBuilder::new(app, &label, page);
+    let mut builder = chrome::dialog(builder, (960.0, 880.0), (420.0, 400.0))
         .title(TITLE)
-        .inner_size(960.0, 880.0)
-        .min_inner_size(420.0, 400.0)
+        // Until everything below is done.
+        .visible(false)
         .data_directory(profile)
         // Tauri's handler would send the paths of dropped files to the page.
         .disable_drag_drop_handler()
@@ -116,6 +118,25 @@ fn create(
         builder = builder.center();
     }
     let window = builder.build()?;
+    if let Err(error) = prepare(app, session, &window, created) {
+        // Nobody could see it, but it would keep Companion running.
+        let _ = window.destroy();
+        return Err(error);
+    }
+    // Another app followed the link, and usually still is in front.
+    shell::call_attention(&window);
+    Ok(())
+}
+
+/// Everything that a new window needs before anyone sees it.
+fn prepare(
+    app: &AppHandle,
+    session: &SessionId,
+    window: &WebviewWindow,
+    created: mpsc::Sender<bool>,
+) -> tauri::Result<()> {
+    // Before `attach_drags`, which must not hear of presses that move the window.
+    chrome::attach(window, chrome::Style::DIALOG)?;
 
     let (handle, id) = (app.clone(), session.clone());
     window.on_window_event(move |event| {
@@ -136,10 +157,7 @@ fn create(
         #[cfg(target_os = "linux")]
         attach_drags(&handle, &id, &webview.inner());
         let _ = created.send(observed);
-    })?;
-    // Another app followed the link, and usually still is in front.
-    shell::call_attention(&window);
-    Ok(())
+    })
 }
 
 /// The window of this session no longer exists. Cancels what it was still preparing.
