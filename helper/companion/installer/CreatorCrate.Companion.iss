@@ -7,12 +7,13 @@
 ; version and the folders below.
 ;
 ; Companion itself decides what happens to the creatorcrate-open:// and
-; creatorcrate-social:// registrations, see maintenance.rs. This script must not touch them.
+; creatorcrate-social:// registrations, see maintenance.rs. This script only asks for them and
+; may look at them, but must not change them.
 ; It also has nothing to do with the older "CreatorCrate Open Locally" helper, which has an
 ; AppId and a folder of its own and may stay installed.
 
-#if Ver < EncodeVer(6, 3, 0)
-  #error Inno Setup 6.3 or later is required.
+#if Ver < EncodeVer(6, 7, 0)
+  #error Inno Setup 6.7 or later is required.
 #endif
 #ifndef MyAppVersion
   #error MyAppVersion is missing. Use build-installer.ps1.
@@ -52,6 +53,15 @@ SolidCompression=yes
 ; Otherwise the time zone of the computer that compiles this would make a difference.
 TimeStampsInUTC=yes
 SetupIconFile=..\src-tauri\icons\icon.ico
+; The dark style that is part of Inno Setup. Contrast themes of Windows turn it off.
+WizardStyle=modern dark
+; One picture for each scale of Windows from 100 to 250 percent, in exactly the size that Setup
+; needs, so none is resized. branding\generate-branding.ps1 draws them.
+WizardImageStretch=no
+WizardImageFile=branding\sidebar-100.png,branding\sidebar-125.png,branding\sidebar-150.png,branding\sidebar-175.png,branding\sidebar-200.png,branding\sidebar-225.png,branding\sidebar-250.png
+WizardImageBackColor=#0d0f13
+WizardSmallImageFile=branding\header-100.png,branding\header-125.png,branding\header-150.png,branding\header-175.png,branding\header-200.png,branding\header-225.png,branding\header-250.png
+WizardSmallImageBackColor=none
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; Closes only Companion before replacing it. It isn't started again, because the link that it
@@ -60,8 +70,13 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=no
+; Setup records every task that it offered, checked or not.
+UsePreviousTasks=yes
 
+; An unchecked protocol keeps its registration, whoever handles it.
 [Tasks]
+Name: "register_open"; Description: "Open &locally: open project folders on this computer (creatorcrate-open:// links)"; GroupDescription: "Open these links from CreatorCrate with Companion:"
+Name: "register_social"; Description: "&Social Poster: prepare social posts (creatorcrate-social:// links)"; GroupDescription: "Open these links from CreatorCrate with Companion:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -71,9 +86,12 @@ Source: "{#StagingDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-; Also runs when the same version is repaired. The log of Setup has the exit code.
+; The registrations also run when the same version is repaired, one after the other. The log of
+; Setup has their exit codes.
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-protocols"; Flags: runhidden; StatusMsg: "Registering CreatorCrate links..."
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-open-protocol"; Flags: runhidden; StatusMsg: "Registering creatorcrate-open:// links..."; Tasks: register_open
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-social-protocol"; Flags: runhidden; StatusMsg: "Registering creatorcrate-social:// links..."; Tasks: register_social
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent; Check: ShouldOfferLaunch
 
 ; Runs before the program is deleted. Leaves the registrations of other programs alone and gives
 ; the links back to the older helper if that is still installed.
@@ -85,6 +103,11 @@ const
   UninstallRegistryPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\';
   WebView2ClientKey = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadPage = 'https://developer.microsoft.com/microsoft-edge/webview2/#download';
+
+var
+  { Found out before Setup replaces the record of the installed version. }
+  IsSameVersionRepair: Boolean;
+  AreTasksAdjusted: Boolean;
 
 function GetCompanionUninstallKey: String;
 begin
@@ -134,6 +157,7 @@ begin
     Exit;
   end;
 
+  IsSameVersionRepair := ComparePackedVersion(InstalledVersion, CandidateVersion) = 0;
   Log(Format('Installed version %s is not newer than %s; allowing setup.', [InstalledText, '{#MyAppVersion}']));
 end;
 
@@ -177,6 +201,110 @@ begin
   Result := CheckInstalledVersion;
   if Result then
     CheckWebView2;
+end;
+
+{ Asked when the last page is prepared, so a runtime that was installed meanwhile counts. }
+function ShouldOfferLaunch: Boolean;
+begin
+  Result := not WizardSilent and not IsSameVersionRepair and IsWebView2Installed;
+end;
+
+{ Whether a list like "one,!two,*three" names the task, checked or not. }
+function ListsTask(List: String; const Task: String): Boolean;
+begin
+  StringChangeEx(List, ' ', '', True);
+  StringChangeEx(List, '!', '', True);
+  StringChangeEx(List, '*', '', True);
+  Result := Pos(',' + Task + ',', ',' + Lowercase(List) + ',') > 0;
+end;
+
+{ Whether the installed version already offered this task. Setup itself writes both lists. }
+function WasTaskOffered(const Task: String): Boolean;
+var
+  Selected: String;
+  Deselected: String;
+begin
+  RegQueryStringValue(HKCU, GetCompanionUninstallKey, 'Inno Setup: Selected Tasks', Selected);
+  RegQueryStringValue(HKCU, GetCompanionUninstallKey, 'Inno Setup: Deselected Tasks', Deselected);
+  Result := ListsTask(Selected, Task) or ListsTask(Deselected, Task);
+end;
+
+{ Whether a registered command starts exactly the program at this path. }
+function CommandStarts(Command: String; const Path: String): Boolean;
+var
+  Rest: String;
+begin
+  Command := Trim(Command);
+  if Copy(Command, 1, 1) = '"' then
+  begin
+    Delete(Command, 1, 1);
+    Result := CompareText(Copy(Command, 1, Pos('"', Command) - 1), Path) = 0;
+  end
+  else
+  begin
+    Rest := Copy(Command, Length(Path) + 1, Length(Command));
+    Result := (CompareText(Copy(Command, 1, Length(Path)), Path) = 0) and
+      ((Rest = '') or (Copy(Rest, 1, 1) = ' '));
+  end;
+end;
+
+{ Whether something other than this installation handles the links. Only looks. }
+function HasOtherHandler(const Scheme: String): Boolean;
+var
+  CommandKey: String;
+  Command: String;
+  Delegate: String;
+  Folder: String;
+begin
+  Result := True;
+  CommandKey := 'Software\Classes\' + Scheme + '\shell\open\command';
+
+  { Windows prefers this to the command. }
+  if RegQueryStringValue(HKCU, CommandKey, 'DelegateExecute', Delegate) and (Trim(Delegate) <> '') then
+    Exit;
+
+  if not RegQueryStringValue(HKCU, CommandKey, '', Command) then
+  begin
+    { If there is a value after all, it isn't text, so Companion didn't write it. }
+    Result := RegValueExists(HKCU, CommandKey, '');
+    Exit;
+  end;
+
+  if (Trim(Command) = '') or CommandStarts(Command, AddBackslash(WizardDirValue) + '{#MyAppExeName}') then
+    Result := False
+  else if RegQueryStringValue(HKCU, GetCompanionUninstallKey, 'InstallLocation', Folder) then
+    Result := not CommandStarts(Command, AddBackslash(Folder) + '{#MyAppExeName}');
+end;
+
+{ For the first update of a version that didn't offer this task yet and always registered the
+  links. If something else handles them now, it has taken over since and keeps them. }
+procedure LeaveOtherHandler(const Task, Scheme: String);
+begin
+  if WasTaskOffered(Task) or ListsTask(ExpandConstant('{param:MERGETASKS|}'), Task) then
+    Exit;
+  if HasOtherHandler(Scheme) then
+  begin
+    Log(Format('Something else handles %s links; not checking %s.', [Scheme, Task]));
+    WizardSelectTasks('!' + Task);
+  end;
+end;
+
+{ When the page of the tasks comes up for the first time, Setup has just checked them according
+  to the defaults, the previous choice and the command line. A silent setup goes through the same
+  pages. After that, only the user changes them. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or AreTasksAdjusted then
+    Exit;
+  AreTasksAdjusted := True;
+
+  if not RegKeyExists(HKCU, GetCompanionUninstallKey) then
+    Exit;
+  { /TASKS is a complete choice, even if it is empty. /MERGETASKS only decides what it names. }
+  if ExpandConstant('{param:TASKS|?}') <> '?' then
+    Exit;
+  LeaveOtherHandler('register_open', 'creatorcrate-open');
+  LeaveOtherHandler('register_social', 'creatorcrate-social');
 end;
 
 { Uninstalling can't close Companion as Setup does, and Windows can't delete a running program. }

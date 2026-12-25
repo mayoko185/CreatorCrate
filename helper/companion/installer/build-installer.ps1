@@ -12,7 +12,7 @@
 
     Never installs, registers or starts anything. The version comes from Cargo.toml.
 
-    Needs Rust with the MSVC toolchain and Inno Setup 6.3 or later. An active CARGO_HOME or
+    Needs Rust with the MSVC toolchain and Inno Setup 6.7 or later. An active CARGO_HOME or
     CARGO_TARGET_DIR is respected.
 
 .PARAMETER OutputDirectory
@@ -100,7 +100,7 @@ function Find-Iscc {
         Select-Object -First 1
     if ($found) { return $found }
 
-    throw ('Inno Setup was not found. Install version 6.3 or later from https://jrsoftware.org/isdl.php, ' +
+    throw ('Inno Setup was not found. Install version 6.7 or later from https://jrsoftware.org/isdl.php, ' +
         'or pass the path of ISCC.exe with -IsccPath. -StageOnly builds and checks the program without it.')
 }
 
@@ -190,7 +190,14 @@ if (Test-Path -LiteralPath $staging) {
         throw "'$staging' contains something else, for example '$($unexpected[0].Name)'. Choose another folder."
     }
 }
-# Before the build, because that takes minutes.
+# Both before the build, because that takes minutes.
+foreach ($scale in 100, 125, 150, 175, 200, 225, 250) {
+    foreach ($picture in "sidebar-$scale.png", "header-$scale.png") {
+        if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "branding\$picture") -PathType Leaf)) {
+            throw "branding\$picture is missing. branding\generate-branding.ps1 draws it."
+        }
+    }
+}
 $iscc = if ($StageOnly) { $null } else { Find-Iscc }
 
 $variables = 'PATH', 'CARGO_ENCODED_RUSTFLAGS', 'TAURI_CONFIG', 'STATIC_VCRUNTIME'

@@ -10,6 +10,12 @@ fn arguments(arguments: &[&str]) -> Option<Result<Task, InvalidArguments>> {
 fn each_task_has_exactly_one_spelling() {
     assert_eq!(arguments(&["--register-protocols"]), Some(Ok(Task::Register)));
     assert_eq!(arguments(&["--unregister-protocols"]), Some(Ok(Task::Unregister)));
+    for (argument, kind) in [
+        ("--register-open-protocol", Kind::OpenLocally),
+        ("--register-social-protocol", Kind::SocialPoster),
+    ] {
+        assert_eq!(arguments(&[argument]), Some(Ok(Task::RegisterOnly(kind))));
+    }
     for refused in [
         "--register",
         "--unregister",
@@ -19,6 +25,15 @@ fn each_task_has_exactly_one_spelling() {
         "--register-protocols ",
         "--Register-Protocols",
         "--UNREGISTER-PROTOCOLS",
+        "--register-open",
+        "--register-open-protocols",
+        "--register-open-protocol=1",
+        "--register-social-protocols",
+        "--register-social-protocol ",
+        "--Register-Open-Protocol",
+        // Unregistering is always for both.
+        "--unregister-open-protocol",
+        "--unregister-social-protocol",
     ] {
         assert_eq!(arguments(&[refused]), Some(Err(InvalidArguments)), "{refused}");
     }
@@ -34,6 +49,15 @@ fn a_task_with_anything_else_is_refused() {
         &["--unregister-protocols", "--quiet"],
         &["--quiet", "--unregister-protocols"],
         &["--register-protocols", link],
+        &["--register-open-protocol", "--register-social-protocol"],
+        &["--register-social-protocol", "--register-open-protocol"],
+        &["--register-open-protocol", "--register-open-protocol"],
+        &["--register-open-protocol", "--register-protocols"],
+        &["--register-social-protocol", "--unregister-protocols"],
+        &["--register-open-protocol", "extra"],
+        &["", "--register-social-protocol"],
+        &["--register-open-protocol", link],
+        &[link, "--register-social-protocol"],
         // What a link with a quotation mark in it would turn into.
         &[link, "--unregister-protocols"],
         &[link, "--unregister-protocols", ""],
@@ -50,9 +74,11 @@ fn ordinary_launches_and_links_are_none_of_its_business() {
         &["creatorcrate-open://open?path=D%3A%5CA"],
         &["creatorcrate-social://prepare?origin=https%3A%2F%2Fcc.example&token=x"],
         &["creatorcrate-open://open?path=--register-protocols"],
+        &["creatorcrate-social://prepare?origin=--register-social-protocol"],
         &["creatorcrate-open://open?a=1", "creatorcrate-social://prepare?b=2"],
         &["register-protocols"],
         &["-register-protocols"],
+        &["register-open-protocol"],
         &["--other"],
         &[r"C:\--register-protocols"],
     ] {
@@ -62,7 +88,12 @@ fn ordinary_launches_and_links_are_none_of_its_business() {
 
 #[test]
 fn a_registration_out_of_reach_is_a_failure() {
-    for task in [Task::Register, Task::Unregister] {
+    for task in [
+        Task::Register,
+        Task::RegisterOnly(Kind::OpenLocally),
+        Task::RegisterOnly(Kind::SocialPoster),
+        Task::Unregister,
+    ] {
         assert_eq!(run(task, &Store::Refused), Exit::Failed);
         // That of the computer the tests run on.
         assert_eq!(run(task, &Store::CurrentUser), Exit::Failed);
@@ -88,6 +119,8 @@ mod coexistence {
 
     const RECORD: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F1D5C4E-6A2B-4E9D-9C3F-7B0A2E5D1C84}_is1";
     const TRUST: &str = r"Software\CreatorCrate\SocialPreparation";
+    const OTHER_COMPANION: &str = r"D:\Portable\creatorcrate-companion.exe";
+    const OTHER_APPLICATION: &str = r"C:\Program Files\Other\other.exe";
 
     struct Computer {
         dir: TempDir,
@@ -170,6 +203,21 @@ mod coexistence {
                 self.registry.set(&class(kind), "URL Protocol", "").unwrap();
                 self.registry.set(&command_key(kind), "", &self.legacy_command()).unwrap();
             }
+        }
+
+        /// Lets one protocol be in this state, whatever it was before.
+        fn put(&self, kind: Kind, status: HandlerStatus) {
+            self.registry.delete_tree(&class(kind)).unwrap();
+            let own = std::env::current_exe().unwrap();
+            let program = match status {
+                HandlerStatus::Unregistered => return,
+                HandlerStatus::CompanionCurrent => own,
+                HandlerStatus::CompanionOtherPath => OTHER_COMPANION.into(),
+                HandlerStatus::LegacyOpenLocally => self.legacy_folder().join("OpenLocally.exe"),
+                HandlerStatus::OtherHandler => OTHER_APPLICATION.into(),
+            };
+            self.take_over(kind, program.to_str().unwrap());
+            assert_eq!(self.status(kind), status);
         }
 
         /// `--unregister` and `--unregister-social` remove a registration only if its command
@@ -294,9 +342,6 @@ mod coexistence {
 
     #[test]
     fn scenario_5_an_uninstall_leaves_every_other_handler_alone() {
-        const OTHER_COMPANION: &str = r"D:\Portable\creatorcrate-companion.exe";
-        const OTHER_APPLICATION: &str = r"C:\Program Files\Other\other.exe";
-
         let computer = Computer::new("s7-5");
         computer.run(Task::Register);
         computer.install_legacy();
@@ -400,6 +445,66 @@ mod coexistence {
         assert_eq!(computer.values(), before);
     }
 
+    /// Beside the other one in every state, with and without the older helper, and back again.
+    #[test]
+    fn one_protocol_is_registered_and_given_back_without_touching_the_other() {
+        const STATES: [HandlerStatus; 5] = [
+            HandlerStatus::Unregistered,
+            HandlerStatus::LegacyOpenLocally,
+            HandlerStatus::OtherHandler,
+            HandlerStatus::CompanionOtherPath,
+            HandlerStatus::CompanionCurrent,
+        ];
+        let check = |kind, neighbour, beside, legacy: bool| {
+            let case = format!("{kind:?} beside {beside:?}, older helper: {legacy}");
+            let computer = Computer::new("one-protocol");
+            if legacy {
+                computer.install_legacy();
+            }
+            computer.put(neighbour, beside);
+            let untouched = computer.registration(neighbour);
+
+            computer.run(Task::RegisterOnly(kind));
+            assert_eq!(computer.status(kind), HandlerStatus::CompanionCurrent, "{case}");
+            assert_eq!(computer.registration(neighbour), untouched, "{case}");
+            let installed = computer.values();
+            computer.run(Task::RegisterOnly(kind));
+            assert_eq!(computer.values(), installed, "{case}");
+
+            computer.run(Task::Unregister);
+            let left = if legacy {
+                HandlerStatus::LegacyOpenLocally
+            } else {
+                HandlerStatus::Unregistered
+            };
+            assert_eq!(computer.status(kind), left, "{case}");
+            if beside == HandlerStatus::CompanionCurrent {
+                assert_eq!(computer.status(neighbour), left, "{case}");
+            } else {
+                assert_eq!(computer.registration(neighbour), untouched, "{case}");
+            }
+        };
+        let [open, social] = Kind::ALL;
+        for (kind, neighbour) in [(open, social), (social, open)] {
+            for beside in STATES {
+                for legacy in [false, true] {
+                    check(kind, neighbour, beside, legacy);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registering_one_protocol_after_the_other_is_the_same_as_both() {
+        let [both, separately] = ["both", "separately"].map(Computer::new);
+        both.run(Task::Register);
+        for kind in Kind::ALL {
+            separately.run(Task::RegisterOnly(kind));
+        }
+        separately.assert_companion();
+        assert_eq!(separately.values(), both.values());
+    }
+
     #[test]
     fn a_failure_is_reported_and_no_path_is_logged() {
         let computer = Computer::new("s7-Zq9Secret");
@@ -407,7 +512,7 @@ mod coexistence {
         computer.run(Task::Register);
         computer.run(Task::Unregister);
         fs::write(&computer.registry.0, b"\xff").unwrap();
-        for task in [Task::Register, Task::Unregister] {
+        for task in [Task::Register, Task::RegisterOnly(Kind::SocialPoster), Task::Unregister] {
             assert_eq!(run(task, &computer.store()), Exit::Failed);
         }
         assert_eq!(fs::read(&computer.registry.0).unwrap(), b"\xff");

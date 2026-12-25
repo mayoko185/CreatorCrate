@@ -8,6 +8,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+/// The argument that registers a protocol alone, that protocol, and the other one.
+const ONE: [(&str, &str, &str); 2] = [
+    ("--register-open-protocol", "creatorcrate-open", "creatorcrate-social"),
+    ("--register-social-protocol", "creatorcrate-social", "creatorcrate-open"),
+];
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -100,12 +106,140 @@ fn both_protocols_are_registered_and_unregistered_without_a_window() {
 }
 
 #[test]
+fn one_protocol_is_registered_on_its_own() {
+    for (task, scheme, other) in ONE {
+        let sandbox = Sandbox::new(&format!("one-{scheme}"));
+        let store = sandbox.store();
+        let registered = format!("companion: maintenance registered {scheme}: CompanionCurrent");
+        for _ in 0..2 {
+            let (code, log) = sandbox.run(&[task], &store);
+            assert_eq!((code, log.trim_end()), (0, &*registered));
+        }
+        let (code, log) = sandbox.run(&["--unregister-protocols"], &store);
+        assert_eq!(code, 0, "{log}");
+        for line in [format!("{scheme}: Removed"), format!("{other}: NotOwned")] {
+            assert!(log.contains(&format!("maintenance unregistered {line}")), "{log}");
+        }
+    }
+}
+
+/// With the file that stands in for the registry.
+#[cfg(windows)]
+mod in_the_registry {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    const PROGRAM: &str = env!("CARGO_BIN_EXE_creatorcrate-companion");
+
+    type Values = BTreeMap<String, String>;
+
+    impl Sandbox {
+        fn put(&self, values: &Values) {
+            let contents = serde_json::to_vec(values).unwrap();
+            fs::write(self.store().join("registry.json"), contents).unwrap();
+        }
+
+        fn get(&self) -> Values {
+            serde_json::from_slice(&fs::read(self.store().join("registry.json")).unwrap()).unwrap()
+        }
+
+        fn legacy(&self) -> PathBuf {
+            self.store().join(r"local-app-data\Programs\CreatorCrate\OpenLocally\OpenLocally.exe")
+        }
+    }
+
+    /// In the layout that Companion shares with the older helper.
+    fn registration(scheme: &str, program: &Path) -> Values {
+        let class = format!(r"HKCU|Software\Classes\{scheme}");
+        let description = match scheme {
+            "creatorcrate-open" => "URL:CreatorCrate Open Locally",
+            _ => "URL:CreatorCrate Social Preparation",
+        };
+        [
+            (format!("{class}|"), description.into()),
+            (format!("{class}|URL Protocol"), String::new()),
+            (format!(r"{class}\shell|"), "open".into()),
+            (
+                format!(r"{class}\shell\open\command|"),
+                format!(r#""{}" "%1""#, program.display()),
+            ),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn the_other_protocol_stays_with_whoever_has_it() {
+        for (task, scheme, other) in ONE {
+            let sandbox = Sandbox::new(&format!("registry-{scheme}"));
+            let trust = Values::from([(
+                r"HKCU|Software\CreatorCrate\SocialPreparation\TrustedOrigins|https://cc.example".into(),
+                "https://cc.example".into(),
+            )]);
+            for owner in [
+                None,
+                Some(sandbox.legacy()),
+                Some(r"D:\Portable\creatorcrate-companion.exe".into()),
+                Some(r"C:\Program Files\Other\other.exe".into()),
+            ] {
+                let mut before = trust.clone();
+                before.extend(owner.iter().flat_map(|owner| registration(other, owner)));
+                sandbox.put(&before);
+                assert_eq!(sandbox.run(&[task], &sandbox.store()).0, 0);
+                let mut registered = before.clone();
+                registered.extend(registration(scheme, Path::new(PROGRAM)));
+                assert_eq!(sandbox.get(), registered, "{task} beside {owner:?}");
+
+                assert_eq!(sandbox.run(&["--unregister-protocols"], &sandbox.store()).0, 0);
+                assert_eq!(sandbox.get(), before, "{task} beside {owner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_older_helper_gets_back_only_what_companion_took() {
+        for (task, scheme, other) in ONE {
+            let sandbox = Sandbox::new(&format!("legacy-{scheme}"));
+            let legacy = sandbox.legacy();
+            fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            fs::write(&legacy, "").unwrap();
+            let mut before = registration(scheme, &legacy);
+            before.extend(registration(other, &legacy));
+            sandbox.put(&before);
+            assert_eq!(sandbox.run(&[task], &sandbox.store()).0, 0);
+            let mut registered = before.clone();
+            registered.extend(registration(scheme, Path::new(PROGRAM)));
+            assert_eq!(sandbox.get(), registered);
+
+            let (code, log) = sandbox.run(&["--unregister-protocols"], &sandbox.store());
+            assert_eq!(code, 0, "{log}");
+            for line in [format!("{scheme}: LegacyRestored"), format!("{other}: NotOwned")] {
+                assert!(log.contains(&line), "{log}");
+            }
+            assert_eq!(sandbox.get(), before);
+        }
+    }
+}
+
+#[test]
 fn invalid_arguments_end_with_their_own_exit_code_and_change_nothing() {
     let sandbox = Sandbox::new("invalid");
     for arguments in [
         &["--register-protocols", "--unregister-protocols"][..],
         &["--unregister-protocols", "extra"],
         &["--register"],
+        &["--register-open-protocol", "--register-social-protocol"],
+        &["--register-social-protocol", "--register-open-protocol"],
+        &["--register-open-protocol", "--register-protocols"],
+        &["--register-open-protocol", "extra"],
+        &["--register-social-protocol", ""],
+        &["--register-open-protocols"],
+        &["--register-social-protocols"],
+        &["--register-open"],
+        &["--register-social"],
+        &["--REGISTER-OPEN-PROTOCOL"],
+        &["--unregister-open-protocol"],
+        &["creatorcrate-social://prepare?token=Zq7Secret", "--register-social-protocol"],
         &["creatorcrate-open://open?path=Zq7Secret", "--unregister-protocols"],
     ] {
         let (code, log) = sandbox.run(arguments, &sandbox.store());
@@ -123,6 +257,26 @@ fn a_registration_that_cannot_be_reached_ends_with_a_failure() {
         let (code, log) = sandbox.run(&[task], Path::new("relative"));
         assert_eq!(code, 1, "{log}");
         assert_eq!(log.matches("failed: PermissionDenied").count(), 2, "{log}");
+    }
+    for (task, scheme, _) in ONE {
+        let (code, log) = sandbox.run(&[task], Path::new("relative"));
+        let expected = format!("companion: maintenance of {scheme} failed: PermissionDenied");
+        assert_eq!((code, log.trim_end()), (1, &*expected));
+    }
+}
+
+#[test]
+fn a_damaged_registration_is_a_failure_that_names_no_path() {
+    let file = if cfg!(windows) { "registry.json" } else { "config/mimeapps.list" };
+    for (task, scheme, _) in ONE {
+        let sandbox = Sandbox::new(&format!("Zq7Secret-{scheme}"));
+        let file = sandbox.store().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"Zq7Secret\xff").unwrap();
+        let (code, log) = sandbox.run(&[task], &sandbox.store());
+        let expected = format!("companion: maintenance of {scheme} failed: InvalidData");
+        assert_eq!((code, log.trim_end()), (1, &*expected));
+        assert_eq!(fs::read(&file).unwrap(), b"Zq7Secret\xff");
     }
 }
 
@@ -151,7 +305,7 @@ mod in_xdg_directories {
         }
 
         /// What became of Open locally and Social Poster links.
-        fn maintain(&self, task: &str) -> [String; 2] {
+        fn maintain(&self, task: &str) -> Vec<String> {
             let mut command = Command::new(PROGRAM);
             command
                 .arg(task)
@@ -162,11 +316,9 @@ mod in_xdg_directories {
                 .env("XDG_DATA_DIRS", self.0.join("system"));
             let (code, log) = self.finish(command);
             assert_eq!(code, 0, "{task}: {log}");
-            let results: Vec<_> = log
-                .lines()
+            log.lines()
                 .map(|line| line.rsplit(": ").next().unwrap().to_owned())
-                .collect();
-            results.try_into().unwrap()
+                .collect()
         }
     }
 
@@ -227,6 +379,49 @@ mod in_xdg_directories {
             assert_eq!(sandbox.get(OPEN_ENTRY).as_deref(), Some(copy));
             assert_eq!(sandbox.get(SOCIAL_ENTRY).as_deref(), Some(copy));
             assert_eq!(sandbox.get(LIST), Some(list("")));
+        }
+    }
+
+    #[test]
+    fn one_protocol_leaves_the_entry_and_the_default_of_the_other_alone() {
+        let entry = |program: &str| format!("[Desktop Entry]\nType=Application\nExec={program} %u\n");
+        for (task, scheme, other) in ONE {
+            let entries = [OPEN_ENTRY, SOCIAL_ENTRY];
+            let [own_entry, neighbour] = if scheme == "creatorcrate-open" {
+                entries
+            } else {
+                [entries[1], entries[0]]
+            };
+            let id = |entry: &str| entry.rsplit('/').next().unwrap().to_owned();
+            // Nobody, another application, and Companion elsewhere.
+            for owner in [
+                None,
+                Some((OTHER_ENTRY, "/usr/bin/other")),
+                Some((neighbour, "/opt/creatorcrate-companion")),
+            ] {
+                let sandbox = Sandbox::new(&format!("xdg-one-{scheme}"));
+                let mut rest = "text/plain=editor.desktop\n".to_owned();
+                if let Some((file, program)) = owner {
+                    sandbox.put(file, &entry(program));
+                    rest += &format!("x-scheme-handler/{other}={}\n", id(file));
+                }
+                sandbox.put(LIST, &format!("[Default Applications]\n{rest}"));
+
+                assert_eq!(sandbox.maintain(task), ["CompanionCurrent"]);
+                assert!(sandbox.get(own_entry).unwrap().contains(PROGRAM));
+                let own = format!("x-scheme-handler/{scheme}={}\n", id(own_entry));
+                let list = format!("[Default Applications]\n{own}{rest}");
+                assert_eq!(sandbox.get(LIST), Some(list));
+                let kept = |file| sandbox.get(file) == owner.filter(|it| it.0 == file).map(|it| entry(it.1));
+                assert!(kept(neighbour) && kept(OTHER_ENTRY), "{task} beside {owner:?}");
+
+                let mut results = sandbox.maintain("--unregister-protocols");
+                results.sort();
+                assert_eq!(results, ["NotOwned", "Removed"]);
+                assert_eq!(sandbox.get(own_entry), None);
+                assert_eq!(sandbox.get(LIST), Some(format!("[Default Applications]\n{rest}")));
+                assert!(kept(neighbour) && kept(OTHER_ENTRY), "{task} beside {owner:?}");
+            }
         }
     }
 

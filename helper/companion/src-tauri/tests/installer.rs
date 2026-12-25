@@ -39,9 +39,27 @@ fn tauri() -> serde_json::Value {
     serde_json::from_str(TAURI).unwrap()
 }
 
-/// The part of `[Code]` that belongs to one function.
+/// The entry of a section with this name or these parameters.
+fn entry(section_name: &str, start: &str) -> &'static str {
+    let entries = section(section_name).unwrap();
+    let mut found = entries.into_iter().filter(|line| line.contains(start));
+    let entry = found.next().unwrap_or_else(|| panic!("no {start} in [{section_name}]"));
+    assert_eq!(found.next(), None, "{start} is there twice");
+    entry
+}
+
+/// A parameter of an entry. No value has a semicolon in it.
+fn parameter<'a>(entry: &'a str, name: &str) -> Option<&'a str> {
+    let mut parameters = entry.split(';').filter_map(|part| part.trim().split_once(": "));
+    parameters.find(|(found, _)| *found == name).map(|(_, value)| value)
+}
+
+/// The part of `[Code]` that belongs to one function or procedure.
 fn routine(name: &str) -> &'static str {
-    let start = SCRIPT.find(&format!("function {name}")).unwrap();
+    let start = ["function", "procedure"]
+        .iter()
+        .find_map(|kind| SCRIPT.find(&format!("\n{kind} {name}")))
+        .unwrap();
     let end = SCRIPT[start..].find("\nend;").unwrap();
     &SCRIPT[start..start + end]
 }
@@ -90,18 +108,80 @@ fn it_installs_for_the_current_user_on_x64() {
     assert_eq!(icons.len(), 2);
     assert!(icons[0].starts_with(r#"Name: "{autoprograms}\"#) && !icons[0].contains("Tasks:"));
     assert!(icons[1].starts_with(r#"Name: "{autodesktop}\"#) && icons[1].ends_with("Tasks: desktopicon"));
-    assert!(section("Tasks").unwrap()[0].ends_with("Flags: unchecked"));
+    assert_eq!(parameter(entry("Tasks", r#""desktopicon""#), "Flags"), Some("unchecked"));
+}
+
+/// The size of a PNG file, from its first chunk.
+fn png_size(path: &std::path::Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), "{}", path.display());
+    let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    (number(16), number(20))
+}
+
+#[test]
+fn it_is_dark_and_has_a_picture_for_every_scale() {
+    // Anything else than Inno Setup's own dark style would also ignore contrast themes.
+    assert_eq!(setup("WizardStyle"), Some("modern dark"));
+    assert_eq!(setup("WizardStyleFile"), None);
+    assert!(!SCRIPT.to_lowercase().contains(".dll") && !SCRIPT.contains("external '"));
+
+    // Setup neither shrinks nor enlarges them, so they need exactly the sizes in its help.
+    assert_eq!(setup("WizardImageStretch"), Some("no"));
+    assert_eq!(setup("WizardSmallImageBackColor"), Some("none"));
+    let sidebar = [(202, 386), (269, 515), (336, 643), (403, 772), (430, 824), (498, 953), (534, 1022)];
+    let header = [58, 77, 97, 116, 124, 143, 159].map(|side| (side, side));
+    let installer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer");
+    for (directive, name, sizes) in [
+        ("WizardImageFile", "sidebar", sidebar),
+        ("WizardSmallImageFile", "header", header),
+    ] {
+        let files: Vec<_> = setup(directive).unwrap().split(',').collect();
+        let expected = [100, 125, 150, 175, 200, 225, 250];
+        assert_eq!(files, expected.map(|scale| format!(r"branding\{name}-{scale}.png")));
+        let found: Vec<_> =
+            files.iter().map(|file| png_size(&installer.join(file.replace('\\', "/")))).collect();
+        assert_eq!(found, sizes, "{directive}");
+        assert!(BUILD.contains(&format!("\"{name}-$scale.png\"")));
+    }
+    assert!(BUILD.contains("foreach ($scale in 100, 125, 150, 175, 200, 225, 250)"));
+}
+
+const PROGRAM: &str = r#""{app}\{#MyAppExeName}""#;
+
+#[test]
+fn each_protocol_is_a_task_of_its_own() {
+    let protocols = [
+        ("register_open", "creatorcrate-open://", r#""--register-open-protocol""#),
+        ("register_social", "creatorcrate-social://", r#""--register-social-protocol""#),
+    ];
+    assert_eq!(section("Tasks").unwrap().len(), protocols.len() + 1);
+    let run = section("Run").unwrap();
+    assert_eq!(run.len(), protocols.len() + 1);
+    for (index, (task, scheme, argument)) in protocols.into_iter().enumerate() {
+        let offered = entry("Tasks", &format!("Name: \"{task}\""));
+        assert!(parameter(offered, "Description").unwrap().contains(scheme));
+        // Without flags it is checked.
+        assert_eq!(parameter(offered, "Flags"), None);
+
+        // Companion refuses more than one argument. Without `nowait`, Setup waits for each.
+        assert_eq!(parameter(run[index], "Filename"), Some(PROGRAM));
+        assert_eq!(parameter(run[index], "Parameters"), Some(argument));
+        assert_eq!(parameter(run[index], "Flags"), Some("runhidden"));
+        assert_eq!(parameter(run[index], "Tasks"), Some(task));
+        assert_eq!(parameter(run[index], "Check"), None);
+    }
 }
 
 #[test]
 fn only_companion_itself_changes_the_registrations() {
-    let own = r#"Filename: "{app}\{#MyAppExeName}"; Parameters: "#;
-    let run = section("Run").unwrap();
-    assert_eq!(run.len(), 1);
-    assert!(run[0].starts_with(&format!(r#"{own}"--register-protocols"; Flags: runhidden;"#)));
     let uninstall = section("UninstallRun").unwrap();
     assert_eq!(uninstall.len(), 1);
-    assert!(uninstall[0].starts_with(&format!(r#"{own}"--unregister-protocols"; Flags: runhidden; RunOnceId: "#)));
+    assert_eq!(parameter(uninstall[0], "Filename"), Some(PROGRAM));
+    assert_eq!(parameter(uninstall[0], "Parameters"), Some(r#""--unregister-protocols""#));
+    assert_eq!(parameter(uninstall[0], "Flags"), Some("runhidden"));
+    // Whatever was checked: Companion only removes what is its own.
+    assert_eq!(parameter(uninstall[0], "Tasks"), None);
 
     for name in ["Registry", "INI", "InstallDelete", "UninstallDelete", "Dirs"] {
         assert_eq!(section(name), None, "{name}");
@@ -110,17 +190,82 @@ fn only_companion_itself_changes_the_registrations() {
     for forbidden in [
         "RegWrite",
         "RegDelete",
+        "SetPreviousData",
         "DeleteFile",
         "DelTree",
         "SaveString",
-        "creatorcrate-open",
-        "creatorcrate-social",
         "SocialPreparation",
         "OpenLocally",
-        r"Software\Classes",
     ] {
         assert!(!code.contains(forbidden), "{forbidden}");
     }
+    assert_eq!(code.matches(r"Software\Classes").count(), 1);
+    assert!(routine("HasOtherHandler").contains(r"'Software\Classes\' + Scheme + '\shell\open\command'"));
+}
+
+/// Versions without the two tasks registered both protocols unasked. Setup records every task it
+/// offered in one of two lists, so a version with them is recognized even if neither was checked,
+/// and nothing else has to be stored for that.
+#[test]
+fn the_first_update_with_these_tasks_leaves_other_handlers_alone() {
+    assert_eq!(setup("UsePreviousTasks"), Some("yes"));
+    let offered = routine("WasTaskOffered");
+    for list in ["'Inno Setup: Selected Tasks'", "'Inno Setup: Deselected Tasks'"] {
+        assert!(offered.contains(&format!("HKCU, GetCompanionUninstallKey, {list}")), "{list}");
+    }
+
+    // Once, when the page is shown for the first time. Going back to it changes nothing.
+    let page = routine("CurPageChanged");
+    let (once, rest) = page.split_once("AreTasksAdjusted := True;").unwrap();
+    assert!(once.contains("if (CurPageID <> wpSelectTasks) or AreTasksAdjusted then\n    Exit;"));
+    // Not when nothing is installed, and not when /TASKS says everything.
+    let (fresh, rest) = rest.split_once("if not RegKeyExists(HKCU, GetCompanionUninstallKey) then\n    Exit;").unwrap();
+    let (explicit, rest) = rest.split_once("if ExpandConstant('{param:TASKS|?}') <> '?' then\n    Exit;").unwrap();
+    assert!(!fresh.contains("LeaveOtherHandler") && !explicit.contains("LeaveOtherHandler"));
+    assert!(rest.contains("LeaveOtherHandler('register_open', 'creatorcrate-open');"));
+    assert!(rest.contains("LeaveOtherHandler('register_social', 'creatorcrate-social');"));
+    // Silent setups are treated alike.
+    assert!(!page.contains("WizardSilent"));
+
+    // It only ever unchecks, and only what neither the user nor /MERGETASKS has decided.
+    let leave = routine("LeaveOtherHandler");
+    let (decided, rest) = leave.split_once("Exit;").unwrap();
+    assert!(decided.contains(
+        "if WasTaskOffered(Task) or ListsTask(ExpandConstant('{param:MERGETASKS|}'), Task) then"
+    ));
+    assert!(rest.contains("if HasOtherHandler(Scheme) then"));
+    assert!(rest.contains("WizardSelectTasks('!' + Task);"));
+    assert_eq!(SCRIPT.matches("WizardSelectTasks(").count(), 1);
+
+    let other = routine("HasOtherHandler");
+    assert!(other.contains("(Trim(Command) = '')"));
+    for folder in ["WizardDirValue", "Folder"] {
+        let own = format!("CommandStarts(Command, AddBackslash({folder}) + '{{#MyAppExeName}}')");
+        assert!(other.contains(&own), "{folder}");
+    }
+    assert!(other.contains("GetCompanionUninstallKey, 'InstallLocation', Folder"));
+    let starts = routine("CommandStarts");
+    assert_eq!(starts.matches("CompareText(").count(), 2);
+}
+
+#[test]
+fn companion_is_offered_after_an_installation_or_update_only() {
+    assert_eq!(setup("RestartApplications"), Some("no"));
+    let run = section("Run").unwrap();
+    // After the registrations.
+    let launch = *run.last().unwrap();
+    assert_eq!(parameter(launch, "Filename"), Some(PROGRAM));
+    assert_eq!(parameter(launch, "Parameters"), None);
+    assert_eq!(parameter(launch, "Flags"), Some("nowait postinstall skipifsilent"));
+    assert_eq!(parameter(launch, "Check"), Some("ShouldOfferLaunch"));
+    assert_eq!(parameter(launch, "Tasks"), None);
+    assert!(routine("ShouldOfferLaunch").contains(
+        "Result := not WizardSilent and not IsSameVersionRepair and IsWebView2Installed;"
+    ));
+    // Before the installation, because Setup then records its own version.
+    let same = "IsSameVersionRepair := ComparePackedVersion(InstalledVersion, CandidateVersion) = 0;";
+    assert!(routine("CheckInstalledVersion").contains(same));
+    assert_eq!(SCRIPT.matches("IsSameVersionRepair :=").count(), 1);
 }
 
 #[test]
@@ -154,7 +299,6 @@ fn a_missing_webview2_runtime_is_explained_without_stopping_setup() {
 fn a_running_companion_is_closed_by_setup_and_noticed_by_uninstall() {
     assert_eq!(setup("CloseApplications"), Some("yes"));
     assert_eq!(setup("CloseApplicationsFilter"), Some("{#MyAppExeName}"));
-    assert_eq!(setup("RestartApplications"), Some("no"));
     assert_eq!(setup("AppMutex"), None);
     // `tauri-plugin-single-instance` names it like this.
     let identifier = tauri()["identifier"].as_str().unwrap().to_owned();

@@ -1,10 +1,14 @@
 //! What an installer or uninstaller asks Companion to do on the command line, without any window
 //! and without a running Companion noticing.
 //!
-//! | Argument | Effect on both protocols |
+//! | Argument | Effect |
 //! |---|---|
-//! | `--register-protocols` | This executable becomes the handler. |
-//! | `--unregister-protocols` | See [`ProtocolHandler::unregister`]. |
+//! | `--register-open-protocol` | This executable becomes the handler of `creatorcrate-open://`. |
+//! | `--register-social-protocol` | The same for `creatorcrate-social://`. |
+//! | `--register-protocols` | The same for both. |
+//! | `--unregister-protocols` | See [`ProtocolHandler::unregister`], for both. |
+//!
+//! Registering one protocol leaves the other one as it is, whoever handles it.
 //!
 //! [`ProtocolHandler::unregister`]: crate::open_locally::handler::ProtocolHandler::unregister
 
@@ -21,6 +25,8 @@ use crate::open_locally::handler::{HandlerStatus, Store};
 mod tests;
 
 const REGISTER: &str = "--register-protocols";
+const REGISTER_OPEN: &str = "--register-open-protocol";
+const REGISTER_SOCIAL: &str = "--register-social-protocol";
 const UNREGISTER: &str = "--unregister-protocols";
 /// Whatever starts like this was meant for this module, even if it is misspelled.
 const RESERVED: [&str; 2] = ["--register", "--unregister"];
@@ -28,6 +34,7 @@ const RESERVED: [&str; 2] = ["--register", "--unregister"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Task {
     Register,
+    RegisterOnly(Kind),
     Unregister,
 }
 
@@ -66,6 +73,8 @@ fn from_arguments(arguments: &[OsString]) -> Option<Result<Task, InvalidArgument
     }
     Some(match arguments {
         [argument] if argument == REGISTER => Ok(Task::Register),
+        [argument] if argument == REGISTER_OPEN => Ok(Task::RegisterOnly(Kind::OpenLocally)),
+        [argument] if argument == REGISTER_SOCIAL => Ok(Task::RegisterOnly(Kind::SocialPoster)),
         [argument] if argument == UNREGISTER => Ok(Task::Unregister),
         _ => Err(InvalidArguments),
     })
@@ -84,12 +93,14 @@ fn store() -> Store {
     }
 }
 
-/// A failure with one protocol doesn't keep the other one from being changed.
+/// A failure with one protocol doesn't keep the other one from being changed. One after the other,
+/// because on Linux they share a file.
 fn run(task: Task, store: &Store) -> Exit {
     let mut exit = Exit::Done;
     for kind in Kind::ALL {
         let done = match task {
-            Task::Register => register(kind, store),
+            Task::RegisterOnly(only) if only != kind => continue,
+            Task::Register | Task::RegisterOnly(_) => register(kind, store),
             Task::Unregister => unregister(kind, store),
         };
         if let Err(error) = done {
