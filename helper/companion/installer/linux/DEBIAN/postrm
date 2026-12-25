@@ -1,0 +1,14 @@
+#!/bin/sh
+# Tells the desktop that Companion is gone. Must not touch anything that belongs to a user, not
+# even when the package is purged: settings, saved logins and registrations stay.
+set -e
+
+case $1 in
+    remove | purge)
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+        fi
+        ;;
+esac
+
+exit 0

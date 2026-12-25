@@ -49,6 +49,17 @@ impl Diagnostics {
     }
 }
 
+/// What [`ProtocolHandler::unregister`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// The registration wasn't that of this executable, so nothing was changed.
+    NotOwned,
+    Removed,
+    /// The older Windows helper is still installed and opens the links again.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    LegacyRestored,
+}
+
 pub trait ProtocolHandler {
     fn inspect(&self) -> io::Result<Diagnostics>;
 
@@ -56,10 +67,9 @@ pub trait ProtocolHandler {
     /// because the user asked for it.
     fn register_or_reclaim(&self) -> io::Result<Diagnostics>;
 
-    /// Removes the registration if it belongs to this executable, and returns whether it did.
-    /// Other handlers stay.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for an uninstaller"))]
-    fn unregister(&self) -> io::Result<bool>;
+    /// Ends the registration if it belongs to this executable and is in use. Other handlers
+    /// stay.
+    fn unregister(&self) -> io::Result<Removal>;
 }
 
 /// Which registration Companion Settings shows and changes.
@@ -87,7 +97,8 @@ impl Store {
 #[cfg(all(windows, not(test)))]
 fn for_current_user(kind: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
     let executable = std::env::current_exe()?;
-    Ok(Box::new(windows::WindowsHandler::new(kind, windows::CurrentUser, &executable)?))
+    let handler = windows::WindowsHandler::new(kind, windows::CurrentUser, &executable)?;
+    Ok(Box::new(handler.restoring(windows::LegacyFiles::below(dirs::data_local_dir()))))
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -107,7 +118,9 @@ fn for_current_user(_: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
 fn stand_in(kind: Kind, directory: &Path) -> io::Result<Box<dyn ProtocolHandler>> {
     let registry = windows::RegistryFile(directory.join("registry.json"));
     let executable = std::env::current_exe()?;
-    Ok(Box::new(windows::WindowsHandler::new(kind, registry, &executable)?))
+    let handler = windows::WindowsHandler::new(kind, registry, &executable)?;
+    let local_data = Some(directory.join("local-app-data"));
+    Ok(Box::new(handler.restoring(windows::LegacyFiles::below(local_data))))
 }
 
 #[cfg(target_os = "linux")]

@@ -1,0 +1,2 @@
+# These run or are read on Linux, also if the package is built from a checkout on Windows.
+* text eol=lf

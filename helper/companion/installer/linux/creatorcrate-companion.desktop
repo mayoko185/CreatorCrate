@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CreatorCrate Companion
+Comment=Use CreatorCrate and open its files on this computer
+Exec=/usr/bin/creatorcrate-companion %u
+Icon=creatorcrate-companion
+Terminal=false
+Categories=Graphics;
+StartupWMClass=creatorcrate-companion
+MimeType=x-scheme-handler/creatorcrate-open;x-scheme-handler/creatorcrate-social;

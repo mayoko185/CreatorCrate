@@ -9,6 +9,7 @@ mod files;
 mod guard;
 mod local_settings;
 mod login;
+mod maintenance;
 mod open_locally;
 mod origin;
 mod paths;
@@ -36,6 +37,7 @@ use tauri::ipc::Invoke;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use activation::Activations;
+pub use maintenance::maintain;
 use open_locally::OpenLocally;
 use paths::Paths;
 use shell::Shell;

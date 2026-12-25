@@ -1,0 +1,10 @@
+#!/bin/sh
+# Tells the desktop which links Companion can open. Must not touch anything that belongs to a
+# user: which program opens the links is their choice, see README.md.
+set -e
+
+if [ "$1" = configure ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+
+exit 0

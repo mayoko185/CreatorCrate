@@ -27,7 +27,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 2] = [Self::OpenLocally, Self::SocialPoster];
+    pub const ALL: [Self; 2] = [Self::OpenLocally, Self::SocialPoster];
 
     fn of(link: &str) -> Option<Self> {
         let (scheme, _) = link.split_once(':')?;

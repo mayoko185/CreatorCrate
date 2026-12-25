@@ -5,12 +5,20 @@
 //! be tested everywhere.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler};
+use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler, Removal};
 use crate::activation::Kind;
+use crate::diagnostics::note;
+use crate::open_locally::windows_path::WindowsPath;
 
 const LEGACY_EXECUTABLE: &str = "OpenLocally.exe";
+/// What the older helper's installer, `CreatorCrate.OpenLocally.iss`, records for the current
+/// user. The folder is in [`LEGACY_FOLDER_VALUE`].
+const LEGACY_RECORD: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F1D5C4E-6A2B-4E9D-9C3F-7B0A2E5D1C84}_is1";
+const LEGACY_FOLDER_VALUE: &str = "InstallLocation";
+/// Where it is installed by default, below the local application data.
+const LEGACY_FOLDER: &str = r"Programs\CreatorCrate\OpenLocally";
 const ARGUMENTS: &str = r#""%1""#;
 /// The value that is shown as "(Default)".
 const DEFAULT: &str = "";
@@ -36,10 +44,45 @@ pub trait Registry {
     fn delete_tree(&self, key: &str) -> io::Result<()>;
 }
 
+/// Tells whether the program of the older helper is still there. Nothing is ever started.
+pub struct LegacyFiles {
+    local_data: Option<PathBuf>,
+    is_local_program: fn(&Path) -> bool,
+}
+
+#[cfg(windows)]
+impl LegacyFiles {
+    pub fn below(local_data: Option<PathBuf>) -> Self {
+        Self {
+            local_data,
+            is_local_program,
+        }
+    }
+}
+
+/// Whether this is a regular file on a drive of this computer that has the name of the older
+/// helper, also after following links.
+#[cfg(windows)]
+fn is_local_program(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    // The canonical path of something on a mapped network drive starts with its server.
+    std::fs::canonicalize(path).is_ok_and(|found| {
+        let on_drive = matches!(
+            found.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        );
+        on_drive
+            && found.file_name().is_some_and(|name| name.eq_ignore_ascii_case(LEGACY_EXECUTABLE))
+            && found.is_file()
+    })
+}
+
 pub struct WindowsHandler<R> {
     class: Class,
     registry: R,
     executable: String,
+    legacy: Option<LegacyFiles>,
 }
 
 impl<R: Registry> WindowsHandler<R> {
@@ -53,11 +96,55 @@ impl<R: Registry> WindowsHandler<R> {
             class: Class(kind),
             registry,
             executable,
+            legacy: None,
         })
     }
 
-    fn command(&self) -> String {
-        format!(r#""{}" {ARGUMENTS}"#, self.executable)
+    /// Makes [`ProtocolHandler::unregister`] give the links back to the older helper if it is
+    /// still installed.
+    pub fn restoring(self, legacy: LegacyFiles) -> Self {
+        Self {
+            legacy: Some(legacy),
+            ..self
+        }
+    }
+
+    /// The program of the older helper, if it is still installed.
+    fn legacy_program(&self) -> io::Result<Option<String>> {
+        let Some(legacy) = &self.legacy else {
+            return Ok(None);
+        };
+        // What the installer recorded counts, even if it turns out to be unusable.
+        let folder = match self.registry.get(Hive::CurrentUser, LEGACY_RECORD, LEGACY_FOLDER_VALUE)? {
+            Some(folder) => Some(folder),
+            None => legacy
+                .local_data
+                .as_ref()
+                .and_then(|local_data| Some(format!(r"{}\{LEGACY_FOLDER}", local_data.to_str()?))),
+        };
+        let folder = folder.and_then(|folder| WindowsPath::parse(&folder).ok()).filter(|folder| {
+            // Windows would replace anything between percent signs in a command.
+            !folder.has_repeated_separators()
+                && !folder.is_ambiguous()
+                && !folder.to_string().contains('%')
+        });
+        Ok(folder
+            .map(|folder| format!(r"{folder}\{LEGACY_EXECUTABLE}"))
+            .filter(|program| (legacy.is_local_program)(Path::new(program))))
+    }
+
+    /// Makes `program` the handler, in the layout of the older helper.
+    fn write(&self, program: &str) -> io::Result<()> {
+        let registry = &self.registry;
+        registry.set(&self.class.root(), DEFAULT, self.class.description())?;
+        registry.set(&self.class.root(), MARKER, "")?;
+        // One value decides, so an interruption leaves either the old or the new handler.
+        let command = format!(r#""{program}" {ARGUMENTS}"#);
+        registry.set(&self.class.command_key("open"), DEFAULT, &command)?;
+        // What another application may have left would still take precedence.
+        registry.delete_value(&self.class.command_key("open"), DELEGATE)?;
+        registry.delete_tree(&format!(r"{}\open\ddeexec", self.class.shell()))?;
+        registry.set(&self.class.shell(), DEFAULT, "open")
     }
 
     /// The value for the current user or, if there is none, for all users.
@@ -116,19 +203,11 @@ impl<R: Registry> ProtocolHandler for WindowsHandler<R> {
     }
 
     fn register_or_reclaim(&self) -> io::Result<Diagnostics> {
-        let registry = &self.registry;
-        registry.set(&self.class.root(), DEFAULT, self.class.description())?;
-        registry.set(&self.class.root(), MARKER, "")?;
-        // One value decides, so an interruption leaves either the old or the new handler.
-        registry.set(&self.class.command_key("open"), DEFAULT, &self.command())?;
-        // What another application may have left would still take precedence.
-        registry.delete_value(&self.class.command_key("open"), DELEGATE)?;
-        registry.delete_tree(&format!(r"{}\open\ddeexec", self.class.shell()))?;
-        registry.set(&self.class.shell(), DEFAULT, "open")?;
+        self.write(&self.executable)?;
         self.inspect()
     }
 
-    fn unregister(&self) -> io::Result<bool> {
+    fn unregister(&self) -> io::Result<Removal> {
         let command = self
             .registry
             .get(Hive::CurrentUser, &self.class.command_key("open"), DEFAULT)?
@@ -136,10 +215,28 @@ impl<R: Registry> ProtocolHandler for WindowsHandler<R> {
         let owned = split_command(&command).is_some_and(|(program, arguments)| {
             self.classify(program, arguments) == HandlerStatus::CompanionCurrent
         });
-        if owned {
-            self.registry.delete_tree(&self.class.root())?;
+        // Another application may have taken over in a way that leaves this command in place.
+        let in_use = matches!(
+            self.inspect()?.status,
+            HandlerStatus::CompanionCurrent | HandlerStatus::Unregistered
+        );
+        if !owned || !in_use {
+            return Ok(Removal::NotOwned);
         }
-        Ok(owned)
+        let legacy = self.legacy_program().unwrap_or_else(|error| {
+            note(format_args!("older helper not looked up: {:?}", error.kind()));
+            None
+        });
+        match legacy {
+            Some(program) => {
+                self.write(&program)?;
+                Ok(Removal::LegacyRestored)
+            }
+            None => {
+                self.registry.delete_tree(&self.class.root())?;
+                Ok(Removal::Removed)
+            }
+        }
     }
 }
 
@@ -463,6 +560,10 @@ mod tests {
     const LEGACY: &str =
         r"C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally\OpenLocally.exe";
 
+    fn own_command() -> String {
+        format!(r#""{OWN}" {ARGUMENTS}"#)
+    }
+
     type Values = BTreeMap<(Hive, String, String), String>;
 
     #[derive(Default)]
@@ -568,7 +669,7 @@ mod tests {
         );
 
         open.register_or_reclaim().unwrap();
-        assert!(social.unregister().unwrap());
+        assert_eq!(social.unregister().unwrap(), Removal::Removed);
         assert_eq!(status(&social), HandlerStatus::Unregistered);
         assert_eq!(status(&open), HandlerStatus::CompanionCurrent);
 
@@ -577,7 +678,7 @@ mod tests {
         registry.set(&Class(Kind::SocialPoster).root(), MARKER, "").unwrap();
         registry.set(&key, DEFAULT, &format!(r#""{LEGACY}" "%1""#)).unwrap();
         assert_eq!(status(&social), HandlerStatus::LegacyOpenLocally);
-        assert!(!social.unregister().unwrap());
+        assert_eq!(social.unregister().unwrap(), Removal::NotOwned);
     }
 
     fn put(handler: &WindowsHandler<FakeRegistry>, hive: Hive, key: &str, name: &str, value: &str) {
@@ -640,8 +741,7 @@ mod tests {
         assert_eq!(empty.inspect().unwrap(), Diagnostics::unregistered());
 
         let without_marker = handler();
-        let command = without_marker.command();
-        put(&without_marker, Hive::CurrentUser, &command_key("open"), DEFAULT, &command);
+        put(&without_marker, Hive::CurrentUser, &command_key("open"), DEFAULT, &own_command());
         assert_eq!(status(&without_marker), HandlerStatus::Unregistered);
 
         let without_command = handler();
@@ -651,11 +751,11 @@ mod tests {
 
     #[test]
     fn whatever_windows_prefers_to_the_command_is_noticed() {
-        let delegate = registered(Hive::CurrentUser, &handler().command());
+        let delegate = registered(Hive::CurrentUser, &own_command());
         put(&delegate, Hive::CurrentUser, &command_key("open"), DELEGATE, "{id}");
         assert_eq!(status(&delegate), HandlerStatus::OtherHandler);
 
-        let verb = registered(Hive::CurrentUser, &handler().command());
+        let verb = registered(Hive::CurrentUser, &own_command());
         put(&verb, Hive::CurrentUser, &shell(), DEFAULT, "launch");
         assert_eq!(status(&verb), HandlerStatus::Unregistered);
         put(&verb, Hive::CurrentUser, &command_key("launch"), DEFAULT, r#""C:\a.exe" "%1""#);
@@ -675,7 +775,7 @@ mod tests {
             handler.register_or_reclaim().unwrap().status,
             HandlerStatus::CompanionCurrent
         );
-        assert!(handler.unregister().unwrap());
+        assert_eq!(handler.unregister().unwrap(), Removal::Removed);
         assert_eq!(status(&handler), HandlerStatus::OtherHandler);
     }
 
@@ -734,7 +834,7 @@ mod tests {
         for (command, expected) in commands() {
             let handler = registered(Hive::CurrentUser, &command);
             let before = handler.registry.values.borrow().clone();
-            let removed = handler.unregister().unwrap();
+            let removed = handler.unregister().unwrap() == Removal::Removed;
             assert_eq!(removed, expected == HandlerStatus::CompanionCurrent, "{command}");
             if removed {
                 assert!(handler.registry.values.borrow().is_empty());
@@ -743,7 +843,158 @@ mod tests {
                 assert_eq!(handler.registry.writes.get(), 0);
             }
         }
-        assert!(!handler().unregister().unwrap());
+        assert_eq!(handler().unregister().unwrap(), Removal::NotOwned);
+    }
+
+    #[test]
+    fn a_registration_that_another_application_overrides_is_left_alone() {
+        let own = own_command();
+        let delegate = registered(Hive::CurrentUser, &own);
+        put(&delegate, Hive::CurrentUser, &command_key("open"), DELEGATE, "{id}");
+        let verb = registered(Hive::CurrentUser, &own);
+        put(&verb, Hive::CurrentUser, &shell(), DEFAULT, "launch");
+        put(&verb, Hive::CurrentUser, &command_key("launch"), DEFAULT, r#""C:\a.exe" "%1""#);
+        for handler in [delegate, verb] {
+            assert_eq!(handler.unregister().unwrap(), Removal::NotOwned);
+            assert_eq!(handler.registry.writes.get(), 0);
+        }
+
+        // An incomplete registration of its own would only be left behind.
+        let incomplete = handler();
+        put(&incomplete, Hive::CurrentUser, &command_key("open"), DEFAULT, &own);
+        assert_eq!(incomplete.unregister().unwrap(), Removal::Removed);
+        assert!(incomplete.registry.values.borrow().is_empty());
+    }
+
+    const LEGACY_FOLDER_ON_DISK: &str = r"C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally";
+
+    /// Companion is the handler and only [`LEGACY`] exists.
+    fn beside_legacy(local_data: Option<&str>) -> WindowsHandler<FakeRegistry> {
+        registered(Hive::CurrentUser, &own_command()).restoring(LegacyFiles {
+            local_data: local_data.map(PathBuf::from),
+            is_local_program: |path| path.to_str() == Some(LEGACY),
+        })
+    }
+
+    #[test]
+    fn the_older_helper_gets_the_links_back_if_it_is_still_installed() {
+        for (record, local_data) in [
+            (Some(format!(r"{LEGACY_FOLDER_ON_DISK}\")), None),
+            (Some(LEGACY_FOLDER_ON_DISK.to_owned()), None),
+            (Some(LEGACY_FOLDER_ON_DISK.replace('\\', "/")), None),
+            // Without a record it is where its installer puts it by default.
+            (None, Some(r"C:\Users\me\AppData\Local")),
+        ] {
+            let handler = beside_legacy(local_data);
+            if let Some(record) = &record {
+                put(&handler, Hive::CurrentUser, LEGACY_RECORD, LEGACY_FOLDER_VALUE, record);
+            }
+            assert_eq!(handler.unregister().unwrap(), Removal::LegacyRestored, "{record:?}");
+            let now = handler.inspect().unwrap();
+            assert_eq!(now.status, HandlerStatus::LegacyOpenLocally);
+            assert_eq!(now.program.as_deref(), Some(LEGACY));
+            // Exactly what the older helper compares with when it is uninstalled itself.
+            let command = handler.registry.get(Hive::CurrentUser, &command_key("open"), DEFAULT);
+            assert_eq!(command.unwrap(), Some(format!(r#""{LEGACY}" "%1""#)));
+            assert_eq!(handler.unregister().unwrap(), Removal::NotOwned);
+        }
+    }
+
+    #[test]
+    fn an_unusable_record_of_the_older_helper_only_leads_to_removal() {
+        for record in [
+            "",
+            " ",
+            r"OpenLocally",
+            r".\OpenLocally",
+            r"C:OpenLocally",
+            r"\Users\me",
+            r"C:\",
+            r"C:\Users\me\..\me\AppData\Local\Programs\CreatorCrate\OpenLocally",
+            r"C:\Users\me\AppData\Local\Programs\\CreatorCrate\OpenLocally",
+            r"C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally ",
+            r"C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally.",
+            r"\\server\share\OpenLocally",
+            r"//server/share/OpenLocally",
+            r"\\?\C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally",
+            r"\\.\C:\OpenLocally",
+            r"\??\C:\OpenLocally",
+            r"C:\NUL\OpenLocally",
+            r"C:\%TEMP%\OpenLocally",
+            r"C:\a:b\OpenLocally",
+            "C:\\a\"b\\OpenLocally",
+            "C:\\a\nb\\OpenLocally",
+        ] {
+            let handler = registered(Hive::CurrentUser, &own_command()).restoring(LegacyFiles {
+                // The default folder doesn't make up for it.
+                local_data: Some(r"C:\Users\me\AppData\Local".into()),
+                // Only the path itself can be the reason to refuse it.
+                is_local_program: |_| true,
+            });
+            put(&handler, Hive::CurrentUser, LEGACY_RECORD, LEGACY_FOLDER_VALUE, record);
+            assert_eq!(handler.unregister().unwrap(), Removal::Removed, "{record:?}");
+            let class = root();
+            assert!(handler.registry.values.borrow().keys().all(|(_, key, _)| !key.starts_with(&class)));
+        }
+    }
+
+    #[test]
+    fn a_missing_older_helper_or_an_unknown_folder_leads_to_removal() {
+        // The last two name a program instead of its folder.
+        for record in [r"D:\Gone\OpenLocally\", LEGACY, r"C:\Windows\System32\cmd.exe"] {
+            let handler = beside_legacy(Some(r"C:\Users\me\AppData\Local"));
+            put(&handler, Hive::CurrentUser, LEGACY_RECORD, LEGACY_FOLDER_VALUE, record);
+            assert_eq!(handler.unregister().unwrap(), Removal::Removed, "{record}");
+            assert_eq!(status(&handler), HandlerStatus::Unregistered);
+        }
+        for handler in [beside_legacy(None), beside_legacy(Some(r"C:\Users\other"))] {
+            assert_eq!(handler.unregister().unwrap(), Removal::Removed);
+            assert_eq!(status(&handler), HandlerStatus::Unregistered);
+        }
+        // It would have to be installed for the current user.
+        let handler = beside_legacy(None);
+        put(&handler, Hive::LocalMachine, LEGACY_RECORD, LEGACY_FOLDER_VALUE, LEGACY_FOLDER_ON_DISK);
+        assert_eq!(handler.unregister().unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn an_interrupted_restoration_leaves_one_of_the_two_handlers() {
+        for allowed in 0..6 {
+            let handler = beside_legacy(Some(r"C:\Users\me\AppData\Local"));
+            handler.registry.writes_allowed.set(Some(allowed));
+            assert!(handler.unregister().is_err());
+            let expected = if allowed < 3 {
+                HandlerStatus::CompanionCurrent
+            } else {
+                HandlerStatus::LegacyOpenLocally
+            };
+            assert_eq!(status(&handler), expected, "{allowed}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_regular_local_file_with_the_right_name_counts_as_the_older_helper() {
+        use crate::test_dir::{TempDir, link_folder};
+
+        let dir = TempDir::new("handler-legacy-files");
+        let folder = dir.path().join("OpenLocally");
+        std::fs::create_dir_all(folder.join("folder").join(LEGACY_EXECUTABLE)).unwrap();
+        std::fs::write(folder.join(LEGACY_EXECUTABLE), b"").unwrap();
+        std::fs::write(folder.join("other.exe"), b"").unwrap();
+        link_folder(&folder, &dir.path().join("link"));
+
+        assert!(is_local_program(&folder.join(LEGACY_EXECUTABLE)));
+        assert!(is_local_program(&folder.join("openlocally.EXE")));
+        assert!(is_local_program(&dir.path().join("link").join(LEGACY_EXECUTABLE)));
+        for refused in [
+            folder.join("other.exe"),
+            folder.join("folder").join(LEGACY_EXECUTABLE),
+            folder.join("missing").join(LEGACY_EXECUTABLE),
+            folder,
+        ] {
+            assert!(!is_local_program(&refused), "{refused:?}");
+        }
     }
 
     #[test]
@@ -869,8 +1120,12 @@ mod tests {
             let executable = format!(r"C:\Größe {}\creatorcrate-companion.exe", "a".repeat(600));
             let handler = WindowsHandler::new(Kind::OpenLocally, hive, Path::new(&executable)).unwrap();
             assert_eq!(handler.inspect().unwrap(), Diagnostics::unregistered());
-            assert!(!handler.unregister().unwrap());
+            assert_eq!(handler.unregister().unwrap(), Removal::NotOwned);
 
+            let handler = handler.restoring(LegacyFiles {
+                local_data: None,
+                is_local_program: |path| path.to_str() == Some(LEGACY),
+            });
             let hive = &handler.registry;
             hive.set(&root(), MARKER, "").unwrap();
             hive.set(&command_key("open"), DEFAULT, r#""C:\OpenLocally.exe" "%1""#).unwrap();
@@ -890,7 +1145,12 @@ mod tests {
             let topic = format!(r"{}\open\ddeexec\topic", shell());
             assert_eq!(hive.get(Hive::CurrentUser, &topic, DEFAULT).unwrap(), None);
 
-            assert!(handler.unregister().unwrap());
+            hive.set(LEGACY_RECORD, LEGACY_FOLDER_VALUE, LEGACY_FOLDER_ON_DISK).unwrap();
+            assert_eq!(handler.unregister().unwrap(), Removal::LegacyRestored);
+            assert_eq!(handler.inspect().unwrap().program.as_deref(), Some(LEGACY));
+            hive.delete_tree(LEGACY_RECORD).unwrap();
+            handler.register_or_reclaim().unwrap();
+            assert_eq!(handler.unregister().unwrap(), Removal::Removed);
             assert_eq!(handler.inspect().unwrap(), Diagnostics::unregistered());
             let other = hive.get(Hive::CurrentUser, r"Software\Classes\other", DEFAULT);
             assert_eq!(other.unwrap().as_deref(), Some("keep"));

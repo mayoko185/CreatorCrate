@@ -166,7 +166,6 @@ impl StandIn {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn stand_in() -> StandIn {
     let directory = std::env::var_os(STAND_IN_VAR);
     StandIn::new(directory.as_ref(), std::env::var_os(DATA_DIR_VAR).is_some())
@@ -238,7 +237,7 @@ impl LocalSettings {
     }
 }
 
-fn handler(store: &Store, kind: Kind, seen: Option<HandlerStatus>) -> HandlerView {
+pub fn handler(store: &Store, kind: Kind, seen: Option<HandlerStatus>) -> HandlerView {
     let [unavailable, registered_text] = match kind {
         Kind::OpenLocally => [
             "Companion couldn’t read which app opens Open locally links, so nothing was changed.",
