@@ -11,6 +11,8 @@
 //! A reset closes `main`, removes what it stored and starts over with `setup`, which also
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
+mod saved_login;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,24 +25,31 @@ use tauri::{
 use tokio::sync::oneshot;
 
 use crate::activation::{self, Activation, Activations, Source};
-use crate::config::{self, Loaded};
+use crate::config::{self, Config, Loaded};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
 };
+use crate::credentials::Credentials;
 use crate::diagnostics::note;
 use crate::dispatch;
 use crate::guard::{self, MAIN, SETUP};
-use crate::local_settings::LocalSettings;
-use crate::login::{self, Credentials, SavedLogin};
+use crate::local_settings::{LocalSettings, Task};
+use crate::login::{self, SavedLogin};
 use crate::open_locally::OpenLocally;
 use crate::open_locally::failure::Notice;
 use crate::origin::InstallOrigin;
-use crate::paths::{DATA_DIR_VAR, Paths};
+use crate::paths::Paths;
 use crate::platform::{self, Event};
-use crate::reset::{self, Leftover, SignOut};
-use crate::settings_entry::{Message, Request, SettingsEntry};
+use crate::reset::{self, Leftover, SignOut, VaultTarget};
+use crate::settings_entry::{Message, Request, SavedLoginAction, SettingsEntry};
 use crate::social::{self, poster::SocialPoster};
 use crate::social::trust::TrustStore;
+use crate::vault::{Vault, VaultError};
+pub use saved_login::ActionResult;
+use saved_login::Notifier;
+pub use saved_login::SavedLoginView;
+#[cfg(test)]
+pub use saved_login::{SavedLoginError, SavedLoginSnapshot};
 
 const TITLE: &str = "CreatorCrate Companion";
 /// A host that drops packets can keep the WebView waiting for minutes.
@@ -50,8 +59,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For Social Poster to tell the server that its sessions are cancelled, and to close files.
 const SOCIAL_TIMEOUT: Duration = Duration::from_secs(5);
-/// `username:password` for [`login_probe`].
-const LOGIN_PROBE_VAR: &str = "CREATORCRATE_COMPANION_LOGIN_PROBE";
 
 pub struct Shell {
     paths: Paths,
@@ -59,6 +66,10 @@ pub struct Shell {
     local_settings: LocalSettings,
     state: Mutex<State>,
     ending: Mutex<Ending>,
+    vault: Vault,
+    /// See `saved_login` for the order in which these are locked.
+    gate: Mutex<()>,
+    notifier: Mutex<Notifier>,
 }
 
 /// Whether Companion is about to end. See [`exiting`].
@@ -77,6 +88,15 @@ struct State {
     failure: Option<LoadFailure>,
     phase: Phase,
     login: SavedLogin,
+    /// The servers for which the vault may contain a login.
+    saved_logins: Vec<InstallOrigin>,
+    /// Changes with the origin, so that what was begun for another one can be told.
+    epoch: u64,
+    /// What the configuration file contains.
+    on_disk: Option<Config>,
+    config_unsaved: bool,
+    /// What the current reset, or the one that is unfinished, has to delete from the vault.
+    reset_targets: Vec<VaultTarget>,
     /// The origin `main` was created for. Its script can't be changed afterwards.
     main_origin: Option<InstallOrigin>,
     link_failure: Option<LinkFailure>,
@@ -164,7 +184,7 @@ impl SetupEvent {
 }
 
 impl Shell {
-    pub fn new(paths: Paths) -> Self {
+    pub fn new(paths: Paths, vault: Vault) -> Self {
         // `start` continues the reset, and what it left behind must not be used.
         let resetting = reset::is_unfinished(&paths);
         let loaded = if resetting {
@@ -172,19 +192,29 @@ impl Shell {
         } else {
             config::load(&paths.config_file())
         };
-        let (origin, config_unusable) = match loaded {
-            Loaded::Configured(origin) => (Some(origin), false),
+        let reset_targets = if resetting {
+            let targets = reset::vault_targets(&paths);
+            // The configuration may be deleted before the vault can be used.
+            let _ = reset::mark(&paths, &targets);
+            targets
+        } else {
+            Vec::new()
+        };
+        let (config, config_unusable) = match loaded {
+            Loaded::Configured(config) => (Some(config), false),
             Loaded::Missing => (None, false),
             Loaded::Unusable => (None, true),
         };
-        let login = SavedLogin::new(origin.as_ref().and_then(login_probe));
         Self {
             paths,
             settings_entry: SettingsEntry::new(),
             local_settings: LocalSettings::from_environment(),
             ending: Mutex::default(),
+            vault,
+            gate: Mutex::default(),
+            notifier: Mutex::default(),
             state: Mutex::new(State {
-                origin,
+                origin: config.as_ref().map(|config| config.origin.clone()),
                 config_unusable,
                 failure: None,
                 phase: if resetting {
@@ -192,7 +222,17 @@ impl Shell {
                 } else {
                     Phase::Idle
                 },
-                login,
+                login: SavedLogin::new(
+                    config.as_ref().is_some_and(|config| config.auto_login_paused),
+                ),
+                saved_logins: config
+                    .as_ref()
+                    .map(|config| config.saved_logins.clone())
+                    .unwrap_or_default(),
+                epoch: 0,
+                on_disk: config,
+                config_unsaved: false,
+                reset_targets,
                 main_origin: None,
                 link_failure: None,
                 link_failures: 0,
@@ -226,12 +266,29 @@ impl Shell {
         if matches!(state.phase, Phase::Resetting | Phase::ResetUnfinished(_)) {
             return Err(std::io::ErrorKind::ResourceBusy.into());
         }
-        config::save(&self.paths.config_file(), &origin)?;
-        if state.origin.as_ref() != Some(&origin) {
-            state.login = SavedLogin::default();
+        let changed = state.origin.as_ref() != Some(&origin);
+        let paused = if changed {
+            // Whether the user had logged out of an earlier server isn't known any more.
+            state.saved_logins.contains(&origin)
+        } else {
+            state.login.is_paused()
+        };
+        let config = Config {
+            origin: origin.clone(),
+            auto_login_paused: paused,
+            saved_logins: state.saved_logins.clone(),
+        };
+        config::save(&self.paths.config_file(), &config)?;
+        if changed {
+            state.login = SavedLogin::new(paused);
+            state.epoch += 1;
         }
+        state.on_disk = Some(config);
+        state.config_unsaved = false;
         state.origin = Some(origin);
         state.config_unusable = false;
+        drop(state);
+        self.saved_login_changed();
         Ok(())
     }
 
@@ -309,7 +366,51 @@ impl Shell {
         let origin = state.origin.clone().ok_or(ConnectError::NotConfigured)?;
         let (sender, receiver) = oneshot::channel();
         state.phase = Phase::Connecting(sender);
+        // The window may be a new one, which numbers its navigations from the start.
+        state.login.abandon();
+        drop(state);
+        self.saved_login_changed();
         Ok((origin, receiver))
+    }
+
+    /// Ends the current connection attempt. Returns whether there was one.
+    fn end_connecting(&self, result: Result<(), LoadFailure>) -> bool {
+        let mut state = self.state();
+        if !matches!(state.phase, Phase::Connecting(_)) {
+            return false;
+        }
+        let before = match result {
+            Ok(()) => {
+                state.failure = None;
+                std::mem::replace(&mut state.phase, Phase::Connected)
+            }
+            Err(failure) => state.recover(failure),
+        };
+        if let Phase::Connecting(sender) = before {
+            let _ = sender.send(result);
+        }
+        drop(state);
+        self.saved_login_changed();
+        true
+    }
+
+    /// CreatorCrate is shown and a page has loaded or failed. Returns whether recovery begins.
+    fn load_ended_while_connected(&self, url: Option<&Url>, outcome: LoadOutcome) -> bool {
+        let mut state = self.state();
+        if !matches!(state.phase, Phase::Connected) {
+            return false;
+        }
+        let on_configured_host = match (&state.origin, url) {
+            (Some(origin), Some(url)) => origin.same_host(url),
+            _ => true,
+        };
+        let Reaction::Fail(failure) = react_while_connected(outcome, on_configured_host) else {
+            return false;
+        };
+        state.recover(failure);
+        drop(state);
+        self.saved_login_changed();
+        true
     }
 
     /// Stops everything a reset has to be protected from: connection attempts, links, logins
@@ -327,8 +428,15 @@ impl Shell {
             Phase::ResetUnfinished(_) => true,
             _ => false,
         };
+        let mut targets = state.reset_targets.clone();
+        if retrying {
+            reset::add_targets(&mut targets, reset::vault_targets(&self.paths));
+        }
+        if let Some(config) = state.config() {
+            reset::add_targets(&mut targets, reset::vault_targets_of(&config));
+        }
         // The marker of the reset that is repeated serves as well as a new one.
-        if reset::mark(&self.paths).is_err()
+        if reset::mark(&self.paths, &targets).is_err()
             && !(retrying && reset::is_unfinished(&self.paths))
         {
             // After an earlier attempt it would be wrong to say that nothing was changed.
@@ -343,8 +451,16 @@ impl Shell {
         state.failure = None;
         state.link_failure = None;
         state.config_unusable = false;
+        // Wipes what the old one held.
         state.login = SavedLogin::default();
+        state.saved_logins.clear();
+        state.epoch += 1;
+        state.on_disk = None;
+        state.config_unsaved = false;
+        state.reset_targets = targets;
         let origin = state.origin.take();
+        drop(state);
+        self.saved_login_changed();
         Ok(origin.filter(|_| matches!(before, Phase::Connected)))
     }
 
@@ -359,28 +475,20 @@ impl Shell {
             return false;
         }
         state.phase = Phase::Idle;
+        state.reset_targets.clear();
         activations.restart();
         true
     }
 }
 
-/// Credentials for testing automatic login against a fixture server.
-///
-/// Users can't save a login yet, so this is the only source of credentials. It needs a
-/// debug build, an isolated data directory and a server on this computer.
-fn login_probe(origin: &InstallOrigin) -> Option<Credentials> {
-    if !cfg!(debug_assertions)
-        || std::env::var_os(DATA_DIR_VAR).is_none()
-        || !origin.is_loopback()
-    {
-        return None;
+impl State {
+    /// `main` gets hidden, and what its page was doing no longer counts. Returns the phase
+    /// before.
+    fn recover(&mut self, failure: LoadFailure) -> Phase {
+        self.failure = Some(failure);
+        self.login.abandon();
+        std::mem::replace(&mut self.phase, Phase::Idle)
     }
-    let value = std::env::var(LOGIN_PROBE_VAR).ok()?;
-    let (username, password) = value.split_once(':')?;
-    Some(Credentials {
-        username: username.into(),
-        password: password.into(),
-    })
 }
 
 /// Opens the first window. Must run on the main thread.
@@ -425,6 +533,10 @@ pub fn start(app: &AppHandle, arguments: &[String]) -> tauri::Result<()> {
 /// Loads the configured server in `main` and shows whichever window matches the result.
 pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
     let (origin, mut receiver) = app.state::<Shell>().begin_connecting()?;
+    if origin.is_https() {
+        // Companion Settings shows whether there is a login.
+        update_login(app, |login, _| login.want_vault());
+    }
 
     close_outdated_main(app, &origin).await;
     on_main_thread(app, move |app| {
@@ -443,6 +555,7 @@ pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
         Ok(result) => result.unwrap_or(Err(LoadFailure::Unexpected)),
         Err(_) => {
             settle(app, Err(LoadFailure::TimedOut));
+            on_main_thread(app, stop_hidden_load);
             // A result that arrived just before the time limit still counts.
             receiver
                 .try_recv()
@@ -451,6 +564,15 @@ pub async fn connect(app: &AppHandle) -> Result<(), ConnectError> {
     };
     on_main_thread(app, show_current);
     result.map_err(ConnectError::Failed)
+}
+
+/// The page could otherwise still arrive in the hidden window. Does nothing if CreatorCrate is
+/// open after all, or if the user has already tried again.
+fn stop_hidden_load(app: &AppHandle) {
+    let idle = matches!(app.state::<Shell>().state().phase, Phase::Idle);
+    if idle && let Some(main) = app.get_webview_window(MAIN) {
+        let _ = main.with_webview(|webview| platform::stop_loading(&webview));
+    }
 }
 
 /// Ends the session, removes everything Companion stored for the server and shows setup.
@@ -492,7 +614,24 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
             tauri::async_runtime::spawn(async move { reset_from_main(&app, &origin).await });
             return;
         }
-        Request::Settings(tasks) => tasks,
+        Request::SavedLogin(action) => {
+            follow_login_request(app, action);
+            return;
+        }
+        Request::Refresh => {
+            if origin.is_https() {
+                // The user may have unlocked it since, or deleted the login there.
+                update_login(app, |login, _| login.want_vault());
+            }
+            show_saved_login(app, None);
+            vec![
+                Task::Handler(None),
+                Task::Mappings(None),
+                Task::SocialHandler(None),
+                Task::SocialTrust(None),
+            ]
+        }
+        Request::Change(task) => vec![task],
     };
     for task in tasks {
         let (app, origin) = (app.clone(), origin.clone());
@@ -507,6 +646,35 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
             });
         });
     }
+}
+
+/// The user has decided something about their saved login in `main`.
+fn follow_login_request(app: &AppHandle, action: SavedLoginAction) {
+    // Before anything can replace what they saw.
+    let answer = app.state::<Shell>().answer(action);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = answer.and_then(|answer| app.state::<Shell>().perform(&answer));
+        if let Err(error) = result {
+            note(format_args!("saved login: {action:?} failed: {error:?}"));
+        }
+        show_saved_login(&app, Some(ActionResult::new(action, result)));
+    });
+}
+
+/// Tells the page in `main` whether a login is or could be saved, as it is when this runs on
+/// the main thread. So the latest call always shows the latest state.
+pub fn show_saved_login(app: &AppHandle, result: Option<ActionResult>) {
+    on_main_thread(app, |app| {
+        let shell = app.state::<Shell>();
+        let Some(main) = app.get_webview_window(MAIN) else {
+            return;
+        };
+        if let Some((origin, snapshot)) = shell.saved_login_for_main(main.url().ok().as_ref()) {
+            let message = Message::SavedLogin(SavedLoginView { snapshot, result });
+            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+        }
+    });
 }
 
 /// An Open locally link didn't work. `external` says whether another app followed it. Called
@@ -606,9 +774,23 @@ async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetEr
         Ok(Ok(true))
     );
 
+    let vault_app = app.clone();
+    let removed = tauri::async_runtime::spawn_blocking(move || {
+        vault_app.state::<Shell>().remove_saved_logins()
+    });
+    let removed = match tokio::time::timeout(reset::VAULT_TIMEOUT, removed).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(VaultError::Failed),
+        // It may still succeed later, but nobody can rely on that.
+        Err(_) => Err(VaultError::Unavailable),
+    };
+
     let mut leftovers = reset::remove_local_state(&shell.paths, patience).await;
     if !session_ended {
         leftovers.push(Leftover::Session);
+    }
+    if let Err(error) = removed {
+        leftovers.push(Leftover::SavedLogin(error));
     }
     note(format_args!("reset: left behind: {leftovers:?}"));
     let complete = shell.end_reset(&app.state::<Activations>(), leftovers);
@@ -753,6 +935,10 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     if matches!(app.state::<Shell>().state().phase, Phase::Resetting) {
         return false;
     }
+    if label == MAIN {
+        // Social Poster may keep Companion running for hours.
+        update_login(app, |login, _| login.abandon());
+    }
     if label == SETUP {
         // `main` may exist hidden and would keep the process running.
         if social::has_windows(app) {
@@ -777,6 +963,8 @@ pub fn exiting(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
     else {
         return;
     };
+    // The process ends without dropping anything.
+    shell.update_login(|login, _| login.forget_transient());
     let mut ending = shell.ending.lock().unwrap();
     match *ending {
         Ending::No if social_poster.is_active() => {
@@ -798,21 +986,7 @@ pub fn exiting(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
 
 /// Ends the current connection attempt, if there is one.
 fn settle(app: &AppHandle, result: Result<(), LoadFailure>) {
-    let shell = app.state::<Shell>();
-    let mut state = shell.state();
-    if !matches!(state.phase, Phase::Connecting(_)) {
-        return;
-    }
-    state.failure = result.err();
-    let next = match result {
-        Ok(()) => Phase::Connected,
-        Err(_) => Phase::Idle,
-    };
-    if let Phase::Connecting(sender) = std::mem::replace(&mut state.phase, next) {
-        let _ = sender.send(result);
-    }
-    drop(state);
-    if result.is_ok() {
+    if app.state::<Shell>().end_connecting(result) && result.is_ok() {
         dispatch::open(app);
     }
 }
@@ -846,7 +1020,7 @@ impl platform::Observer for MainObserver {
                 redirected,
             } => match Url::parse(&target) {
                 Ok(url) if guard::is_web_page(&url) => {
-                    self.update_login(|login, _| login.requested(id, &url));
+                    self.update_login(|login, origin| login.requested(origin, id, &url));
                 }
                 Ok(url) if guard::main_may_navigate(&url) => {}
                 _ => self.follow_link(document.as_ref(), &target, redirected),
@@ -860,18 +1034,17 @@ impl platform::Observer for MainObserver {
             Event::Ended { id, url, outcome } => {
                 let confirmed = self
                     .update_login(|login, origin| login.ended(origin, id, url.as_ref(), outcome));
-                if let Some(confirmed) = confirmed {
-                    note(format_args!(
-                        "login confirmed, credentials captured: {}",
-                        confirmed.credentials.is_some()
-                    ));
+                if confirmed {
+                    note(format_args!("login confirmed"));
                 }
                 on_load_ended(&self.0, url, outcome);
             }
             Event::Ready => {
-                if let Some(credentials) = self.update_login(|login, _| login.page_ready()) {
-                    on_main_thread(&self.0, move |app| submit_login(app, &credentials));
+                if self.0.state::<Shell>().page_ready() {
+                    read_vault(&self.0);
                 }
+                // Every page starts without knowing anything.
+                show_saved_login(&self.0, None);
                 if self.0.state::<Shell>().state().link_failure.is_some() {
                     show_link_failure(&self.0);
                 }
@@ -880,9 +1053,7 @@ impl platform::Observer for MainObserver {
     }
 
     fn may_read_credentials(&self, page: &Url) -> bool {
-        let shell = self.0.state::<Shell>();
-        let state = shell.state();
-        state.login.may_capture(state.origin.as_ref(), page)
+        self.0.state::<Shell>().may_capture(page)
     }
 }
 
@@ -905,27 +1076,37 @@ impl MainObserver {
     }
 }
 
+/// May run inside a WebView event handler.
 fn update_login<T>(
     app: &AppHandle,
     update: impl FnOnce(&mut SavedLogin, Option<&InstallOrigin>) -> T,
 ) -> T {
-    let shell = app.state::<Shell>();
-    let state = &mut *shell.state();
-    let before = state.login.state();
-    let result = update(&mut state.login, state.origin.as_ref());
-    let after = state.login.state();
-    if before != after {
-        note(format_args!("automatic login: {after:?}"));
+    let (result, wanted) = app.state::<Shell>().update_login(update);
+    if wanted {
+        read_vault(app);
     }
     result
 }
 
+/// Looks up the saved login without making anything wait, and submits it if the login page
+/// still needs it then.
+fn read_vault(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(credentials) = app.state::<Shell>().read_vault() {
+            on_main_thread(&app, move |app| submit_login(app, &credentials));
+        }
+    });
+}
+
 fn submit_login(app: &AppHandle, credentials: &Credentials) {
-    let origin = app.state::<Shell>().state().origin.clone();
+    let origin = app.state::<Shell>().attempt_origin();
     let submitted = match (app.get_webview_window(MAIN), origin) {
         (Some(main), Some(origin)) => {
             let reporter = app.clone();
-            main.eval_with_callback(login::submit_script(&origin, credentials), move |result| {
+            // Tauri takes its own copy of the script, which can't be wiped.
+            let script = login::submit_script(&origin, credentials);
+            main.eval_with_callback(script.as_str(), move |result| {
                 if result != "true" {
                     update_login(&reporter, |login, _| login.form_missing());
                 }
@@ -941,29 +1122,15 @@ fn submit_login(app: &AppHandle, credentials: &Credentials) {
 
 fn on_load_ended(app: &AppHandle, url: Option<Url>, outcome: LoadOutcome) {
     let shell = app.state::<Shell>();
-    let mut state = shell.state();
-    match state.phase {
-        Phase::Idle | Phase::Resetting | Phase::ResetUnfinished(_) => {}
-        Phase::Connecting(_) => {
-            drop(state);
-            match react_while_connecting(outcome) {
-                Reaction::Ignore => {}
-                Reaction::Connected => settle(app, Ok(())),
-                Reaction::Fail(failure) => settle(app, Err(failure)),
-            }
+    let connecting = matches!(shell.state().phase, Phase::Connecting(_));
+    if connecting {
+        match react_while_connecting(outcome) {
+            Reaction::Ignore => {}
+            Reaction::Connected => settle(app, Ok(())),
+            Reaction::Fail(failure) => settle(app, Err(failure)),
         }
-        Phase::Connected => {
-            let on_configured_host = match (&state.origin, &url) {
-                (Some(origin), Some(url)) => origin.same_host(url),
-                _ => true,
-            };
-            if let Reaction::Fail(failure) = react_while_connected(outcome, on_configured_host) {
-                state.failure = Some(failure);
-                state.phase = Phase::Idle;
-                drop(state);
-                on_main_thread(app, show_current);
-            }
-        }
+    } else if shell.load_ended_while_connected(url.as_ref(), outcome) {
+        on_main_thread(app, show_current);
     }
 }
 
@@ -1102,18 +1269,28 @@ mod tests {
     use crate::activation::Outcome;
     use crate::open_locally::failure::Failure;
     use crate::test_dir::TempDir;
+    use crate::vault::fake::FakeStore;
+
+    /// What the next launch starts with. No test may use the real vault.
+    fn launched(dir: &TempDir) -> Shell {
+        Shell::new(dir.paths(), Vault::new(FakeStore::default()))
+    }
 
     fn configured(dir: &TempDir) -> (Shell, Activations) {
         let paths = dir.paths();
         paths.create().unwrap();
         config::save(
             &paths.config_file(),
-            &InstallOrigin::parse("https://cc.example").unwrap(),
+            &Config {
+                origin: InstallOrigin::parse("https://cc.example").unwrap(),
+                auto_login_paused: false,
+                saved_logins: Vec::new(),
+            },
         )
         .unwrap();
         let activations = Activations::default();
         activations.open(Instant::now());
-        (Shell::new(paths), activations)
+        (launched(dir), activations)
     }
 
     fn link() -> Activation {
@@ -1203,7 +1380,7 @@ mod tests {
         ));
         assert!(shell.end_reset(&activations, Vec::new()));
 
-        for shell in [&shell, &Shell::new(dir.paths())] {
+        for shell in [&shell, &launched(&dir)] {
             let state = shell.setup_state();
             assert!(state.origin.is_none() && state.failure.is_none() && !state.config_unusable);
             assert!(shell.setup_state().leftovers.is_none());
@@ -1235,7 +1412,7 @@ mod tests {
             ]
         );
 
-        let relaunched = Shell::new(dir.paths());
+        let relaunched = launched(&dir);
         assert!(dir.paths().config_file().exists());
         assert!(matches!(relaunched.state().phase, Phase::Resetting));
         assert!(relaunched.setup_state().origin.is_none());
@@ -1255,7 +1432,7 @@ mod tests {
     fn the_marker_on_disk_alone_keeps_main_closed() {
         let dir = TempDir::new("shell-marker");
         let (shell, _) = configured(&dir);
-        reset::mark(&dir.paths()).unwrap();
+        reset::mark(&dir.paths(), &[]).unwrap();
         assert!(matches!(shell.state().phase, Phase::Idle));
         assert_eq!(
             shell.begin_connecting().unwrap_err(),

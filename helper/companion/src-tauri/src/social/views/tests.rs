@@ -505,7 +505,7 @@ fn sessions_run_side_by_side_and_a_reset_closes_all_windows() {
     assert_eq!(setup.views.sessions().len(), 3);
     assert!(setup.views.ready_post(&shown).is_ok(), "the others don't hold it up");
 
-    reset::mark(&setup.dir.paths()).unwrap();
+    reset::mark(&setup.dir.paths(), &[]).unwrap();
     assert!(setup.poster.stop_all(LIMIT));
     assert!(!setup.views.any() && !setup.poster.is_active());
     block_on(stalled).unwrap();

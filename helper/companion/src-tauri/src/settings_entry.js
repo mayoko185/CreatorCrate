@@ -1,12 +1,12 @@
 // Adds "Companion Settings" to CreatorCrate: an entry in both settings menus and the page it
-// opens, which takes the place of the current page's content. Also tells the user when an
-// Open locally link didn't work.
+// opens, which takes the place of the current page's content. Also asks whether to save a
+// login, and tells the user when an Open locally link didn't work.
 //
 // Runs in strict mode in every document of `main` before the page's own scripts, and in
 // subframes on Windows. The page gets no access to Companion. What the user asks for only
 // starts a navigation to a reserved address with `secret` in it, which Companion cancels.
 // Companion in turn sends the event `channel`.
-({ origin, version, channel, secret, offersMappings }) => {
+({ origin, version, channel, secret, offersMappings, passwordStorage }) => {
   if (window !== window.top) return;
   if (window.location.origin !== origin) return;
 
@@ -855,7 +855,8 @@
     });
     const socialTrust = createTrustPage({ onManage: openPermissions, onBack: close });
     const mappings = offersMappings ? createMappingsSection() : null;
-    const cleared = `the saved install URL${mappings ? ', the folder mappings' : ''}, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate`;
+    const savedLogin = createLoginSection();
+    const cleared = `the saved install URL, any login saved in ${passwordStorage}${mappings ? ', the folder mappings' : ''}, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate`;
     const confirmation = createConfirmation({
       id: 'companion-reset',
       title: 'Reset Companion?',
@@ -877,6 +878,7 @@
         'div',
         { class: 'settings-content settings-open-locally-content' },
         connection.element,
+        savedLogin.element,
         handler.element,
         ...(mappings ? [mappings.element] : []),
         socialHandler.element,
@@ -913,10 +915,10 @@
         create('h1', {}, TITLE),
       );
     }
-    const sections = [handler, mappings, socialHandler, socialTrust];
+    const sections = [savedLogin, handler, mappings, socialHandler, socialTrust];
     const confirmations = sections.flatMap((it) => (it ? [it.confirmation] : []));
     confirmations.push(confirmation);
-    return { element, pages, reset, say: answer.say, handler, mappings, socialHandler, socialTrust, confirmations };
+    return { element, pages, reset, say: answer.say, savedLogin, handler, mappings, socialHandler, socialTrust, confirmations };
   }
 
   /** A dialog that only the user can confirm. `opener` gets the focus back. */
@@ -1168,6 +1170,7 @@
     // Disabling the button would drop keyboard focus.
     view.reset.setAttribute('aria-disabled', 'true');
     view.say('Resetting Companion…');
+    showOffer(null);
     // Signing out blocks the page, so the text has to be on screen before that.
     apply(defer, window, [requestReset, 100]);
   }
@@ -1181,6 +1184,335 @@
     view.resetting = false;
     view.reset.removeAttribute('aria-disabled');
     view.say(message, false);
+    showOffer(null);
+  }
+
+  // ---- Notices
+
+  /** Holds the notices, one below the other, while there are any. */
+  let notices = null;
+
+  /**
+   * A notice on top of everything. It doesn't move the page, which may hold unsaved input, and
+   * leaves the focus where it is.
+   */
+  function createNotice({ label, role, variant }, ...children) {
+    const element = create(
+      'div',
+      {
+        role,
+        'aria-label': label,
+        'data-companion-notice': '',
+        style: 'color: var(--text); background: var(--bg); border-radius: 0 var(--radius-lg) var(--radius-lg) 0; box-shadow: 0 0.5rem 2rem rgb(0 0 0 / 0.5); pointer-events: auto',
+      },
+      create(
+        'div',
+        { class: `notice notice--${variant}`, style: 'display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.75rem 1rem; margin: 0' },
+        ...children,
+      ),
+    );
+    // Where the user was before going to the notice.
+    let before = null;
+    element.addEventListener('focusin', ({ relatedTarget }) => {
+      if (!element.contains(relatedTarget)) before = relatedTarget;
+    });
+    function open() {
+      notices ??= create('div', {
+        popover: 'manual',
+        style: 'position: fixed; inset: 1rem 1rem auto; width: auto; max-width: 44rem; height: auto; margin: 0 auto; padding: 0; border: 0; overflow: visible; background: none; z-index: 2147483647; pointer-events: none; display: flex; flex-direction: column; gap: 0.75rem',
+      });
+      // Moving it would drop the focus.
+      if (element.parentNode !== notices) notices.append(element);
+      placeNotices();
+    }
+    function close() {
+      const focused = element.contains(document.activeElement);
+      element.remove();
+      if (notices && !notices.childElementCount) {
+        notices.remove();
+        notices = null;
+      }
+      if (!focused) return;
+      const target = before?.isConnected ? before : document.getElementById('main-content');
+      target?.focus({ preventScroll: true });
+    }
+    return { element, open, close };
+  }
+
+  /** Everything outside an open dialog is out of the user's reach. */
+  function placeNotices() {
+    if (!notices) return;
+    const dialog = [...document.querySelectorAll('dialog:modal')].at(-1);
+    const parent = dialog ?? document.body;
+    if (notices.parentNode === parent) return;
+    parent.prepend(notices);
+    // Without it the fixed position still shows the notices.
+    notices.showPopover?.();
+    dialog?.addEventListener('close', placeNotices, { once: true });
+  }
+
+  const createNoticeText = (attributes = {}) => create('div', { style: 'flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere', ...attributes });
+
+  /** Changes what a notice says. New elements, so that the same text is read out again. */
+  function setNoticeText(element, title, text) {
+    element.replaceChildren(
+      create('p', {}, create('strong', {}, title)),
+      create('p', { style: 'margin-top: 0.25rem' }, text),
+    );
+  }
+
+  function createSmallButton(label, kind) {
+    const button = createButton(label, kind);
+    button.classList.add('button-small');
+    button.style.flex = 'none';
+    return button;
+  }
+
+  // ---- Saved login
+
+  /** What Companion last said about the saved login, from [`copyLogin`], or null. */
+  let login = null;
+  /** The question whether to save a login, while it is shown. */
+  let question = null;
+  /** What the user answered and Companion hasn't done yet: `accept`, `dismiss` or null. */
+  let answering = null;
+
+  // Title, text, what saves the login, and what is said afterwards.
+  const OFFERS = {
+    __proto__: null,
+    save: [
+      'Save this login?',
+      `Companion can save the login you just used for ${origin} in ${passwordStorage} on this computer, and then sign you in with it.`,
+      'Save login',
+      'Login saved',
+      'Companion signs you in with it from now on. You can remove it in Companion Settings.',
+    ],
+    update: [
+      'Update the saved login?',
+      `You signed in to ${origin} with a different login than the one that is saved. Companion can replace the saved one in ${passwordStorage}.`,
+      'Update saved login',
+      'Saved login updated',
+      'Companion signs you in with the new login from now on.',
+    ],
+  };
+
+  /** A copy that the page can't change afterwards. It never contains the login. */
+  function copyLogin(received) {
+    const offer = received.pendingOffer;
+    const vault = received.vaultStatus;
+    return {
+      __proto__: null,
+      eligible: received.httpsEligible === true,
+      saved: received.hasSavedLogin === true,
+      offer: typeof offer === 'string' && hasOwn(OFFERS, offer) ? offer : '',
+      paused: received.autoLoginPaused === true,
+      vault: asText(vault),
+      error: asText(received.lastError),
+    };
+  }
+
+  /** How something went that the user asked for, copied like the above, or null. */
+  function copyResult(received) {
+    if (!received) return null;
+    return {
+      __proto__: null,
+      action: asText(received.action),
+      ok: received.ok === true,
+      text: asText(received.text),
+    };
+  }
+
+  function savedLoginChanged(detail) {
+    login = copyLogin(detail);
+    const result = copyResult(detail.result);
+    showOffer(result);
+    view?.savedLogin.update(result);
+  }
+
+  function createQuestion(kind) {
+    const texts = OFFERS[kind];
+    // Outside its settings and dialogs, CreatorCrate's primary buttons turn dark on hover
+    // while their text stays dark.
+    const accept = createSmallButton(texts[2]);
+    accept.style.borderColor = 'var(--accent)';
+    accept.style.fontWeight = '600';
+    const dismiss = createSmallButton('Not now');
+    // Politely, because the user is doing something else.
+    const text = create('div', { role: 'status' });
+    const progress = create('p', { role: 'status' });
+    const error = create('div', { role: 'alert', class: 'field-error-message' });
+    const column = createNoticeText();
+    column.append(text, progress, error);
+    const buttons = create('div', { style: 'display: flex; flex-wrap: wrap; gap: 0.5rem' }, accept, dismiss);
+    const notice = createNotice({ label: texts[2], role: 'region', variant: 'info' }, column, buttons);
+    onUserClick(accept, () => startAccept(kind));
+    onUserClick(dismiss, () => startDismiss(kind));
+    notice.open();
+    setNoticeText(text, texts[0], texts[1]);
+
+    function update(problem) {
+      setBusy(notice.element, answering !== null, [accept, dismiss]);
+      progress.textContent = answering === 'accept' ? 'Saving the login…' : '';
+      if (error.textContent !== problem) error.textContent = problem;
+    }
+    return { kind, notice, update };
+  }
+
+  // `seen` is the offer that the button was made for. Companion refuses if there is another
+  // one by now.
+  function startAccept(seen) {
+    if (answering) return;
+    answering = 'accept';
+    question?.update('');
+    request('login-accept', seen);
+  }
+
+  function startDismiss(seen) {
+    if (answering) return;
+    answering = 'dismiss';
+    question?.update('');
+    request('login-dismiss', seen);
+  }
+
+  function closeQuestion() {
+    const closed = question;
+    question = null;
+    closed?.notice.close();
+  }
+
+  /** Shows, updates or removes the question. `result` is from [`copyResult`]. */
+  function showOffer(result) {
+    if (!started) return;
+    // The user has something else to do on the login page and during a reset.
+    if (!login?.eligible || window.location.pathname === '/login' || view?.resetting) {
+      closeQuestion();
+      return;
+    }
+    const answered = result !== null && result.action === answering;
+    if (answered) answering = null;
+    // The answer says what became of an offer that is gone.
+    if (!login.offer && answering) return;
+    const seen = question?.kind;
+    if (!login.offer || (seen && seen !== login.offer)) closeQuestion();
+    if (login.offer) {
+      question ??= createQuestion(login.offer);
+      const failed = answered && !result.ok ? result.text : login.error;
+      question.update(failed && !answering ? `The login isn’t saved. ${failed}` : '');
+    } else if (answered && !(result.ok && result.action === 'dismiss')) {
+      const texts = OFFERS[seen ?? 'save'];
+      if (result.ok) showAnswer('success', texts[3], texts[4]);
+      else showAnswer('error', 'The login isn’t saved', result.text);
+    }
+  }
+
+  /** Says how it went, until the user closes it or, if all is well, for a few seconds. */
+  function showAnswer(variant, title, text) {
+    const content = createNoticeText({ role: variant === 'error' ? 'alert' : 'status' });
+    const dismiss = createSmallButton('Dismiss');
+    dismiss.setAttribute('aria-label', `Dismiss ${title}`);
+    const notice = createNotice({ label: 'Saved login', role: 'region', variant }, content, dismiss);
+    dismiss.addEventListener('click', notice.close);
+    notice.open();
+    setNoticeText(content, title, text);
+    if (variant === 'success') apply(defer, window, [notice.close, 8000]);
+  }
+
+  // Badge, its color and what it means. From most to least important.
+  function describeLogin() {
+    const byHand = 'You can still sign in by hand as usual.';
+    if (!login) return ['Checking…', 'neutral', ''];
+    if (!login.eligible) {
+      return ['Needs https://', 'neutral', 'Companion saves a login only for a CreatorCrate address that begins with https://. Yours begins with http://, so nothing is saved. Signing in by hand works as usual.'];
+    }
+    if (login.vault === 'locked') {
+      return ['Locked', 'warning', `Companion can’t save or use a login, because ${passwordStorage} is locked. Unlock it to use a saved login. ${byHand}`];
+    }
+    if (login.vault === 'unavailable') {
+      return ['Not available', 'warning', `Companion can’t save or use a login, because ${passwordStorage} isn’t available. ${byHand}`];
+    }
+    if (login.saved && login.paused) {
+      return ['Paused', 'warning', `A login for ${origin} is saved in ${passwordStorage}. Automatic sign-in is paused because you signed out or tried to remove this login. It resumes after you sign in by hand.`];
+    }
+    if (login.saved) {
+      return ['Saved', 'success', `A login for ${origin} is saved in ${passwordStorage}. Companion uses it when CreatorCrate asks you to sign in.`];
+    }
+    if (!login.vault) return ['Checking…', 'neutral', ''];
+    return ['Not saved', 'neutral', login.offer
+      ? 'No login is saved yet. Companion can save the one you just used: answer the question at the top of the window.'
+      : 'No login is saved yet. Companion offers to save it after your next successful sign-in.'];
+  }
+
+  function createLoginSection() {
+    const badge = create('span', {});
+    const explanation = createText();
+    const update = createText('Companion can also replace it with the login you just used: answer the question at the top of the window.');
+    const problem = create('div', { class: 'error-summary', style: 'margin: 0' });
+    const forget = createButton('Forget saved login', 'danger');
+    forget.setAttribute('aria-haspopup', 'dialog');
+    const actions = createActions(forget);
+    const answer = createAnswer();
+    const { element, heading } = createSection(
+      'Saved login',
+      createRow('Status', badge),
+      explanation,
+      update,
+      problem,
+      actions,
+      answer.element,
+    );
+    let pending = false;
+    const confirmation = createConfirmation({
+      id: 'companion-forget-login',
+      title: 'Forget saved login?',
+      confirmLabel: 'Forget saved login',
+      opener: forget,
+      onConfirm: startForget,
+    });
+
+    function setPending(value) {
+      pending = value;
+      setBusy(element, value, [forget]);
+    }
+
+    function startForget() {
+      if (pending) return;
+      setPending(true);
+      answer.say('Removing the saved login…');
+      request('login-forget');
+    }
+
+    onUserClick(forget, () => {
+      if (!pending) confirmation.open(`This deletes the login for ${origin} from ${passwordStorage}. You then sign in by hand. Your CreatorCrate account doesn’t change.`);
+    });
+
+    /** `result` is from [`copyResult`]. */
+    function show(result) {
+      const state = describeLogin();
+      badge.textContent = state[0];
+      badge.className = `status-badge status-badge--${state[1]}`;
+      explanation.textContent = state[2];
+      explanation.hidden = !state[2];
+      update.hidden = login?.offer !== 'update';
+      const removable = Boolean(login?.eligible && login.saved);
+      const focused = document.activeElement === forget;
+      actions.hidden = !removable;
+      if (!removable) {
+        if (confirmation.dialog.open) confirmation.close();
+        if (focused) heading.focus({ preventScroll: true });
+      }
+      const answered = pending && result?.action === 'forget';
+      if (answered) {
+        setPending(false);
+        if (result.ok) answer.say('Saved login removed.');
+        else answer.say(`The saved login isn’t removed. ${result.text}`, false);
+      }
+      // What was just answered, and what the badge says, isn't repeated.
+      const known = !login?.error || (answered && !result.ok) || login.vault !== 'available';
+      problem.hidden = known;
+      problem.textContent = known ? '' : login.error;
+    }
+    show(null);
+    return { element, confirmation, update: show };
   }
 
   // ---- Failed links
@@ -1189,56 +1521,15 @@
   let banner = null;
 
   function createBanner() {
-    const text = create('div', { style: 'flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere' });
-    const dismiss = create('button', {
-      type: 'button',
-      class: 'button button-secondary button-small',
-      style: 'flex: none',
-      'aria-label': 'Dismiss Open locally error',
-    }, 'Dismiss');
-    const element = create(
-      'div',
-      {
-        role: 'alert',
-        'aria-label': 'Open locally error',
-        'data-companion-notice': '',
-        // On top of everything without moving the page, which may hold unsaved input.
-        popover: 'manual',
-        style: 'position: fixed; inset: 1rem 1rem auto; width: auto; max-width: 44rem; height: auto; margin: 0 auto; padding: 0; border: 0; overflow: visible; color: var(--text); background: var(--bg); border-radius: 0 var(--radius-lg) var(--radius-lg) 0; box-shadow: 0 0.5rem 2rem rgb(0 0 0 / 0.5); z-index: 2147483647',
-      },
-      create(
-        'div',
-        { class: 'notice notice--error', style: 'display: flex; align-items: flex-start; gap: 1rem; margin: 0' },
-        text,
-        dismiss,
-      ),
-    );
-    // Where the user was before going to the button.
-    let before = null;
-    element.addEventListener('focusin', ({ relatedTarget }) => {
-      if (!element.contains(relatedTarget)) before = relatedTarget;
-    });
+    const text = createNoticeText({ style: 'flex: 1 1 0; min-width: 0; overflow-wrap: anywhere' });
+    const dismiss = createSmallButton('Dismiss');
+    dismiss.setAttribute('aria-label', 'Dismiss Open locally error');
+    const notice = createNotice({ label: 'Open locally error', role: 'alert', variant: 'error' }, text, dismiss);
     dismiss.addEventListener('click', () => {
-      const focused = element.contains(document.activeElement);
       banner = null;
-      element.remove();
-      if (!focused) return;
-      const target = before?.isConnected ? before : document.getElementById('main-content');
-      target?.focus({ preventScroll: true });
+      notice.close();
     });
-    return { element, text };
-  }
-
-  /** Everything outside an open dialog is out of the user's reach. */
-  function placeBanner() {
-    if (!banner) return;
-    const dialog = [...document.querySelectorAll('dialog:modal')].at(-1);
-    const parent = dialog ?? document.body;
-    if (banner.element.parentNode === parent) return;
-    parent.prepend(banner.element);
-    // Without it the fixed position still shows the banner.
-    banner.element.showPopover?.();
-    dialog?.addEventListener('close', placeBanner, { once: true });
+    return { notice, text };
   }
 
   let failedAtStart = null;
@@ -1248,12 +1539,8 @@
       return;
     }
     banner ??= createBanner();
-    // New elements, so that the same text is read out again.
-    banner.text.replaceChildren(
-      create('p', {}, create('strong', {}, 'Open locally didn’t work')),
-      create('p', { style: 'margin-top: 0.25rem' }, message),
-    );
-    placeBanner();
+    setNoticeText(banner.text, 'Open locally didn’t work', message);
+    banner.notice.open();
   }
 
   // ---- Messages from Companion
@@ -1266,6 +1553,7 @@
       case 'mappings': return view?.mappings?.update(detail);
       case 'socialHandler': return view?.socialHandler.update(detail);
       case 'socialTrust': return view?.socialTrust.update(detail);
+      case 'savedLogin': return savedLoginChanged(detail);
       case 'linkFailed': return linkFailed(asText(detail.message));
       default: return undefined;
     }
@@ -1299,8 +1587,9 @@
     const desktopMenu = addEntry(DESKTOP_MENU, 'app-nav');
     if (desktopMenu) fitMenu(desktopMenu);
     addEntry(MOBILE_MENU, 'mobile-nav');
-    // CreatorCrate may have refreshed parts of its page.
+    // CreatorCrate may have refreshed parts of its page, maybe with a dialog in them.
     view?.hideContent();
+    if (notices && !notices.isConnected) placeNotices();
   }
 
   let scheduled = false;
@@ -1347,6 +1636,7 @@
     }
     if (openAtStart) open();
     if (failedAtStart) linkFailed(failedAtStart);
+    showOffer(null);
   }
 
   if (document.readyState === 'loading') {

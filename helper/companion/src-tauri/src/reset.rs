@@ -3,16 +3,23 @@
 //! `shell` closes the windows and calls this module for the rest. The marker file exists from
 //! before the first change until nothing is left. While it exists `main` must not open, in
 //! this run or a later one, because its profile may still hold the old session.
+//!
+//! The marker also names the servers whose login has to be deleted from the vault. The
+//! configuration that says so is deleted even if the vault is locked, and a later attempt has
+//! to find the login again.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::files;
+use crate::config::{self, Config, Loaded};
+use crate::files::{self, Access};
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
+use crate::vault::VaultError;
 
 /// The server is only asked to end its session. The local reset never depends on the answer.
 pub const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -21,6 +28,8 @@ pub const PATIENCE: Duration = Duration::from_secs(6);
 /// A new launch soon shows what an unfinished reset left behind.
 pub const LAUNCH_PATIENCE: Duration = Duration::from_secs(1);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// For the vault to delete every saved login.
+pub const VAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a reset couldn't remove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +44,8 @@ pub enum Leftover {
     Profile,
     /// The window of `main` or, on Linux, session data in a process that keeps running.
     Session,
+    /// In the vault, which said why.
+    SavedLogin(VaultError),
     Marker,
 }
 
@@ -47,6 +58,13 @@ impl Leftover {
             Self::SocialStaging => "The files that Social Poster downloaded",
             Self::Profile => "CreatorCrate’s cookies, cache and other browser data",
             Self::Session => "CreatorCrate browser data that Companion is still using",
+            Self::SavedLogin(VaultError::Locked) => {
+                "Your saved login, because this computer’s password storage is locked. Unlock it, then try again"
+            }
+            Self::SavedLogin(VaultError::Unavailable) => {
+                "Your saved login, because this computer’s password storage isn’t available"
+            }
+            Self::SavedLogin(_) => "Your saved login in this computer’s password storage",
             Self::Marker => "The file that marks this reset as unfinished",
         }
     }
@@ -58,20 +76,99 @@ impl Leftover {
             Self::SocialTrust => Some(paths.social_trust()),
             Self::SocialStaging => Some(paths.social_staging()),
             Self::Profile => Some(paths.main_profile()),
-            Self::Session => None,
+            Self::Session | Self::SavedLogin(_) => None,
             Self::Marker => Some(paths.reset_marker()),
         }
     }
 }
 
-/// Records that a reset has begun. Must succeed before anything is changed.
-pub fn mark(paths: &Paths) -> io::Result<()> {
+/// A server whose login has to be deleted from the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultTarget {
+    pub origin: InstallOrigin,
+    /// Whether Companion knows that it has saved one. See [`crate::vault::Vault::remove`].
+    pub recorded: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkerFile {
+    saved_logins: Vec<MarkedLogin>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MarkedLogin {
+    origin: String,
+    recorded: bool,
+}
+
+/// Every server for which Companion with this configuration could have saved a login.
+pub fn vault_targets_of(config: &Config) -> Vec<VaultTarget> {
+    let recorded = config.saved_logins.iter().map(|origin| (origin, true));
+    let mut targets = Vec::new();
+    add_targets(
+        &mut targets,
+        recorded
+            .chain([(&config.origin, false)])
+            .filter(|(origin, _)| origin.is_https())
+            .map(|(origin, recorded)| VaultTarget {
+                origin: origin.clone(),
+                recorded,
+            }),
+    );
+    targets
+}
+
+pub fn add_targets(targets: &mut Vec<VaultTarget>, more: impl IntoIterator<Item = VaultTarget>) {
+    for target in more {
+        match targets.iter_mut().find(|known| known.origin == target.origin) {
+            Some(known) => known.recorded |= target.recorded,
+            None => targets.push(target),
+        }
+    }
+}
+
+/// What an interrupted reset still has to delete from the vault. The configuration only
+/// counts for a marker that says nothing, as earlier versions wrote it, but it may be there.
+pub fn vault_targets(paths: &Paths) -> Vec<VaultTarget> {
+    let marker = fs::read(paths.reset_marker())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<MarkerFile>(&bytes).ok());
+    let mut targets = Vec::new();
+    if let Some(marker) = marker {
+        add_targets(
+            &mut targets,
+            marker.saved_logins.into_iter().filter_map(|login| {
+                Some(VaultTarget {
+                    origin: InstallOrigin::parse(&login.origin).ok()?,
+                    recorded: login.recorded,
+                })
+            }),
+        );
+    }
+    if let Loaded::Configured(config) = config::load(&paths.config_file()) {
+        add_targets(&mut targets, vault_targets_of(&config));
+    }
+    targets
+}
+
+/// Records that a reset has begun, and what it has to delete from the vault. Must succeed
+/// before anything is changed.
+pub fn mark(paths: &Paths, targets: &[VaultTarget]) -> io::Result<()> {
     paths.create_config_directory()?;
-    fs::File::create(paths.reset_marker())?.sync_all()
+    let saved_logins = targets
+        .iter()
+        .map(|target| MarkedLogin {
+            origin: target.origin.to_string(),
+            recorded: target.recorded,
+        })
+        .collect();
+    let contents = serde_json::to_vec(&MarkerFile { saved_logins })?;
+    files::replace(&paths.reset_marker(), &contents, Access::Default)
 }
 
 pub fn unmark(paths: &Paths) -> io::Result<()> {
-    gone(fs::remove_file(paths.reset_marker()))
+    files::remove(&paths.reset_marker())
 }
 
 /// Whether a reset has begun and not finished. If that can't be told, it counts as begun.
@@ -218,7 +315,6 @@ pub async fn sign_out_result(answer: oneshot::Receiver<String>, limit: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
     use crate::test_dir::TempDir;
     use tauri::async_runtime::block_on;
 
@@ -242,7 +338,11 @@ mod tests {
         let paths = dir.paths();
         config::save(
             &paths.config_file(),
-            &InstallOrigin::parse("https://cc.example").unwrap(),
+            &Config {
+                origin: InstallOrigin::parse("https://cc.example").unwrap(),
+                auto_login_paused: true,
+                saved_logins: Vec::new(),
+            },
         )
         .unwrap();
         write(&paths.open_locally_mappings(), "{}");
@@ -306,8 +406,8 @@ mod tests {
         let dir = TempDir::new("reset-marker");
         let (paths, kept) = installed(&dir);
         assert!(!is_unfinished(&paths));
-        mark(&paths).unwrap();
-        mark(&paths).unwrap();
+        mark(&paths, &[]).unwrap();
+        mark(&paths, &[]).unwrap();
         assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
         assert!(is_unfinished(&paths), "only the caller knows whether all is done");
         unmark(&paths).unwrap();
@@ -319,8 +419,52 @@ mod tests {
     #[test]
     fn the_marker_needs_no_existing_directory() {
         let dir = TempDir::new("reset-marker-new");
-        mark(&dir.paths()).unwrap();
+        mark(&dir.paths(), &[]).unwrap();
         assert!(is_unfinished(&dir.paths()));
+    }
+
+    #[test]
+    fn the_marker_remembers_every_server_that_may_have_a_saved_login() {
+        let target = |origin: &str, recorded| VaultTarget {
+            origin: InstallOrigin::parse(origin).unwrap(),
+            recorded,
+        };
+        let config = |origin: &str, saved: &[&str]| Config {
+            origin: InstallOrigin::parse(origin).unwrap(),
+            auto_login_paused: false,
+            saved_logins: saved
+                .iter()
+                .map(|origin| InstallOrigin::parse(origin).unwrap())
+                .collect(),
+        };
+        let (a, b) = ("https://a.example", "https://b.example:8443");
+        assert_eq!(vault_targets_of(&config(a, &[])), [target(a, false)]);
+        assert_eq!(vault_targets_of(&config(a, &[a])), [target(a, true)]);
+        assert_eq!(vault_targets_of(&config(a, &[b])), [target(b, true), target(a, false)]);
+        assert_eq!(vault_targets_of(&config("http://a.example", &[])), []);
+
+        let dir = TempDir::new("reset-marker-vault");
+        let paths = dir.paths();
+        let targets = [target(b, true), target(a, false)];
+        mark(&paths, &targets).unwrap();
+        assert_eq!(vault_targets(&paths), targets);
+        // The configuration may know more, and what is known once isn't forgotten.
+        config::save(&paths.config_file(), &config("https://c.example", &[a])).unwrap();
+        assert_eq!(
+            vault_targets(&paths),
+            [target(b, true), target(a, true), target("https://c.example", false)]
+        );
+        // Earlier versions wrote an empty marker.
+        for unknown in ["", "{", "[]"] {
+            fs::write(paths.reset_marker(), unknown).unwrap();
+            assert!(is_unfinished(&paths));
+            assert_eq!(
+                vault_targets(&paths),
+                [target(a, true), target("https://c.example", false)]
+            );
+        }
+        unmark(&paths).unwrap();
+        assert!(!is_unfinished(&paths));
     }
 
     /// Keeps a file in the profile from being deleted for as long as the value lives.
@@ -497,6 +641,11 @@ mod tests {
             assert!(leftover.path(&dir.paths()).is_some());
         }
         assert_eq!(Leftover::Session.path(&dir.paths()), None);
+        for error in [VaultError::Locked, VaultError::Unavailable, VaultError::Failed] {
+            let leftover = Leftover::SavedLogin(error);
+            assert_eq!(leftover.path(&dir.paths()), None);
+            assert!(leftover.text().starts_with("Your saved login"));
+        }
     }
 
     #[test]

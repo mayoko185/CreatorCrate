@@ -2,6 +2,7 @@ mod activation;
 mod commands;
 mod config;
 mod connection;
+mod credentials;
 mod diagnostics;
 mod dispatch;
 mod files;
@@ -18,6 +19,7 @@ mod shell;
 mod social;
 #[cfg(test)]
 mod test_dir;
+mod vault;
 
 // `#[implement]` from the `windows` crate generates paths into `windows_core`, which isn't a
 // direct dependency. This lets them resolve to the imports below.
@@ -37,6 +39,7 @@ use activation::Activations;
 use open_locally::OpenLocally;
 use paths::Paths;
 use shell::Shell;
+use vault::Vault;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let paths = Paths::from_environment()?;
@@ -68,12 +71,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(open_locally);
             app.manage(social_poster);
             app.manage(trust);
-            app.manage(Shell::new(paths));
+            app.manage(Shell::new(paths, Vault::from_environment()));
             let handle = app.handle().clone();
             app.state::<OpenLocally>()
                 .on_failure(move |notice, external| {
                     shell::link_failed(&handle, notice, external);
                 });
+            let handle = app.handle().clone();
+            app.state::<Shell>()
+                .on_saved_login_change(move |_| shell::show_saved_login(&handle, None));
             // `args` would panic on arguments that aren't valid Unicode.
             let arguments: Vec<_> = std::env::args_os()
                 .map(|argument| argument.to_string_lossy().into_owned())

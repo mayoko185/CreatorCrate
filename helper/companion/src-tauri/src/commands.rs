@@ -42,9 +42,12 @@ pub struct ConnectView {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeftoverView {
     text: &'static str,
     path: Option<String>,
+    /// It isn't a file but the login in the password storage.
+    saved_login: bool,
 }
 
 impl From<(Leftover, Option<PathBuf>)> for LeftoverView {
@@ -52,6 +55,7 @@ impl From<(Leftover, Option<PathBuf>)> for LeftoverView {
         Self {
             text: leftover.text(),
             path: path.map(|path| path.display().to_string()),
+            saved_login: matches!(leftover, Leftover::SavedLogin(_)),
         }
     }
 }
@@ -157,4 +161,35 @@ async fn connect(app: &AppHandle) -> Result<ConnectView, CommandError> {
         }
     };
     Ok(ConnectView { failure })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::VaultError;
+
+    /// `setup.js` shows other advice for the password storage than for files.
+    #[test]
+    fn an_unfinished_reset_tells_the_saved_login_from_files() {
+        let view = |leftover, path: Option<&str>| {
+            serde_json::to_value(LeftoverView::from((leftover, path.map(PathBuf::from)))).unwrap()
+        };
+        for error in [VaultError::Locked, VaultError::Unavailable, VaultError::Failed] {
+            let leftover = Leftover::SavedLogin(error);
+            assert_eq!(
+                view(leftover, None),
+                serde_json::json!({ "text": leftover.text(), "path": null, "savedLogin": true })
+            );
+        }
+        for leftover in [Leftover::Profile, Leftover::Session, Leftover::InstallUrl] {
+            assert_eq!(view(leftover, Some("x"))["savedLogin"], false);
+        }
+        let script = include_str!("../../ui/setup.js");
+        for part in [
+            "element('unfinished-login').hidden = !leftovers.some(({ savedLogin }) => savedLogin);",
+            "element('unfinished-files').hidden = leftovers.every(({ savedLogin }) => savedLogin);",
+        ] {
+            assert!(script.contains(part), "{part}");
+        }
+    }
 }

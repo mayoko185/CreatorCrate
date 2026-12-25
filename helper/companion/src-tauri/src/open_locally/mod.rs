@@ -376,7 +376,7 @@ mod tests {
     fn nothing_opens_during_a_reset() {
         let setup = setup("open-reset", anywhere, Ok(()));
         let accepted = Activation::parse(&link(r"D:\Accepted before", 0)).unwrap();
-        reset::mark(&setup.dir.paths()).unwrap();
+        reset::mark(&setup.dir.paths(), &[]).unwrap();
         setup.activations.block();
         for source in [Page, Startup, SecondLaunch] {
             assert!(setup.deliver(source, &link(r"D:\Art", 0)).is_none());

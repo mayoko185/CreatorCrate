@@ -337,7 +337,7 @@ pub mod tests {
     #[test]
     fn nothing_is_imported_during_a_reset() {
         let dir = TempDir::new("legacy-reset");
-        reset::mark(&dir.paths()).unwrap();
+        reset::mark(&dir.paths(), &[]).unwrap();
         let trust = TrustStore::new(dir.paths(), helper());
         trust.prepare();
         assert!(!dir.paths().social_trust().exists());

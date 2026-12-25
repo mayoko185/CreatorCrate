@@ -84,6 +84,9 @@ function showUnfinished(leftovers) {
     list.append(item);
   }
   element('unfinished-details').replaceChildren(intro, list);
+  // Each hint only if it can help.
+  element('unfinished-login').hidden = !leftovers.some(({ savedLogin }) => savedLogin);
+  element('unfinished-files').hidden = leftovers.every(({ savedLogin }) => savedLogin);
   element('retry-reset').focus();
 }
 

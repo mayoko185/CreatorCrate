@@ -22,7 +22,7 @@ use webkit2gtk::{
 use super::{Event, Observer};
 use crate::connection::{LoadFailure, LoadOutcome};
 use crate::guard;
-use crate::login::Credentials;
+use crate::credentials::Credentials;
 
 thread_local! {
     /// The session of `main`, which outlives its window.
@@ -108,8 +108,8 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
             .borrow()
             .as_ref()
             .is_some_and(|document| forms.may_read_credentials(document));
-        if readable && let Some(credentials) = Credentials::from_fields(text_fields(form)) {
-            forms.on_event(Event::Credentials(credentials));
+        if readable {
+            forms.on_event(Event::Credentials(Credentials::from_fields(text_fields(form))));
         }
     });
 
@@ -159,6 +159,10 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         true
     });
     Ok(())
+}
+
+pub fn stop_loading(webview: &PlatformWebview) {
+    webview.inner().stop_loading();
 }
 
 /// Lets [`forget_session`] clear the session of this WebView.

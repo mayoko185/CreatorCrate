@@ -16,13 +16,21 @@ use crate::local_settings::{
 use crate::open_locally::failure::Notice;
 use crate::open_locally::mappings::MappingText;
 use crate::open_locally::request::decode;
+use crate::login::PendingSaveOffer;
 use crate::origin::InstallOrigin;
+use crate::shell::SavedLoginView;
 use crate::social::trust::FolderText;
 
 const SCRIPT: &str = include_str!("settings_entry.js");
 /// Never registered with the operating system. An `http` address wouldn't do, because
 /// WebView2 requests it from the server even if the navigation is cancelled.
 const SCHEME: &str = "creatorcrate-companion:";
+/// What the user calls the place that the vault is in.
+const PASSWORD_STORAGE: &str = if cfg!(windows) {
+    "Windows Credential Manager"
+} else {
+    "your system keyring"
+};
 /// Enough for three paths of the length that the page accepts, fully escaped.
 const MAX_LENGTH: usize = 32 * 1024;
 
@@ -39,8 +47,23 @@ pub struct SettingsEntry {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Reset,
-    /// Shows or changes one section, or shows several.
-    Settings(Vec<Task>),
+    /// Shows every section as it is now.
+    Refresh,
+    /// Changes one section.
+    Change(Task),
+    SavedLogin(SavedLoginAction),
+}
+
+/// What the user can decide about their saved login. The page never sends a login: the one
+/// that is offered stays in Companion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedLoginAction {
+    /// Saves the offered login. Contains the offer that the user saw.
+    Accept(PendingSaveOffer),
+    /// Forgets the offered login. Contains the offer that the user saw.
+    Dismiss(PendingSaveOffer),
+    /// Deletes the saved login.
+    Forget,
 }
 
 /// The address has the right key but not the right form. Says nothing more, because the
@@ -61,6 +84,8 @@ pub enum Message {
     Mappings(MappingsView),
     SocialHandler(HandlerView),
     SocialTrust(TrustView),
+    /// Whether a login is or could be saved. Never the login itself, not even its username.
+    SavedLogin(SavedLoginView),
     /// An Open locally link didn't work.
     LinkFailed(Notice),
 }
@@ -86,6 +111,7 @@ impl SettingsEntry {
             "channel": self.channel,
             "secret": self.key,
             "offersMappings": offers_mappings,
+            "passwordStorage": PASSWORD_STORAGE,
         });
         format!("(() => {{ 'use strict'; ({SCRIPT})({config}); }})();")
     }
@@ -136,15 +162,14 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
     };
     let task = match (action, parameters.as_slice()) {
         ("reset", []) => return Some(Request::Reset),
-        ("refresh", []) => {
-            let sections = vec![
-                Task::Handler(None),
-                Task::Mappings(None),
-                Task::SocialHandler(None),
-                Task::SocialTrust(None),
-            ];
-            return Some(Request::Settings(sections));
+        ("refresh", []) => return Some(Request::Refresh),
+        ("login-accept", [seen]) => {
+            return Some(Request::SavedLogin(SavedLoginAction::Accept(offer(seen)?)));
         }
+        ("login-dismiss", [seen]) => {
+            return Some(Request::SavedLogin(SavedLoginAction::Dismiss(offer(seen)?)));
+        }
+        ("login-forget", []) => return Some(Request::SavedLogin(SavedLoginAction::Forget)),
         ("handler-register", [seen]) => {
             let seen = serde_json::from_value(seen.as_str().into()).ok()?;
             Task::Handler(Some(seen))
@@ -178,7 +203,15 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
         ("mappings-clear", []) => Task::Mappings(Some(MappingChange::Clear)),
         _ => return None,
     };
-    Some(Request::Settings(vec![task]))
+    Some(Request::Change(task))
+}
+
+fn offer(seen: &str) -> Option<PendingSaveOffer> {
+    match seen {
+        "save" => Some(PendingSaveOffer::Save),
+        "update" => Some(PendingSaveOffer::Update),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +219,8 @@ mod tests {
     use super::*;
     use crate::open_locally::failure::Failure;
     use crate::open_locally::handler::HandlerStatus;
+    use crate::shell::{ActionResult, SavedLoginError, SavedLoginSnapshot};
+    use crate::vault::{VaultError, VaultStatus};
 
     fn origin(value: &str) -> InstallOrigin {
         InstallOrigin::parse(value).unwrap()
@@ -220,75 +255,87 @@ mod tests {
         let entry = SettingsEntry::new();
         for (action, rest, expected) in [
             ("reset", "", Request::Reset),
+            ("refresh", "", Request::Refresh),
             (
-                "refresh",
-                "",
-                Request::Settings(vec![
-                    Task::Handler(None),
-                    Task::Mappings(None),
-                    Task::SocialHandler(None),
-                    Task::SocialTrust(None),
-                ]),
+                "login-accept",
+                "&save",
+                Request::SavedLogin(SavedLoginAction::Accept(PendingSaveOffer::Save)),
             ),
+            (
+                "login-accept",
+                "&update",
+                Request::SavedLogin(SavedLoginAction::Accept(PendingSaveOffer::Update)),
+            ),
+            (
+                "login-dismiss",
+                "&save",
+                Request::SavedLogin(SavedLoginAction::Dismiss(PendingSaveOffer::Save)),
+            ),
+            (
+                "login-dismiss",
+                "&update",
+                Request::SavedLogin(SavedLoginAction::Dismiss(PendingSaveOffer::Update)),
+            ),
+            ("login-forget", "", Request::SavedLogin(SavedLoginAction::Forget)),
             (
                 "handler-register",
                 "&legacyOpenLocally",
-                Request::Settings(vec![Task::Handler(Some(HandlerStatus::LegacyOpenLocally))]),
+                Request::Change(Task::Handler(Some(HandlerStatus::LegacyOpenLocally))),
             ),
             (
                 "mapping-add",
                 "&D%3A%5CGr%C3%B6%C3%9Fe%20%26%20%2523&%2Fmnt%2Fa'(1)",
-                Request::Settings(vec![Task::Mappings(Some(MappingChange::Add(text(
+                Request::Change(Task::Mappings(Some(MappingChange::Add(text(
                     r"D:\Größe & %23",
                     "/mnt/a'(1)",
-                ))))]),
+                ))))),
             ),
             (
                 "mapping-update",
                 "&D%3A%5Ca&&",
-                Request::Settings(vec![Task::Mappings(Some(MappingChange::Update {
+                Request::Change(Task::Mappings(Some(MappingChange::Update {
                     windows_root: r"D:\a".into(),
                     mapping: text("", ""),
-                }))]),
+                }))),
             ),
             (
                 "mapping-remove",
                 "&D%3A%5Ca",
-                Request::Settings(vec![Task::Mappings(Some(MappingChange::Remove {
+                Request::Change(Task::Mappings(Some(MappingChange::Remove {
                     windows_root: r"D:\a".into(),
-                }))]),
+                }))),
             ),
             (
                 "mappings-clear",
                 "",
-                Request::Settings(vec![Task::Mappings(Some(MappingChange::Clear))]),
+                Request::Change(Task::Mappings(Some(MappingChange::Clear))),
             ),
             (
                 "social-handler-register",
                 "&unregistered",
-                Request::Settings(vec![Task::SocialHandler(Some(HandlerStatus::Unregistered))]),
+                Request::Change(Task::SocialHandler(Some(HandlerStatus::Unregistered))),
             ),
             (
                 "social-server-remove",
                 "&https%3A%2F%2Fcc.example",
-                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::RemoveServer(
+                Request::Change(Task::SocialTrust(Some(TrustChange::RemoveServer(
                     "https://cc.example".into(),
-                )))]),
+                )))),
             ),
             (
                 "social-folder-remove",
                 "&https%3A%2F%2Fcc.example&D%3A%5CGr%C3%B6%C3%9Fe",
-                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::RemoveFolder(
+                Request::Change(Task::SocialTrust(Some(TrustChange::RemoveFolder(
                     FolderText {
                         server: "https://cc.example".into(),
                         folder: r"D:\Größe".into(),
                     },
-                )))]),
+                )))),
             ),
             (
                 "social-trust-clear",
                 "",
-                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::Clear))]),
+                Request::Change(Task::SocialTrust(Some(TrustChange::Clear))),
             ),
         ] {
             assert_eq!(request(&entry, action, rest), Some(Ok(expected)), "{action}");
@@ -332,6 +379,22 @@ mod tests {
             ("social-folder-remove", "&a"),
             ("social-folder-remove", "&a&%FF"),
             ("social-trust-clear", "&x"),
+            ("login-accept", ""),
+            ("login-accept", "&"),
+            ("login-accept", "&none"),
+            ("login-accept", "&Save"),
+            ("login-accept", "&save&x"),
+            ("login-accept", "&save#x"),
+            ("login-accept", "&%73ave%"),
+            ("login-dismiss", ""),
+            ("login-dismiss", "&none"),
+            ("login-dismiss", "&update&update"),
+            ("login-forget", "&"),
+            ("login-forget", "&https%3A%2F%2Fcc.example"),
+            // The page can neither send a login nor ask for one.
+            ("login-accept", "&someone&password"),
+            ("login-save", "&someone&password"),
+            ("login-show", ""),
             // The page can withdraw trust but never grant it.
             ("social-server-add", "&https%3A%2F%2Fcc.example"),
             ("social-folder-add", "&https%3A%2F%2Fcc.example&D%3A%5Ca"),
@@ -350,7 +413,7 @@ mod tests {
     fn only_the_configured_origin_can_request_anything() {
         let entry = SettingsEntry::new();
         let configured = origin("http://cc.example:3000");
-        for action in ["reset", "refresh", "mappings-clear"] {
+        for action in ["reset", "refresh", "mappings-clear", "login-accept", "login-dismiss", "login-forget"] {
             let target = url(&format!("creatorcrate-companion:{action}?{}", entry.key));
             let from = |origin, page: Option<&str>, redirected| {
                 entry.request(origin, page.map(url).as_ref(), &target, redirected)
@@ -491,7 +554,7 @@ mod tests {
         assert_eq!(
             uses("secret"),
             [
-                "({ origin, version, channel, secret, offersMappings }) => {",
+                "({ origin, version, channel, secret, offersMappings, passwordStorage }) => {",
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
             ]
         );
@@ -554,6 +617,9 @@ mod tests {
                     "onUserClick(remove, () => removeServer(server));",
                     "onUserClick(remove, () => removeFolder(server, folder));",
                     "onUserClick(confirm, () => {",
+                    "onUserClick(accept, () => startAccept(kind));",
+                    "onUserClick(dismiss, () => startDismiss(kind));",
+                    "onUserClick(forget, () => {",
                 ][..],
             ),
             (
@@ -573,8 +639,25 @@ mod tests {
                     "if (view) request('refresh');",
                     "if (document.readyState === 'complete') request('refresh');",
                     "request('reset');",
+                    "request('login-accept', seen);",
+                    "request('login-dismiss', seen);",
+                    "request('login-forget');",
                 ],
             ),
+            (
+                "startAccept",
+                &["onUserClick(accept, () => startAccept(kind));", "function startAccept(seen) {"],
+            ),
+            (
+                "startDismiss",
+                &["onUserClick(dismiss, () => startDismiss(kind));", "function startDismiss(seen) {"],
+            ),
+            (
+                "startForget",
+                // `createConfirmation` calls it only from `onUserClick(confirm, …)`.
+                &["onConfirm: startForget,", "function startForget() {"],
+            ),
+            ("onConfirm()", &["onConfirm();"]),
         ] {
             assert_eq!(uses(function), expected, "{function}");
         }
@@ -636,6 +719,53 @@ mod tests {
         for forbidden in ["JSON.", "entries.map(", "] = HANDLERS"] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
+    }
+
+    /// Everything that a message says about the saved login goes through one copy. Another
+    /// offer than those two never leads to a question, and what isn't a plain text or `true`
+    /// counts as missing.
+    #[test]
+    fn messages_about_the_saved_login_are_copied_before_use() {
+        for part in [
+            "eligible: received.httpsEligible === true,",
+            "saved: received.hasSavedLogin === true,",
+            "paused: received.autoLoginPaused === true,",
+            "const offer = received.pendingOffer;",
+            "offer: typeof offer === 'string' && hasOwn(OFFERS, offer) ? offer : '',",
+            "const vault = received.vaultStatus;",
+            "error: asText(received.lastError),",
+            "action: asText(received.action),",
+            "ok: received.ok === true,",
+            "text: asText(received.text),",
+            "login = copyLogin(detail);",
+            "const result = copyResult(detail.result);",
+            // Never on the login page, during a reset or without https.
+            "if (!login?.eligible || window.location.pathname === '/login' || view?.resetting) {",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        for field in ["httpsEligible", "hasSavedLogin", "pendingOffer", "autoLoginPaused", "vaultStatus", "lastError"] {
+            assert_eq!(uses(field).len(), 1, "{field}");
+        }
+        // Only at the start, and then the script may not touch it again.
+        assert_eq!(uses("login = ").len(), 2);
+        assert!(SCRIPT.contains("const OFFERS = {\n    __proto__: null,"));
+        // The script has no business with the login form.
+        for forbidden in ["'password'", "#password", "#username", "'username'", ".username", ".password"] {
+            assert!(!SCRIPT.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn every_reset_text_mentions_the_saved_login() {
+        assert_eq!(uses("any login saved in ${passwordStorage}").len(), 1);
+        // The dialog and the text next to the button.
+        assert_eq!(uses("${cleared}").len(), 2);
+        let page = include_str!("../../ui/index.html").to_lowercase();
+        assert_eq!(page.matches("any saved login in this computer’s password storage").count(), 2);
+        let entry = SettingsEntry::new();
+        let script = entry.script(&origin("https://cc.example"), false);
+        assert!(script.contains(&format!(r#""passwordStorage":"{PASSWORD_STORAGE}""#)));
     }
 
     /// Rows that stay the same keep their element, and with it the keyboard focus. The texts
@@ -714,6 +844,49 @@ mod tests {
             detail(Message::ResetFailed { message }),
             r#"{"message":"\"</script>\n","type":"resetFailed"}"#
         );
+        // The whole state, so that a new field has to be considered here.
+        let snapshot = SavedLoginSnapshot {
+            https_eligible: true,
+            has_saved_login: true,
+            pending_offer: PendingSaveOffer::Update,
+            auto_login_paused: false,
+            vault_status: Some(VaultStatus::Locked),
+            last_error: Some(VaultError::Locked.message()),
+        };
+        let failed = SavedLoginError::Vault(VaultError::Locked);
+        let action = SavedLoginAction::Accept(PendingSaveOffer::Update);
+        for (result, expected) in [
+            (None, serde_json::Value::Null),
+            (
+                Some(ActionResult::new(action, Err(failed))),
+                serde_json::json!({ "action": "accept", "ok": false, "text": VaultError::Locked.message() }),
+            ),
+            (
+                Some(ActionResult::new(SavedLoginAction::Forget, Ok(()))),
+                serde_json::json!({ "action": "forget", "ok": true, "text": null }),
+            ),
+        ] {
+            let view = SavedLoginView {
+                snapshot: snapshot.clone(),
+                result,
+            };
+            let shown: serde_json::Value =
+                serde_json::from_str(&detail(Message::SavedLogin(view))).unwrap();
+            assert_eq!(
+                shown,
+                serde_json::json!({
+                    "type": "savedLogin",
+                    "httpsEligible": true,
+                    "hasSavedLogin": true,
+                    "pendingOffer": "update",
+                    "autoLoginPaused": false,
+                    "vaultStatus": "locked",
+                    "lastError": VaultError::Locked.message(),
+                    "result": expected,
+                })
+            );
+        }
+
         let notice = Failure::NotFound.notice();
         let failed: serde_json::Value =
             serde_json::from_str(&detail(Message::LinkFailed(notice))).unwrap();

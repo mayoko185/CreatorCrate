@@ -627,7 +627,7 @@ pub mod tests {
     fn nothing_is_saved_during_a_reset() {
         let dir = TempDir::new("trust-reset");
         let trust = store(&dir);
-        reset::mark(&dir.paths()).unwrap();
+        reset::mark(&dir.paths(), &[]).unwrap();
         let own = server("https://a.example");
         assert_eq!(trust.trust_server(&own), Err(TrustError::Resetting));
         assert!(!dir.paths().social_trust().exists());

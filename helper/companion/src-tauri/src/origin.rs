@@ -90,6 +90,11 @@ impl InstallOrigin {
         &self.0
     }
 
+    /// Whether a login may be saved for this server.
+    pub fn is_https(&self) -> bool {
+        self.0.scheme() == "https"
+    }
+
     /// Whether the server runs on this computer.
     pub fn is_loopback(&self) -> bool {
         match self.0.host() {

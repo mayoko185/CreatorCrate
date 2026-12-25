@@ -192,8 +192,7 @@ impl LocalSettings {
     }
 
     /// A stand-in needs a debug build, an isolated data directory and a server on this
-    /// computer, like the login probe. If any of them is missing, the real registration isn't
-    /// used either.
+    /// computer. If any of them is missing, the real registration isn't used either.
     fn store(&self, origin: &InstallOrigin) -> Store {
         match StandIn::new(self.stand_in.as_ref(), self.isolated) {
             StandIn::None => Store::CurrentUser,

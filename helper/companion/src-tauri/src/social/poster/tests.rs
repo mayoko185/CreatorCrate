@@ -518,7 +518,7 @@ fn a_link_that_cannot_be_read_at_all_is_reported() {
     block_on(setup.poster.refuse_damaged()).unwrap();
     let failure = Failure::Link(LinkError::MalformedParameter);
     assert_eq!(setup.events.try_iter().collect::<Vec<_>>(), [Event::Failed(failure)]);
-    reset::mark(&setup.dir.paths()).unwrap();
+    reset::mark(&setup.dir.paths(), &[]).unwrap();
     block_on(setup.poster.refuse_damaged()).unwrap();
     assert!(setup.events.try_iter().next().is_none(), "no window opens during a reset");
 }
@@ -661,7 +661,7 @@ fn a_reset_ends_every_session_and_leaves_nothing_open() {
     }
 
     let paths = setup.dir.paths();
-    reset::mark(&paths).unwrap();
+    reset::mark(&paths, &[]).unwrap();
     assert!(setup.poster.stop_all(LIMIT));
     // The reset deletes the permissions next, and nothing could be sent after that.
     assert_eq!(stalled.statuses(), ["cancelled", "cancelled"]);

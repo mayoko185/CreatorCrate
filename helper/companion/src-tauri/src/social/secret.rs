@@ -41,7 +41,8 @@ fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
 }
 
-/// Removes authorization headers, query strings and everything that could be a token.
+/// Removes authorization headers, query strings, the fields of a login form and everything
+/// that could be a token.
 ///
 /// Every diagnostic message goes through this. The types above already keep secrets out of
 /// messages, so this is for what a platform error or a later mistake might bring in.
@@ -61,6 +62,7 @@ fn redact_line(line: &str) -> String {
     let header = ["authorization", "bearer "]
         .iter()
         .filter_map(|name| lower.find(name).map(|start| start + name.len()))
+        .chain(login_field(&lower))
         .min();
     let (line, header) = match header {
         Some(end) if !line[end..].trim().is_empty() => (&line[..end], true),
@@ -92,6 +94,18 @@ fn redact_line(line: &str) -> String {
         result.push_str(REDACTED);
     }
     result
+}
+
+/// Where the value of the first field of a login starts, whether it is in a form or in JSON.
+fn login_field(lower: &str) -> Option<usize> {
+    ["username", "password"]
+        .iter()
+        .flat_map(|name| lower.match_indices(name).map(|(start, name)| start + name.len()))
+        .filter_map(|end| {
+            let rest = lower[end..].trim_start_matches(['"', '\'', ' ']);
+            rest.starts_with(['=', ':']).then(|| lower.len() - rest.len() + 1)
+        })
+        .min()
 }
 
 fn redact_runs(text: &str) -> String {
@@ -153,6 +167,10 @@ mod tests {
             format!("https://cc.example/a?token={} failed", &TOKEN[..12]),
             format!("é{TOKEN}é"),
             format!("truncated {}", &TOKEN[..32]),
+            format!("_csrf=a&username={0}&password={0}", &TOKEN[..9]),
+            format!("Password: {}", &TOKEN[..9]),
+            format!(r#"{{"username" : "{}"}}"#, &TOKEN[..9]),
+            format!("the password is wrong, username={}", &TOKEN[..9]),
         ] {
             let clean = redact(&text);
             assert!(!clean.contains(&TOKEN[..8]), "{clean}");
@@ -169,6 +187,7 @@ mod tests {
             "handler for Open locally links: Some(CompanionCurrent)",
             "Größe? 猫 (really?)",
             "media_token_expired",
+            "WebView2 password saving: false, form autofill: false",
         ] {
             assert_eq!(redact(harmless), harmless);
         }

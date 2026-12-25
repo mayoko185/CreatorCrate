@@ -18,7 +18,7 @@ use super::{Event, Observer};
 use crate::connection::{LoadFailure, LoadOutcome};
 use crate::diagnostics::note;
 use crate::guard;
-use crate::login::Credentials;
+use crate::credentials::{Credentials, Wiped};
 
 /// Far more than CreatorCrate's login form needs.
 const MAX_FORM_LENGTH: usize = 64 * 1024;
@@ -123,8 +123,12 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
                 };
                 let readable = forms.may_read_credentials(&target);
                 forms.on_event(Event::Submitted { target });
-                if readable && let Some(credentials) = credentials(&request.Content()?)? {
-                    forms.on_event(Event::Credentials(credentials));
+                if readable {
+                    let read = request.Content().and_then(|body| credentials(&body));
+                    forms.on_event(Event::Credentials(read.unwrap_or_else(|_| {
+                        note(format_args!("the submitted login form can't be read"));
+                        None
+                    })));
                 }
                 Ok(())
             })),
@@ -149,6 +153,11 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
             &mut 0,
         )
     }
+}
+
+pub fn stop_loading(webview: &PlatformWebview) {
+    // A navigation that can't be stopped doesn't matter: nothing acts on its result.
+    let _ = unsafe { webview.controller().CoreWebView2().and_then(|core| core.Stop()) };
 }
 
 /// Nothing to do, see [`forget_session`].
@@ -203,25 +212,27 @@ fn source(view: &ICoreWebView2) -> Result<Option<Url>> {
 
 /// Reads a submitted form and rewinds it, so that the server still receives it whole.
 fn credentials(body: &IStream) -> Result<Option<Credentials>> {
-    let mut form = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let mut read = 0;
-        unsafe {
-            body.Read(
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                Some(&mut read),
-            )
-            .ok()?;
-        }
-        if read == 0 || form.len() > MAX_FORM_LENGTH {
-            break;
-        }
-        form.extend_from_slice(&buffer[..read as usize]);
-    }
+    let form = read_form(body);
     unsafe { body.Seek(0, STREAM_SEEK_SET, None)? };
-    Ok(Credentials::from_fields(url::form_urlencoded::parse(&form)))
+    Ok(form?.and_then(|form| Credentials::from_fields(url::form_urlencoded::parse(&form))))
+}
+
+/// `None` if the form is too long. Its fields could be incomplete then.
+fn read_form(body: &IStream) -> Result<Option<Wiped<Vec<u8>>>> {
+    // One more byte tells a form that is too long from one that just fits.
+    let mut form = Wiped::new(vec![0; MAX_FORM_LENGTH + 1]);
+    let mut length = 0;
+    while length < form.len() {
+        let rest = &mut form[length..];
+        let mut read = 0;
+        unsafe { body.Read(rest.as_mut_ptr().cast(), rest.len() as u32, Some(&mut read)).ok()? };
+        if read == 0 {
+            form.truncate(length);
+            return Ok(Some(form));
+        }
+        length += read as usize;
+    }
+    Ok(None)
 }
 
 fn outcome(args: &ICoreWebView2NavigationCompletedEventArgs) -> Result<LoadOutcome> {
@@ -270,7 +281,45 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Com::STREAM_SEEK_CUR;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
     use super::*;
+
+    /// What the server receives after Companion has looked at the form.
+    fn remaining(body: &IStream) -> Vec<u8> {
+        let mut position = 1;
+        unsafe { body.Seek(0, STREAM_SEEK_CUR, Some(&mut position)).unwrap() };
+        assert_eq!(position, 0);
+        let mut bytes = vec![0; 2 * MAX_FORM_LENGTH];
+        let mut read = 0;
+        unsafe {
+            body.Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut read))
+                .ok()
+                .unwrap();
+        }
+        bytes.truncate(read as usize);
+        bytes
+    }
+
+    #[test]
+    fn a_form_is_read_whole_or_not_at_all_and_always_rewound() {
+        let start = "_csrf=x&next=%2F&username=some+one&password=p%C3%A4%26%2B&more=";
+        for (length, readable) in [
+            (start.len(), true),
+            (MAX_FORM_LENGTH, true),
+            (MAX_FORM_LENGTH + 1, false),
+            (MAX_FORM_LENGTH + 5000, false),
+        ] {
+            let form = start.to_owned() + &"x".repeat(length - start.len());
+            let body = unsafe { SHCreateMemStream(Some(form.as_bytes())) }.unwrap();
+            let expected = readable.then(|| Credentials::new("some one", "pä&+"));
+            assert!(credentials(&body).unwrap() == expected, "{length}");
+            assert!(remaining(&body) == form.as_bytes(), "{length}");
+        }
+        let empty = unsafe { SHCreateMemStream(None) }.unwrap();
+        assert_eq!(credentials(&empty).unwrap(), None);
+    }
 
     #[test]
     fn classifies_webview2_results() {

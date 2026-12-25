@@ -42,7 +42,8 @@
       <section id="unfinished" aria-labelledby="unfinished-title" hidden>
         <h1 id="unfinished-title">Reset incomplete</h1>
         <div id="unfinished-details" class="error" role="alert"></div>
-        <p>Another program may be using these files, or Companion may not be allowed to delete them. Close other programs that could be using them, then retry. If that doesn’t help, restart your computer and open Companion again.</p>
+        <p id="unfinished-login" hidden>Your saved login could still be in this computer’s password storage. Make sure that the storage is available and unlocked, then retry.</p>
+        <p id="unfinished-files">Another program may be using these files, or Companion may not be allowed to delete them. Close other programs that could be using them, then retry. If that doesn’t help, restart your computer and open Companion again.</p>
         <p>Until the reset is finished, Companion won’t open CreatorCrate.</p>
         <button id="retry-reset" type="button" aria-describedby="unfinished-details">Retry reset</button>
       </section>
@@ -58,7 +59,7 @@
           <dd id="version"></dd>
         </dl>
         <h3>Reset app</h3>
-        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
+        <p id="reset-hint" class="hint">Disconnects Companion from CreatorCrate and starts over with setup. This removes the saved install URL, any saved login in this computer’s password storage, any folder mappings, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate from this computer. Data on the server and your original project files stay as they are.</p>
         <div id="reset-error" class="error" role="alert"></div>
         <button id="reset-app" type="button" class="secondary" aria-haspopup="dialog" aria-describedby="reset-hint">Reset app</button>
       </section>
@@ -70,6 +71,7 @@
         <p>This removes from this computer:</p>
         <ul>
           <li>The saved CreatorCrate install URL</li>
+          <li>Any saved login in this computer’s password storage</li>
           <li>Any folder mappings for Open locally</li>
           <li>Social Poster’s permissions and downloads</li>
           <li>Companion’s sign-in, cookies and cache for CreatorCrate</li>

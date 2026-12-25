@@ -13,11 +13,13 @@
 //! `forget_session` clears what `main` left in memory after it closed, if `remember_session`
 //! was called for it. Both must run on the main thread. The first calls back with whether
 //! nothing is left.
+//!
+//! `stop_loading` ends the navigation in progress and leaves the page shown as it is.
 
 use tauri::Url;
 
 use crate::connection::LoadOutcome;
-use crate::login::Credentials;
+use crate::credentials::Credentials;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -25,9 +27,13 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{forget_session, observe, on_settings_shortcut, remember_session};
+pub use linux::{
+    forget_session, observe, on_settings_shortcut, remember_session, stop_loading,
+};
 #[cfg(windows)]
-pub use windows::{forget_session, observe, on_settings_shortcut, remember_session};
+pub use windows::{
+    forget_session, observe, on_settings_shortcut, remember_session, stop_loading,
+};
 
 /// Events arrive on the main thread, inside a WebView event handler.
 pub enum Event {
@@ -45,7 +51,8 @@ pub enum Event {
     /// The latest navigation sends a form with POST.
     Submitted { target: Url },
     /// The login form being sent, if [`Observer::may_read_credentials`] allowed reading it.
-    Credentials(Credentials),
+    /// `None` if it isn't the expected form.
+    Credentials(Option<Credentials>),
     /// The server answered navigation `id`, or it failed.
     Ended {
         id: u64,
