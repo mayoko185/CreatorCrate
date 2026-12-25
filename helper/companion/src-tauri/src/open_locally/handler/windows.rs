@@ -7,9 +7,9 @@
 use std::io;
 use std::path::Path;
 
-use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler, SCHEME};
+use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler};
+use crate::activation::Kind;
 
-const DESCRIPTION: &str = "URL:CreatorCrate Open Locally";
 const LEGACY_EXECUTABLE: &str = "OpenLocally.exe";
 const ARGUMENTS: &str = r#""%1""#;
 /// The value that is shown as "(Default)".
@@ -37,18 +37,20 @@ pub trait Registry {
 }
 
 pub struct WindowsHandler<R> {
+    class: Class,
     registry: R,
     executable: String,
 }
 
 impl<R: Registry> WindowsHandler<R> {
-    pub fn new(registry: R, executable: &Path) -> io::Result<Self> {
+    pub fn new(kind: Kind, registry: R, executable: &Path) -> io::Result<Self> {
         let executable = executable
             .to_str()
             .filter(|path| !path.is_empty() && !path.contains('"'))
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_owned();
         Ok(Self {
+            class: Class(kind),
             registry,
             executable,
         })
@@ -87,16 +89,16 @@ impl<R: Registry> WindowsHandler<R> {
 
 impl<R: Registry> ProtocolHandler for WindowsHandler<R> {
     fn inspect(&self) -> io::Result<Diagnostics> {
-        if self.effective(&root(), MARKER)?.is_none() {
+        if self.effective(&self.class.root(), MARKER)?.is_none() {
             return Ok(Diagnostics::unregistered());
         }
-        let verb = self.effective(&shell(), DEFAULT)?.unwrap_or_default();
+        let verb = self.effective(&self.class.shell(), DEFAULT)?.unwrap_or_default();
         // Several verbs may be listed. The first one is used.
         let verb = match verb.split([',', ' ']).next() {
             None | Some("") => "open",
             Some(verb) => verb,
         };
-        let key = command_key(verb);
+        let key = self.class.command_key(verb);
         let command = self.effective(&key, DEFAULT)?.unwrap_or_default();
         if self.effective(&key, DELEGATE)?.is_some_and(|id| !id.is_empty()) {
             return Ok(Diagnostics {
@@ -115,42 +117,55 @@ impl<R: Registry> ProtocolHandler for WindowsHandler<R> {
 
     fn register_or_reclaim(&self) -> io::Result<Diagnostics> {
         let registry = &self.registry;
-        registry.set(&root(), DEFAULT, DESCRIPTION)?;
-        registry.set(&root(), MARKER, "")?;
+        registry.set(&self.class.root(), DEFAULT, self.class.description())?;
+        registry.set(&self.class.root(), MARKER, "")?;
         // One value decides, so an interruption leaves either the old or the new handler.
-        registry.set(&command_key("open"), DEFAULT, &self.command())?;
+        registry.set(&self.class.command_key("open"), DEFAULT, &self.command())?;
         // What another application may have left would still take precedence.
-        registry.delete_value(&command_key("open"), DELEGATE)?;
-        registry.delete_tree(&format!(r"{}\open\ddeexec", shell()))?;
-        registry.set(&shell(), DEFAULT, "open")?;
+        registry.delete_value(&self.class.command_key("open"), DELEGATE)?;
+        registry.delete_tree(&format!(r"{}\open\ddeexec", self.class.shell()))?;
+        registry.set(&self.class.shell(), DEFAULT, "open")?;
         self.inspect()
     }
 
     fn unregister(&self) -> io::Result<bool> {
         let command = self
             .registry
-            .get(Hive::CurrentUser, &command_key("open"), DEFAULT)?
+            .get(Hive::CurrentUser, &self.class.command_key("open"), DEFAULT)?
             .unwrap_or_default();
         let owned = split_command(&command).is_some_and(|(program, arguments)| {
             self.classify(program, arguments) == HandlerStatus::CompanionCurrent
         });
         if owned {
-            self.registry.delete_tree(&root())?;
+            self.registry.delete_tree(&self.class.root())?;
         }
         Ok(owned)
     }
 }
 
-fn root() -> String {
-    format!(r"Software\Classes\{SCHEME}")
-}
+/// The keys and texts of one protocol, as the older helper writes them.
+#[derive(Clone, Copy)]
+struct Class(Kind);
 
-fn shell() -> String {
-    format!(r"{}\shell", root())
-}
+impl Class {
+    fn description(self) -> &'static str {
+        match self.0 {
+            Kind::OpenLocally => "URL:CreatorCrate Open Locally",
+            Kind::SocialPoster => "URL:CreatorCrate Social Preparation",
+        }
+    }
 
-fn command_key(verb: &str) -> String {
-    format!(r"{}\{verb}\command", shell())
+    fn root(self) -> String {
+        format!(r"Software\Classes\{}", self.0.scheme())
+    }
+
+    fn shell(self) -> String {
+        format!(r"{}\shell", self.root())
+    }
+
+    fn command_key(self, verb: &str) -> String {
+        format!(r"{}\{verb}\command", self.shell())
+    }
 }
 
 /// Splits a command into the program and its arguments.
@@ -173,7 +188,7 @@ fn split_command(command: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(all(windows, not(test)))]
-pub use win32::CurrentUser;
+pub use win32::{CurrentUser, texts_of_current_user};
 
 /// A JSON file in place of the registry, for testing the user interface. Its keys look like
 /// `HKCU|Software\Classes\example|value name`.
@@ -188,6 +203,15 @@ impl RegistryFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Like [`win32::texts`].
+    pub fn texts(&self, key: &str) -> io::Result<Vec<(String, String)>> {
+        let prefix = format!("HKCU|{key}|");
+        let values = self.load()?.into_iter();
+        Ok(values
+            .filter_map(|(id, text)| Some((id.strip_prefix(&prefix)?.to_owned(), text)))
+            .collect())
     }
 
     fn change(
@@ -237,14 +261,14 @@ mod win32 {
     use std::io;
 
     use windows::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-        ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
     };
     use windows::Win32::System::Registry::{
-        HKEY, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
-        RegSetKeyValueW,
+        HKEY, KEY_QUERY_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW,
+        RegDeleteTreeW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
     };
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, PWSTR};
 
     #[cfg(not(test))]
     use {
@@ -314,6 +338,68 @@ mod win32 {
         }
     }
 
+    #[cfg(not(test))]
+    pub fn texts_of_current_user(key: &str) -> io::Result<Vec<(String, String)>> {
+        texts(HKEY_CURRENT_USER, key)
+    }
+
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    /// The names and texts of all `REG_SZ` values of a key, exactly as they are. None if the
+    /// key doesn't exist. Leaves out texts of 32 KiB or more and those that aren't valid.
+    pub fn texts(root: HKEY, key: &str) -> io::Result<Vec<(String, String)>> {
+        let mut opened = HKEY::default();
+        let result = unsafe {
+            RegOpenKeyExW(root, &HSTRING::from(key), None, KEY_QUERY_VALUE, &mut opened)
+        };
+        if result != ERROR_SUCCESS {
+            return existing(result).map(|()| Vec::new());
+        }
+        let opened = Key(opened);
+        let mut texts = Vec::new();
+        // The longest name that the registry allows, and its end.
+        let mut name = vec![0u16; 16_384];
+        let mut data = vec![0u16; 16_384];
+        for index in 0.. {
+            let mut name_length = name.len() as u32;
+            let mut size = size_of_val(&data[..]) as u32;
+            let mut kind = 0;
+            let result = unsafe {
+                RegEnumValueW(
+                    opened.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_length,
+                    None,
+                    Some(&mut kind),
+                    Some(data.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            };
+            match result {
+                ERROR_SUCCESS if kind == REG_SZ.0 => {
+                    let text = &data[..size as usize / 2];
+                    if let (Ok(name), Ok(text)) = (
+                        String::from_utf16(&name[..name_length as usize]),
+                        String::from_utf16(text.strip_suffix(&[0]).unwrap_or(text)),
+                    ) {
+                        texts.push((name, text));
+                    }
+                }
+                ERROR_SUCCESS | ERROR_MORE_DATA => {}
+                ERROR_NO_MORE_ITEMS => break,
+                error => check(error)?,
+            }
+        }
+        Ok(texts)
+    }
+
     pub fn set(root: HKEY, key: &str, name: &str, value: &str) -> io::Result<()> {
         let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
         check(unsafe {
@@ -359,6 +445,20 @@ mod tests {
 
     use super::*;
 
+    const OPEN: Class = Class(Kind::OpenLocally);
+
+    fn root() -> String {
+        OPEN.root()
+    }
+
+    fn shell() -> String {
+        OPEN.shell()
+    }
+
+    fn command_key(verb: &str) -> String {
+        OPEN.command_key(verb)
+    }
+
     const OWN: &str = r"C:\Program Files\Companion\creatorcrate-companion.exe";
     const LEGACY: &str =
         r"C:\Users\me\AppData\Local\Programs\CreatorCrate\OpenLocally\OpenLocally.exe";
@@ -380,6 +480,24 @@ mod tests {
             }
             self.writes.set(self.writes.get() + 1);
             Ok(())
+        }
+    }
+
+    impl<R: Registry> Registry for std::rc::Rc<R> {
+        fn get(&self, hive: Hive, key: &str, name: &str) -> io::Result<Option<String>> {
+            (**self).get(hive, key, name)
+        }
+
+        fn set(&self, key: &str, name: &str, value: &str) -> io::Result<()> {
+            (**self).set(key, name, value)
+        }
+
+        fn delete_value(&self, key: &str, name: &str) -> io::Result<()> {
+            (**self).delete_value(key, name)
+        }
+
+        fn delete_tree(&self, key: &str) -> io::Result<()> {
+            (**self).delete_tree(key)
         }
     }
 
@@ -414,7 +532,52 @@ mod tests {
     }
 
     fn handler() -> WindowsHandler<FakeRegistry> {
-        WindowsHandler::new(FakeRegistry::default(), Path::new(OWN)).unwrap()
+        WindowsHandler::new(Kind::OpenLocally, FakeRegistry::default(), Path::new(OWN)).unwrap()
+    }
+
+    #[test]
+    fn the_protocols_are_registered_and_removed_apart_from_each_other() {
+        let registry = std::rc::Rc::new(FakeRegistry::default());
+        let handler_for = |kind| WindowsHandler::new(kind, registry.clone(), Path::new(OWN)).unwrap();
+        let open = handler_for(Kind::OpenLocally);
+        let social = handler_for(Kind::SocialPoster);
+
+        let status = |handler: &WindowsHandler<_>| handler.inspect().unwrap().status;
+        social.register_or_reclaim().unwrap();
+        assert_eq!(status(&social), HandlerStatus::CompanionCurrent);
+        assert_eq!(status(&open), HandlerStatus::Unregistered);
+        let class = r"Software\Classes\creatorcrate-social";
+        let written: Vec<_> = registry
+            .values
+            .borrow()
+            .iter()
+            .map(|((_, key, name), value)| (key.clone(), name.clone(), value.clone()))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                (class.into(), "".into(), "URL:CreatorCrate Social Preparation".into()),
+                (class.into(), "URL Protocol".into(), "".into()),
+                (format!(r"{class}\shell"), "".into(), "open".into()),
+                (
+                    format!(r"{class}\shell\open\command"),
+                    "".into(),
+                    format!(r#""{OWN}" "%1""#),
+                ),
+            ]
+        );
+
+        open.register_or_reclaim().unwrap();
+        assert!(social.unregister().unwrap());
+        assert_eq!(status(&social), HandlerStatus::Unregistered);
+        assert_eq!(status(&open), HandlerStatus::CompanionCurrent);
+
+        // The older helper registers the same program for both.
+        let key = Class(Kind::SocialPoster).command_key("open");
+        registry.set(&Class(Kind::SocialPoster).root(), MARKER, "").unwrap();
+        registry.set(&key, DEFAULT, &format!(r#""{LEGACY}" "%1""#)).unwrap();
+        assert_eq!(status(&social), HandlerStatus::LegacyOpenLocally);
+        assert!(!social.unregister().unwrap());
     }
 
     fn put(handler: &WindowsHandler<FakeRegistry>, hive: Hive, key: &str, name: &str, value: &str) {
@@ -537,7 +700,7 @@ mod tests {
             assert_eq!(
                 values,
                 [
-                    (class.into(), "".into(), DESCRIPTION.into()),
+                    (class.into(), "".into(), OPEN.description().into()),
                     (class.into(), "URL Protocol".into(), "".into()),
                     (format!(r"{class}\shell"), "".into(), "open".into()),
                     (
@@ -586,7 +749,7 @@ mod tests {
     #[test]
     fn unusable_executable_paths_are_refused() {
         for path in ["", "C:\\a\"b.exe"] {
-            assert!(WindowsHandler::new(FakeRegistry::default(), Path::new(path)).is_err());
+            assert!(WindowsHandler::new(Kind::OpenLocally, FakeRegistry::default(), Path::new(path)).is_err());
         }
     }
 
@@ -652,11 +815,59 @@ mod tests {
         }
 
         #[test]
+        fn all_texts_of_a_key_are_listed_as_they_are() {
+            use windows::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, RegSetKeyValueW};
+
+            let dir = TempDir::new("handler-hive-texts");
+            let hive = PrivateHive::create(&dir.path().join("hive.dat"));
+            let key = r"Software\Example\List";
+            assert_eq!(win32::texts(hive.0, key).unwrap(), []);
+            let long = "a".repeat(40_000);
+            for (name, text) in [
+                ("https://cc.example", "https://cc.example"),
+                ("B", "https://cc.example\u{1f}D:\\Größe 猫"),
+                ("C", ""),
+                ("D", &long),
+            ] {
+                win32::set(hive.0, key, name, text).unwrap();
+            }
+            win32::set(hive.0, &format!(r"{key}\Below"), "E", "x").unwrap();
+            for (name, kind, data) in [
+                ("F", REG_DWORD, [1u16, 0]),
+                ("G", REG_EXPAND_SZ, [u16::from(b'x'), 0]),
+                ("H", windows::Win32::System::Registry::REG_SZ, [0xD800, 0]),
+            ] {
+                let result = unsafe {
+                    RegSetKeyValueW(
+                        hive.0,
+                        &HSTRING::from(key),
+                        &HSTRING::from(name),
+                        kind.0,
+                        Some(data.as_ptr().cast()),
+                        4,
+                    )
+                };
+                assert_eq!(result, ERROR_SUCCESS);
+            }
+            let mut texts = win32::texts(hive.0, key).unwrap();
+            texts.sort();
+            let texts: Vec<_> = texts.iter().map(|(name, text)| (&**name, &**text)).collect();
+            assert_eq!(
+                texts,
+                [
+                    ("B", "https://cc.example\u{1f}D:\\Größe 猫"),
+                    ("C", ""),
+                    ("https://cc.example", "https://cc.example"),
+                ]
+            );
+        }
+
+        #[test]
         fn the_registry_functions_work_together() {
             let dir = TempDir::new("handler-hive");
             let hive = PrivateHive::create(&dir.path().join("hive.dat"));
             let executable = format!(r"C:\Größe {}\creatorcrate-companion.exe", "a".repeat(600));
-            let handler = WindowsHandler::new(hive, Path::new(&executable)).unwrap();
+            let handler = WindowsHandler::new(Kind::OpenLocally, hive, Path::new(&executable)).unwrap();
             assert_eq!(handler.inspect().unwrap(), Diagnostics::unregistered());
             assert!(!handler.unregister().unwrap());
 

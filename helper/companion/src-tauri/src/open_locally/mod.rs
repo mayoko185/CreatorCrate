@@ -4,7 +4,7 @@
 //! user's mappings translate it. Every link takes the same way, wherever it was clicked, and
 //! on its own thread, because drives and file managers may take long to answer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tauri::async_runtime::{JoinHandle, spawn_blocking};
@@ -17,6 +17,8 @@ use crate::reset;
 
 use failure::{Failure, Notice};
 use launch::Launcher;
+#[cfg(any(target_os = "linux", test))]
+pub use launch::file_uri;
 use mappings::{Mapping, MappingError, MappingText, Mappings};
 use request::{Mode, Request};
 use windows_path::WindowsPath;
@@ -27,10 +29,18 @@ mod launch;
 pub mod mappings;
 pub mod request;
 mod target;
-mod windows_path;
+pub mod windows_path;
+
+/// Opens a folder that isn't from a link in the file manager. May block.
+pub fn open_folder(folder: &Path) -> Result<(), Failure> {
+    launch::system().launch(folder, Mode::OpenFolder)
+}
 
 type Resolve = fn(&Paths, &WindowsPath, Mode) -> Result<PathBuf, Failure>;
 type FailureHook = Arc<dyn Fn(Notice, bool) + Send + Sync>;
+/// Gets the Windows folders whose mappings are about to change, or `None` for all, and returns
+/// whether they may.
+type MappingHook = Arc<dyn Fn(Option<&[WindowsPath]>) -> bool + Send + Sync>;
 
 /// Clones share everything.
 #[derive(Clone)]
@@ -41,6 +51,7 @@ struct Inner {
     resolve: Resolve,
     launcher: Box<dyn Launcher>,
     on_failure: Mutex<Option<FailureHook>>,
+    before_mapping_change: Mutex<Option<MappingHook>>,
     /// Held while the mappings are read, changed and saved.
     editing: Mutex<()>,
 }
@@ -56,6 +67,7 @@ impl OpenLocally {
             resolve,
             launcher: Box::new(launcher),
             on_failure: Mutex::default(),
+            before_mapping_change: Mutex::default(),
             editing: Mutex::default(),
         }))
     }
@@ -101,6 +113,24 @@ impl OpenLocally {
         *self.0.on_failure.lock().unwrap() = Some(Arc::new(hook));
     }
 
+    /// `hook` runs before a mapping is replaced or removed. Whoever trusts a folder because of
+    /// a mapping has to forget it there, because the new one may lead somewhere else. If the
+    /// hook returns `false`, the mapping stays.
+    pub fn before_mapping_change(
+        &self,
+        hook: impl Fn(Option<&[WindowsPath]>) -> bool + Send + Sync + 'static,
+    ) {
+        *self.0.before_mapping_change.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    fn announce_change(&self, mapped: Option<&[WindowsPath]>) -> Result<(), MappingError> {
+        let hook = self.0.before_mapping_change.lock().unwrap().clone();
+        match hook {
+            Some(hook) if !hook(mapped) => Err(MappingError::NotSaved),
+            _ => Ok(()),
+        }
+    }
+
     pub fn mappings(&self) -> Result<Vec<MappingText>, MappingError> {
         Ok(Mappings::load(&self.mappings_file())?.texts())
     }
@@ -128,6 +158,7 @@ impl OpenLocally {
     /// Deletes all mappings. The only way on if their file is unusable.
     pub fn clear_mappings(&self) -> Result<(), MappingError> {
         let _editing = self.0.editing.lock().unwrap();
+        self.announce_change(None)?;
         files::remove(&self.mappings_file()).map_err(|_| MappingError::NotSaved)
     }
 
@@ -141,7 +172,12 @@ impl OpenLocally {
             return Err(MappingError::Resetting);
         }
         let mut mappings = Mappings::load(&self.mappings_file())?;
+        let before = mappings.clone();
         change(&mut mappings)?;
+        let changed = before.roots_missing_in(&mappings);
+        if !changed.is_empty() {
+            self.announce_change(Some(&changed))?;
+        }
         mappings
             .save(&self.mappings_file())
             .map_err(|_| MappingError::NotSaved)?;
@@ -153,13 +189,16 @@ impl OpenLocally {
     }
 }
 
+/// Finds an existing file or folder on this computer. May block.
 #[cfg(windows)]
-fn resolve(_: &Paths, path: &WindowsPath, mode: Mode) -> Result<PathBuf, Failure> {
+pub fn resolve(_: &Paths, path: &WindowsPath, mode: Mode) -> Result<PathBuf, Failure> {
     target::on_windows(path, mode)
 }
 
+/// Finds an existing file or folder in the mapped folders. Symbolic links don't lead out of
+/// them. May block.
 #[cfg(target_os = "linux")]
-fn resolve(paths: &Paths, path: &WindowsPath, mode: Mode) -> Result<PathBuf, Failure> {
+pub fn resolve(paths: &Paths, path: &WindowsPath, mode: Mode) -> Result<PathBuf, Failure> {
     target::on_linux(&paths.open_locally_mappings(), path, mode)
 }
 
@@ -399,7 +438,7 @@ mod tests {
         let logged = logged();
         for expected in [
             "link from Page accepted: creatorcrate-open://open?[redacted]",
-            "link from Page refused: Malformed",
+            "link from Page refused: Malformed(OpenLocally)",
             "Open locally succeeded: OpenFolder",
             "Open locally failed: Path(AlternateStream)",
             "Open locally failed: Link(InvalidEncoding)",
@@ -437,6 +476,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
         open_locally.clear_mappings().unwrap();
         assert_eq!(open_locally.add_mapping(&a), Ok(vec![a]));
+    }
+
+    #[test]
+    fn mappings_are_announced_before_they_change() {
+        let setup = setup("open-mappings-hook", anywhere, Ok(()));
+        let open_locally = &setup.open_locally;
+        let (sender, announced) = mpsc::channel();
+        let allowed = Arc::new(Mutex::new(true));
+        let answer = allowed.clone();
+        open_locally.before_mapping_change(move |mapped| {
+            let mapped = mapped.map(|roots| roots.iter().map(ToString::to_string).collect::<Vec<_>>());
+            sender.send(mapped).unwrap();
+            *answer.lock().unwrap()
+        });
+        let one = |root: &str| Some(vec![root.to_owned()]);
+        open_locally.add_mapping(&text(r"D:\A", "/a")).unwrap();
+        open_locally.add_mapping(&text(r"D:\B", "/b")).unwrap();
+        // The same mapping as before.
+        open_locally.update_mapping(r"D:\A", &text("d:/A", "/a/")).unwrap();
+        assert!(open_locally.remove_mapping(r"D:\C").is_err());
+        assert_eq!(announced.try_iter().count(), 0);
+
+        open_locally.update_mapping(r"D:\A", &text(r"D:\A", "/other")).unwrap();
+        assert_eq!(announced.try_recv().unwrap(), one(r"D:\A"));
+        open_locally.update_mapping(r"D:\A", &text(r"D:\C", "/other")).unwrap();
+        assert_eq!(announced.try_recv().unwrap(), one(r"D:\A"));
+
+        // Whoever can't forget a folder keeps the mapping from changing.
+        *allowed.lock().unwrap() = false;
+        assert_eq!(open_locally.remove_mapping(r"D:\B"), Err(MappingError::NotSaved));
+        assert_eq!(open_locally.clear_mappings(), Err(MappingError::NotSaved));
+        assert_eq!(open_locally.mappings().unwrap().len(), 2);
+        *allowed.lock().unwrap() = true;
+        open_locally.remove_mapping(r"D:\B").unwrap();
+        open_locally.clear_mappings().unwrap();
+        let announced: Vec<_> = announced.try_iter().collect();
+        assert_eq!(announced, [one(r"D:\B"), None, one(r"D:\B"), None]);
     }
 
     #[test]

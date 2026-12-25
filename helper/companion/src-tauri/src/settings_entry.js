@@ -14,11 +14,21 @@
   const TITLE = 'Companion Settings';
   // The address stays that of the page below, so that reloading it works.
   const HASH = '#companion-settings';
+  // A page of its own that is opened from there.
+  const PERMISSIONS_HASH = `${HASH}/social-permissions`;
+  const PERMISSIONS_TITLE = 'Social Poster permissions';
   const DESKTOP_MENU = '.app-nav-link[data-nav-key="settings"] + .app-nav-children';
   const MOBILE_MENU = '.mobile-nav-link[data-nav-key="settings"] + .mobile-nav-children';
   const SVG = 'http://www.w3.org/2000/svg';
 
   const address = () => window.location.pathname + window.location.search;
+
+  /** Which page of Companion the address is for: `settings`, `permissions` or null. */
+  function wantedPage() {
+    const { hash } = window.location;
+    if (hash === HASH) return 'settings';
+    return hash === PERMISSIONS_HASH ? 'permissions' : null;
+  }
 
   // Functions from before the page could replace them. Whatever leads to a request uses only
   // these, so that the page can't get hold of a callback and call it instead of the user.
@@ -216,8 +226,9 @@
     );
   }
 
-  // Badge, its color, what it means, the button and what the user has to confirm.
-  const HANDLERS = {
+  // Badge, its color, what it means, the button and what the user has to confirm. `links` is
+  // what the links are called.
+  const createHandlers = (links) => ({
     __proto__: null,
     companionCurrent: ['Companion', 'success', 'Companion opens these links on this computer.'],
     companionOtherPath: [
@@ -231,14 +242,14 @@
       'warning',
       'The older OpenLocally helper opens these links, not Companion.',
       'Reclaim from OpenLocally',
-      'Companion will open Open locally links instead of the older OpenLocally helper. The helper stays installed.',
+      `Companion will open ${links} links instead of the older OpenLocally helper. The helper stays installed.`,
     ],
     otherHandler: [
       'Other app',
       'warning',
       'Another app opens these links, not Companion.',
       'Reclaim from other app',
-      'Companion will open Open locally links instead of the app that does now. That app stays installed.',
+      `Companion will open ${links} links instead of the app that does now. That app stays installed.`,
     ],
     unregistered: [
       'Not registered',
@@ -246,11 +257,13 @@
       'No app opens these links yet.',
       'Register handler',
     ],
-  };
+  });
   const UNKNOWN_HANDLER = ['Unknown', 'neutral', 'Companion couldn’t read which app opens these links.'];
-  const isStatus = (value) => typeof value === 'string' && hasOwn(HANDLERS, value);
 
-  function createHandlerSection() {
+  /** `action` is the request that registers Companion for `scheme`. */
+  function createHandlerSection({ id, title, links, scheme, action }) {
+    const handlers = createHandlers(links);
+    const isStatus = (value) => typeof value === 'string' && hasOwn(handlers, value);
     const badge = create('span', { class: 'status-badge status-badge--neutral' }, 'Checking…');
     const explanation = createText();
     const program = createCode('');
@@ -259,10 +272,10 @@
     const register = createButton('', 'primary');
     const answer = createAnswer();
     const { element } = createSection(
-      'Open locally handler',
+      title,
       createText(
         'Which app this computer starts for ',
-        createCode('creatorcrate-open://'),
+        createCode(scheme),
         ' links in other browsers and apps. Links you click in Companion always open with Companion.',
       ),
       createRow('Current handler', badge),
@@ -275,12 +288,12 @@
     register.hidden = true;
     programRow.hidden = true;
 
-    /** A key of `HANDLERS`, or null if it is unknown. */
+    /** A key of `handlers`, or null if it is unknown. */
     let status = null;
     /** `refresh`, `register` or, while nothing the user asked for is running, null. */
     let pending = null;
     const confirmation = createConfirmation({
-      id: 'companion-handler',
+      id,
       title: 'Let Companion open these links?',
       confirmLabel: 'Reclaim handler',
       opener: register,
@@ -308,15 +321,15 @@
       setPending('register');
       answer.say('Registering Companion…');
       // Companion refuses if this is no longer the current status.
-      request('handler-register', seen);
+      request(action, seen);
     }
 
     onUserClick(refresh, refreshHandler);
     onUserClick(register, () => {
       if (pending) return;
       const seen = status;
-      if (!isStatus(seen) || !HANDLERS[seen][3]) return;
-      const consequence = HANDLERS[seen][4];
+      if (!isStatus(seen) || !handlers[seen][3]) return;
+      const consequence = handlers[seen][4];
       if (!consequence) {
         startRegistration(seen);
         return;
@@ -330,9 +343,9 @@
       status = isStatus(received) ? received : null;
       // Destructuring would hand the array to an iterator that the page can replace, and that
       // could then remove what the user has to confirm.
-      const handler = status === null ? UNKNOWN_HANDLER : HANDLERS[status];
+      const handler = status === null ? UNKNOWN_HANDLER : handlers[status];
       const name = handler[0];
-      const action = handler[3];
+      const label = handler[3];
       badge.textContent = name;
       badge.className = `status-badge status-badge--${handler[1]}`;
       explanation.textContent = handler[2];
@@ -340,9 +353,9 @@
       program.textContent = registered;
       programRow.hidden = !registered;
       const focused = document.activeElement === register;
-      register.hidden = !action;
-      register.textContent = action ?? '';
-      if (action) {
+      register.hidden = !label;
+      register.textContent = label ?? '';
+      if (label) {
         // The dialog opens only when there is something to confirm.
         if (handler[4]) register.setAttribute('aria-haspopup', 'dialog');
         else register.removeAttribute('aria-haspopup');
@@ -394,34 +407,55 @@
     return { element, input, setError };
   }
 
-  /** The mappings in a message, copied so that the page can't change them afterwards. */
-  function copyEntries(received) {
+  /**
+   * The entries in a message, copied so that the page can't change them afterwards. Each has
+   * the texts `first` and `second`.
+   */
+  function copyEntries(received, first, second) {
     // Without a prototype, whose setters the page could define.
     const copies = { __proto__: null, length: 0 };
     if (!isArray(received)) return copies;
     for (let index = 0; index < received.length; index += 1) {
       const entry = received[index];
-      const windowsRoot = entry?.windowsRoot;
-      const linuxMount = entry?.linuxMount;
-      if (typeof windowsRoot === 'string' && typeof linuxMount === 'string') {
-        copies[copies.length] = { __proto__: null, windowsRoot, linuxMount };
+      const one = entry?.[first];
+      const other = entry?.[second];
+      if (typeof one === 'string' && typeof other === 'string') {
+        copies[copies.length] = { __proto__: null, [first]: one, [second]: other };
         copies.length += 1;
       }
     }
     return copies;
   }
 
-  function sameEntries(one, other) {
+  function sameEntries(one, other, first, second) {
     if (one.length !== other.length) return false;
     for (let index = 0; index < one.length; index += 1) {
-      if (one[index].windowsRoot !== other[index].windowsRoot) return false;
-      if (one[index].linuxMount !== other[index].linuxMount) return false;
+      if (one[index][first] !== other[index][first]) return false;
+      if (one[index][second] !== other[index][second]) return false;
     }
     return true;
   }
 
+  const createList = () => create('ul', { role: 'list', style: 'list-style: none; margin: 0; padding: 0' });
+
+  function createListItem(content, ...buttons) {
+    return create(
+      'li',
+      {
+        class: 'kv',
+        style: 'flex-wrap: wrap; align-items: center; padding: 0.625rem 0',
+      },
+      create(
+        'span',
+        { style: 'flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere', class: 'kv-value' },
+        ...content,
+      ),
+      create('span', { style: 'display: flex; gap: 0.5rem' }, ...buttons),
+    );
+  }
+
   function createMappingsSection() {
-    const list = create('ul', { role: 'list', style: 'list-style: none; margin: 0; padding: 0' });
+    const list = createList();
     const none = createText('Loading…');
     const problem = create('p', { style: 'margin: 0' });
     const clear = createButton('Clear mappings', 'danger');
@@ -470,7 +504,7 @@
     cancel.hidden = true;
 
     /** From [`copyEntries`]. Never given to a function that the page can replace. */
-    let entries = copyEntries(null);
+    let entries = copyEntries(null, 'windowsRoot', 'linuxMount');
     /** The Windows folder of the mapping in the form, or null for a new one. */
     let editing = null;
     let pending = false;
@@ -555,26 +589,13 @@
         windowsRoot.input.focus();
       });
       onUserClick(remove, () => removeMapping(entry));
-      return create(
-        'li',
-        {
-          class: 'kv',
-          style: 'flex-wrap: wrap; align-items: center; padding: 0.625rem 0',
-        },
-        create(
-          'span',
-          { style: 'flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere', class: 'kv-value' },
-          createCode(entry.windowsRoot),
-          ' → ',
-          createCode(entry.linuxMount),
-        ),
-        create('span', { style: 'display: flex; gap: 0.5rem' }, change, remove),
-      );
+      const content = [createCode(entry.windowsRoot), ' → ', createCode(entry.linuxMount)];
+      return createListItem(content, change, remove);
     }
 
     function update(view) {
-      const received = copyEntries(view.entries);
-      if (!sameEntries(received, entries)) {
+      const received = copyEntries(view.entries, 'windowsRoot', 'linuxMount');
+      if (!sameEntries(received, entries, 'windowsRoot', 'linuxMount')) {
         entries = received;
         list.replaceChildren();
         for (let index = 0; index < received.length; index += 1) {
@@ -615,6 +636,196 @@
     return { element, confirmation, update };
   }
 
+  /** Keeps the rows of `list` in line with entries of the texts `server` and `folder`. */
+  function createRows(list, createEntryRow) {
+    // Like in [`copyEntries`], and never given to a function that the page can replace.
+    let rows = { __proto__: null, length: 0 };
+    return (entries) => {
+      const next = { __proto__: null, length: 0 };
+      for (let index = 0; index < entries.length; index += 1) {
+        const { server, folder } = entries[index];
+        let row = null;
+        for (let other = 0; other < rows.length; other += 1) {
+          if (rows[other].server === server && rows[other].folder === folder) row = rows[other];
+        }
+        next[index] = row ?? { __proto__: null, server, folder, element: createEntryRow(server, folder) };
+        next.length += 1;
+      }
+      for (let index = 0; index < rows.length; index += 1) {
+        let kept = false;
+        for (let other = 0; other < next.length; other += 1) kept ||= next[other] === rows[index];
+        if (!kept) rows[index].element.remove();
+      }
+      // A row that is in its place already isn't touched, because that would drop the focus.
+      for (let index = 0; index < next.length; index += 1) {
+        const { element } = next[index];
+        if (list.children[index] !== element) list.insertBefore(element, list.children[index] ?? null);
+      }
+      rows = next;
+    };
+  }
+
+  /**
+   * What the user allowed Social Poster. It can only be withdrawn here. `summary` is for the
+   * settings page and `element` is the page that `onManage` opens from there.
+   */
+  function createTrustPage({ onManage, onBack }) {
+    const count = create('span', {}, 'Loading…');
+    const manage = createButton('Manage permissions');
+    onUserClick(manage, onManage);
+    const summary = createSection(
+      PERMISSIONS_TITLE,
+      createText('Manage which CreatorCrate servers and local project folders Social Poster may use without asking again.'),
+      createRow('Saved permissions', count),
+      createActions(manage),
+    );
+
+    const back = createButton('Back to Companion Settings');
+    back.classList.add('page-heading-lead');
+    back.addEventListener('click', onBack);
+    const heading = create('h2', { tabindex: '-1', style: 'margin: 0 0 0.5rem' }, PERMISSIONS_TITLE);
+    const createPoint = (name, text) => create('p', {}, create('strong', {}, name), ` ${text}`);
+    const explanation = create(
+      'div',
+      { class: 'panel panel--info' },
+      heading,
+      create('p', {}, 'Social Poster asks for your approval before it connects to a CreatorCrate server, and before it reads original files directly from a folder on this computer instead of downloading temporary copies. What you approved is listed here, so that it doesn’t have to ask again.'),
+      createPoint('Why are there entries already?', 'They come from approvals you gave earlier. On Windows, this includes the servers and folders that you had approved in the older Windows helper. Companion took them over once.'),
+      createPoint('What does a folder cover?', 'Everything inside it. Trusting your main projects folder covers all projects in it, but only for the server it is listed with.'),
+      createPoint('What happens if I remove a server?', 'Social Poster asks again the next time that server is used. The folders trusted for that server are removed too.'),
+      createPoint('What happens if I remove a folder?', 'Social Poster no longer reads original files from it directly. It asks again, or downloads temporary copies instead. Your files stay as they are.'),
+    );
+    const problem = create('p', { style: 'margin: 0' });
+    const clear = createButton('Clear permissions', 'danger');
+    clear.setAttribute('aria-haspopup', 'dialog');
+    const unusable = create('div', { class: 'error-summary', style: 'margin: 0' }, problem, createActions(clear));
+    const answer = createAnswer();
+    answer.element.style.flex = '1 1 16rem';
+    const noServers = createText('Loading…');
+    const serverList = createList();
+    const servers = createSection('Trusted servers', noServers, serverList);
+    const noFolders = createText('Loading…');
+    const folderList = createList();
+    const folders = createSection('Trusted local folders', noFolders, folderList);
+    const element = create(
+      'div',
+      { class: 'settings-content settings-open-locally-content' },
+      create('header', { class: 'page-heading', style: 'margin: 0; align-items: center' }, back, answer.element),
+      explanation,
+      unusable,
+      servers.element,
+      folders.element,
+    );
+    unusable.hidden = true;
+
+    /** Null, or the heading of the list that is being changed. */
+    let pending = null;
+    const confirmation = createConfirmation({
+      id: 'companion-social-trust',
+      title: 'Clear all Social Poster permissions?',
+      confirmLabel: 'Clear permissions',
+      opener: clear,
+      onConfirm: clearPermissions,
+    });
+    const removals = () => element.querySelectorAll('.button-danger');
+
+    function setPending(value, text) {
+      pending = value;
+      setBusy(element, value !== null, removals());
+      if (value) answer.say(text);
+    }
+
+    // The parameters are texts that belong to one row, so a later message can't change them.
+    function removeServer(server) {
+      if (pending) return;
+      setPending(servers.heading, 'Removing the server…');
+      request('social-server-remove', server);
+    }
+
+    function removeFolder(server, folder) {
+      if (pending) return;
+      setPending(folders.heading, 'Removing the folder…');
+      request('social-folder-remove', server, folder);
+    }
+
+    function clearPermissions() {
+      if (pending) return;
+      setPending(heading, 'Clearing the permissions…');
+      request('social-trust-clear');
+    }
+
+    onUserClick(clear, () => {
+      if (!pending) confirmation.open('The saved permissions can’t be used. This deletes all of them from this computer. Social Poster then asks again. Your files stay as they are.');
+    });
+
+    function createRemove(label) {
+      const remove = createButton('Remove', 'danger');
+      remove.classList.add('button-small');
+      remove.setAttribute('aria-label', label);
+      return remove;
+    }
+
+    const showServers = createRows(serverList, (server) => {
+      const remove = createRemove(`Remove server ${server}`);
+      onUserClick(remove, () => removeServer(server));
+      return createListItem([createCode(server)], remove);
+    });
+    const showFolders = createRows(folderList, (server, folder) => {
+      const remove = createRemove(`Remove folder ${folder} for ${server}`);
+      onUserClick(remove, () => removeFolder(server, folder));
+      return createListItem([createCode(folder), ' for ', createCode(server)], remove);
+    });
+
+    /** Like [`copyEntries`], but the message has only one text for each server. */
+    function copyServers(received) {
+      const copies = { __proto__: null, length: 0 };
+      if (!isArray(received)) return copies;
+      for (let index = 0; index < received.length; index += 1) {
+        const server = asText(received[index]);
+        if (server) {
+          copies[copies.length] = { __proto__: null, server, folder: '' };
+          copies.length += 1;
+        }
+      }
+      return copies;
+    }
+
+    const counted = (number, name) => `${number} trusted ${name}${number === 1 ? '' : 's'}`;
+
+    function update(view) {
+      const knownServers = copyServers(view.servers);
+      const knownFolders = copyEntries(view.folders, 'server', 'folder');
+      showServers(knownServers);
+      showFolders(knownFolders);
+      const unusableText = asText(view.problem);
+      noServers.textContent = 'No trusted servers yet. Social Poster asks when you open the first post from a server.';
+      noServers.hidden = knownServers.length > 0;
+      serverList.hidden = !knownServers.length;
+      noFolders.textContent = 'No trusted folders yet. Social Poster asks when the files of a post are on this computer.';
+      noFolders.hidden = knownFolders.length > 0;
+      folderList.hidden = !knownFolders.length;
+      unusable.hidden = !unusableText;
+      problem.textContent = unusableText;
+      servers.element.hidden = Boolean(unusableText);
+      folders.element.hidden = Boolean(unusableText);
+      if (unusableText) count.textContent = 'Can’t be read';
+      else if (!knownServers.length && !knownFolders.length) count.textContent = 'No saved permissions yet';
+      else count.textContent = `${counted(knownServers.length, 'server')}, ${counted(knownFolders.length, 'folder')}`;
+      const { result } = view;
+      if (!result || !pending) {
+        // New rows of a refresh have to match the rest.
+        if (pending) setBusy(element, true, removals());
+        return;
+      }
+      const target = pending;
+      setPending(null);
+      answer.say(asText(result.text), result.ok === true);
+      // The button that had the focus is gone, and maybe the list as well.
+      (target.parentNode.hidden ? heading : target).focus({ preventScroll: true });
+    }
+    return { summary: summary.element, element, heading, manage, confirmation, update };
+  }
+
   function createContent(back) {
     const answer = createAnswer();
     const reset = create('button', {
@@ -628,9 +839,23 @@
       createRow('CreatorCrate install URL', createCode(origin)),
       createRow('Companion version', createCode(version)),
     );
-    const handler = createHandlerSection();
+    const handler = createHandlerSection({
+      id: 'companion-handler',
+      title: 'Open locally handler',
+      links: 'Open locally',
+      scheme: 'creatorcrate-open://',
+      action: 'handler-register',
+    });
+    const socialHandler = createHandlerSection({
+      id: 'companion-social-handler',
+      title: 'Social Poster handler',
+      links: 'Social Poster',
+      scheme: 'creatorcrate-social://',
+      action: 'social-handler-register',
+    });
+    const socialTrust = createTrustPage({ onManage: openPermissions, onBack: close });
     const mappings = offersMappings ? createMappingsSection() : null;
-    const cleared = `the saved install URL${mappings ? ', the folder mappings' : ''} and Companion’s sign-in, cookies and cache for CreatorCrate`;
+    const cleared = `the saved install URL${mappings ? ', the folder mappings' : ''}, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate`;
     const confirmation = createConfirmation({
       id: 'companion-reset',
       title: 'Reset Companion?',
@@ -645,15 +870,17 @@
         'Data on the server and your original project files stay as they are.',
       );
     });
-    const element = create(
+    const settings = create(
       'div',
-      { class: 'settings-layout', 'data-companion-settings': '' },
+      {},
       create(
         'div',
         { class: 'settings-content settings-open-locally-content' },
         connection.element,
         handler.element,
         ...(mappings ? [mappings.element] : []),
+        socialHandler.element,
+        socialTrust.summary,
         create(
           'div',
           // The grid already spaces the sections.
@@ -669,18 +896,27 @@
         ),
       ),
     );
+    // Both stay up to date, and one of them is hidden.
+    const pages = { __proto__: null, settings, permissions: socialTrust.element };
+    const element = create(
+      'div',
+      { class: 'settings-layout', 'data-companion-settings': '' },
+      settings,
+      socialTrust.element,
+    );
     if (back) {
       // Without CreatorCrate's sidebar and header.
       element.style.width = '100%';
       element.style.maxWidth = '40rem';
-      element.prepend(
+      settings.prepend(
         create('header', { class: 'page-heading' }, back),
         create('h1', {}, TITLE),
       );
     }
-    const confirmations = [handler, mappings].flatMap((it) => (it ? [it.confirmation] : []));
+    const sections = [handler, mappings, socialHandler, socialTrust];
+    const confirmations = sections.flatMap((it) => (it ? [it.confirmation] : []));
     confirmations.push(confirmation);
-    return { element, reset, say: answer.say, handler, mappings, confirmations };
+    return { element, pages, reset, say: answer.say, handler, mappings, socialHandler, socialTrust, confirmations };
   }
 
   /** A dialog that only the user can confirm. `opener` gets the focus back. */
@@ -738,7 +974,8 @@
     return { dialog, open: openDialog, close: closeDialog };
   }
 
-  function show() {
+  /** `page` is from [`wantedPage`]. */
+  function show(page) {
     const main = document.getElementById('main-content');
     if (view || !main) return;
     contentAddress = address();
@@ -822,11 +1059,11 @@
     }
 
     const { title } = document;
-    document.title = `CreatorCrate — Settings — ${TITLE}`;
     undo.push(() => { document.title = title; });
     if (hasShell) setText('.app-section-title, .mobile-nav-section', `Settings — ${TITLE}`);
 
-    view = { ...content, main, undo, hideContent, resetting: false, closing: false };
+    view = { ...content, main, undo, hideContent, scrollY: 0, resetting: false, closing: false };
+    showPage(page);
     main.append(content.element);
     hideContent();
     document.body.append(...content.confirmations.map((it) => it.dialog));
@@ -840,6 +1077,35 @@
 
   function refreshWhenLoaded() {
     if (view) request('refresh');
+  }
+
+  function showPage(page) {
+    view.page = page;
+    view.closing = false;
+    view.pages.settings.hidden = page !== 'settings';
+    view.pages.permissions.hidden = page !== 'permissions';
+    const place = page === 'permissions' ? `${TITLE} — ${PERMISSIONS_TITLE}` : TITLE;
+    document.title = `CreatorCrate — Settings — ${place}`;
+  }
+
+  /** Changes between the two pages, once the address has changed. */
+  function switchPage(page) {
+    if (openConfirmation()) openConfirmation().close();
+    if (page === 'permissions') view.scrollY = window.scrollY;
+    showPage(page);
+    window.scrollTo({ top: page === 'permissions' ? 0 : view.scrollY, behavior: 'instant' });
+    const { heading, manage } = view.socialTrust;
+    // Back to the button that led there, which may be out of sight after a reload.
+    if (page === 'permissions') heading.focus({ preventScroll: true });
+    else manage.focus();
+  }
+
+  function openPermissions() {
+    if (view.page !== 'settings' || view.closing || view.resetting) return;
+    window.history.pushState({ [KEY]: true }, '', PERMISSIONS_HASH);
+    switchPage('permissions');
+    // A Social Poster window may have changed them since.
+    if (document.readyState === 'complete') request('refresh');
   }
 
   const openConfirmation = () => view?.confirmations.find((it) => it.dialog.open);
@@ -864,24 +1130,32 @@
     if (document.querySelector('dialog:modal')) return;
     const menu = document.querySelector('details.mobile-nav');
     if (menu) menu.open = false;
-    if (view) {
+    if (view?.page === 'permissions') {
+      close();
+    } else if (view) {
       view.main.focus({ preventScroll: true });
     } else if (document.getElementById('main-content')) {
       // Changing `location.hash` instead would send `popstate`.
       window.history.pushState({ [KEY]: true }, '', HASH);
-      show();
+      show('settings');
     } else {
       // Not a page of CreatorCrate's layout, for example an image.
       window.location.assign(`/${HASH}`);
     }
   }
 
+  /** Goes back from the permissions to the settings, or from there to CreatorCrate's page. */
   function close() {
     if (!view || view.closing || view.resetting) return;
     if (window.history.state?.[KEY]) {
-      // `popstate` hides the page.
+      // `popstate` hides the page or changes to the other.
       view.closing = true;
       window.history.back();
+      return;
+    }
+    if (view.page === 'permissions') {
+      window.history.replaceState(null, '', HASH);
+      switchPage('settings');
       return;
     }
     if (window.location.hash === HASH) window.history.replaceState(null, '', address());
@@ -990,18 +1264,21 @@
       case 'resetFailed': return resetFailed(asText(detail.message));
       case 'handler': return view?.handler.update(detail);
       case 'mappings': return view?.mappings?.update(detail);
+      case 'socialHandler': return view?.socialHandler.update(detail);
+      case 'socialTrust': return view?.socialTrust.update(detail);
       case 'linkFailed': return linkFailed(asText(detail.message));
       default: return undefined;
     }
   });
 
   window.addEventListener('popstate', (event) => {
-    const wanted = window.location.hash === HASH;
-    if (wanted === Boolean(view)) return;
+    const wanted = wantedPage();
+    if (wanted === (view?.page ?? null)) return;
     // Only this page has changed. CreatorCrate would load the list below it again.
     if (address() === contentAddress) event.stopImmediatePropagation();
-    if (wanted) show();
-    else hide();
+    if (!wanted) hide();
+    else if (view) switchPage(wanted);
+    else show(wanted);
   }, true);
 
   window.addEventListener('keydown', (event) => {
@@ -1062,10 +1339,10 @@
       view.main.focus();
     });
 
-    if (window.location.hash === HASH) {
+    if (wantedPage()) {
       // Reloaded, or reached through the history. A redirect to the login page keeps the
       // hash, but the user has to see the login form there.
-      if (document.querySelector('.app-sidebar')) show();
+      if (document.querySelector('.app-sidebar')) show(wantedPage());
       else window.history.replaceState(null, '', address());
     }
     if (openAtStart) open();

@@ -37,7 +37,6 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
     let view = webview.inner();
     let observer = Rc::new(observer);
     let page = Rc::new(Page::default());
-    SESSION.set(view.website_data_manager());
 
     // wry answers `decide-policy` first and thereby hides it from handlers connected later.
     let requests = observer.clone();
@@ -160,6 +159,11 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         true
     });
     Ok(())
+}
+
+/// Lets [`forget_session`] clear the session of this WebView.
+pub fn remember_session(webview: &PlatformWebview) {
+    SESSION.set(webview.inner().website_data_manager());
 }
 
 /// Tauri keeps WebKitGTK's network process, and with it the session cookies, until

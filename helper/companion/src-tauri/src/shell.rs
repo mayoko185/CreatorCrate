@@ -1,6 +1,7 @@
 //! Window management and the connection to the configured server.
 //!
-//! Either `main` or `setup` is visible, never both. `main` is only hidden during recovery,
+//! Either `main` or `setup` is visible, never both, next to any number of windows of Social
+//! Poster, which `social::window` manages. `main` is only hidden during recovery,
 //! because closing its WebView would end CreatorCrate's session cookies. It is replaced when
 //! the install URL changes.
 //!
@@ -11,12 +12,12 @@
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindow,
+    AppHandle, ExitRequestApi, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::oneshot;
@@ -38,6 +39,8 @@ use crate::paths::{DATA_DIR_VAR, Paths};
 use crate::platform::{self, Event};
 use crate::reset::{self, Leftover, SignOut};
 use crate::settings_entry::{Message, Request, SettingsEntry};
+use crate::social::{self, poster::SocialPoster};
+use crate::social::trust::TrustStore;
 
 const TITLE: &str = "CreatorCrate Companion";
 /// A host that drops packets can keep the WebView waiting for minutes.
@@ -45,6 +48,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// For a window to close and for WebKitGTK to clear its session. Both usually take
 /// milliseconds.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// For Social Poster to tell the server that its sessions are cancelled, and to close files.
+const SOCIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// `username:password` for [`login_probe`].
 const LOGIN_PROBE_VAR: &str = "CREATORCRATE_COMPANION_LOGIN_PROBE";
 
@@ -53,6 +58,17 @@ pub struct Shell {
     settings_entry: SettingsEntry,
     local_settings: LocalSettings,
     state: Mutex<State>,
+    ending: Mutex<Ending>,
+}
+
+/// Whether Companion is about to end. See [`exiting`].
+#[derive(Default)]
+enum Ending {
+    #[default]
+    No,
+    /// For Social Poster.
+    Waiting,
+    Now,
 }
 
 struct State {
@@ -166,6 +182,7 @@ impl Shell {
             paths,
             settings_entry: SettingsEntry::new(),
             local_settings: LocalSettings::from_environment(),
+            ending: Mutex::default(),
             state: Mutex::new(State {
                 origin,
                 config_unusable,
@@ -482,7 +499,8 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
         tauri::async_runtime::spawn_blocking(move || {
             let shell = app.state::<Shell>();
             let open_locally = app.state::<OpenLocally>();
-            shell.local_settings.perform(&origin, &open_locally, task, |message| {
+            let trust = app.state::<Arc<TrustStore>>();
+            shell.local_settings.perform(&origin, &open_locally, &trust, task, |message| {
                 if let Some(main) = app.get_webview_window(MAIN) {
                     let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
                 }
@@ -495,7 +513,12 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
 /// on a background thread.
 pub fn link_failed(app: &AppHandle, notice: Notice, external: bool) {
     if app.state::<Shell>().record_link_failure(notice, external) {
-        show_link_failure(app);
+        if [MAIN, SETUP].iter().any(|label| app.get_webview_window(label).is_some()) {
+            show_link_failure(app);
+        } else {
+            // It appears there once the page has loaded.
+            reopen(app);
+        }
     }
 }
 
@@ -560,6 +583,12 @@ async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetEr
         let _ = sender.send(());
     });
     let _ = shown.await;
+
+    let social_poster = app.state::<SocialPoster>().inner().clone();
+    let stopped = tauri::async_runtime::spawn_blocking(move || social_poster.stop_all(SOCIAL_TIMEOUT));
+    // Files that are still open are reported below.
+    let stopped = stopped.await.unwrap_or(false);
+    note(format_args!("reset: Social Poster stopped: {stopped}"));
 
     let mut session_ended = close_window(app, MAIN).await;
     if session_ended {
@@ -641,9 +670,21 @@ pub fn relaunched(app: &AppHandle, arguments: &[String]) {
         Some(link) => dispatch::deliver(app, Source::SecondLaunch, link),
         None => true,
     };
-    if show && let Some(window) = visible_window(app) {
-        bring_forward(&window);
+    if show {
+        match visible_window(app) {
+            Some(window) => bring_forward(&window),
+            None => reopen(app),
+        }
     }
+}
+
+/// Only windows of Social Poster are left, which keep Companion running. Does nothing while
+/// Companion is starting or connecting, because a window is about to appear then.
+fn reopen(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = connect(&app).await;
+    });
 }
 
 fn visible_window(app: &AppHandle) -> Option<WebviewWindow> {
@@ -661,7 +702,7 @@ fn bring_forward(window: &WebviewWindow) {
 
 /// The system may refuse to put a window in front of the one in use. Then its entry in the
 /// taskbar still stands out.
-fn call_attention(window: &WebviewWindow) {
+pub fn call_attention(window: &WebviewWindow) {
     bring_forward(window);
     let _ = window.request_user_attention(Some(UserAttentionType::Informational));
 }
@@ -714,9 +755,45 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     }
     if label == SETUP {
         // `main` may exist hidden and would keep the process running.
-        app.exit(0);
+        if social::has_windows(app) {
+            on_main_thread(app, |app| {
+                if let Some(main) = app.get_webview_window(MAIN) {
+                    let _ = main.destroy();
+                }
+            });
+        } else {
+            app.exit(0);
+        }
     }
     true
+}
+
+/// Companion is about to end. If Social Poster is still preparing something, this holds that up
+/// until its servers know that it is cancelled, for a few seconds at most.
+pub fn exiting(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+    // They don't exist yet if Companion couldn't start.
+    let (Some(shell), Some(social_poster)) =
+        (app.try_state::<Shell>(), app.try_state::<SocialPoster>())
+    else {
+        return;
+    };
+    let mut ending = shell.ending.lock().unwrap();
+    match *ending {
+        Ending::No if social_poster.is_active() => {
+            *ending = Ending::Waiting;
+            let (app, social_poster) = (app.clone(), social_poster.inner().clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                let stopped = social_poster.stop_all(SOCIAL_TIMEOUT);
+                note(format_args!("Social Poster stopped before the end: {stopped}"));
+                *app.state::<Shell>().ending.lock().unwrap() = Ending::Now;
+                app.exit(code.unwrap_or(0));
+            });
+        }
+        // Closing the last window asks again.
+        Ending::Waiting => {}
+        Ending::No | Ending::Now => return,
+    }
+    api.prevent_exit();
 }
 
 /// Ends the current connection attempt, if there is one.
@@ -990,6 +1067,7 @@ fn listen_for_shortcut(window: &WebviewWindow) {
 fn observe_loads(main: &WebviewWindow) -> tauri::Result<()> {
     let app = main.app_handle().clone();
     main.with_webview(move |webview| {
+        platform::remember_session(&webview);
         let observed = platform::observe(&webview, MainObserver(app.clone()));
         // Unobserved failures would leave the user on a blank page.
         if observed.is_err() {

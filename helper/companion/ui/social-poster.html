@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Social Poster</title>
+    <link rel="stylesheet" href="social-poster.css">
+    <script src="social-poster.js" type="module"></script>
+  </head>
+  <body>
+    <main>
+      <section id="preparing" class="center" aria-labelledby="preparing-title">
+        <h1 id="preparing-title" tabindex="-1">Preparing your post</h1>
+        <p class="server" hidden>From <bdi class="origin"></bdi></p>
+        <progress id="progress" aria-labelledby="step"></progress>
+        <p id="step" role="status"></p>
+        <div class="actions">
+          <button class="close secondary" type="button">Cancel</button>
+        </div>
+      </section>
+
+      <section id="trust-server" class="center" aria-labelledby="trust-server-title" hidden>
+        <h1 id="trust-server-title" tabindex="-1">Trust this server?</h1>
+        <p>A Social Poster link wants to get a post from this CreatorCrate server:</p>
+        <p class="subject"><bdi class="origin"></bdi></p>
+        <ul>
+          <li>If you trust it, Companion gets this post and its files from there, now and for every later link of this server.</li>
+          <li>Nothing has been sent to it yet. If you decline, nothing will be, and the link stays unused.</li>
+        </ul>
+        <p class="hint">Only trust your own server. You can change this later in Companion Settings.</p>
+        <div class="actions">
+          <button type="button" data-decision="allow_server">Trust this server</button>
+          <button class="secondary" type="button" data-decision="decline">Decline</button>
+        </div>
+      </section>
+
+      <section id="trust-projects" class="center" aria-labelledby="trust-projects-title" hidden>
+        <h1 id="trust-projects-title" tabindex="-1">Use the original files in your projects folder?</h1>
+        <p>The files of this post seem to be on this computer already, in a project inside this folder:</p>
+        <p class="subject"><bdi class="parent"></bdi></p>
+        <p>The server that asks for them:</p>
+        <p class="subject"><bdi class="origin"></bdi></p>
+        <ul>
+          <li>If you trust the projects folder, posts of this server can use everything in it. So Social Poster uses the original files of <strong>all projects inside this folder</strong> without asking for each one. Companion only reads them.</li>
+          <li>You can also allow only the project of this post: <bdi class="folder path"></bdi></li>
+          <li>Or Companion downloads temporary copies from the server instead.</li>
+        </ul>
+        <p class="hint">This is separate from trusting the server. You can change it later in Companion Settings.</p>
+        <div class="actions">
+          <button type="button" data-decision="allow_parent">Trust projects folder</button>
+          <button class="secondary" type="button" data-decision="allow_project">Allow only this project</button>
+          <button class="secondary" type="button" data-decision="decline">Download instead</button>
+        </div>
+      </section>
+
+      <section id="trust-folder" class="center" aria-labelledby="trust-folder-title" hidden>
+        <h1 id="trust-folder-title" tabindex="-1">Use the original files in this folder?</h1>
+        <p>The files of this post seem to be on this computer already, in the folder:</p>
+        <p class="subject"><bdi class="folder"></bdi></p>
+        <p>The server that asks for them:</p>
+        <p class="subject"><bdi class="origin"></bdi></p>
+        <ul>
+          <li>If you allow the folder, posts of this server can use the original files in it. Companion only reads them.</li>
+          <li>Otherwise Companion downloads temporary copies from the server instead.</li>
+        </ul>
+        <p class="hint">This is separate from trusting the server. You can change it later in Companion Settings.</p>
+        <div class="actions">
+          <button type="button" data-decision="allow_project">Allow this folder</button>
+          <button class="secondary" type="button" data-decision="decline">Download instead</button>
+        </div>
+      </section>
+
+      <section id="failed" class="center wide" aria-labelledby="failed-title" hidden>
+        <h1 id="failed-title" tabindex="-1">This post couldn’t be prepared</h1>
+        <p id="failed-summary" class="notice"></p>
+        <dl id="failed-details"></dl>
+        <label for="report">Report</label>
+        <textarea id="report" readonly rows="11" spellcheck="false" aria-describedby="report-hint"></textarea>
+        <p id="report-hint" class="hint">It contains no passwords, tokens or links that could be used by others.</p>
+        <div class="actions">
+          <button id="copy-report" type="button">Copy report</button>
+          <button class="close secondary" type="button">Close</button>
+          <span id="copy-report-status" class="feedback" role="status"></span>
+        </div>
+      </section>
+
+      <div id="publishing" hidden>
+        <header>
+          <h1 id="title" tabindex="-1"></h1>
+          <p class="meta">Release <span id="release"></span> · <bdi class="origin"></bdi></p>
+          <p id="posted-total" hidden></p>
+        </header>
+
+        <p id="finishing" class="notice" role="status">
+          Telling CreatorCrate that the post is ready…
+          <button class="close secondary small" type="button">Cancel</button>
+        </p>
+
+        <div id="work">
+          <section id="release-link" class="card" aria-labelledby="link-title">
+            <h2 id="link-title">Release link</h2>
+            <p id="link-hint" class="hint">The address of the published release. All platforms share it.</p>
+            <p class="current">In CreatorCrate: <bdi id="link-current"></bdi></p>
+            <input id="link-input" type="text" inputmode="url" placeholder="https://" autocomplete="off" autocapitalize="off" spellcheck="false" readonly aria-labelledby="link-title" aria-describedby="link-hint link-status">
+            <div id="link-conflict" class="notice" role="group" aria-labelledby="link-conflict-title" hidden>
+              <h3 id="link-conflict-title">There are two different links</h3>
+              <dl>
+                <dt>In CreatorCrate</dt>
+                <dd><bdi id="link-theirs"></bdi></dd>
+                <dt>Yours, not saved</dt>
+                <dd><bdi id="link-mine"></bdi></dd>
+              </dl>
+              <div class="actions">
+                <button id="link-use-theirs" class="secondary small" type="button">Use server link</button>
+                <button id="link-keep-mine" class="secondary small" type="button">Keep my link</button>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="link-save" class="small" type="button">Save</button>
+              <button id="link-discard" class="secondary small" type="button">Discard</button>
+              <button id="link-clear" class="secondary small" type="button">Clear link</button>
+              <button id="link-reload" class="secondary small" type="button">Reload</button>
+              <span id="link-status" class="feedback" role="status"></span>
+            </div>
+          </section>
+
+          <p id="posting-news" class="visually-hidden" role="status"></p>
+          <div id="tabs" role="tablist" aria-label="Platform"></div>
+          <div id="panels"></div>
+        </div>
+
+        <footer>
+          <p id="downloads-text"></p>
+          <button id="open-downloads" class="secondary small" type="button">Open staged folder</button>
+          <span id="downloads-status" class="feedback" role="status"></span>
+        </footer>
+      </div>
+    </main>
+
+    <template id="panel-template">
+      <div class="panel" role="tabpanel">
+        <section class="card texts" aria-label="Text"></section>
+        <section class="card posted">
+          <div class="toolbar">
+            <h2>Posting status</h2>
+            <span class="state badge"></span>
+            <button class="confirm small" type="button">Mark as posted</button>
+          </div>
+          <p class="hint"></p>
+          <p class="feedback"></p>
+        </section>
+        <section class="card files">
+          <div class="toolbar">
+            <h2>Files</h2>
+            <span class="count"></span>
+            <button class="select-all secondary small" type="button">Select all</button>
+            <button class="select-none secondary small" type="button">Clear</button>
+          </div>
+          <p class="guidance"></p>
+          <p class="drag-status feedback" role="status"></p>
+          <div class="list" role="listbox" aria-multiselectable="true"></div>
+        </section>
+      </div>
+    </template>
+
+    <template id="text-template">
+      <div class="text">
+        <div class="toolbar">
+          <label></label>
+          <button class="copy small" type="button"></button>
+          <span class="feedback" role="status"></span>
+        </div>
+        <textarea readonly spellcheck="false"></textarea>
+      </div>
+    </template>
+  </body>
+</html>

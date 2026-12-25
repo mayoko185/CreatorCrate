@@ -1,0 +1,575 @@
+:root {
+  color-scheme: light dark;
+  --background: #f4f4f6;
+  --card: #ffffff;
+  --text: #1c1d21;
+  --muted: #55575f;
+  --line: #d5d6dc;
+  --border: #7a7d87;
+  --field: #fafafb;
+  --accent: #2f54c8;
+  --on-accent: #ffffff;
+  --selected: #e6ecff;
+  --error: #a8201a;
+  --good: #17633a;
+  --notice: #fff3d6;
+}
+
+/* WebKitGTK before 2.46 can't choose colours in one place, so this repeats them. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #17181b;
+    --card: #202226;
+    --text: #f0f0f2;
+    --muted: #b3b5bd;
+    --line: #3b3e46;
+    --border: #8a8d97;
+    --field: #1a1b1f;
+    --accent: #a9bdff;
+    --on-accent: #10131c;
+    --selected: #2b3556;
+    --error: #ffb0a8;
+    --good: #93dcae;
+    --notice: #3a2f14;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 0.9375rem/1.5 system-ui, sans-serif;
+}
+
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+h1 {
+  font-size: 1.375rem;
+}
+
+h2,
+h3 {
+  font-size: 1rem;
+}
+
+h1:focus {
+  outline: none;
+}
+
+p,
+ul {
+  margin: 0;
+}
+
+ul {
+  padding-left: 1.25rem;
+}
+
+li + li {
+  margin-top: 0.375rem;
+}
+
+label {
+  font-weight: 600;
+}
+
+button {
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.375rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: transparent;
+  color: var(--accent);
+}
+
+button.small {
+  padding: 0.1875rem 0.625rem;
+  font-size: 0.875rem;
+}
+
+button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+input,
+textarea {
+  display: block;
+  width: 100%;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--field);
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+
+input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hint,
+.meta,
+.count,
+.guidance,
+footer {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.meta,
+.subject,
+#failed-details dd {
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--notice);
+}
+
+.actions,
+.toolbar,
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.feedback {
+  color: var(--good);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.feedback.neutral {
+  color: var(--muted);
+}
+
+.feedback.error {
+  color: var(--error);
+}
+
+.card {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+  background: var(--card);
+}
+
+/* Preparing, questions and errors */
+
+.center {
+  display: grid;
+  gap: 0.875rem;
+  max-width: 34rem;
+  margin: 8vh auto 0;
+  padding: 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+  background: var(--card);
+}
+
+.center.wide {
+  max-width: 44rem;
+  margin-top: 0;
+}
+
+/* Its three buttons fit in one row. */
+#trust-projects {
+  max-width: 38rem;
+}
+
+.center .actions {
+  margin-top: 0.5rem;
+}
+
+.subject {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--field);
+  font-weight: 600;
+  user-select: text;
+}
+
+.path {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.25rem 1rem;
+  margin: 0;
+}
+
+dt {
+  color: var(--muted);
+}
+
+dd {
+  margin: 0;
+}
+
+#report {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.8125rem;
+}
+
+/* Publishing */
+
+#publishing,
+#work,
+.panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+#finishing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+#posted-total {
+  margin-top: 0.25rem;
+  font-weight: 600;
+}
+
+#posted-total.complete {
+  color: var(--good);
+}
+
+#release-link,
+#link-conflict,
+.posted {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.625rem;
+}
+
+#release-link .hint {
+  margin-top: -0.375rem;
+}
+
+.current,
+#link-conflict dd {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.current bdi,
+#link-conflict dd {
+  font-weight: 600;
+}
+
+.posted .feedback:empty {
+  display: none;
+}
+
+.posted .confirm {
+  margin-left: auto;
+}
+
+.mark:empty {
+  display: none;
+}
+
+.mark {
+  margin-left: 0.5rem;
+  padding: 0 0.375rem;
+  border: 1px solid currentcolor;
+  border-radius: 1rem;
+  font-size: 0.75rem;
+}
+
+[data-state='posted'] {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+[data-state='uncertain'],
+[data-state='failed'] {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+#tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+[role='tab'] {
+  min-width: 6rem;
+  margin-bottom: -1px;
+  padding: 0.5rem 1rem;
+  border: 1px solid transparent;
+  border-bottom: 3px solid transparent;
+  border-radius: 0.375rem 0.375rem 0 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+[role='tab'][aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.texts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.text .toolbar {
+  margin-bottom: 0.375rem;
+}
+
+.files {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.files .count {
+  margin-right: auto;
+}
+
+.drag-status:empty {
+  display: none;
+}
+
+.list {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.file {
+  display: grid;
+  grid-template-columns: auto 5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--field);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.file[aria-selected='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+
+.file.unusable {
+  cursor: default;
+}
+
+/* Large enough to hit, and drawn here because a real checkbox can't be inside an option. */
+.check {
+  position: relative;
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 2px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--card);
+  cursor: pointer;
+}
+
+/* The area around it belongs to it as well. */
+.check::before {
+  position: absolute;
+  inset: -0.5rem;
+  content: '';
+}
+
+[aria-selected='true'] > .check {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+[aria-selected='true'] > .check::after {
+  position: absolute;
+  top: 0;
+  left: 0.3125rem;
+  width: 0.375rem;
+  height: 0.75rem;
+  border: solid var(--on-accent);
+  border-width: 0 2px 2px 0;
+  content: '';
+  transform: rotate(45deg);
+}
+
+.thumbnail {
+  display: grid;
+  place-items: center;
+  width: 5rem;
+  height: 5rem;
+  overflow: hidden;
+  border-radius: 0.25rem;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.25;
+  text-align: center;
+}
+
+.thumbnail {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.thumbnail img {
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
+}
+
+.thumbnail.symbol {
+  border: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.thumbnail.failed {
+  border: 1px dashed var(--border);
+}
+
+.thumbnail.unavailable {
+  border: 1px solid var(--error);
+  color: var(--error);
+}
+
+.about {
+  display: grid;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.details {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  justify-self: start;
+  padding: 0 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.badge.unavailable {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+@media (max-width: 30rem) {
+  main {
+    padding: 0.75rem;
+  }
+
+  .file {
+    grid-template-columns: auto 4rem minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  .thumbnail {
+    width: 4rem;
+    height: 4rem;
+  }
+}
+
+/* The system's own colours replace backgrounds, so these need another sign. */
+@media (forced-colors: active) {
+  .file[aria-selected='true'],
+  [role='tab'][aria-selected='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
+
+  .file:focus-visible,
+  [role='tab']:focus-visible {
+    outline: 3px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  [aria-selected='true'] > .check {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+
+  [aria-selected='true'] > .check::after {
+    border-color: HighlightText;
+  }
+
+  button[aria-disabled='true'] {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+}

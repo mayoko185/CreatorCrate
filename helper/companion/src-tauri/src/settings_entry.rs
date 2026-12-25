@@ -10,11 +10,14 @@ use serde::Serialize;
 use tauri::Url;
 
 use crate::guard;
-use crate::local_settings::{HandlerView, MappingChange, MappingsView, Task};
+use crate::local_settings::{
+    HandlerView, MappingChange, MappingsView, Task, TrustChange, TrustView,
+};
 use crate::open_locally::failure::Notice;
 use crate::open_locally::mappings::MappingText;
 use crate::open_locally::request::decode;
 use crate::origin::InstallOrigin;
+use crate::social::trust::FolderText;
 
 const SCRIPT: &str = include_str!("settings_entry.js");
 /// Never registered with the operating system. An `http` address wouldn't do, because
@@ -56,6 +59,8 @@ pub enum Message {
     ResetFailed { message: &'static str },
     Handler(HandlerView),
     Mappings(MappingsView),
+    SocialHandler(HandlerView),
+    SocialTrust(TrustView),
     /// An Open locally link didn't work.
     LinkFailed(Notice),
 }
@@ -132,13 +137,32 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
     let task = match (action, parameters.as_slice()) {
         ("reset", []) => return Some(Request::Reset),
         ("refresh", []) => {
-            let sections = vec![Task::Handler(None), Task::Mappings(None)];
+            let sections = vec![
+                Task::Handler(None),
+                Task::Mappings(None),
+                Task::SocialHandler(None),
+                Task::SocialTrust(None),
+            ];
             return Some(Request::Settings(sections));
         }
         ("handler-register", [seen]) => {
             let seen = serde_json::from_value(seen.as_str().into()).ok()?;
             Task::Handler(Some(seen))
         }
+        ("social-handler-register", [seen]) => {
+            let seen = serde_json::from_value(seen.as_str().into()).ok()?;
+            Task::SocialHandler(Some(seen))
+        }
+        ("social-server-remove", [server]) => {
+            Task::SocialTrust(Some(TrustChange::RemoveServer(server.clone())))
+        }
+        ("social-folder-remove", [server, folder]) => {
+            Task::SocialTrust(Some(TrustChange::RemoveFolder(FolderText {
+                server: server.clone(),
+                folder: folder.clone(),
+            })))
+        }
+        ("social-trust-clear", []) => Task::SocialTrust(Some(TrustChange::Clear)),
         ("mapping-add", [root, mount]) => {
             Task::Mappings(Some(MappingChange::Add(mapping(root, mount))))
         }
@@ -199,7 +223,12 @@ mod tests {
             (
                 "refresh",
                 "",
-                Request::Settings(vec![Task::Handler(None), Task::Mappings(None)]),
+                Request::Settings(vec![
+                    Task::Handler(None),
+                    Task::Mappings(None),
+                    Task::SocialHandler(None),
+                    Task::SocialTrust(None),
+                ]),
             ),
             (
                 "handler-register",
@@ -233,6 +262,33 @@ mod tests {
                 "mappings-clear",
                 "",
                 Request::Settings(vec![Task::Mappings(Some(MappingChange::Clear))]),
+            ),
+            (
+                "social-handler-register",
+                "&unregistered",
+                Request::Settings(vec![Task::SocialHandler(Some(HandlerStatus::Unregistered))]),
+            ),
+            (
+                "social-server-remove",
+                "&https%3A%2F%2Fcc.example",
+                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::RemoveServer(
+                    "https://cc.example".into(),
+                )))]),
+            ),
+            (
+                "social-folder-remove",
+                "&https%3A%2F%2Fcc.example&D%3A%5CGr%C3%B6%C3%9Fe",
+                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::RemoveFolder(
+                    FolderText {
+                        server: "https://cc.example".into(),
+                        folder: r"D:\Größe".into(),
+                    },
+                )))]),
+            ),
+            (
+                "social-trust-clear",
+                "",
+                Request::Settings(vec![Task::SocialTrust(Some(TrustChange::Clear))]),
             ),
         ] {
             assert_eq!(request(&entry, action, rest), Some(Ok(expected)), "{action}");
@@ -269,6 +325,16 @@ mod tests {
             ("mapping-remove", ""),
             ("mapping-remove", "&a&b"),
             ("mappings-clear", "&x"),
+            ("social-handler-register", ""),
+            ("social-handler-register", "&other"),
+            ("social-server-remove", ""),
+            ("social-server-remove", "&a&b"),
+            ("social-folder-remove", "&a"),
+            ("social-folder-remove", "&a&%FF"),
+            ("social-trust-clear", "&x"),
+            // The page can withdraw trust but never grant it.
+            ("social-server-add", "&https%3A%2F%2Fcc.example"),
+            ("social-folder-add", "&https%3A%2F%2Fcc.example&D%3A%5Ca"),
         ] {
             assert_eq!(request(&entry, action, rest), Some(Err(Malformed)), "{action} {rest}");
         }
@@ -483,6 +549,10 @@ mod tests {
                     "onUserClick(save, saveMapping);",
                     "onUserClick(clear, () => {",
                     "onUserClick(remove, () => removeMapping(entry));",
+                    "onUserClick(manage, onManage);",
+                    "onUserClick(clear, () => {",
+                    "onUserClick(remove, () => removeServer(server));",
+                    "onUserClick(remove, () => removeFolder(server, folder));",
                     "onUserClick(confirm, () => {",
                 ][..],
             ),
@@ -491,19 +561,28 @@ mod tests {
                 &[
                     "function request(action, ...parameters) {",
                     "request('refresh');",
-                    "request('handler-register', seen);",
+                    "request(action, seen);",
                     "if (replaced === null) request('mapping-add', root, mount);",
                     "else request('mapping-update', replaced, root, mount);",
                     "request('mapping-remove', entry.windowsRoot);",
                     "request('mappings-clear');",
+                    "request('social-server-remove', server);",
+                    "request('social-folder-remove', server, folder);",
+                    "request('social-trust-clear');",
                     "if (document.readyState === 'complete') request('refresh');",
                     "if (view) request('refresh');",
+                    "if (document.readyState === 'complete') request('refresh');",
                     "request('reset');",
                 ],
             ),
         ] {
             assert_eq!(uses(function), expected, "{function}");
         }
+        // `action` above is one of these two.
+        assert_eq!(
+            uses("action: '"),
+            ["action: 'handler-register',", "action: 'social-handler-register',"]
+        );
         assert!(SCRIPT.contains(
             "if (event.isTrusted && clicked === button) action();"
         ));
@@ -522,28 +601,76 @@ mod tests {
         assert_eq!(
             uses("isStatus("),
             [
-                "if (!isStatus(seen) || !HANDLERS[seen][3]) return;",
+                "if (!isStatus(seen) || !handlers[seen][3]) return;",
                 "status = isStatus(received) ? received : null;",
             ]
         );
         for (field, expected) in [
-            ("view.status", "const received = view.status;"),
-            ("view.program", "const registered = asText(view.program);"),
-            ("view.entries", "const received = copyEntries(view.entries);"),
-            ("view.problem", "const unusableText = asText(view.problem);"),
+            ("view.status", &["const received = view.status;"][..]),
+            ("view.program", &["const registered = asText(view.program);"]),
+            (
+                "view.entries",
+                &["const received = copyEntries(view.entries, 'windowsRoot', 'linuxMount');"],
+            ),
+            ("view.servers", &["const knownServers = copyServers(view.servers);"]),
+            (
+                "view.folders",
+                &["const knownFolders = copyEntries(view.folders, 'server', 'folder');"],
+            ),
+            ("view.problem", &["const unusableText = asText(view.problem);"; 2]),
         ] {
-            assert_eq!(uses(field), [expected], "{field}");
+            assert_eq!(uses(field), expected, "{field}");
         }
         for part in [
-            "const isStatus = (value) => typeof value === 'string' && hasOwn(HANDLERS, value);",
+            "const isStatus = (value) => typeof value === 'string' && hasOwn(handlers, value);",
             "const asText = (value) => (typeof value === 'string' ? value : '');",
-            "if (typeof windowsRoot === 'string' && typeof linuxMount === 'string') {",
-            "if (!isArray(received)) return copies;",
+            "const one = entry?.[first];",
+            "const other = entry?.[second];",
+            "if (typeof one === 'string' && typeof other === 'string') {",
+            "const server = asText(received[index]);",
         ] {
             assert_eq!(uses(part).len(), 1, "{part}");
         }
+        assert_eq!(uses("if (!isArray(received)) return copies;").len(), 2);
         // These would hand what was checked to functions of the page.
         for forbidden in ["JSON.", "entries.map(", "] = HANDLERS"] {
+            assert!(!SCRIPT.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    /// Rows that stay the same keep their element, and with it the keyboard focus. The texts
+    /// of a row never change, so its button always removes what the row shows.
+    #[test]
+    fn a_refresh_of_the_permissions_keeps_the_rows_that_are_still_there() {
+        for part in [
+            "const showServers = createRows(serverList, (server) => {",
+            "const showFolders = createRows(folderList, (server, folder) => {",
+            "let rows = { __proto__: null, length: 0 };",
+            "const next = { __proto__: null, length: 0 };",
+            "if (rows[other].server === server && rows[other].folder === folder) row = rows[other];",
+            "if (list.children[index] !== element) list.insertBefore(element, list.children[index] ?? null);",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        for list in ["serverList", "folderList"] {
+            assert!(!SCRIPT.contains(&format!("{list}.replaceChildren")), "{list}");
+        }
+    }
+
+    /// The permissions are a page inside CreatorCrate's page, like the settings themselves.
+    #[test]
+    fn the_permissions_have_a_page_of_their_own_below_the_settings() {
+        for part in [
+            "const HASH = '#companion-settings';",
+            "const PERMISSIONS_HASH = `${HASH}/social-permissions`;",
+            "window.history.pushState({ [KEY]: true }, '', PERMISSIONS_HASH);",
+            "const back = createButton('Back to Companion Settings');",
+            "else manage.focus();",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        // Never another window or document.
+        for forbidden in ["window.open(", "_blank", "<iframe", "'iframe'", "createHTMLDocument"] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
     }

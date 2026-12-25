@@ -1,9 +1,10 @@
-//! What Companion Settings in `main` shows about this computer and changes on it: the handler
-//! for Open locally links and, on Linux, the folder mappings.
+//! What Companion Settings in `main` shows about this computer and changes on it: the handlers
+//! for Open locally and Social Poster links, what the user allowed Social Poster and, on Linux,
+//! the folder mappings.
 //!
 //! The registry and files may answer slowly, so [`LocalSettings::perform`] must not run on
-//! the main thread. The page in `main` only learns what [`HandlerView`] and [`MappingsView`]
-//! contain.
+//! the main thread. The page in `main` only learns what [`HandlerView`], [`MappingsView`] and
+//! [`TrustView`] contain.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+use crate::activation::Kind;
 use crate::diagnostics::note;
 use crate::open_locally::OpenLocally;
 use crate::open_locally::handler::{Diagnostics, HandlerStatus, Store};
@@ -18,17 +20,22 @@ use crate::open_locally::mappings::{MappingError, MappingText};
 use crate::origin::InstallOrigin;
 use crate::paths::DATA_DIR_VAR;
 use crate::settings_entry::Message;
+use crate::social::trust::{FolderText, TrustError, TrustStore};
 
 /// A directory that stands in for the handler registration while testing the user interface.
-/// Also makes the folder mappings available on Windows.
+/// Also makes the folder mappings available on Windows, and stands in for the registry that the
+/// permissions of the older helper are imported from.
 const STAND_IN_VAR: &str = "CREATORCRATE_COMPANION_TEST_HANDLER_STORE";
 
-/// One of the two sections, with what the user asked to change. `None` only reads it.
+/// One of the sections, with what the user asked to change. `None` only reads it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Task {
     /// Makes Companion the handler if the current one still is what the user saw.
     Handler(Option<HandlerStatus>),
     Mappings(Option<MappingChange>),
+    /// Like [`Self::Handler`], for Social Poster links.
+    SocialHandler(Option<HandlerStatus>),
+    SocialTrust(Option<TrustChange>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +53,15 @@ pub enum MappingChange {
     Clear,
 }
 
+/// Trust can only be withdrawn here. Social Poster asks for it when it is needed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrustChange {
+    RemoveServer(String),
+    RemoveFolder(FolderText),
+    /// The only way on if the saved permissions can't be read.
+    Clear,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct HandlerView {
     /// `None` if it can't be told.
@@ -59,6 +75,15 @@ pub struct HandlerView {
 pub struct MappingsView {
     entries: Vec<MappingText>,
     /// Why the saved mappings can't be used.
+    problem: Option<&'static str>,
+    result: Option<Outcome>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TrustView {
+    servers: Vec<String>,
+    folders: Vec<FolderText>,
+    /// Why the saved permissions can't be used.
     problem: Option<&'static str>,
     result: Option<Outcome>,
 }
@@ -118,6 +143,33 @@ pub struct LocalSettings {
     /// for each section, so that neither waits for the other.
     handler: Mutex<()>,
     mappings: Mutex<()>,
+    social_handler: Mutex<()>,
+    social_trust: Mutex<()>,
+}
+
+/// Whether something was asked to stand in for the registry, independent of the server.
+pub enum StandIn {
+    None,
+    Directory(PathBuf),
+    /// Then nothing may be read or changed.
+    Unusable,
+}
+
+impl StandIn {
+    /// Needs a debug build and an isolated data directory.
+    fn new(directory: Option<&OsString>, isolated: bool) -> Self {
+        match directory.map(PathBuf::from) {
+            None => Self::None,
+            Some(it) if cfg!(debug_assertions) && isolated && it.is_absolute() => Self::Directory(it),
+            Some(_) => Self::Unusable,
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn stand_in() -> StandIn {
+    let directory = std::env::var_os(STAND_IN_VAR);
+    StandIn::new(directory.as_ref(), std::env::var_os(DATA_DIR_VAR).is_some())
 }
 
 impl LocalSettings {
@@ -134,6 +186,8 @@ impl LocalSettings {
             isolated,
             handler: Mutex::default(),
             mappings: Mutex::default(),
+            social_handler: Mutex::default(),
+            social_trust: Mutex::default(),
         }
     }
 
@@ -141,18 +195,10 @@ impl LocalSettings {
     /// computer, like the login probe. If any of them is missing, the real registration isn't
     /// used either.
     fn store(&self, origin: &InstallOrigin) -> Store {
-        let Some(directory) = &self.stand_in else {
-            return Store::CurrentUser;
-        };
-        let directory = PathBuf::from(directory);
-        if cfg!(debug_assertions)
-            && self.isolated
-            && origin.is_loopback()
-            && directory.is_absolute()
-        {
-            Store::StandIn(directory)
-        } else {
-            Store::Refused
+        match StandIn::new(self.stand_in.as_ref(), self.isolated) {
+            StandIn::None => Store::CurrentUser,
+            StandIn::Directory(directory) if origin.is_loopback() => Store::StandIn(directory),
+            StandIn::Directory(_) | StandIn::Unusable => Store::Refused,
         }
     }
 
@@ -166,13 +212,23 @@ impl LocalSettings {
         &self,
         origin: &InstallOrigin,
         open_locally: &OpenLocally,
+        trust: &TrustStore,
         task: Task,
         show: impl FnOnce(Message),
     ) {
         match task {
             Task::Handler(seen) => {
                 let _latest = self.handler.lock().unwrap();
-                show(Message::Handler(handler(&self.store(origin), seen)));
+                show(Message::Handler(handler(&self.store(origin), Kind::OpenLocally, seen)));
+            }
+            Task::SocialHandler(seen) => {
+                let _latest = self.social_handler.lock().unwrap();
+                let view = handler(&self.store(origin), Kind::SocialPoster, seen);
+                show(Message::SocialHandler(view));
+            }
+            Task::SocialTrust(change) => {
+                let _latest = self.social_trust.lock().unwrap();
+                show(Message::SocialTrust(social_trust(trust, change)));
             }
             Task::Mappings(change) if self.offers_mappings(origin) => {
                 let _latest = self.mappings.lock().unwrap();
@@ -183,21 +239,31 @@ impl LocalSettings {
     }
 }
 
-fn handler(store: &Store, seen: Option<HandlerStatus>) -> HandlerView {
-    let handler = match store.handler() {
+fn handler(store: &Store, kind: Kind, seen: Option<HandlerStatus>) -> HandlerView {
+    let [unavailable, registered_text] = match kind {
+        Kind::OpenLocally => [
+            "Companion couldn’t read which app opens Open locally links, so nothing was changed.",
+            "Companion now opens Open locally links on this computer.",
+        ],
+        Kind::SocialPoster => [
+            "Companion couldn’t read which app opens Social Poster links, so nothing was changed.",
+            "Companion now opens Social Poster links on this computer.",
+        ],
+    };
+    let handler = match store.handler(kind) {
         Ok(handler) => handler,
         Err(error) => {
             note(format_args!("handler unavailable: {:?}", error.kind()));
             return HandlerView {
                 status: None,
                 program: None,
-                result: seen.map(|_| Outcome::failure(UNAVAILABLE)),
+                result: seen.map(|_| Outcome::failure(unavailable)),
             };
         }
     };
     let mut current = handler.inspect();
     let result = seen.map(|seen| match &current {
-        Err(_) => Outcome::failure(UNAVAILABLE),
+        Err(_) => Outcome::failure(unavailable),
         // The user agreed to replace something else.
         Ok(found) if found.status != seen => Outcome::failure(
             "The registration has changed in the meantime, so Companion left it alone. Check the status, then try again.",
@@ -212,7 +278,7 @@ fn handler(store: &Store, seen: Option<HandlerStatus>) -> HandlerView {
             current = registered.or_else(|_| handler.inspect());
             match &current {
                 Ok(now) if complete && now.status == HandlerStatus::CompanionCurrent => {
-                    Outcome::success("Companion now opens Open locally links on this computer.")
+                    Outcome::success(registered_text)
                 }
                 _ if complete => Outcome::failure(
                     "Companion is registered, but another registration still takes precedence.",
@@ -226,19 +292,17 @@ fn handler(store: &Store, seen: Option<HandlerStatus>) -> HandlerView {
     let current = current
         .inspect_err(|error| note(format_args!("handler not readable: {:?}", error.kind())))
         .ok();
-    note(format_args!(
-        "handler for Open locally links: {:?}",
-        current.as_ref().map(|current| current.status)
-    ));
+    let status = current.as_ref().map(|current| current.status);
+    match kind {
+        Kind::OpenLocally => note(format_args!("handler for Open locally links: {status:?}")),
+        Kind::SocialPoster => note(format_args!("handler for Social Poster links: {status:?}")),
+    }
     HandlerView {
-        status: current.as_ref().map(|current| current.status),
+        status,
         program: current.as_ref().and_then(program_name),
         result,
     }
 }
-
-const UNAVAILABLE: &str =
-    "Companion couldn’t read which app opens Open locally links, so nothing was changed.";
 
 fn program_name(diagnostics: &Diagnostics) -> Option<String> {
     let program = diagnostics.program.as_deref()?;
@@ -282,6 +346,35 @@ fn mappings(open_locally: &OpenLocally, change: Option<MappingChange>) -> Mappin
     }
 }
 
+fn social_trust(trust: &TrustStore, change: Option<TrustChange>) -> TrustView {
+    let result = change.map(|change| {
+        let (changed, text) = match change {
+            TrustChange::RemoveServer(server) => (
+                trust.remove_server(&server),
+                "Server removed. Social Poster asks again before it uses this server.",
+            ),
+            TrustChange::RemoveFolder(entry) => (
+                trust.remove_folder(&entry),
+                "Folder removed. Social Poster asks again before it uses files in it.",
+            ),
+            TrustChange::Clear => (trust.clear(), "All Social Poster permissions cleared."),
+        };
+        let failed = |error: TrustError| Outcome::failure(error.message());
+        changed.map_or_else(failed, |()| Outcome::success(text))
+    });
+    let (lists, problem) = match trust.list() {
+        Ok(lists) => (lists, None),
+        Err(error) => (Default::default(), Some(error.message())),
+    };
+    let (servers, folders) = lists;
+    TrustView {
+        servers,
+        folders,
+        problem,
+        result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -292,6 +385,7 @@ mod tests {
 
     use super::*;
     use crate::diagnostics::logged;
+    use crate::social::trust::tests::store as trust_store;
     use crate::test_dir::TempDir;
 
     fn origin() -> InstallOrigin {
@@ -301,6 +395,7 @@ mod tests {
     struct Setup {
         settings: LocalSettings,
         open_locally: OpenLocally,
+        trust: TrustStore,
         store: PathBuf,
         dir: TempDir,
     }
@@ -311,6 +406,7 @@ mod tests {
         Setup {
             settings: LocalSettings::new(Some(store.clone().into()), true),
             open_locally: OpenLocally::new(dir.paths()),
+            trust: trust_store(&dir),
             store,
             dir,
         }
@@ -320,8 +416,22 @@ mod tests {
         fn perform(&self, task: Task) -> Option<Message> {
             let mut shown = None;
             self.settings
-                .perform(&origin(), &self.open_locally, task, |message| shown = Some(message));
+                .perform(&origin(), &self.open_locally, &self.trust, task, |message| shown = Some(message));
             shown
+        }
+
+        fn social_handler(&self, seen: Option<HandlerStatus>) -> HandlerView {
+            match self.perform(Task::SocialHandler(seen)) {
+                Some(Message::SocialHandler(view)) => view,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn trust(&self, change: Option<TrustChange>) -> TrustView {
+            match self.perform(Task::SocialTrust(change)) {
+                Some(Message::SocialTrust(view)) => view,
+                other => panic!("{other:?}"),
+            }
         }
 
         fn handler(&self, seen: Option<HandlerStatus>) -> HandlerView {
@@ -396,12 +506,12 @@ mod tests {
             store(Some("".into()), true, local),
         ] {
             assert_eq!(refused, Store::Refused);
-            assert!(refused.handler().is_err());
+            assert!(refused.handler(Kind::OpenLocally).is_err());
         }
         for isolated in [false, true] {
             assert_eq!(store(None, isolated, local), Store::CurrentUser);
         }
-        assert!(Store::CurrentUser.handler().is_err(), "tests must not reach it");
+        assert!(Store::CurrentUser.handler(Kind::SocialPoster).is_err(), "tests must not reach it");
     }
 
     #[test]
@@ -413,7 +523,7 @@ mod tests {
 
         let change = MappingChange::Add(text(r"D:\A", "/a"));
         let mut shown = 0;
-        plain.perform(&origin(), &setup.open_locally, Task::Mappings(Some(change)), |_| {
+        plain.perform(&origin(), &setup.open_locally, &setup.trust, Task::Mappings(Some(change)), |_| {
             shown += 1;
         });
         let expected = usize::from(cfg!(target_os = "linux"));
@@ -534,6 +644,7 @@ mod tests {
                 setup.settings.perform(
                     &origin(),
                     &setup.open_locally,
+                    &setup.trust,
                     Task::Handler(None),
                     |_| {
                         started.send(()).unwrap();
@@ -546,5 +657,135 @@ mod tests {
             assert_eq!(view.entries.len(), 1);
             release.send(()).unwrap();
         });
+    }
+
+    #[test]
+    fn each_protocol_is_registered_for_itself() {
+        let setup = setup("settings-social-handler");
+        assert_eq!(setup.social_handler(None).status, Some(Unregistered));
+        let registered = setup.social_handler(Some(Unregistered));
+        assert_eq!(registered.status, Some(CompanionCurrent));
+        assert_eq!(
+            registered.result,
+            Some(Outcome::success("Companion now opens Social Poster links on this computer."))
+        );
+        assert_eq!(setup.handler(None).status, Some(Unregistered));
+        // What the user saw has changed.
+        let refused = setup.social_handler(Some(OtherHandler)).result.unwrap();
+        assert!(!refused.ok);
+    }
+
+    #[test]
+    fn social_poster_permissions_are_shown_and_withdrawn() {
+        let setup = setup("settings-social-trust");
+        let empty = TrustView {
+            servers: vec![],
+            folders: vec![],
+            problem: None,
+            result: None,
+        };
+        assert_eq!(setup.trust(None), empty);
+        let file = setup.dir.paths().social_trust();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"schemaVersion":1,"servers":["https://a.example","https://b.example"],"mediaFolders":[{"server":"https://a.example","windowsFolder":"D:\\Projects\\Größe"}]}"#,
+        )
+        .unwrap();
+        let entry = FolderText {
+            server: "https://a.example".into(),
+            folder: r"D:\Projects\Größe".into(),
+        };
+        let shown = setup.trust(None);
+        assert_eq!(shown.servers, ["https://a.example", "https://b.example"]);
+        assert_eq!(shown.folders, [entry]);
+
+        let entry = shown.folders.into_iter().next().unwrap();
+        let removed = setup.trust(Some(TrustChange::RemoveFolder(entry.clone())));
+        assert!(removed.result.unwrap().ok && removed.folders.is_empty());
+        let again = setup.trust(Some(TrustChange::RemoveFolder(entry)));
+        assert_eq!(again.result, Some(Outcome::failure("This entry no longer exists.")));
+        let removed = setup.trust(Some(TrustChange::RemoveServer("https://a.example".into())));
+        assert_eq!(removed.servers, ["https://b.example"]);
+
+        fs::write(&file, "{").unwrap();
+        let unusable = setup.trust(None);
+        assert!(unusable.problem.is_some() && unusable.servers.is_empty());
+        let cleared = setup.trust(Some(TrustChange::Clear));
+        assert!(cleared.result.unwrap().ok && cleared.problem.is_none());
+        assert!(!file.exists());
+    }
+
+    /// The whole way from a click in Companion Settings to the saved permissions.
+    #[test]
+    fn a_changed_mapping_withdraws_the_trust_that_it_led_to() {
+        use crate::open_locally::windows_path::WindowsPath;
+        use crate::social::trust::{Folder, tests::server};
+
+        let mut setup = setup("settings-mapping-trust");
+        let (_, trust) = crate::social::new(&setup.dir.paths(), &setup.open_locally);
+        let own = server("https://a.example");
+        let mapping = |mount: &str| MappingText {
+            windows_root: r"D:\Projects".into(),
+            linux_mount: mount.into(),
+        };
+        let folder = |windows: &str, mounted: &str| Folder {
+            windows: WindowsPath::parse(windows).unwrap(),
+            mounted: Some(mounted.into()),
+        };
+        let (a, b) = (folder(r"D:\Projects\A", "/mnt/p/A"), folder(r"E:\Other\B", "/mnt/o/B"));
+        setup.open_locally.add_mapping(&mapping("/mnt/p")).unwrap();
+        for change in [
+            MappingChange::Update {
+                windows_root: r"D:\Projects".into(),
+                mapping: mapping("/mnt/elsewhere"),
+            },
+            MappingChange::Remove {
+                windows_root: r"D:\Projects".into(),
+            },
+        ] {
+            trust.trust_folder(&own, &a).unwrap();
+            trust.trust_folder(&own, &b).unwrap();
+            assert!(setup.mappings(Some(change)).result.unwrap().ok);
+            assert!(!trust.trusts_folder(&own, &a));
+            assert!(trust.trusts_folder(&own, &b), "found through another mapping");
+        }
+        trust.trust_folder(&own, &a).unwrap();
+        assert!(setup.mappings(Some(MappingChange::Clear)).result.unwrap().ok);
+        assert_eq!(trust.list().unwrap().1, []);
+
+        // The folder of all projects is the mapped folder itself.
+        let projects = folder(r"D:\Projects", "/mnt/p");
+        for change in [
+            MappingChange::Update {
+                windows_root: r"D:\Projects".into(),
+                mapping: mapping("/mnt/elsewhere"),
+            },
+            MappingChange::Remove {
+                windows_root: r"D:\Projects".into(),
+            },
+        ] {
+            let _ = setup.open_locally.remove_mapping(r"D:\Projects");
+            setup.open_locally.add_mapping(&mapping("/mnt/p")).unwrap();
+            trust.trust_folder(&own, &projects).unwrap();
+            trust.trust_folder(&own, &b).unwrap();
+            assert!(setup.mappings(Some(change)).result.unwrap().ok);
+            let left: Vec<_> = trust.list().unwrap().1.into_iter().map(|it| it.folder).collect();
+            assert_eq!(left, ["/mnt/o/B"]);
+        }
+        trust.forget_mounted(None).unwrap();
+
+        // If the trust can't be withdrawn, the mapping has to stay.
+        setup.open_locally.add_mapping(&mapping("/mnt/p")).unwrap();
+        trust.trust_folder(&own, &a).unwrap();
+        let blocked = setup.dir.paths().social_trust();
+        let temporary = blocked.with_file_name(format!("social-trust.json.{}.tmp", std::process::id()));
+        fs::create_dir_all(temporary.join("occupied")).unwrap();
+        let refused = setup.mappings(Some(MappingChange::Remove {
+            windows_root: r"D:\Projects".into(),
+        }));
+        assert!(!refused.result.unwrap().ok);
+        assert_eq!(refused.entries.len(), 1);
+        setup.settings = LocalSettings::new(None, false);
     }
 }

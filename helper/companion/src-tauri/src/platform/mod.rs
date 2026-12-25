@@ -1,4 +1,5 @@
-//! Reports what happens to the top-level page in `main`.
+//! Reports what happens to the top-level page in `main`, and in the windows of Social Poster,
+//! which only use it to refuse every other page.
 //!
 //! Tauri's own events leave out what Companion needs: which page a navigation came from,
 //! whether a server redirected it, its HTTP method and how it ended. Each platform module
@@ -9,8 +10,9 @@
 //! `on_settings_shortcut` calls back when Ctrl+, is pressed while the WebView has keyboard
 //! focus. The page never receives that key.
 //!
-//! `forget_session` clears what `main` left in memory after it closed. It must run on the
-//! main thread, and calls back with whether nothing is left.
+//! `forget_session` clears what `main` left in memory after it closed, if `remember_session`
+//! was called for it. Both must run on the main thread. The first calls back with whether
+//! nothing is left.
 
 use tauri::Url;
 
@@ -23,9 +25,9 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{forget_session, observe, on_settings_shortcut};
+pub use linux::{forget_session, observe, on_settings_shortcut, remember_session};
 #[cfg(windows)]
-pub use windows::{forget_session, observe, on_settings_shortcut};
+pub use windows::{forget_session, observe, on_settings_shortcut, remember_session};
 
 /// Events arrive on the main thread, inside a WebView event handler.
 pub enum Event {

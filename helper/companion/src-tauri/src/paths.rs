@@ -78,12 +78,16 @@ impl Paths {
         self.config_directory().join("reset-unfinished")
     }
 
-    /// Reserved for the import of the servers trusted by the older Windows helper: it will
-    /// exist once that import is complete.
+    /// The servers and folders that the user allowed Social Poster to use.
+    pub fn social_trust(&self) -> PathBuf {
+        self.config_directory().join("social-trust.json")
+    }
+
+    /// Exists once the permissions of the older Windows helper have been imported.
     ///
-    /// A reset must keep it. Otherwise the next setup would import the old servers again,
-    /// although the user has just reset Companion.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the import doesn't exist yet"))]
+    /// A reset must keep it. Otherwise the next launch would import them again, although the
+    /// user has just reset Companion.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn legacy_import_marker(&self) -> PathBuf {
         self.config_directory()
             .join("legacy-windows-trust-import-completed")
@@ -103,6 +107,12 @@ impl Paths {
         self.root.join("webview").join("local")
     }
 
+    /// Files that Social Poster downloaded, in one directory for each session. Nothing else
+    /// may be stored here, because whatever is here gets deleted.
+    pub fn social_staging(&self) -> PathBuf {
+        self.root.join("social-staging")
+    }
+
     pub fn create_config_directory(&self) -> io::Result<()> {
         create_private(&self.config_directory())
     }
@@ -117,7 +127,7 @@ impl Paths {
 
 /// Session cookies live below these directories, so other users must not read them.
 /// Windows already restricts the local application data directory.
-fn create_private(path: &Path) -> io::Result<()> {
+pub fn create_private(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -175,6 +185,8 @@ mod tests {
         for path in [
             paths.config_file(),
             paths.open_locally_mappings(),
+            paths.social_trust(),
+            paths.social_staging(),
             paths.reset_marker(),
             paths.legacy_import_marker(),
         ] {

@@ -151,6 +151,9 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
     }
 }
 
+/// Nothing to do, see [`forget_session`].
+pub fn remember_session(_: &PlatformWebview) {}
+
 /// WebView2 keeps the session in a process of its own that ends with the window, and holds
 /// its files open until then. Deleting them is therefore enough.
 pub fn forget_session(done: impl FnOnce(bool) + Send + 'static) {

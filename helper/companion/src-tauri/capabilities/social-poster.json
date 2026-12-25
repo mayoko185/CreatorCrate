@@ -1,0 +1,24 @@
+{
+  "identifier": "social-poster",
+  "description": "Local windows of Social Poster, one for each session. Every command works only on the session of the window that calls it.",
+  "local": true,
+  "windows": ["social-*"],
+  "permissions": [
+    "allow-get-social-view",
+    "allow-confirm-social-view",
+    "allow-answer-social-question",
+    "allow-close-social-window",
+    "allow-copy-social-text",
+    "allow-copy-social-report",
+    "allow-get-social-preview",
+    "allow-arm-social-drag",
+    "allow-start-social-drag",
+    "allow-open-social-downloads",
+    "allow-load-social-release-link",
+    "allow-save-social-release-link",
+    "allow-resolve-social-link-conflict",
+    "allow-check-social-posting",
+    "allow-confirm-social-posted",
+    "allow-retry-social-confirmation"
+  ]
+}

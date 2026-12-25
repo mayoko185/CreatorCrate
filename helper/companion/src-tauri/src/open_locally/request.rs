@@ -107,7 +107,7 @@ fn hex(digit: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activation::Rejection;
+    use crate::activation::{Kind, Rejection};
 
     fn parse(query: &str) -> Result<Request, LinkError> {
         let link = format!("creatorcrate-open://open?{query}");
@@ -213,7 +213,7 @@ mod tests {
         for end in ["#", "#x", " ", "\0", "\n", "\u{7f}", "é"] {
             assert_eq!(
                 Activation::parse(&format!("creatorcrate-open://open?{QUERY}{end}")),
-                Err(Rejection::Malformed),
+                Err(Rejection::Malformed(Kind::OpenLocally)),
                 "{end:?}"
             );
         }

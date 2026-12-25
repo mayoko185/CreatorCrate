@@ -15,8 +15,7 @@ use super::windows_path::{WindowsPath, same_name};
 /// On Windows the path is used as it is.
 #[cfg(windows)]
 pub fn on_windows(path: &WindowsPath, mode: Mode) -> Result<PathBuf, Failure> {
-    // Windows drops these characters, which would open something with another name.
-    if path.segments().iter().any(|name| name.ends_with(['.', ' '])) {
+    if path.is_ambiguous() {
         return Err(Failure::AmbiguousPath);
     }
     let target = PathBuf::from(path.to_string());
@@ -112,7 +111,7 @@ fn classify(error: &io::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_dir::TempDir;
+    use crate::test_dir::{TempDir, link_folder};
 
     fn names(path: &str) -> Vec<String> {
         path.split('/').filter(|name| !name.is_empty()).map(str::to_owned).collect()
@@ -127,22 +126,6 @@ mod tests {
         fs::write(mount.join("Item/Final.png"), "x").unwrap();
         fs::write(outside.join("secret.txt"), "x").unwrap();
         (mount, outside)
-    }
-
-    /// A junction on Windows, because symbolic links need special rights there.
-    fn link_folder(target: &Path, link: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).unwrap();
-        #[cfg(windows)]
-        {
-            let status = std::process::Command::new("cmd")
-                .args(["/d", "/c", "mklink", "/J"])
-                .args([link, target])
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
     }
 
     #[cfg(windows)]

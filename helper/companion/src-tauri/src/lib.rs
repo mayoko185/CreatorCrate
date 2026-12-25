@@ -15,10 +15,23 @@ mod platform;
 mod reset;
 mod settings_entry;
 mod shell;
+mod social;
 #[cfg(test)]
 mod test_dir;
 
-use tauri::{Manager, WindowEvent};
+// `#[implement]` from the `windows` crate generates paths into `windows_core`, which isn't a
+// direct dependency. This lets them resolve to the imports below.
+#[cfg(windows)]
+extern crate self as windows_core;
+#[cfg(windows)]
+use windows::core::{
+    AsImpl, ComObject, ComObjectInner, ComObjectInterface, DYNAMIC_CAST_IID, GUID, HRESULT,
+    IInspectable, IInspectable_Vtbl, IUnknown, IUnknownImpl, Interface, InterfaceRef,
+    StaticComObject, imp,
+};
+
+use tauri::ipc::Invoke;
+use tauri::{Manager, RunEvent, WindowEvent};
 
 use activation::Activations;
 use open_locally::OpenLocally;
@@ -36,12 +49,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }))
         // A second launch can call the plugin before `setup` has run.
         .manage(Activations::default())
-        .invoke_handler(tauri::generate_handler![
-            commands::get_setup_state,
-            commands::save_install_url,
-            commands::retry_connection,
-            commands::reset_app,
-        ])
+        .invoke_handler(commands())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
                 && !shell::closing(window.app_handle(), window.label())
@@ -51,7 +59,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .setup(move |app| {
             paths.create()?;
-            app.manage(OpenLocally::new(paths.clone()));
+            let open_locally = OpenLocally::new(paths.clone());
+            let (social_poster, trust) = social::new(&paths, &open_locally);
+            // Before a link can ask whether its server is trusted.
+            let imported = trust.clone();
+            tauri::async_runtime::spawn_blocking(move || imported.prepare());
+            social::add_windows(app.handle(), &social_poster, &paths);
+            app.manage(open_locally);
+            app.manage(social_poster);
+            app.manage(trust);
             app.manage(Shell::new(paths));
             let handle = app.handle().clone();
             app.state::<OpenLocally>()
@@ -65,8 +81,43 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             shell::start(app.handle(), &arguments)?;
             Ok(())
         })
-        .run(tauri::generate_context!())?;
+        .build(context())?
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { code, api, .. } = event {
+                shell::exiting(app, code, &api);
+            }
+        });
     Ok(())
+}
+
+/// Every command checks for itself which window calls it.
+fn commands() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        commands::get_setup_state,
+        commands::save_install_url,
+        commands::retry_connection,
+        commands::reset_app,
+        social::commands::get_social_view,
+        social::commands::confirm_social_view,
+        social::commands::answer_social_question,
+        social::commands::close_social_window,
+        social::commands::copy_social_text,
+        social::commands::copy_social_report,
+        social::commands::get_social_preview,
+        social::commands::arm_social_drag,
+        social::commands::start_social_drag,
+        social::commands::open_social_downloads,
+        social::commands::load_social_release_link,
+        social::commands::save_social_release_link,
+        social::commands::resolve_social_link_conflict,
+        social::commands::check_social_posting,
+        social::commands::confirm_social_posted,
+        social::commands::retry_social_confirmation,
+    ]
+}
+
+fn context() -> tauri::Context {
+    tauri::generate_context!()
 }
 
 #[cfg(test)]
@@ -75,20 +126,38 @@ mod tests {
 
     use super::guard::{MAIN, SETUP};
 
-    const COMMANDS: [&str; 4] = [
-        "get_setup_state",
-        "save_install_url",
-        "retry_connection",
-        "reset_app",
+    /// Every session has one like it.
+    const SOCIAL: &str = "social-0123456789abcdef0123456789abcdef";
+    const COMMANDS: [(&str, &str); 20] = [
+        (SETUP, "get_setup_state"),
+        (SETUP, "save_install_url"),
+        (SETUP, "retry_connection"),
+        (SETUP, "reset_app"),
+        (SOCIAL, "get_social_view"),
+        (SOCIAL, "confirm_social_view"),
+        (SOCIAL, "answer_social_question"),
+        (SOCIAL, "close_social_window"),
+        (SOCIAL, "copy_social_text"),
+        (SOCIAL, "copy_social_report"),
+        (SOCIAL, "get_social_preview"),
+        (SOCIAL, "arm_social_drag"),
+        (SOCIAL, "start_social_drag"),
+        (SOCIAL, "open_social_downloads"),
+        (SOCIAL, "load_social_release_link"),
+        (SOCIAL, "save_social_release_link"),
+        (SOCIAL, "resolve_social_link_conflict"),
+        (SOCIAL, "check_social_posting"),
+        (SOCIAL, "confirm_social_posted"),
+        (SOCIAL, "retry_social_confirmation"),
     ];
     /// The last one belonged to a window that no longer exists.
-    const LABELS: [&str; 3] = [MAIN, SETUP, "settings"];
+    const LABELS: [&str; 6] = [MAIN, SETUP, SOCIAL, "settings", "social", "main-social-1"];
 
     /// Resolves access exactly as Tauri does for an incoming call, from the capabilities
     /// compiled into the application.
     #[test]
-    fn capabilities_grant_commands_only_to_setup() {
-        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    fn capabilities_grant_commands_only_to_their_window() {
+        let mut context = super::context();
         let authority = context.runtime_authority_mut();
         let remote = Origin::Remote {
             url: "https://cc.example/".parse().unwrap(),
@@ -99,11 +168,11 @@ mod tests {
                 .is_some()
         };
 
-        for command in COMMANDS {
+        for (owner, command) in COMMANDS {
             for label in LABELS {
                 assert_eq!(
                     allowed(command, label, &Origin::Local),
-                    label == SETUP,
+                    label == owner,
                     "{label}: {command}"
                 );
                 assert!(!allowed(command, label, &remote), "{label}: {command}");
@@ -130,19 +199,31 @@ mod tests {
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(
             config["app"]["security"]["capabilities"],
-            serde_json::json!(["setup"])
+            serde_json::json!([SETUP, "social-poster"])
         );
         assert_eq!(config["app"]["withGlobalTauri"], false);
+        // Pages may only show what is bundled and the previews that they got from Companion.
+        assert_eq!(
+            config["app"]["security"]["csp"],
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        );
+        assert!(config["app"]["security"].get("assetProtocol").is_none());
 
-        let files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities"))
+        let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(files, ["setup.json"]);
-        let capability: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/setup.json")).unwrap();
-        assert_eq!(capability["windows"], serde_json::json!([SETUP]));
-        assert!(capability.get("webviews").is_none());
-        assert!(capability.get("remote").is_none());
+        files.sort();
+        assert_eq!(files, ["setup.json", "social-poster.json"]);
+        for (label, capability) in [
+            (SETUP, include_str!("../capabilities/setup.json")),
+            ("social-*", include_str!("../capabilities/social-poster.json")),
+        ] {
+            let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
+            assert_eq!(capability["windows"], serde_json::json!([label]));
+            assert_eq!(capability["local"], true);
+            assert!(capability.get("webviews").is_none());
+            assert!(capability.get("remote").is_none());
+        }
     }
 }

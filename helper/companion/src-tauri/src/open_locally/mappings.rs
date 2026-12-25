@@ -35,7 +35,7 @@ pub struct Mapping {
 }
 
 /// Valid mappings, none of whose Windows folders contains another.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mappings(Vec<Mapping>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +163,12 @@ impl Mappings {
         let index = self.position(windows_root)?;
         self.0.remove(index);
         Ok(())
+    }
+
+    /// The Windows folders whose mapping in `self` isn't in `other` exactly like that.
+    pub fn roots_missing_in(&self, other: &Self) -> Vec<WindowsPath> {
+        let missing = self.0.iter().filter(|mapping| !other.0.contains(mapping));
+        missing.map(|mapping| mapping.windows_root.clone()).collect()
     }
 
     fn position(&self, windows_root: &str) -> Result<usize, MappingError> {

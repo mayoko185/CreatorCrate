@@ -28,6 +28,10 @@ pub enum Leftover {
     InstallUrl,
     /// Where Open locally finds files on Linux.
     FolderMappings,
+    /// The servers and folders that Social Poster may use.
+    SocialTrust,
+    /// Files that Social Poster downloaded.
+    SocialStaging,
     Profile,
     /// The window of `main` or, on Linux, session data in a process that keeps running.
     Session,
@@ -39,6 +43,8 @@ impl Leftover {
         match self {
             Self::InstallUrl => "The saved install URL",
             Self::FolderMappings => "The folder mappings for Open locally",
+            Self::SocialTrust => "The servers and folders allowed for Social Poster",
+            Self::SocialStaging => "The files that Social Poster downloaded",
             Self::Profile => "CreatorCrate’s cookies, cache and other browser data",
             Self::Session => "CreatorCrate browser data that Companion is still using",
             Self::Marker => "The file that marks this reset as unfinished",
@@ -49,6 +55,8 @@ impl Leftover {
         match self {
             Self::InstallUrl => Some(paths.config_file()),
             Self::FolderMappings => Some(paths.open_locally_mappings()),
+            Self::SocialTrust => Some(paths.social_trust()),
+            Self::SocialStaging => Some(paths.social_staging()),
             Self::Profile => Some(paths.main_profile()),
             Self::Session => None,
             Self::Marker => Some(paths.reset_marker()),
@@ -71,8 +79,8 @@ pub fn is_unfinished(paths: &Paths) -> bool {
     paths.reset_marker().try_exists().unwrap_or(true)
 }
 
-/// Deletes the install URL, the folder mappings and the profile of `main`, trying again
-/// until `patience` runs out. Returns what is left.
+/// Deletes the install URL, the folder mappings, what Social Poster stored and the profile of
+/// `main`, trying again until `patience` runs out. Returns what is left.
 pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftover> {
     let deadline = Instant::now() + patience;
     let mut was_clean = false;
@@ -84,6 +92,8 @@ pub async fn remove_local_state(paths: &Paths, patience: Duration) -> Vec<Leftov
                 vec![
                     Leftover::InstallUrl,
                     Leftover::FolderMappings,
+                    Leftover::SocialTrust,
+                    Leftover::SocialStaging,
                     Leftover::Profile,
                 ]
             });
@@ -106,6 +116,17 @@ fn remove_once(paths: &Paths) -> Vec<Leftover> {
     }
     if files::remove(&paths.open_locally_mappings()).is_err() {
         leftovers.push(Leftover::FolderMappings);
+    }
+    // Without the marker the next launch would import what is deleted here.
+    #[cfg(windows)]
+    let import_ended = crate::social::end_legacy_import(paths).is_ok();
+    #[cfg(not(windows))]
+    let import_ended = true;
+    if files::remove(&paths.social_trust()).is_err() || !import_ended {
+        leftovers.push(Leftover::SocialTrust);
+    }
+    if remove_tree(&paths.social_staging()).is_err() {
+        leftovers.push(Leftover::SocialStaging);
     }
     if remove_tree(&paths.main_profile()).is_err() {
         leftovers.push(Leftover::Profile);
@@ -212,6 +233,10 @@ mod tests {
         paths.main_profile().join("EBWebView/Default/Network/Cookies")
     }
 
+    fn staged(paths: &Paths) -> PathBuf {
+        paths.social_staging().join("0123456789abcdef/7/image.png")
+    }
+
     /// Everything Companion stores, and files next to it that aren't part of a reset.
     fn installed(dir: &TempDir) -> (Paths, Vec<PathBuf>) {
         let paths = dir.paths();
@@ -221,6 +246,8 @@ mod tests {
         )
         .unwrap();
         write(&paths.open_locally_mappings(), "{}");
+        write(&paths.social_trust(), "{}");
+        write(&staged(&paths), "image");
         write(&cookies(&paths), "session");
         write(&paths.main_profile().join("storage/deep/er/file"), "x");
         let config = paths.config_file();
@@ -229,6 +256,8 @@ mod tests {
             paths.local_profile().join("EBWebView/Local State"),
             config.with_file_name("companion.json.bak"),
             config.with_file_name("open-locally-mappings.json.bak"),
+            config.with_file_name("social-trust.json.bak"),
+            paths.social_staging().with_file_name("social-staging-other").join("file"),
             config.with_file_name("other.json.1.tmp"),
             paths.main_profile().with_file_name("main-other").join("file"),
             paths.main_profile().with_file_name("file"),
@@ -249,7 +278,11 @@ mod tests {
     fn removes_the_url_mappings_and_profile_and_nothing_else() {
         let dir = TempDir::new("reset-all");
         let (paths, kept) = installed(&dir);
-        let interrupted_saves = ["companion.json.42.tmp", "open-locally-mappings.json.42.tmp"]
+        let interrupted_saves = [
+            "companion.json.42.tmp",
+            "open-locally-mappings.json.42.tmp",
+            "social-trust.json.42.tmp",
+        ]
             .map(|name| paths.config_file().with_file_name(name));
         for path in &interrupted_saves {
             write(path, "{");
@@ -258,6 +291,8 @@ mod tests {
         assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
         assert!(!paths.config_file().exists());
         assert!(!paths.open_locally_mappings().exists());
+        assert!(!paths.social_trust().exists());
+        assert!(!paths.social_staging().exists());
         assert!(!interrupted_saves.iter().any(|path| path.exists()));
         assert!(!paths.main_profile().exists());
         assert_kept(&kept);
@@ -396,6 +431,42 @@ mod tests {
         assert_kept(&kept);
     }
 
+    #[test]
+    fn what_social_poster_stored_is_reported_until_it_is_gone() {
+        let dir = TempDir::new("reset-social");
+        let (paths, kept) = installed(&dir);
+        fs::remove_file(paths.social_trust()).unwrap();
+        // Only a file is ever deleted in place of the first, and only a directory in place of
+        // the second.
+        write(&paths.social_trust().join("occupied"), "x");
+        fs::remove_dir_all(paths.social_staging()).unwrap();
+        write(&paths.social_staging(), "x");
+        assert_eq!(
+            block_on(remove_local_state(&paths, SHORT)),
+            [Leftover::SocialTrust, Leftover::SocialStaging]
+        );
+        assert!(!paths.config_file().exists() && !paths.main_profile().exists());
+        fs::remove_dir_all(paths.social_trust()).unwrap();
+        fs::remove_file(paths.social_staging()).unwrap();
+        assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+        assert_kept(&kept);
+    }
+
+    /// A user may have project files behind a link that someone put there.
+    #[test]
+    fn a_link_among_the_downloads_is_not_followed() {
+        let dir = TempDir::new("reset-social-link");
+        let (paths, kept) = installed(&dir);
+        let project = dir.path().join("project");
+        write(&project.join("original.png"), "original");
+        let link = paths.social_staging().join("0123456789abcdef").join("link");
+        crate::test_dir::link_folder(&project, &link);
+        assert_eq!(block_on(remove_local_state(&paths, SHORT)), []);
+        assert!(!paths.social_staging().exists());
+        assert_eq!(fs::read_to_string(project.join("original.png")).unwrap(), "original");
+        assert_kept(&kept);
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_in_the_profile_are_removed_but_not_followed() {
@@ -418,6 +489,8 @@ mod tests {
         for leftover in [
             Leftover::InstallUrl,
             Leftover::FolderMappings,
+            Leftover::SocialTrust,
+            Leftover::SocialStaging,
             Leftover::Profile,
             Leftover::Marker,
         ] {

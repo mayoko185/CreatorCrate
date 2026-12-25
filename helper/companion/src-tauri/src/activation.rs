@@ -29,7 +29,12 @@ pub enum Kind {
 impl Kind {
     const ALL: [Self; 2] = [Self::OpenLocally, Self::SocialPoster];
 
-    fn scheme(self) -> &'static str {
+    fn of(link: &str) -> Option<Self> {
+        let (scheme, _) = link.split_once(':')?;
+        Self::ALL.into_iter().find(|kind| scheme.eq_ignore_ascii_case(kind.scheme()))
+    }
+
+    pub fn scheme(self) -> &'static str {
         match self {
             Self::OpenLocally => "creatorcrate-open",
             Self::SocialPoster => "creatorcrate-social",
@@ -75,27 +80,20 @@ pub struct Activation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     UnsupportedScheme,
-    Malformed,
-    /// One launch carried several links.
-    Ambiguous,
+    Malformed(Kind),
+    /// One launch carried several links. Tells whether one of them was for Social Poster.
+    Ambiguous { social: bool },
     /// The page wasn't CreatorCrate, or a server redirect produced the link.
     UntrustedPage,
 }
 
 impl Activation {
     pub fn parse(link: &str) -> Result<Self, Rejection> {
-        let kind = link
-            .split_once(':')
-            .and_then(|(scheme, _)| {
-                Kind::ALL
-                    .into_iter()
-                    .find(|kind| scheme.eq_ignore_ascii_case(kind.scheme()))
-            })
-            .ok_or(Rejection::UnsupportedScheme)?;
+        let kind = Kind::of(link).ok_or(Rejection::UnsupportedScheme)?;
 
         // The URL parser would drop or repair these characters instead of refusing them.
         if link.len() > MAX_LENGTH || !link.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(Rejection::Malformed);
+            return Err(Rejection::Malformed(kind));
         }
         // It would also resolve `open/x/..` and accept an empty user name or port.
         let address = link.split('?').next().unwrap_or(link);
@@ -103,9 +101,9 @@ impl Activation {
             .split_once("://")
             .map(|(_, rest)| rest.strip_suffix('/').unwrap_or(rest));
         if host != Some(kind.action()) {
-            return Err(Rejection::Malformed);
+            return Err(Rejection::Malformed(kind));
         }
-        let url = Url::parse(link).map_err(|_| Rejection::Malformed)?;
+        let url = Url::parse(link).map_err(|_| Rejection::Malformed(kind))?;
         let plain = url.host_str() == Some(kind.action())
             && url.username().is_empty()
             && url.password().is_none()
@@ -117,7 +115,7 @@ impl Activation {
                 kind,
                 query: query.to_owned(),
             }),
-            _ => Err(Rejection::Malformed),
+            _ => Err(Rejection::Malformed(kind)),
         }
     }
 
@@ -151,12 +149,15 @@ impl fmt::Debug for Activation {
 /// Finds the link in a process's arguments, the first of which is the program itself.
 /// `None` means an ordinary launch.
 pub fn from_arguments(arguments: &[String]) -> Option<Result<Activation, Rejection>> {
-    let mut links = arguments.iter().skip(1).filter(|value| has_scheme(value));
-    let link = links.next()?;
-    if links.next().is_some() {
-        return Some(Err(Rejection::Ambiguous));
+    let links: Vec<_> = arguments.iter().skip(1).filter(|value| has_scheme(value)).collect();
+    match links.as_slice() {
+        [] => None,
+        [link] => Some(Activation::parse(link)),
+        links => {
+            let social = links.iter().any(|link| Kind::of(link) == Some(Kind::SocialPoster));
+            Some(Err(Rejection::Ambiguous { social }))
+        }
     }
-    Some(Activation::parse(link))
 }
 
 /// A single letter before the colon is a Windows drive, not a scheme.
@@ -325,23 +326,23 @@ mod tests {
             ("javascript:alert(1)", UnsupportedScheme),
             ("file:///C:/Windows", UnsupportedScheme),
             ("https://cc.example/", UnsupportedScheme),
-            ("creatorcrate-open:", Malformed),
-            ("creatorcrate-open:open?v=2", Malformed),
-            ("creatorcrate-open://", Malformed),
-            ("creatorcrate-open://open", Malformed),
-            ("creatorcrate-open://open?", Malformed),
-            ("creatorcrate-open://prepare?v=2", Malformed),
-            ("creatorcrate-social://open?v=2", Malformed),
-            ("creatorcrate-open://open/path?v=2", Malformed),
-            ("creatorcrate-open://user@open?v=2", Malformed),
-            ("creatorcrate-open://:pass@open?v=2", Malformed),
-            ("creatorcrate-open://open:80?v=2", Malformed),
-            ("creatorcrate-open://open?v=2#x", Malformed),
-            ("creatorcrate-open://[?v=2", Malformed),
-            ("creatorcrate-open://open?v=2 --flag", Malformed),
-            ("creatorcrate-open://open?v=2\n", Malformed),
-            ("creatorcrate-open://open?v=\u{0}2", Malformed),
-            (&long, Malformed),
+            ("creatorcrate-open:", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open:open?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open?", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://prepare?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-social://open?v=2", Malformed(Kind::SocialPoster)),
+            ("creatorcrate-open://open/path?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://user@open?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://:pass@open?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open:80?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open?v=2#x", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://[?v=2", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open?v=2 --flag", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open?v=2\n", Malformed(Kind::OpenLocally)),
+            ("creatorcrate-open://open?v=\u{0}2", Malformed(Kind::OpenLocally)),
+            (&long, Malformed(Kind::OpenLocally)),
         ] {
             assert_eq!(Activation::parse(link), Err(expected), "{link:.80}");
         }
@@ -387,7 +388,7 @@ mod tests {
         }
         assert_eq!(
             from_arguments(&arguments(&["companion", &link, &social(TOKEN)])),
-            Some(Err(Rejection::Ambiguous))
+            Some(Err(Rejection::Ambiguous { social: true }))
         );
         assert_eq!(
             from_arguments(&arguments(&["companion", "other-app://x"])),

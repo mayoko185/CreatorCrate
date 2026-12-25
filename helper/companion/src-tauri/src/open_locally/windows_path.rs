@@ -74,14 +74,40 @@ impl WindowsPath {
         })
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn segments(&self) -> &[String] {
-        &self.segments
-    }
-
     /// Whether the text had empty segments, as in `C:\a\\b`. Windows ignores them.
     pub fn has_repeated_separators(&self) -> bool {
         self.repeated_separators
+    }
+
+    /// Whether Windows would open something with another name, because it drops these
+    /// characters.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_ambiguous(&self) -> bool {
+        self.segments.iter().any(|name| name.ends_with(['.', ' ']))
+    }
+
+    /// The folder that `relative` starts from, or `None` if this path doesn't end with it.
+    pub fn without_end(&self, relative: &str) -> Option<Self> {
+        let relative = relative.replace('\\', "/");
+        let end: Vec<_> = relative.split('/').collect();
+        let length = self.segments.len().checked_sub(end.len())?;
+        let (start, own_end) = self.segments.split_at(length);
+        let matches = own_end.iter().zip(end).all(|(own, name)| same_name(own, name));
+        (matches && !start.is_empty()).then(|| Self {
+            drive: self.drive,
+            segments: start.to_vec(),
+            repeated_separators: self.repeated_separators,
+        })
+    }
+
+    /// The folder that this is in, or `None` if that is the whole drive.
+    pub fn parent(&self) -> Option<Self> {
+        let (_, start) = self.segments.split_last()?;
+        (!start.is_empty()).then(|| Self {
+            drive: self.drive,
+            segments: start.to_vec(),
+            repeated_separators: self.repeated_separators,
+        })
     }
 
     /// The segments of this path below `root`, or `None` if it is somewhere else. Whole
@@ -181,6 +207,32 @@ mod tests {
         assert!(path(r"D:\a\\b").has_repeated_separators());
         assert!(path(r"D:\a\\").has_repeated_separators());
         assert!(!path(r"D:\a\b\").has_repeated_separators());
+    }
+
+    #[test]
+    fn a_relative_end_leads_back_to_its_folder() {
+        let file = path(r"D:\Projects\Item\final\a.png");
+        for relative in ["final/a.png", r"final\a.png", "FINAL/A.PNG"] {
+            let folder = file.without_end(relative).unwrap();
+            assert_eq!(folder.to_string(), r"D:\Projects\Item", "{relative}");
+        }
+        for relative in [
+            "", "/", "b.png", "inal/a.png", "/final/a.png", "final//a.png", "final/a.png/",
+            "../final/a.png", r"D:\Projects\Item\final\a.png", "Projects/Item/final/a.png",
+            "x/Projects/Item/final/a.png",
+        ] {
+            assert!(file.without_end(relative).is_none(), "{relative}");
+        }
+        assert!(path(r"D:\a\b.").is_ambiguous() && path(r"D:\a \b").is_ambiguous());
+        assert!(!path(r"D:\.a\b c").is_ambiguous());
+    }
+
+    #[test]
+    fn the_folder_around_a_path_is_never_the_whole_drive() {
+        let parent = |value| path(value).parent().map(|it| it.to_string());
+        assert_eq!(parent(r"G:\a\projects\000006-slug").as_deref(), Some(r"G:\a\projects"));
+        assert_eq!(parent(r"G:\projects\000006-slug\").as_deref(), Some(r"G:\projects"));
+        assert_eq!(parent(r"G:\000006-slug"), None);
     }
 
     #[test]

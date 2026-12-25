@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler, SCHEME};
+use super::{Diagnostics, EXECUTABLE, HandlerStatus, ProtocolHandler};
+use crate::activation::Kind;
 use crate::files::{self, Access};
 
-const DESKTOP_ID: &str = "app.creatorcrate.companion.desktop";
 const DEFAULTS: &str = "Default Applications";
 const DESKTOP_ENTRY: &str = "Desktop Entry";
 
@@ -39,21 +39,36 @@ impl Directories {
 }
 
 pub struct LinuxHandler {
+    kind: Kind,
     directories: Directories,
     executable: String,
 }
 
 impl LinuxHandler {
-    pub fn new(directories: Directories, executable: &Path) -> io::Result<Self> {
+    pub fn new(kind: Kind, directories: Directories, executable: &Path) -> io::Result<Self> {
         let executable = executable
             .to_str()
             .filter(|path| path.starts_with('/') && !path.contains(char::is_control))
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_owned();
         Ok(Self {
+            kind,
             directories,
             executable,
         })
+    }
+
+    /// An entry for each protocol. One that listed both would make Companion a candidate for
+    /// the links that the user hasn't registered it for.
+    fn desktop_id(&self) -> &'static str {
+        match self.kind {
+            Kind::OpenLocally => "app.creatorcrate.companion.desktop",
+            Kind::SocialPoster => "app.creatorcrate.companion.social.desktop",
+        }
+    }
+
+    fn mime_type(&self) -> String {
+        format!("x-scheme-handler/{}", self.kind.scheme())
     }
 
     fn defaults_file(&self) -> PathBuf {
@@ -61,7 +76,7 @@ impl LinuxHandler {
     }
 
     fn own_entry(&self) -> PathBuf {
-        self.directories.data.join("applications").join(DESKTOP_ID)
+        self.directories.data.join("applications").join(self.desktop_id())
     }
 
     /// The command of an installed application. The user's own entries hide those of the
@@ -103,11 +118,12 @@ impl LinuxHandler {
              Comment=Use CreatorCrate and open its files on this computer\n\
              Exec={} %u\n\
              Terminal=false\n\
-             NoDisplay=false\n\
+             NoDisplay={}\n\
              Categories=Graphics;\n\
              MimeType={};\n",
             quote(&self.executable),
-            mime_type(),
+            self.kind != Kind::OpenLocally,
+            self.mime_type(),
         )
     }
 }
@@ -116,7 +132,7 @@ impl ProtocolHandler for LinuxHandler {
     fn inspect(&self) -> io::Result<Diagnostics> {
         let defaults = read(&self.defaults_file())?.unwrap_or_default();
         // The first application in the list that is installed.
-        for id in list(value(&defaults, DEFAULTS, &mime_type()).unwrap_or_default()) {
+        for id in list(value(&defaults, DEFAULTS, &self.mime_type()).unwrap_or_default()) {
             if let Some(command) = self.command_of(id)? {
                 return Ok(Diagnostics {
                     status: self.classify(&command),
@@ -131,7 +147,7 @@ impl ProtocolHandler for LinuxHandler {
         // Read first, so that nothing is changed if the list can't be kept.
         let defaults = read(&self.defaults_file())?.unwrap_or_default();
         write(&self.own_entry(), &self.entry())?;
-        let changed = with_value(&defaults, DEFAULTS, &mime_type(), Some(DESKTOP_ID));
+        let changed = with_value(&defaults, DEFAULTS, &self.mime_type(), Some(self.desktop_id()));
         if changed != defaults {
             write(&self.defaults_file(), &changed)?;
         }
@@ -144,24 +160,20 @@ impl ProtocolHandler for LinuxHandler {
             return Ok(false);
         }
         if let Some(defaults) = read(&self.defaults_file())? {
-            let before = value(&defaults, DEFAULTS, &mime_type()).unwrap_or_default();
-            if list(before).any(|id| id == DESKTOP_ID) {
+            let before = value(&defaults, DEFAULTS, &self.mime_type()).unwrap_or_default();
+            if list(before).any(|id| id == self.desktop_id()) {
                 let others: String = list(before)
-                    .filter(|id| *id != DESKTOP_ID)
+                    .filter(|id| *id != self.desktop_id())
                     .map(|id| format!("{id};"))
                     .collect();
                 let others = Some(others.as_str()).filter(|others| !others.is_empty());
-                let changed = with_value(&defaults, DEFAULTS, &mime_type(), others);
+                let changed = with_value(&defaults, DEFAULTS, &self.mime_type(), others);
                 write(&self.defaults_file(), &changed)?;
             }
         }
         fs::remove_file(self.own_entry())?;
         Ok(true)
     }
-}
-
-fn mime_type() -> String {
-    format!("x-scheme-handler/{SCHEME}")
 }
 
 /// `None` if the file doesn't exist. Text that isn't UTF-8 is an error, because writing it
@@ -322,6 +334,7 @@ mod tests {
     use crate::test_dir::TempDir;
 
     const OWN: &str = "/opt/My Apps/creatorcrate-companion";
+    const DESKTOP_ID: &str = "app.creatorcrate.companion.desktop";
     const KEY: &str = "x-scheme-handler/creatorcrate-open";
 
     fn handler_for(dir: &TempDir, executable: &str) -> LinuxHandler {
@@ -330,7 +343,33 @@ mod tests {
             config: dir.path().join("config"),
             system_data: vec![dir.path().join("system")],
         };
-        LinuxHandler::new(directories, Path::new(executable)).unwrap()
+        LinuxHandler::new(Kind::OpenLocally, directories, Path::new(executable)).unwrap()
+    }
+
+    #[test]
+    fn the_protocols_are_registered_and_removed_apart_from_each_other() {
+        let dir = TempDir::new("handler-linux-both");
+        let open = handler_for(&dir, OWN);
+        let social = LinuxHandler {
+            kind: Kind::SocialPoster,
+            ..handler_for(&dir, OWN)
+        };
+        let status = |handler: &LinuxHandler| handler.inspect().unwrap().status;
+        social.register_or_reclaim().unwrap();
+        assert_eq!(status(&social), HandlerStatus::CompanionCurrent);
+        assert_eq!(status(&open), HandlerStatus::Unregistered);
+        let entry = fs::read_to_string(social.own_entry()).unwrap();
+        assert!(entry.contains("\nMimeType=x-scheme-handler/creatorcrate-social;\n"));
+        assert!(entry.contains("\nNoDisplay=true\n"), "one entry in the menu is enough");
+        assert!(!open.own_entry().exists());
+
+        open.register_or_reclaim().unwrap();
+        assert!(fs::read_to_string(open.own_entry()).unwrap().contains("\nNoDisplay=false\n"));
+        assert_eq!(status(&social), HandlerStatus::CompanionCurrent);
+        assert!(social.unregister().unwrap());
+        assert_eq!(status(&social), HandlerStatus::Unregistered);
+        assert_eq!(status(&open), HandlerStatus::CompanionCurrent);
+        assert!(!social.own_entry().exists());
     }
 
     fn put(path: &Path, contents: &str) {
@@ -478,7 +517,7 @@ mod tests {
         }
         for path in ["", "relative/x", "/a\nExec=/b"] {
             let directories = handler_for(&TempDir::new("handler-linux-bad"), OWN).directories;
-            assert!(LinuxHandler::new(directories, Path::new(path)).is_err());
+            assert!(LinuxHandler::new(Kind::OpenLocally, directories, Path::new(path)).is_err());
         }
     }
 

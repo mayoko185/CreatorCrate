@@ -7,9 +7,14 @@ use tauri::{AppHandle, Manager};
 use crate::activation::{Activation, Activations, Kind, Outcome, Rejection, Source};
 use crate::diagnostics::note;
 use crate::open_locally::OpenLocally;
+use crate::social::poster::SocialPoster;
 
 /// Returns whether the user has to finish setup or a reset before links work.
 pub fn deliver(app: &AppHandle, source: Source, link: Result<Activation, Rejection>) -> bool {
+    // Nobody would learn otherwise why nothing happens. Open locally has its own notices.
+    if let Err(Rejection::Malformed(Kind::SocialPoster) | Rejection::Ambiguous { social: true }) = link {
+        app.state::<SocialPoster>().refuse_damaged();
+    }
     route(&app.state::<Activations>(), source, link, |activation| {
         dispatch(app, activation, source.is_external());
     })
@@ -70,12 +75,7 @@ fn dispatch(app: &AppHandle, activation: Activation, external: bool) {
             app.state::<OpenLocally>().start(activation, external);
         }
         Kind::SocialPoster => {
-            tauri::async_runtime::spawn(social_poster(activation));
+            app.state::<SocialPoster>().start(activation);
         }
     }
-}
-
-/// Social Poster is not available yet. Several sessions may run at the same time.
-async fn social_poster(activation: Activation) {
-    note(format_args!("Social Poster received {activation}"));
 }

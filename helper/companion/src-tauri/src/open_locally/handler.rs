@@ -1,4 +1,5 @@
-//! Which application the operating system starts for `creatorcrate-open://` links.
+//! Which application the operating system starts for `creatorcrate-open://` and
+//! `creatorcrate-social://` links. Each has a registration of its own.
 //!
 //! [`ProtocolHandler::inspect`] only reads. Nothing is registered unless the user asks for it.
 
@@ -7,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::activation::Kind;
+
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub mod linux;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub mod windows;
 
-const SCHEME: &str = "creatorcrate-open";
 /// The name of Companion's executable, without the extension that Windows adds.
 const EXECUTABLE: &str = "creatorcrate-companion";
 
@@ -73,48 +75,48 @@ pub enum Store {
 }
 
 impl Store {
-    pub fn handler(&self) -> io::Result<Box<dyn ProtocolHandler>> {
+    pub fn handler(&self, kind: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
         match self {
-            Self::CurrentUser => for_current_user(),
-            Self::StandIn(directory) => stand_in(directory),
+            Self::CurrentUser => for_current_user(kind),
+            Self::StandIn(directory) => stand_in(kind, directory),
             Self::Refused => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
 }
 
 #[cfg(all(windows, not(test)))]
-fn for_current_user() -> io::Result<Box<dyn ProtocolHandler>> {
+fn for_current_user(kind: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
     let executable = std::env::current_exe()?;
-    Ok(Box::new(windows::WindowsHandler::new(windows::CurrentUser, &executable)?))
+    Ok(Box::new(windows::WindowsHandler::new(kind, windows::CurrentUser, &executable)?))
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn for_current_user() -> io::Result<Box<dyn ProtocolHandler>> {
+fn for_current_user(kind: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
     let directories = linux::Directories::from_environment()?;
     let executable = std::env::current_exe()?;
-    Ok(Box::new(linux::LinuxHandler::new(directories, &executable)?))
+    Ok(Box::new(linux::LinuxHandler::new(kind, directories, &executable)?))
 }
 
 /// Tests must never read or change the registration of the computer they run on.
 #[cfg(test)]
-fn for_current_user() -> io::Result<Box<dyn ProtocolHandler>> {
+fn for_current_user(_: Kind) -> io::Result<Box<dyn ProtocolHandler>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
-fn stand_in(directory: &Path) -> io::Result<Box<dyn ProtocolHandler>> {
+fn stand_in(kind: Kind, directory: &Path) -> io::Result<Box<dyn ProtocolHandler>> {
     let registry = windows::RegistryFile(directory.join("registry.json"));
     let executable = std::env::current_exe()?;
-    Ok(Box::new(windows::WindowsHandler::new(registry, &executable)?))
+    Ok(Box::new(windows::WindowsHandler::new(kind, registry, &executable)?))
 }
 
 #[cfg(target_os = "linux")]
-fn stand_in(directory: &Path) -> io::Result<Box<dyn ProtocolHandler>> {
+fn stand_in(kind: Kind, directory: &Path) -> io::Result<Box<dyn ProtocolHandler>> {
     let directories = linux::Directories {
         data: directory.join("data"),
         config: directory.join("config"),
         system_data: Vec::new(),
     };
     let executable = std::env::current_exe()?;
-    Ok(Box::new(linux::LinuxHandler::new(directories, &executable)?))
+    Ok(Box::new(linux::LinuxHandler::new(kind, directories, &executable)?))
 }

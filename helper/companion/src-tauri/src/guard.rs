@@ -1,4 +1,4 @@
-//! Privilege boundary between the remote `main` window and Companion's local one.
+//! Privilege boundary between the remote `main` window and Companion's local ones.
 
 use tauri::Url;
 
@@ -20,6 +20,16 @@ pub fn is_local_ui(url: &Url) -> bool {
         ("tauri", "localhost")
     };
     url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none()
+}
+
+/// The only address that a Social Poster window may show, without anything added to it.
+pub fn is_social_poster_page(url: &Url) -> bool {
+    is_local_ui(url)
+        && url.path() == "/social-poster.html"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// Hosts that Tauri answers inside the app instead of over the network.
@@ -58,8 +68,7 @@ pub fn page_may_activate(
     }
 }
 
-/// Authorises a command by the window that called it and the page shown there. Only `setup`
-/// has any.
+/// Authorises a command of `setup` by the window that called it and the page shown there.
 ///
 /// This repeats what the Tauri capability already enforces so that a capability mistake
 /// alone cannot expose a command to a remote page.
@@ -111,7 +120,7 @@ mod tests {
     #[test]
     fn only_setup_may_call_commands() {
         assert!(is_authorized_caller(SETUP, &local()));
-        for label in [SETUP, MAIN, "settings", "other", ""] {
+        for label in [SETUP, MAIN, "social-0123456789abcdef0123456789abcdef", "settings", ""] {
             if label != SETUP {
                 assert!(!is_authorized_caller(label, &local()), "{label}");
             }
@@ -122,6 +131,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_social_poster_window_shows_only_its_own_page() {
+        let page = local().join("social-poster.html").unwrap();
+        assert!(is_social_poster_page(&page));
+        let other_pages = [
+            "/",
+            "/index.html",
+            "/a/social-poster.html",
+            "/social-poster.html/",
+            "/social-poster.html?a",
+            "/social-poster.html#a",
+            "/Social-Poster.html",
+            "/social-proof.html",
+        ]
+        .map(|path| local().join(path).unwrap());
+        for url in other_pages.into_iter().chain(REMOTE.map(url)) {
+            assert!(!is_social_poster_page(&url), "{url}");
+        }
+        assert!(!is_social_poster_page(&url("https://cc.example/social-poster.html")));
     }
 
     #[test]
