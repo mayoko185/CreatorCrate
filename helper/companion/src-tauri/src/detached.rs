@@ -92,6 +92,8 @@ pub enum Request {
 /// What the script can ask for in the window of a dialog, and only about that one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowRequest {
+    /// The window has the address of `main` now, and nothing in it yet. Only on Linux.
+    Style,
     /// The dialog is in its window, which has its header there now.
     Show(Layout),
     /// The header has changed.
@@ -138,6 +140,7 @@ impl WindowRequest {
             Some(Press { x: x?, y: y? })
         };
         let request = match (action, rest) {
+            ("dialog-style", []) => Self::Style,
             ("dialog-show", [text]) => Self::Show(layout(text)?),
             ("dialog-layout", [text]) => Self::Layout(layout(text)?),
             ("dialog-close", []) => Self::Close,
@@ -305,6 +308,10 @@ impl DetachedDialogs {
         self.open.lock().unwrap().get(nonce).is_some_and(|open| open.label == label)
     }
 
+    fn dialog_of(&self, nonce: &Nonce) -> Option<Dialog> {
+        self.open.lock().unwrap().get(nonce).map(|open| open.dialog)
+    }
+
     fn set_shown(&self, nonce: &Nonce) {
         if let Some(open) = self.open.lock().unwrap().get_mut(nonce) {
             open.shown = true;
@@ -462,6 +469,14 @@ pub fn follow_window(app: &AppHandle, label: &str, nonce: &Nonce, request: Windo
         return;
     };
     let done = match request {
+        WindowRequest::Style => {
+            #[cfg(target_os = "linux")]
+            style_scrollbars(app, &dialogs, &window);
+            if let Some(dialog) = dialogs.dialog_of(nonce) {
+                crate::shell::answer_detached(app, Message::DialogStyled { dialog: dialog.id() });
+            }
+            Ok(())
+        }
         WindowRequest::Show(layout) => {
             dialogs.set_shown(nonce);
             chrome::set_detached_layout(&window, layout);
@@ -486,6 +501,20 @@ pub fn follow_window(app: &AppHandle, label: &str, nonce: &Nonce, request: Windo
     };
     if let Err(error) = done {
         note(format_args!("detached dialog: its window can't do that now: {error:?}"));
+    }
+}
+
+/// In a `window` that `main` has opened, WebKitGTK 2.50 uses the style sheets of `main`, and 2.40 those
+/// of the window itself. So both get them. The document in `main` belongs to the configured origin if
+/// it has one.
+#[cfg(target_os = "linux")]
+fn style_scrollbars(app: &AppHandle, dialogs: &DetachedDialogs, window: &WebviewWindow) {
+    let Some(origin) = dialogs.admission.lock().unwrap().origin.clone() else {
+        return;
+    };
+    for window in app.get_webview_window(MAIN).iter().chain([window]) {
+        let origin = origin.clone();
+        let _ = window.with_webview(move |webview| crate::platform::style_scrollbars(&webview, &origin));
     }
 }
 
@@ -684,6 +713,7 @@ pub mod tests {
         const LAYOUT: &str = r#"{"viewportWidth":760,"header":{"x":0,"y":0,"width":760,"height":56},"controls":[]}"#;
         assert!(matches!(parse_in_window("dialog-show", &[FIRST, LAYOUT]), Some(WindowRequest::Show(_))));
         assert!(matches!(parse_in_window("dialog-layout", &[FIRST, LAYOUT]), Some(WindowRequest::Layout(_))));
+        assert_eq!(parse_in_window("dialog-style", &[FIRST]), Some(WindowRequest::Style));
         assert_eq!(parse_in_window("dialog-close", &[FIRST]), Some(WindowRequest::Close));
         assert_eq!(parse_in_window("dialog-maximize-toggle", &[FIRST]), Some(WindowRequest::ToggleMaximize));
         let press = Press { x: 120.0, y: 40.5 };
@@ -693,6 +723,8 @@ pub mod tests {
             ("dialog-show", &[FIRST]),
             ("dialog-show", &[FIRST, "{}"]),
             ("dialog-show", &[FIRST, "x"]),
+            ("dialog-style", &[]),
+            ("dialog-style", &[FIRST, "x"]),
             ("dialog-close", &[]),
             ("dialog-close", &["main"]),
             ("dialog-close", &[FIRST, "x"]),
@@ -741,6 +773,7 @@ pub mod tests {
             ("dialog-cancel", &[]),
             ("dialog-cancel", &[FIRST, "x"]),
             // Those of the window itself.
+            ("dialog-style", &[FIRST]),
             ("dialog-close", &[FIRST]),
             ("dialog-drag", &[FIRST, "1", "1"]),
             ("dialog-resize", &[FIRST, "North", "1", "1"]),
@@ -776,6 +809,63 @@ pub mod tests {
         // The script gives up first.
         assert!(READY_WITHIN > ARMED_FOR);
         assert!(include_str!("detached.js").contains("PATIENCE = { answer: 1500, window: 4000 };"));
+    }
+
+    /// The part of `detached.js` from `start` to the end of that function.
+    fn function(start: &str) -> &'static str {
+        let script = include_str!("detached.js");
+        assert_eq!(script.matches(start).count(), 1, "{start}");
+        script.split_once(start).unwrap().1.split_once("\n  }\n").unwrap().0
+    }
+
+    /// On Linux, `platform/linux.rs` finds what scrolls by the mark.
+    #[test]
+    fn what_scrolls_in_a_window_is_marked() {
+        const MARK: &str = "  const SCROLLER = 'data-companion-scroller';\n";
+        for script in [include_str!("detached.js"), include_str!("settings_entry.js")] {
+            assert_eq!(script.matches(MARK).count(), 1);
+        }
+        // Both have the same scroll bar in CreatorCrate's style sheet. Nothing else in these dialogs has.
+        let selector = "const SCROLLERS = '.app-dialog-body, .asset-filter-multiselect-panel';";
+        assert_eq!(include_str!("detached.js").matches(selector).count(), 1);
+
+        let mark = function("  function markScrollers(dialog) {\n");
+        assert!(mark.contains("for (const element of dialog.querySelectorAll(SCROLLERS)) {\n        if (marked.has(element)) continue;\n"));
+        assert!(mark.contains("        element.setAttribute(SCROLLER, '');\n        marked.add(element);"));
+        // CreatorCrate reads the size of a new body before it is marked.
+        assert!(mark.contains("if (nativeDrag) {\n          element.setAttribute(SCROLLER, 'new');\n          element.getBoundingClientRect();\n        }\n"));
+        // Also what CreatorCrate puts there later. What it has taken away loses its mark.
+        assert!(mark.contains("new MutationObserver(update);\n    observer.observe(dialog, { childList: true, subtree: true });\n    update();\n"));
+        assert!(mark.contains("if (dialog.contains(element)) continue;\n        element.removeAttribute(SCROLLER);\n        marked.delete(element);"));
+        // Only the mark. How it looks is up to the style sheets.
+        assert!(!mark.contains(".style"));
+
+        // Before anybody sees it.
+        let enter = function("  function enterWindow(session) {\n");
+        let at = |part: &str| enter.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("target.body.append(dialog);") < at("session.unmark = markScrollers(dialog);"));
+        assert!(at("session.unmark = markScrollers(dialog);") < at("reveal(session);"));
+        // The question that CreatorCrate asks there, too.
+        let ask = function("  function showConfirmation(session, confirmation) {\n");
+        assert!(ask.contains("const unmark = markScrollers(confirmation);"));
+        assert_eq!(include_str!("detached.js").matches("markScrollers(").count(), 3);
+    }
+
+    #[test]
+    fn main_gets_its_dialogs_back_without_the_mark() {
+        let mark = function("  function markScrollers(dialog) {\n");
+        let (_, unmark) = mark.split_once("return () => {\n").unwrap();
+        // First, so that nothing is marked again.
+        assert!(unmark.trim_start().starts_with("observer.disconnect();"));
+        assert!(unmark.contains("for (const element of marked) element.removeAttribute(SCROLLER);"));
+        for (start, before, after) in [
+            ("  function finish(session, close, gone = false) {\n", "session.unmark?.();", "marker.replaceWith(dialog);"),
+            ("  function showConfirmation(session, confirmation) {\n", "unmark();\n", "marker.replaceWith(confirmation);"),
+        ] {
+            let part = function(start);
+            let at = |text: &str| part.find(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(at(before) < at(after), "{start}");
+        }
     }
 
     #[test]

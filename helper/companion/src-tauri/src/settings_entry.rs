@@ -103,6 +103,8 @@ pub enum Message {
     DialogArmed { dialog: &'static str },
     /// There is a window, or there won't be one.
     DialogOpened { dialog: &'static str, opened: bool },
+    /// The window has the style sheets of `main` now.
+    DialogStyled { dialog: &'static str },
     /// The user wants to close the window.
     DialogCloseRequested { dialog: &'static str },
     /// It was maximized or restored, by whomever.
@@ -920,6 +922,64 @@ mod tests {
         }
     }
 
+    /// Like the one of CreatorCrate's dialogs. On Linux, `platform/linux.rs` finds it by the mark.
+    #[test]
+    fn everything_that_companion_makes_scroll_has_the_scroll_bar_of_a_dialog() {
+        for part in [
+            "const SCROLLER = 'data-companion-scroller';",
+            "'scrollbar-width': 'thin',",
+            "'scrollbar-color': forcedColors.matches ? 'auto' : 'var(--border-strong, #3a4353) transparent',",
+            "element.setAttribute(SCROLLER, '');",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        assert_eq!(uses("SCROLLER").len(), 3);
+        assert!(!SCRIPT.contains("#9f9f9f") && !SCRIPT.contains("#2c2c2c"));
+        assert_eq!(uses("'scrollbar-").len(), 3, "the third is `scrollbar-gutter`");
+        assert_eq!(
+            uses("markScroller("),
+            [
+                "function markScroller(element) {",
+                // The body of a foreign page, new and again.
+                "markScroller(body);",
+                "if (changedStyles.has(document.body)) markScroller(document.body);",
+                // `.app-main`.
+                "markScroller(found);",
+                "if (list) markScroller(list);",
+            ]
+        );
+        assert_eq!(uses("const list = document.querySelector('.mobile-nav-primary');").len(), 1);
+        // Not in the windows of detached dialogs, before anything else.
+        let (_, mark) = SCRIPT.split_once("  function markScroller(element) {\n").unwrap();
+        assert!(mark.find("if (window.opener) return;").unwrap() < mark.find("changeStyles(").unwrap());
+    }
+
+    /// For print, and when the page turns into another kind.
+    #[test]
+    fn the_mark_goes_away_with_the_scroll_bar() {
+        let (_, restore) = SCRIPT.split_once("  function restoreStyles(element) {\n").unwrap();
+        let restore = restore.split_once("\n  }\n").unwrap().0;
+        assert!(restore.trim_end().ends_with("element.removeAttribute(SCROLLER);"));
+        assert_eq!(uses("for (const element of [...changedStyles.keys()]) restoreStyles(element);").len(), 2);
+    }
+
+    /// Without loading the page again.
+    #[test]
+    fn the_scroll_bar_follows_the_contrast_theme() {
+        assert_eq!(
+            uses("(forced-colors: active)"),
+            ["const forcedColors = window.matchMedia('(forced-colors: active)');"]
+        );
+        assert_eq!(
+            uses("for (const query of [lightColors, forcedColors, narrow]) query.addEventListener('change', placeBar);").len(),
+            1
+        );
+        let (_, place) = SCRIPT.split_once("  function placeBar() {\n").unwrap();
+        assert!(place.split_once("\n  }\n").unwrap().0.contains("if (kind) lockPage();"));
+        // The rest of the marked elements.
+        assert!(place.split_once("\n  }\n").unwrap().0.contains("fitAppBars();"));
+    }
+
     /// The header of a page only says which page that is.
     #[test]
     fn the_name_of_companion_is_only_in_the_menus_and_on_foreign_pages() {
@@ -1248,6 +1308,7 @@ mod tests {
                 Message::DialogOpened { dialog, opened: true },
                 serde_json::json!({ "type": "dialogOpened", "dialog": dialog, "opened": true }),
             ),
+            (Message::DialogStyled { dialog }, serde_json::json!({ "type": "dialogStyled", "dialog": dialog })),
             (
                 Message::DialogCloseRequested { dialog },
                 serde_json::json!({ "type": "dialogCloseRequested", "dialog": dialog }),

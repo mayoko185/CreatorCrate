@@ -580,6 +580,45 @@ mod tests {
         }
     }
 
+    /// Like those of CreatorCrate's dialogs, and of `main`.
+    #[test]
+    fn everything_that_scrolls_has_the_same_scroll_bar() {
+        let both = |part: &str| {
+            format!(".app-dialog-body{part},\n:where(main, dialog) textarea{part}")
+        };
+        for (part, declarations) in [
+            ("", &["scrollbar-color: var(--border-strong) transparent;", "scrollbar-width: thin;"][..]),
+            ("::-webkit-scrollbar", &["width: 0.5rem;", "height: 0.5rem;"]),
+            (
+                "::-webkit-scrollbar-thumb",
+                &[
+                    "border: 2px solid transparent;",
+                    "border-radius: 9999px;",
+                    "background-color: var(--border-strong);",
+                    "background-clip: content-box;",
+                ],
+            ),
+            ("::-webkit-scrollbar-thumb:hover", &["background-color: var(--muted);"]),
+        ] {
+            let found: Vec<_> = rule(CHROME_CSS, &both(part)).lines().map(str::trim).collect();
+            assert_eq!(found, declarations, "{part}");
+        }
+        // Otherwise WebKitGTK 2.50 ignores the rules for its own scroll bars.
+        let (before, after) = CHROME_CSS.split_once("\n@supports not (scrollbar-color: auto) {\n").unwrap();
+        assert!(before.contains("scrollbar-width: thin;"));
+        assert!(after.split_once("\n}\n").unwrap().0.contains("    scrollbar-width: auto;"));
+        // With a contrast theme, `scrollbar-width` stays: WebView2 would use those rules without it.
+        let (_, contrast) = CHROME_CSS.rsplit_once("@media (forced-colors: active) {").unwrap();
+        assert_eq!(contrast.matches("scrollbar-color: auto;").count(), 1);
+        assert!(!contrast.contains("scrollbar-width"));
+        for css in [SOCIAL_CSS, SETUP_CSS] {
+            // Nothing else scrolls.
+            for part in ["scrollbar", "overflow: auto", "overflow: scroll", "overflow-x", "overflow-y"] {
+                assert!(!css.contains(part), "{part}");
+            }
+        }
+    }
+
     /// The declarations of the only rule with exactly this selector.
     fn rule<'a>(css: &'a str, selector: &str) -> &'a str {
         let start = format!("\n{selector} {{\n");

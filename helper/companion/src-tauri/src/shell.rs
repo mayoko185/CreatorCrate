@@ -1752,6 +1752,11 @@ fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
         })
         .build()?;
     shell.state().main_origin = Some(origin.clone());
+    #[cfg(target_os = "linux")]
+    {
+        let origin = origin.clone();
+        main.with_webview(move |webview| platform::style_scrollbars(&webview, &origin))?;
+    }
     let changed = app.clone();
     chrome::server::attach(&main, move || show_window_state(&changed))?;
     listen_for_shortcut(&main);

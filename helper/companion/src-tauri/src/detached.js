@@ -30,10 +30,19 @@
   ];
   /** For Companion's answer, and for the window with its styles, from the click on. */
   const PATIENCE = { answer: 1500, window: 4000 };
+  /** For the answer about Companion's style sheet, without which the scroll bars look different. */
+  const STYLED_WITHIN = 500;
   /** How long a navigation of `main` may take before a dialog may end it. */
   const LEAVING_FOR = 3000;
   const DRAG_DISTANCE = 4;
   const HEXADECIMAL = '0123456789abcdef';
+  /** What scrolls in CreatorCrate's dialogs with the scroll bar of its style sheet. */
+  const SCROLLERS = '.app-dialog-body, .asset-filter-multiselect-panel';
+  /**
+   * Marks them, only while they are in the window. WebKitGTK 2.50 ignores CreatorCrate's scroll bar, so
+   * the style sheet in `platform/linux.rs` repeats it for this. On Windows, it changes nothing.
+   */
+  const SCROLLER = 'data-companion-scroller';
   const floats = margins.some((margin) => margin > 0);
   /** Between two requests. */
   const PAUSE = 40;
@@ -53,7 +62,7 @@
   const readActive = getter(Document, 'activeElement');
   const readFullscreen = getter(Document, 'fullscreenElement');
   const { exitFullscreen } = Document.prototype;
-  const { requestAnimationFrame: nextFrame, cancelAnimationFrame: cancelFrame } = window;
+  const { requestAnimationFrame: nextFrame, cancelAnimationFrame: cancelFrame, MutationObserver } = window;
 
   const listen = (target, type, listener, options) => apply(addEventListener, target, [type, listener, options]);
 
@@ -250,6 +259,8 @@
     } else if (detail.type === 'dialogOpened' && !session.view) {
       if (detail.opened !== true) stayInPage(session);
       else if (session.opened && !session.moving) moveOut(session);
+    } else if (detail.type === 'dialogStyled') {
+      session.styled?.();
     } else if (detail.type === 'dialogCloseRequested' && session.view) {
       askToClose(session);
     } else if (detail.type === 'dialogMaximized' && session.view) {
@@ -281,6 +292,19 @@
     ]);
   }
 
+  /**
+   * On Linux, Companion's style sheet is only for the addresses of CreatorCrate. WebKitGTK has compared
+   * them while the window was blank. It has the address of `main` now, so Companion hands the style
+   * sheet over again. What is there before that ignores it.
+   */
+  const isStyled = (session) => Promise.race([
+    new Promise((resolve) => {
+      session.styled = resolve;
+      tell(session, 'dialog-style', [session.nonce]);
+    }),
+    new Promise((resolve) => { apply(defer, window, [resolve, STYLED_WITHIN]); }),
+  ]);
+
   async function moveOut(session) {
     const { dialog, opened: view } = session;
     session.moving = true;
@@ -292,6 +316,7 @@
       target.close();
       // That has removed every listener, and nobody else has the window yet.
       hideRequestsIn(view);
+      if (nativeDrag) await isStyled(session);
       await copyStyles(target);
     } catch {
       if (current === session) stayInPage(session);
@@ -340,6 +365,7 @@
     session.view = view;
     dialog.removeAttribute('open');
     target.body.append(dialog);
+    session.unmark = markScrollers(dialog);
     connect(session);
     const card = dialog.querySelector('.app-dialog-card');
     restyle(session, dialog, {
@@ -358,6 +384,39 @@
     });
     addFrame(session, header);
     reveal(session);
+  }
+
+  /** Marks what scrolls in `dialog`, until the function that this returns takes all of that back. */
+  function markScrollers(dialog) {
+    const marked = new Set();
+    const update = () => {
+      for (const element of marked) {
+        if (dialog.contains(element)) continue;
+        element.removeAttribute(SCROLLER);
+        marked.delete(element);
+      }
+      for (const element of dialog.querySelectorAll(SCROLLERS)) {
+        if (marked.has(element)) continue;
+        // WebKitGTK keeps the scroll bar that something already has. The style sheet stops this from
+        // scrolling for a moment, so that it gets a new one.
+        if (nativeDrag) {
+          element.setAttribute(SCROLLER, 'new');
+          element.getBoundingClientRect();
+        }
+        element.setAttribute(SCROLLER, '');
+        marked.add(element);
+      }
+    };
+    // CreatorCrate replaces the body of Manage Categories after every change. This runs before that is
+    // drawn.
+    const observer = new MutationObserver(update);
+    observer.observe(dialog, { childList: true, subtree: true });
+    update();
+    return () => {
+      observer.disconnect();
+      for (const element of marked) element.removeAttribute(SCROLLER);
+      marked.clear();
+    };
   }
 
   /** Resolves once the window shows something, which nothing guarantees. */
@@ -660,11 +719,13 @@
     const marker = document.createComment('confirmation');
     confirmation.before(marker);
     session.view.document.body.append(confirmation);
+    const unmark = markScrollers(confirmation);
     const sink = floats ? floatConfirmation(session, confirmation) : null;
     session.takeBackConfirmation = () => {
       session.takeBackConfirmation = null;
       if (confirmation.open) apply(closeDialog, confirmation, []);
       sink?.();
+      unmark();
       marker.replaceWith(confirmation);
     };
     listen(confirmation, 'close', () => {
@@ -701,6 +762,7 @@
     session.takeBackConfirmation?.();
     current = null;
     for (const video of dialog.querySelectorAll('video')) video.pause();
+    session.unmark?.();
     if (marker.isConnected) marker.replaceWith(dialog);
     else dialog.remove();
     session.disconnect?.();

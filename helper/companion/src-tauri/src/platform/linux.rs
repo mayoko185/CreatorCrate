@@ -15,7 +15,8 @@ use webkit2gtk::glib::{self, gobject_ffi};
 use webkit2gtk::{
     FormSubmissionRequest, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     NetworkError, PolicyDecisionExt, PolicyDecisionType, PolicyError, URIRequestExt,
-    URIResponseExt, WebResourceExt, WebView, WebViewExt, WebsiteDataManager,
+    URIResponseExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
+    UserStyleLevel, UserStyleSheet, WebResourceExt, WebView, WebViewExt, WebsiteDataManager,
     WebsiteDataManagerExtManual, WebsiteDataTypes,
 };
 
@@ -23,6 +24,44 @@ use super::{Event, Observer};
 use crate::connection::{LoadFailure, LoadOutcome};
 use crate::guard;
 use crate::credentials::Credentials;
+use crate::origin::InstallOrigin;
+
+/// The scroll bar of CreatorCrate's dialogs, for what `settings_entry.js` marks in `main`, and
+/// `detached.js` in the windows of dialogs. Another page could mark something as well, but only change
+/// its own look.
+///
+/// WebKitGTK 2.50 doesn't know `scrollbar-color`, and ignores all of this unless `scrollbar-width` is
+/// `auto`. The script or CreatorCrate has set that, so only `!important` helps. Versions that know neither
+/// ignore the rule, and those that know both don't need the others.
+///
+/// It also keeps a scroll bar that is there before the mark. What `detached.js` marks as `new` loses
+/// that, and gets another one afterwards.
+///
+/// WebKitGTK can't return to the scroll bar of the system once there are rules for one. With a
+/// contrast theme, it has the system's size and colours instead.
+const SCROLLBARS: &str = "\
+[data-companion-scroller]::-webkit-scrollbar { width: 0.5rem; height: 0.5rem; }
+[data-companion-scroller]::-webkit-scrollbar-track,
+[data-companion-scroller]::-webkit-scrollbar-corner { background: transparent; }
+[data-companion-scroller]::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background-color: var(--border-strong, #3a4353);
+  background-clip: content-box;
+}
+[data-companion-scroller]::-webkit-scrollbar-thumb:hover { background-color: var(--muted, #8b93a3); }
+@supports not (scrollbar-color: auto) {
+  [data-companion-scroller] { scrollbar-width: auto !important; }
+}
+[data-companion-scroller=new] { overflow: hidden !important; }
+@media (forced-colors: active) {
+  [data-companion-scroller]::-webkit-scrollbar { width: auto; height: auto; }
+  [data-companion-scroller]::-webkit-scrollbar-track,
+  [data-companion-scroller]::-webkit-scrollbar-corner { background: Canvas; }
+  [data-companion-scroller]::-webkit-scrollbar-thumb { background-color: CanvasText; }
+  [data-companion-scroller]::-webkit-scrollbar-thumb:hover { background-color: Highlight; }
+}
+";
 
 thread_local! {
     /// The session of `main`, which outlives its window.
@@ -165,6 +204,39 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         true
     });
     Ok(())
+}
+
+/// Styles the scroll bars in `main`, which belongs to `origin`. Must run once for every `main`, whose
+/// style sheets are gone with it.
+///
+/// The windows of detached dialogs open with `about:blank`, which no pattern matches, and WebKitGTK only
+/// compares again after a change. So this must run again, for `main` and for such a window, once that has
+/// got its address from `main`, and before anything is in it.
+///
+/// The policy of the page doesn't apply to this, and the page can't see it.
+pub fn style_scrollbars(webview: &PlatformWebview, origin: &InstallOrigin) {
+    if let Some(manager) = webview.inner().user_content_manager() {
+        add_scrollbars(&manager, origin);
+    }
+}
+
+fn add_scrollbars(manager: &UserContentManager, origin: &InstallOrigin) {
+    // There are no others. wry only adds scripts.
+    manager.remove_all_style_sheets();
+    manager.add_style_sheet(&UserStyleSheet::new(
+        SCROLLBARS,
+        UserContentInjectedFrames::TopFrame,
+        UserStyleLevel::User,
+        &[&pages_of(origin)],
+        &[],
+    ));
+}
+
+/// The pattern for all pages of `origin`. It includes those of other ports, because WebKitGTK compares
+/// the host without its port, and a pattern with one never matches.
+fn pages_of(origin: &InstallOrigin) -> String {
+    let url = origin.url();
+    format!("{}://{}/*", url.scheme(), url.host_str().unwrap_or_default())
 }
 
 pub fn open_in_browser(address: &Url) -> Result<(), webkit2gtk::Error> {
@@ -424,6 +496,117 @@ mod tests {
     fn webkitgtk_behaves_as_expected() {
         forgetting_the_session_reaches_the_running_network_process();
         webkitgtk_has_no_autofill_settings();
+        webkitgtk_accepts_the_style_sheet();
+    }
+
+    /// Each `main` has a manager of its own, so no style sheet of the previous one stays.
+    fn webkitgtk_accepts_the_style_sheet() {
+        let manager = UserContentManager::new();
+        add_scrollbars(&manager, &InstallOrigin::parse("http://127.0.0.1:3000").unwrap());
+        let gone = manager.downgrade();
+        drop(manager);
+        assert!(gone.upgrade().is_none());
+    }
+
+    #[test]
+    fn the_style_sheet_only_reaches_what_the_script_marks() {
+        for script in [include_str!("../settings_entry.js"), include_str!("../detached.js")] {
+            assert_eq!(script.matches("const SCROLLER = 'data-companion-scroller';").count(), 1);
+        }
+        // Every rule, but not the conditions around some of them.
+        let mut selectors = 0;
+        for rule in SCROLLBARS.split('{').filter(|part| !part.trim_end().ends_with("active)")) {
+            let selector = rule.rsplit(['}', ';']).next().unwrap().trim();
+            if selector.is_empty() || selector.starts_with("@supports") {
+                continue;
+            }
+            for one in selector.split(',') {
+                let one = one.trim();
+                let marked = ["[data-companion-scroller]", "[data-companion-scroller=new]"];
+                assert!(marked.iter().any(|mark| one.starts_with(mark)), "{one}");
+                selectors += 1;
+            }
+        }
+        assert_eq!(selectors, SCROLLBARS.matches("[data-companion-scroller").count());
+        assert_eq!(selectors, 12);
+        // Only these have to win over the page's own.
+        assert_eq!(SCROLLBARS.matches("!important").count(), 2);
+        assert!(SCROLLBARS.contains("\n[data-companion-scroller=new] { overflow: hidden !important; }\n"));
+        for forbidden in ["light-dark(", "@import", "url("] {
+            assert!(!SCROLLBARS.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn the_style_sheet_has_the_scroll_bar_of_creatorcrates_dialogs() {
+        for part in [
+            "::-webkit-scrollbar { width: 0.5rem; height: 0.5rem; }",
+            "::-webkit-scrollbar-corner { background: transparent; }",
+            "border: 2px solid transparent;",
+            "border-radius: 9999px;",
+            "background-color: var(--border-strong, #3a4353);",
+            "background-clip: content-box;",
+            "::-webkit-scrollbar-thumb:hover { background-color: var(--muted, #8b93a3); }",
+            // Without this, WebKitGTK 2.50 ignores everything else.
+            "@supports not (scrollbar-color: auto) {\n  [data-companion-scroller] { scrollbar-width: auto !important; }\n}",
+        ] {
+            assert_eq!(SCROLLBARS.matches(part).count(), 1, "{part}");
+        }
+        // Last, because it replaces the others.
+        let (_, contrast) = SCROLLBARS.split_once("@media (forced-colors: active) {").unwrap();
+        for color in ["Canvas", "CanvasText", "Highlight"] {
+            assert!(contrast.contains(&format!(": {color};")), "{color}");
+        }
+        assert!(contrast.contains("::-webkit-scrollbar { width: auto; height: auto; }"));
+        assert!(contrast.trim_end().ends_with('}') && !contrast.contains('@') && !contrast.contains('#'));
+    }
+
+    #[test]
+    fn the_style_sheet_belongs_to_the_origin_of_main() {
+        for (origin, pattern) in [
+            ("http://127.0.0.1:3000", "http://127.0.0.1/*"),
+            ("https://CC.example", "https://cc.example/*"),
+            ("https://b\u{fc}ro.example:8443", "https://xn--bro-hoa.example/*"),
+            ("http://[::1]:3000", "http://[::1]/*"),
+        ] {
+            assert_eq!(pages_of(&InstallOrigin::parse(origin).unwrap()), pattern);
+        }
+        // Once, and only for a new `main`.
+        let shell = include_str!("../shell.rs");
+        assert_eq!(shell.matches("platform::style_scrollbars(").count(), 1);
+        let (_, load) = shell.split_once("\nfn load_main(").unwrap();
+        let (existing, created) = load.split_once("let main = WebviewWindowBuilder::new(app, MAIN,").unwrap();
+        assert!(existing.contains("return main.navigate(url);"));
+        assert!(created.split_once("\n}\n").unwrap().0.contains("platform::style_scrollbars("));
+    }
+
+    /// No pattern matches `about:blank`. Without any, it would work, but for every other page in `main` as
+    /// well.
+    #[test]
+    fn the_window_of_a_dialog_gets_the_style_sheet_for_the_address_of_main() {
+        let source = include_str!("linux.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(source.matches("&[&pages_of(origin)],").count(), 1);
+        assert_eq!(source.matches("add_style_sheet(").count(), 1);
+        assert!(!pages_of(&InstallOrigin::parse("http://127.0.0.1:3000").unwrap()).contains("about"));
+
+        // It asks once it has its address, and waits before the dialog and the page's styles get there.
+        let script = include_str!("../detached.js");
+        let (_, moving) = script.split_once("  async function moveOut(session) {\n").unwrap();
+        let moving = moving.split_once("\n  }\n").unwrap().0;
+        let at = |part: &str| moving.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("target.open();") < at("if (nativeDrag) await isStyled(session);"));
+        assert!(at("hideRequestsIn(view);") < at("if (nativeDrag) await isStyled(session);"));
+        assert!(at("if (nativeDrag) await isStyled(session);") < at("await copyStyles(target);"));
+        assert!(at("await copyStyles(target);") < at("enterWindow(session);"));
+        // Without an answer, the dialog opens nevertheless.
+        assert!(script.contains("apply(defer, window, [resolve, STYLED_WITHIN]);"));
+
+        // First the style sheet, then the answer.
+        let (_, follow) = include_str!("../detached.rs").split_once("        WindowRequest::Style => {\n").unwrap();
+        let follow = follow.split_once("WindowRequest::Show").unwrap().0;
+        assert!(follow.find("style_scrollbars(app, &dialogs, &window);").unwrap() < follow.find("Message::DialogStyled").unwrap());
+        // WebKitGTK 2.50 uses those of `main`, 2.40 those of the window.
+        assert!(include_str!("../detached.rs").contains("for window in app.get_webview_window(MAIN).iter().chain([window]) {"));
     }
 
     /// Deleting the files isn't enough while the network process runs.

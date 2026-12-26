@@ -360,8 +360,48 @@ html:is(.fixed-size, .transparent-window) .resize-north {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+
+/* The scroll bar of CreatorCrate's dialogs. `platform/linux.rs` has the same for `main`. */
+.app-dialog-body,
+:where(main, dialog) textarea {
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-width: thin;
+}
+
+/* For WebKitGTK. Where it knows `scrollbar-width` but not `scrollbar-color`, as in 2.50, it ignores
+   the rules below unless the former is `auto`. */
+@supports not (scrollbar-color: auto) {
+  .app-dialog-body,
+  :where(main, dialog) textarea {
+    scrollbar-width: auto;
+  }
+}
+
+.app-dialog-body::-webkit-scrollbar,
+:where(main, dialog) textarea::-webkit-scrollbar {
+  width: 0.5rem;
+  height: 0.5rem;
+}
+
+.app-dialog-body::-webkit-scrollbar-track,
+.app-dialog-body::-webkit-scrollbar-corner,
+:where(main, dialog) textarea::-webkit-scrollbar-track,
+:where(main, dialog) textarea::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.app-dialog-body::-webkit-scrollbar-thumb,
+:where(main, dialog) textarea::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background-color: var(--border-strong);
+  background-clip: content-box;
+}
+
+.app-dialog-body::-webkit-scrollbar-thumb:hover,
+:where(main, dialog) textarea::-webkit-scrollbar-thumb:hover {
+  background-color: var(--muted);
 }
 
 /* ---- Dialogs inside of a page. The `<dialog>` around the card is transparent. */
@@ -634,7 +674,9 @@ main h1:focus-visible {
     border-color: Highlight;
   }
 
-  .app-dialog-body {
+  /* The rules for WebKitGTK get the colours of the theme from above. */
+  .app-dialog-body,
+  :where(main, dialog) textarea {
     scrollbar-color: auto;
   }
 

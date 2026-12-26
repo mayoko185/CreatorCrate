@@ -169,8 +169,8 @@
   /** How far the pointer moves before a click becomes a drag. */
   const DRAG_DISTANCE = 4;
   const BARS = '.app-header, .mobile-nav-summary, [data-companion-bar]';
-  /** What the browser chooses on a dark page, but only for the scroll bar of the window itself. */
-  const SCROLLBAR = '#9f9f9f #2c2c2c';
+  /** Marks what `markScroller` has changed, for the style sheet in `platform/linux.rs`. */
+  const SCROLLER = 'data-companion-scroller';
   /** Opens CreatorCrate's menu in the narrow bar. */
   const MENU = '.mobile-nav-toggle';
   const NAME = 'CreatorCrate Companion';
@@ -205,6 +205,22 @@
       if (value) element.style.setProperty(name, value, priority);
     }
     changedStyles.delete(element);
+    element.removeAttribute(SCROLLER);
+  }
+
+  /**
+   * Gives a part of the page that scrolls the scroll bar of CreatorCrate's dialogs, or that of the
+   * system if the user has a contrast theme. Until `restoreStyles`.
+   */
+  function markScroller(element) {
+    // WebKitGTK runs this script in the windows of `detached.js` as well. Only those have an opener,
+    // and `detached.js` marks what scrolls there.
+    if (window.opener) return;
+    changeStyles(element, {
+      'scrollbar-width': 'thin',
+      'scrollbar-color': forcedColors.matches ? 'auto' : 'var(--border-strong, #3a4353) transparent',
+    });
+    element.setAttribute(SCROLLER, '');
   }
 
   /** CreatorCrate is always dark. Other pages are `foreign` and follow the system. */
@@ -482,6 +498,7 @@
       'max-height': 'none',
       overflow: 'auto',
     });
+    markScroller(body);
     body.scrollTo({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
   }
 
@@ -498,7 +515,8 @@
   function lockPage() {
     changeStyles(document.documentElement, { height: '100%', overflow: 'hidden', 'scrollbar-gutter': 'auto' });
     if (bar === 'foreign') {
-      if (!changedStyles.has(document.body)) fitBody();
+      if (changedStyles.has(document.body)) markScroller(document.body);
+      else fitBody();
       return;
     }
     changeStyles(document.body, { height: '100%', overflow: 'hidden' });
@@ -512,10 +530,10 @@
       height: `calc(100vh - ${barHeight()}px)`,
       'min-height': '0',
       'overflow-y': 'auto',
-      'scrollbar-color': SCROLLBAR,
       // CreatorCrate keeps this distance to what sticks to the top, which now is below the bar.
       '--shell-header-height': '0px',
     });
+    markScroller(found);
     // Its height is fixed now, so what is in it has to be kept from shrinking. The login page has a
     // smaller minimum than it needs.
     const main = found.querySelector(':scope > main');
@@ -557,7 +575,7 @@
     if (!summary) return;
     // The open menu scrolls next to the page.
     const list = document.querySelector('.mobile-nav-primary');
-    if (list) changeStyles(list, { 'scrollbar-color': SCROLLBAR });
+    if (list) markScroller(list);
     changeStyles(summary, {
       'padding-right': `${CAPTION_WIDTH + CAPTION_GAP}px`,
       'padding-left': 'min(calc(var(--space-lg, 1rem) + 5px), 4vw)',

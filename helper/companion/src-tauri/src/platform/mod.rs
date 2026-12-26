@@ -19,6 +19,9 @@
 //! `open_in_browser` asks the operating system to open a web address in the user's browser. It may
 //! block. Only `external_links` may call it, which checks the address first.
 //!
+//! `style_scrollbars` exists on Linux only, where the page alone can't style those of `main` and of
+//! the windows of detached dialogs.
+//!
 //! `receive_sent_messages` exists on Windows only. It lets the windows of the calling thread
 //! receive what other processes are waiting for them to receive. `is_down` and
 //! `primary_button_is_down` exist there only as well. They tell the state of the keyboard and
@@ -37,7 +40,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{
     forget_session, observe, on_settings_shortcut, open_in_browser, remember_session,
-    stop_loading,
+    stop_loading, style_scrollbars,
 };
 #[cfg(windows)]
 pub use windows::{
