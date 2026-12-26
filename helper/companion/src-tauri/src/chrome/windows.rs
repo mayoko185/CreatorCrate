@@ -4,22 +4,26 @@
 //! the page and work by themselves. The top edge is inside. Tauri covers it with a thin window of
 //! its own above WebView2, whose height is that of the system's frame. On a scaled display that
 //! is less than the strip of the page, which therefore calls [`start_resize`] for the rest.
+//! Neither covers the buttons of `main`, see [`uncover_corner`].
 //!
 //! A transparent window ends well outside of its card. There the page has a strip along each edge
 //! of the card, which calls [`start_resize`], and those of Tauri are hidden.
 
 use tauri::WebviewWindow;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, GetWindowRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_HIDE, ShowWindow, WM_NCLBUTTONDOWN,
+    FindWindowExW, GetClientRect, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_HIDE, ShowWindow, WM_NCLBUTTONDOWN,
 };
-use windows::core::w;
+use windows::core::{Owned, w};
 
 use super::actions::ResizeDirection;
 use crate::platform::primary_button_is_down;
@@ -86,15 +90,50 @@ fn position(point: POINT) -> LPARAM {
     LPARAM((word(point.y) << 16 | word(point.x)) as i32 as isize)
 }
 
+/// The window that Tauri puts above the page, for the edges that are inside of it.
+fn strips_of(window: HWND) -> windows::core::Result<HWND> {
+    // SAFETY: the name is a constant.
+    unsafe { FindWindowExW(Some(window), None, w!("TAURI_DRAG_RESIZE_BORDERS"), None) }
+}
+
 /// Hides the strips that Tauri puts along the edges of a transparent window. Nobody can see where
 /// these are, because the card ends before them.
 pub fn hide_outer_edges(window: HWND) {
-    // SAFETY: the name is a constant, and the window belongs to this thread.
+    if let Ok(strips) = strips_of(window) {
+        // Tauri moves and shapes them later, but never shows them again.
+        // SAFETY: only takes values, and the window belongs to this thread.
+        let _ = unsafe { ShowWindow(strips, SW_HIDE) };
+    }
+}
+
+/// Lets go of the last `width` pixels of the top edge, where the page has its buttons. Tauri shapes
+/// its strip anew whenever the window changes its size, so this has to follow every time.
+pub fn uncover_corner(window: HWND, width: i32) {
+    if let Ok(strips) = strips_of(window) {
+        let mut area = RECT::default();
+        // SAFETY: `area` outlives the call.
+        if unsafe { GetClientRect(window, &mut area) }.is_ok() {
+            cut_off(strips, area.right - width);
+        }
+    }
+}
+
+/// Takes everything from `x` on away from the shape of a window. One without a shape stays whole.
+fn cut_off(window: HWND, x: i32) {
+    /// More than any window has.
+    const FAR: i32 = i16::MAX as i32;
+    // SAFETY: the regions belong to this function until Windows takes one over.
     unsafe {
-        if let Ok(strips) = FindWindowExW(Some(window), None, w!("TAURI_DRAG_RESIZE_BORDERS"), None)
+        let shape = Owned::new(CreateRectRgn(0, 0, 0, 0));
+        let corner = Owned::new(CreateRectRgn(x, 0, FAR, FAR));
+        if GetWindowRgn(window, *shape) == RGN_ERROR
+            || CombineRgn(Some(*shape), Some(*shape), Some(*corner), RGN_DIFF) == RGN_ERROR
         {
-            // Tauri moves and shapes them later, but never shows them again.
-            let _ = ShowWindow(strips, SW_HIDE);
+            return;
+        }
+        if SetWindowRgn(window, Some(*shape), true) != 0 {
+            // It belongs to Windows now.
+            std::mem::forget(shape);
         }
     }
 }
@@ -137,8 +176,9 @@ mod tests {
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DwmGetWindowAttribute,
     };
+    use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::*;
@@ -201,6 +241,49 @@ mod tests {
         }
         unsafe { DestroyWindow(window) }.unwrap();
         assert!(round_corners(window).is_err());
+    }
+
+    /// The strip as Tauri shapes it, on a window that is never shown.
+    #[test]
+    fn the_strip_at_the_top_ends_before_the_buttons() {
+        // SAFETY: a class of the system, and the region goes to the window.
+        let strips = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("strips"),
+                WS_POPUP,
+                0,
+                0,
+                1000,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let bounds = || {
+            let mut bounds = RECT::default();
+            // SAFETY: `bounds` outlives the call.
+            let kind = unsafe { GetWindowRgnBox(strips, &mut bounds) };
+            (kind, (bounds.left, bounds.top, bounds.right, bounds.bottom))
+        };
+        cut_off(strips, 862);
+        assert_eq!(bounds().0, RGN_ERROR, "nothing to cut");
+        for (width, x) in [(1000, 862), (1000, 862), (500, 362)] {
+            // SAFETY: as above.
+            assert_ne!(unsafe { SetWindowRgn(strips, Some(CreateRectRgn(0, 0, width, 4)), true) }, 0);
+            cut_off(strips, x);
+            assert_eq!(bounds().1, (0, 0, x, 4));
+            // Doing it twice changes nothing.
+            cut_off(strips, x);
+            assert_eq!(bounds().1, (0, 0, x, 4));
+        }
+        // SAFETY: the window belongs to this thread.
+        unsafe { DestroyWindow(strips) }.unwrap();
+        uncover_corner(strips, 138);
     }
 
     #[test]

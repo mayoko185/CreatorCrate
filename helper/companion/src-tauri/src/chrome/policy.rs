@@ -66,6 +66,10 @@ mod tests {
         for label in [SOCIAL, MAIN, SETUP] {
             assert!(!may_use_chrome(label, None), "{label}");
         }
+        // Whatever it shows, also if that is one of Companion's own pages.
+        for url in [local("index.html"), local("social-poster.html"), "https://cc.example/".parse().unwrap()] {
+            assert!(!may_use_chrome(MAIN, Some(&url)), "{url}");
+        }
         for page in ["index.html", "", "social-poster.html?a", "social-poster.html#a"] {
             assert!(!may_use_chrome(SOCIAL, Some(&local(page))), "{page}");
         }

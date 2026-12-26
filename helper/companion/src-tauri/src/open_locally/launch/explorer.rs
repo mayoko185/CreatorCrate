@@ -3,7 +3,6 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
@@ -16,6 +15,7 @@ use super::Launcher;
 use crate::diagnostics::note;
 use crate::open_locally::failure::Failure;
 use crate::open_locally::request::Mode;
+use crate::platform::Com;
 
 pub struct Explorer;
 
@@ -69,22 +69,6 @@ fn folder_name(folder: &Path) -> Vec<u16> {
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-/// COM on the current thread, for as long as the value lives.
-struct Com;
-
-impl Com {
-    fn initialize() -> Result<Self> {
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
 }
 
 struct ItemIdList(*mut ITEMIDLIST);

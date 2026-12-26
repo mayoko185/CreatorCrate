@@ -30,7 +30,7 @@ use tokio::sync::oneshot;
 
 use crate::activation::{self, Activation, Activations, Kind, Rejection, Source};
 use crate::alert::Alerts;
-use crate::chrome;
+use crate::chrome::{self, geometry::Page};
 use crate::config::{self, Config, Loaded};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
@@ -38,6 +38,7 @@ use crate::connection::{
 use crate::credentials::Credentials;
 use crate::diagnostics::note;
 use crate::dispatch;
+use crate::external_links::{ExternalLink, ExternalLinks};
 use crate::guard::{self, MAIN, SETUP};
 use crate::lifecycle::{Lifecycle, Verdict, Work};
 use crate::local_settings::{HandlerView, LocalSettings, Task};
@@ -60,9 +61,11 @@ pub use saved_login::SavedLoginView;
 #[cfg(test)]
 pub use saved_login::{SavedLoginError, SavedLoginSnapshot};
 
-const TITLE: &str = "CreatorCrate Companion";
+pub const TITLE: &str = "CreatorCrate Companion";
 /// A host that drops packets can keep the WebView waiting for minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the first page may take before its still empty window gets a title bar.
+const SLOW_LOAD: Duration = Duration::from_secs(2);
 /// For a window to close and for WebKitGTK to clear its session. Both usually take
 /// milliseconds.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -806,6 +809,17 @@ async fn finish_connecting(
         }
         drop(opening);
     });
+    let slow = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SLOW_LOAD).await;
+        on_main_thread(&slow, move |app| {
+            if app.state::<Shell>().loading() == Some(id)
+                && let Some(main) = app.get_webview_window(MAIN)
+            {
+                chrome::server::stop_waiting(&main);
+            }
+        });
+    });
 
     let result = match tokio::time::timeout(CONNECT_TIMEOUT, &mut receiver).await {
         Ok(Ok(result)) => result,
@@ -896,6 +910,17 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
             ]
         }
         Request::Change(task) => vec![task],
+        Request::Window(action) => {
+            // Moving or closing a window inside of its WebView's event handler isn't allowed.
+            on_main_thread(app, move |app| {
+                if let Some(main) = app.get_webview_window(MAIN)
+                    && let Err(error) = chrome::actions::perform(&main, action)
+                {
+                    note(format_args!("window: {action:?} failed: {error:?}"));
+                }
+            });
+            return;
+        }
     };
     for task in tasks {
         let (app, origin) = (app.clone(), origin.clone());
@@ -939,6 +964,65 @@ pub fn show_saved_login(app: &AppHandle, result: Option<ActionResult>) {
             let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
         }
     });
+}
+
+/// Tells the page in `main` whether the window is maximized, as it is when this runs on the main
+/// thread. May be called inside of window events.
+fn show_window_state(app: &AppHandle) {
+    on_main_thread(app, |app| {
+        let shell = app.state::<Shell>();
+        let Some(origin) = shell.state().origin.clone() else {
+            return;
+        };
+        if let Some(main) = app.get_webview_window(MAIN) {
+            let maximized = chrome::server::is_maximized(&main);
+            let message = Message::WindowState { maximized };
+            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+        }
+    });
+}
+
+/// `main` shows another page, see [`Event::Shown`]. May run inside a WebView event handler.
+fn page_shown(app: &AppHandle, document: Option<&Url>, status: Option<u16>) {
+    let page = page_with_header(app.state::<Shell>().state().origin.as_ref(), document, status);
+    if let Some(main) = app.get_webview_window(MAIN) {
+        chrome::server::page_shown(&main, page);
+        on_main_thread(app, move |_| chrome::server::update_title_bar(&main));
+    }
+}
+
+/// `None` if Companion's script doesn't run in `document`, so that it can't have a header.
+fn page_with_header(
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+    status: Option<u16>,
+) -> Option<Page> {
+    let document = document.filter(|document| origin.is_some_and(|it| it.is_origin_of(document)))?;
+    Some(Page::of(document.path(), status))
+}
+
+/// Opens `target` in the user's browser if it leads out of CreatorCrate. If this returns true,
+/// `main` must not open it, even if the browser won't either.
+fn follow_external(
+    app: &AppHandle,
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+    target: &Url,
+    redirected: bool,
+) -> bool {
+    if !guard::leaves_creatorcrate(origin, document, target, redirected) {
+        return false;
+    }
+    let Some(link) = ExternalLink::new(target) else {
+        note(format_args!("an external link was refused"));
+        return true;
+    };
+    let (app, work) = (app.clone(), app.state::<Lifecycle>().begin());
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ExternalLinks>().open(&link);
+        drop(work);
+    });
+    true
 }
 
 /// An Open locally link didn't work. `external` says whether another app followed it.
@@ -1348,20 +1432,26 @@ fn settle(app: &AppHandle, id: u64, result: Result<(), LoadFailure>) {
 
 /// Receives what the native WebView of `main` reports. Runs inside its event handlers, so
 /// it must return quickly and must not use windows directly.
-struct MainObserver(AppHandle);
+struct MainObserver {
+    app: AppHandle,
+    /// Of the window that is observed.
+    label: String,
+}
 
 impl platform::Observer for MainObserver {
     fn takes_over(&self, document: Option<&Url>, target: &Url, redirected: bool) -> bool {
-        let shell = self.0.state::<Shell>();
+        let shell = self.app.state::<Shell>();
         let origin = shell.state().origin.clone();
         let request =
             shell
                 .settings_entry
-                .request(origin.as_ref(), document, target, redirected);
+                .request(&self.label, origin.as_ref(), document, target, redirected);
         match (origin, request) {
-            (Some(origin), Some(Ok(request))) => follow_request(&self.0, origin, request),
+            (Some(origin), Some(Ok(request))) => follow_request(&self.app, origin, request),
             (_, Some(_)) => note(format_args!("Companion Settings sent a malformed request")),
-            (_, None) => return false,
+            (origin, None) => {
+                return follow_external(&self.app, origin.as_ref(), document, target, redirected);
+            }
         }
         true
     }
@@ -1392,42 +1482,44 @@ impl platform::Observer for MainObserver {
                 if confirmed {
                     note(format_args!("login confirmed"));
                 }
-                on_load_ended(&self.0, url, outcome);
+                on_load_ended(&self.app, url, outcome);
             }
+            Event::Shown { document, status } => page_shown(&self.app, document.as_ref(), status),
             Event::Ready => {
-                if self.0.state::<Shell>().page_ready() {
-                    read_vault(&self.0);
+                if self.app.state::<Shell>().page_ready() {
+                    read_vault(&self.app);
                 }
                 // Every page starts without knowing anything.
-                show_saved_login(&self.0, None);
-                if self.0.state::<Shell>().state().link_failure.is_some() {
-                    show_link_failure(&self.0);
+                show_saved_login(&self.app, None);
+                show_window_state(&self.app);
+                if self.app.state::<Shell>().state().link_failure.is_some() {
+                    show_link_failure(&self.app);
                 }
             }
         }
     }
 
     fn may_read_credentials(&self, page: &Url) -> bool {
-        self.0.state::<Shell>().may_capture(page)
+        self.app.state::<Shell>().may_capture(page)
     }
 }
 
 impl MainObserver {
     fn follow_link(&self, document: Option<&Url>, target: &str, redirected: bool) {
-        let origin = self.0.state::<Shell>().state().origin.clone();
+        let origin = self.app.state::<Shell>().state().origin.clone();
         let link = if guard::page_may_activate(origin.as_ref(), document, redirected) {
             Activation::parse(target)
         } else {
             Err(activation::Rejection::UntrustedPage)
         };
-        dispatch::deliver(&self.0, Source::Page, link);
+        dispatch::deliver(&self.app, Source::Page, link);
     }
 
     fn update_login<T>(
         &self,
         update: impl FnOnce(&mut SavedLogin, Option<&InstallOrigin>) -> T,
     ) -> T {
-        update_login(&self.0, update)
+        update_login(&self.app, update)
     }
 }
 
@@ -1562,7 +1654,9 @@ fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
 
     let shell = app.state::<Shell>();
     shell.paths.create()?;
-    let main = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
+    let opener = app.clone();
+    let main = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url));
+    let main = chrome::frameless(main, chrome::Style::Opaque)
         .title(TITLE)
         .inner_size(1280.0, 860.0)
         .min_inner_size(480.0, 400.0)
@@ -1579,10 +1673,26 @@ fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
         // Companion offers its own saved login, and two password managers would compete.
         .general_autofill_enabled(false)
         .on_navigation(guard::main_may_navigate)
+        // Nothing ever opens in a window of its own.
+        .on_new_window(move |target, _| {
+            open_new_window(&opener, target);
+            NewWindowResponse::Deny
+        })
         .build()?;
     shell.state().main_origin = Some(origin.clone());
+    let changed = app.clone();
+    chrome::server::attach(&main, move || show_window_state(&changed))?;
     listen_for_shortcut(&main);
     observe_loads(&main)
+}
+
+/// A link in `main` asks for a window of its own.
+fn open_new_window(app: &AppHandle, target: Url) {
+    on_main_thread(app, move |app| {
+        let document = app.get_webview_window(MAIN).and_then(|main| main.url().ok());
+        let origin = app.state::<Shell>().state().origin.clone();
+        follow_external(app, origin.as_ref(), document.as_ref(), &target, false);
+    });
 }
 
 fn listen_for_shortcut(window: &WebviewWindow) {
@@ -1596,9 +1706,10 @@ fn listen_for_shortcut(window: &WebviewWindow) {
 
 fn observe_loads(main: &WebviewWindow) -> tauri::Result<()> {
     let app = main.app_handle().clone();
+    let label = main.label().to_owned();
     main.with_webview(move |webview| {
         platform::remember_session(&webview);
-        let observed = platform::observe(&webview, MainObserver(app.clone()));
+        let observed = platform::observe(&webview, MainObserver { app: app.clone(), label });
         // Unobserved failures would leave the user on a blank page.
         if observed.is_err()
             && let Some(id) = app.state::<Shell>().loading()
@@ -1666,6 +1777,37 @@ mod tests {
 
     fn other_origin() -> InstallOrigin {
         InstallOrigin::parse("https://other.example").unwrap()
+    }
+
+    /// Everything else gets a title bar of the system, because Companion's script doesn't run
+    /// there.
+    #[test]
+    fn only_pages_of_the_configured_origin_have_companions_header() {
+        let origin = InstallOrigin::parse("https://cc.example").unwrap();
+        let page = |document: &str, status| {
+            let document = Url::parse(document).ok();
+            page_with_header(Some(&origin), document.as_ref(), status)
+        };
+        assert_eq!(page("https://cc.example/projects?a#b", Some(200)), Some(Page::App));
+        assert_eq!(page("https://cc.example/login?next=%2F", Some(200)), Some(Page::Login));
+        // Of CreatorCrate or of a proxy in front of it.
+        for status in [500, 502, 503, 504] {
+            assert_eq!(page("https://cc.example/", Some(status)), Some(Page::Unknown));
+        }
+        for other in [
+            "http://cc.example/",
+            "https://auth.example/login",
+            "https://cc.example:8443/",
+            "about:blank",
+            "chrome-error://chromewebdata/",
+            "data:text/html,hi",
+            "blob:https://evil.example/1",
+            "",
+        ] {
+            assert_eq!(page(other, Some(200)), None, "{other}");
+        }
+        // During a reset.
+        assert_eq!(page_with_header(None, Url::parse("https://cc.example/").ok().as_ref(), None), None);
     }
 
     /// Everything that would let CreatorCrate's pages in must fail.

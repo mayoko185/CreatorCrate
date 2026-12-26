@@ -7,7 +7,7 @@ use gtk::gdk;
 use gtk::prelude::WidgetExt;
 use tauri::Url;
 use tauri::webview::PlatformWebview;
-use webkit2gtk::gio::{IOErrorEnum, ResolverError, TlsError};
+use webkit2gtk::gio::{AppInfo, AppLaunchContext, IOErrorEnum, ResolverError, TlsError};
 use webkit2gtk::glib::object::ObjectExt;
 use webkit2gtk::glib::translate::{IntoGlib, ToGlibPtr, from_glib, from_glib_none};
 use webkit2gtk::glib::types::StaticType;
@@ -127,6 +127,7 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
                 .filter(|status| *status != 0);
             let url = view.uri().and_then(|uri| Url::parse(&uri).ok());
             loaded.document.replace(url.clone());
+            loads.on_event(Event::Shown { document: url.clone(), status });
             loads.on_event(Event::Ended {
                 id: loaded.id.get(),
                 url,
@@ -135,6 +136,11 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         }
         LoadEvent::Finished => loads.on_event(Event::Ready),
         _ => {}
+    });
+
+    let crashes = observer.clone();
+    view.connect_web_process_terminated(move |_, _| {
+        crashes.on_event(Event::Shown { document: None, status: None });
     });
 
     let failures = observer.clone();
@@ -159,6 +165,10 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         true
     });
     Ok(())
+}
+
+pub fn open_in_browser(address: &Url) -> Result<(), webkit2gtk::Error> {
+    AppInfo::launch_default_for_uri(address.as_str(), None::<&AppLaunchContext>)
 }
 
 pub fn stop_loading(webview: &PlatformWebview) {

@@ -43,6 +43,18 @@ pub enum ResizeDirection {
     SouthWest,
 }
 
+/// Everything that the header of a page can ask for if the page may not call Companion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    /// The header was pressed.
+    Drag,
+    /// The top edge was pressed.
+    ResizeNorth,
+}
+
 /// What the page can't know by itself.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,10 +99,18 @@ pub fn start_drag(window: &WebviewWindow, press: Press) -> Result<(), ChromeErro
     if frame.zone(press.x * scale, press.y * scale, &surface) != Zone::Header {
         return Err(ChromeError::Refused);
     }
+    drag(window)
+}
+
+/// Like [`start_drag`], for a press that is known to be in the header.
+fn drag(window: &WebviewWindow) -> Result<(), ChromeError> {
     #[cfg(windows)]
     return Ok(super::windows::start_drag(window)?);
     #[cfg(target_os = "linux")]
-    Err(ChromeError::Refused)
+    {
+        let _ = window;
+        Err(ChromeError::Refused)
+    }
 }
 
 /// Windows: resizes the window with the pointer, until the button is up. On Linux a press starts
@@ -111,7 +131,11 @@ pub fn start_resize(
     }
 }
 
-/// The header was double-clicked.
+pub fn minimize(window: &WebviewWindow) -> Result<(), ChromeError> {
+    Ok(window.minimize()?)
+}
+
+/// The header was double-clicked, or its button was pressed.
 pub fn toggle_maximize(window: &WebviewWindow) -> Result<(), ChromeError> {
     if !window.is_resizable()? {
         return Err(ChromeError::Refused);
@@ -127,6 +151,18 @@ pub fn toggle_maximize(window: &WebviewWindow) -> Result<(), ChromeError> {
 /// The same as closing it in any other way, so whoever owns the window can still refuse it.
 pub fn close(window: &WebviewWindow) -> Result<(), ChromeError> {
     Ok(window.close()?)
+}
+
+/// Does what the page in the window has asked for. The caller has made sure that it was that
+/// page.
+pub fn perform(window: &WebviewWindow, action: WindowAction) -> Result<(), ChromeError> {
+    match action {
+        WindowAction::Minimize => minimize(window),
+        WindowAction::ToggleMaximize => toggle_maximize(window),
+        WindowAction::Close => close(window),
+        WindowAction::Drag => drag(window),
+        WindowAction::ResizeNorth => start_resize(window, ResizeDirection::North),
+    }
 }
 
 fn edges_resize(window: &WebviewWindow) -> Result<bool, ChromeError> {

@@ -4,19 +4,26 @@ use tauri::Url;
 use tauri::webview::PlatformWebview;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, LaunchingExternalUriSchemeEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    AcceleratorKeyPressedEventHandler, ContentLoadingEventHandler,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IStream, STREAM_SEEK_SET,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU,
     VK_OEM_COMMA, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, SM_SWAPBUTTON,
+    SW_SHOWNORMAL,
 };
-use windows::core::{Interface, PWSTR, Result, w};
+use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
 use super::{Event, Observer};
 use crate::connection::{LoadFailure, LoadOutcome};
@@ -139,6 +146,39 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
             &mut 0,
         )?;
 
+        let documents = observer.clone();
+        core.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |sender, _| {
+                if let Some(sender) = sender {
+                    documents.on_event(Event::Shown { document: source(&sender)?, status: None });
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+
+        let failures = observer.clone();
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(args) = args {
+                    args.ProcessFailedKind(&mut kind)?;
+                }
+                // WebView2 restarts its other processes by itself.
+                if [
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+                ]
+                .contains(&kind)
+                {
+                    failures.on_event(Event::Shown { document: None, status: None });
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 let (Some(sender), Some(args)) = (sender, args) else {
@@ -156,6 +196,37 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<()>
             })),
             &mut 0,
         )
+    }
+}
+
+pub fn open_in_browser(address: &Url) -> Result<()> {
+    let _com = Com::initialize()?;
+    let address = HSTRING::from(address.as_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // This thread has no message loop, so the call has to finish its work itself.
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(address.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the texts in it outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+pub struct Com;
+
+impl Com {
+    pub fn initialize() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
     }
 }
 

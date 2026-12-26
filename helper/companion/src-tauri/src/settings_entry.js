@@ -1,12 +1,13 @@
 // Adds "Companion Settings" to CreatorCrate: an entry in both settings menus and the page it
 // opens, which takes the place of the current page's content. Also asks whether to save a
-// login, and tells the user when an Open locally link didn't work.
+// login, tells the user when an Open locally link didn't work, and turns the header of the page
+// into the title bar of the window.
 //
 // Runs in strict mode in every document of `main` before the page's own scripts, and in
 // subframes on Windows. The page gets no access to Companion. What the user asks for only
 // starts a navigation to a reserved address with `secret` in it, which Companion cancels.
 // Companion in turn sends the event `channel`.
-({ origin, version, channel, secret, offersMappings, passwordStorage }) => {
+({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag }) => {
   if (window !== window.top) return;
   if (window.location.origin !== origin) return;
 
@@ -44,6 +45,12 @@
   const readLabels = getter(HTMLButtonElement, 'labels');
   const readValue = getter(HTMLInputElement, 'value');
   const readKey = getter(KeyboardEvent, 'key');
+  const readState = getter(Document, 'readyState');
+  const readButton = getter(MouseEvent, 'button');
+  const readButtons = getter(MouseEvent, 'buttons');
+  const readX = getter(MouseEvent, 'clientX');
+  const readY = getter(MouseEvent, 'clientY');
+  const { closest } = Element.prototype;
 
   // The Navigation API would show the address of a request to scripts of the page, and pages
   // with unsaved input would ask whether to leave. These listeners come first and don't read
@@ -109,24 +116,698 @@
     return element;
   }
 
-  // ---- Navigation entry
-
-  function createIcon() {
+  function createIcon(shape, size, strokeWidth) {
     const icon = document.createElementNS(SVG, 'svg');
     const attributes = {
-      viewBox: '0 0 24 24',
+      viewBox: `0 0 ${size} ${size}`,
       fill: 'none',
       stroke: 'currentColor',
-      'stroke-width': '2',
+      'stroke-width': strokeWidth,
       'aria-hidden': 'true',
       focusable: 'false',
     };
     for (const [name, value] of Object.entries(attributes)) icon.setAttribute(name, value);
-    const shape = document.createElementNS(SVG, 'path');
-    shape.setAttribute('d', 'M3 5h18v14H3zM3 9h18M7 5v4');
-    icon.append(shape);
+    const path = document.createElementNS(SVG, 'path');
+    path.setAttribute('d', shape);
+    icon.append(path);
     return icon;
   }
+
+  // ---- Title bar
+  //
+  // The window has none of the system. On CreatorCrate's pages, the header that they have anyway
+  // moves it, and the buttons for it are in the corner above. The login page gets an empty strip,
+  // and pages that aren't from CreatorCrate, like the error page of a proxy, get a bar.
+  //
+  // The window itself never scrolls, because its scroll bar would push the buttons away from the
+  // corner. What is below the header does instead, see `lockPage`.
+  //
+  // On Linux, Companion sees presses in the bar before the page does, and moves the window
+  // itself. The sizes here have to be those in `chrome/geometry.rs`.
+
+  const BAR_HEIGHT = 56;
+  const LOW_BAR_HEIGHT = 48;
+  // The three buttons, with the sizes of Windows 11.
+  const CAPTION_WIDTH = 138;
+  const BUTTON_WIDTH = 46;
+  const BUTTON_HEIGHT = 32;
+  /** Between the buttons and what CreatorCrate has next to them. */
+  const CAPTION_GAP = 12;
+  const RESIZE_EDGE = 4;
+  /** How far the pointer moves before a click becomes a drag. */
+  const DRAG_DISTANCE = 4;
+  const BARS = '.app-header, .mobile-nav-summary, [data-companion-bar]';
+  /** What the browser chooses on a dark page, but only for the scroll bar of the window itself. */
+  const SCROLLBAR = '#9f9f9f #2c2c2c';
+  /** Opens CreatorCrate's menu in the narrow bar. */
+  const MENU = '.mobile-nav-toggle';
+  const NAME = 'CreatorCrate Companion';
+
+  const lightColors = window.matchMedia('(prefers-color-scheme: light)');
+  const forcedColors = window.matchMedia('(forced-colors: active)');
+  /** From where on CreatorCrate shows its narrow bar. */
+  const narrow = window.matchMedia('(max-width: 1023px)');
+
+  /** Unlike the attribute `style`, this works under every policy. Some error pages forbid it. */
+  function setStyles(element, styles) {
+    for (const [name, value] of Object.entries(styles)) element.style.setProperty(name, value);
+  }
+
+  /** What the elements of the page had before `changeStyles`, by their element and property. */
+  const changedStyles = new Map();
+
+  /** Like [`setStyles`], for elements of the page. */
+  function changeStyles(element, styles) {
+    if (!changedStyles.has(element)) changedStyles.set(element, new Map());
+    const before = changedStyles.get(element);
+    const { style } = element;
+    for (const name of Object.keys(styles)) {
+      if (!before.has(name)) before.set(name, [style.getPropertyValue(name), style.getPropertyPriority(name)]);
+    }
+    setStyles(element, styles);
+  }
+
+  function restoreStyles(element) {
+    for (const [name, [value, priority]] of changedStyles.get(element) ?? []) {
+      element.style.removeProperty(name);
+      if (value) element.style.setProperty(name, value, priority);
+    }
+    changedStyles.delete(element);
+  }
+
+  /** CreatorCrate is always dark. Other pages are `foreign` and follow the system. */
+  function barColors(foreign) {
+    if (forcedColors.matches) {
+      const highlight = ['Highlight', 'HighlightText'];
+      return {
+        surface: 'Canvas',
+        text: 'CanvasText',
+        border: 'CanvasText',
+        focus: 'Highlight',
+        idle: ['ButtonFace', 'ButtonText'],
+        hover: highlight,
+        hoverActive: highlight,
+        close: highlight,
+        closeActive: highlight,
+      };
+    }
+    // The buttons have the colours of Windows 11.
+    const close = ['#c42b1c', '#ffffff'];
+    if (foreign && lightColors.matches) {
+      return {
+        surface: '#f1f4f8',
+        text: '#171b22',
+        border: '#b3bcca',
+        focus: '#2563eb',
+        idle: ['transparent', '#1a1a1a'],
+        hover: ['rgba(0, 0, 0, 0.05)', '#1a1a1a'],
+        hoverActive: ['rgba(0, 0, 0, 0.08)', '#1a1a1a'],
+        close,
+        closeActive: ['rgba(196, 43, 28, 0.9)', '#ffffff'],
+      };
+    }
+    // The names mean something else on other pages, if anything.
+    const token = (name, value) => (foreign ? value : `var(--${name}, ${value})`);
+    return {
+      surface: token('surface', '#171b22'),
+      text: token('text', '#e8ecf1'),
+      border: token('border', '#262c37'),
+      focus: token('focus-ring', '#58a6ff'),
+      idle: ['transparent', '#ffffff'],
+      hover: ['rgba(255, 255, 255, 0.06)', '#ffffff'],
+      hoverActive: ['rgba(255, 255, 255, 0.04)', '#ffffff'],
+      close,
+      closeActive: ['rgba(196, 43, 28, 0.9)', 'rgba(255, 255, 255, 0.7)'],
+    };
+  }
+
+  /** A square with round corners. `x` and `y` are the middle of the line at its top left. */
+  function drawSquare(x, y, size, radius) {
+    const side = size - 2 * radius;
+    const corner = (dx, dy) => `a${radius} ${radius} 0 0 1 ${dx} ${dy}`;
+    return `M${x + radius} ${y}h${side}${corner(radius, radius)}v${side}${corner(-radius, radius)}h${-side}${corner(-radius, -radius)}v${-side}${corner(radius, -radius)}z`;
+  }
+
+  // The icons of Windows 11. They count in the pixels of the screen, so that their lines are sharp
+  // at every scale: `size` is that of the icon and `line` the width of its lines.
+  const GLYPHS = {
+    __proto__: null,
+    minimize: (size, line) => `M0 ${Math.floor(size / 2) + line / 2}h${size}`,
+    maximize: (size, line) => drawSquare(line / 2, line / 2, size - line, size / 10),
+    restore(size, line) {
+      // How far the square behind looks out at the top and on the right.
+      const offset = Math.round(size / 5);
+      const radius = size / 5;
+      const front = drawSquare(line / 2, offset + line / 2, size - offset - line, size / 10);
+      return `${front}M${offset} ${line / 2}H${size - line / 2 - radius}a${radius} ${radius} 0 0 1 ${radius} ${radius}V${size - offset}`;
+    },
+    close: (size, line) => `M${line / 2} ${line / 2}L${size - line / 2} ${size - line / 2}M${size - line / 2} ${line / 2}L${line / 2} ${size - line / 2}`,
+  };
+
+  /**
+   * One of the buttons that belong to the window. `kind` names its colours while the pointer is
+   * on it, and `after` says how many buttons are right of it. Inline styles know no states, so
+   * this follows them.
+   */
+  function createWindowButton(label, glyph, kind, after) {
+    const icon = createIcon('', 10, '1');
+    const button = create('button', { type: 'button', 'aria-label': label, title: label }, icon);
+    setStyles(button, {
+      all: 'initial',
+      display: 'flex',
+      'align-items': 'flex-start',
+      'justify-content': 'flex-end',
+      'box-sizing': 'border-box',
+      flex: 'none',
+      width: `${BUTTON_WIDTH}px`,
+      height: `${BUTTON_HEIGHT}px`,
+      cursor: 'default',
+      'forced-color-adjust': 'none',
+      'app-region': 'no-drag',
+    });
+    // The button itself is what gets clicked.
+    setStyles(icon, { display: 'block', flex: 'none', overflow: 'visible', 'pointer-events': 'none' });
+    let shown = glyph;
+    function draw(next = shown) {
+      shown = next;
+      const scale = window.devicePixelRatio || 1;
+      const size = Math.round(10 * scale);
+      const line = Math.max(1, Math.floor(scale));
+      icon.setAttribute('viewBox', `0 0 ${size} ${size}`);
+      icon.setAttribute('stroke-width', line);
+      icon.firstChild.setAttribute('d', GLYPHS[shown](size, line));
+      // In the middle, but not between two pixels. Only the right edge of the window is on one for
+      // sure, and that of the button may not be.
+      const right = after * BUTTON_WIDTH * scale;
+      const beside = Math.round(right + (BUTTON_WIDTH * scale - size) / 2) - right;
+      const above = Math.floor((BUTTON_HEIGHT * scale - size) / 2);
+      setStyles(icon, {
+        width: `${size / scale}px`,
+        height: `${size / scale}px`,
+        margin: `${above / scale}px ${beside / scale}px 0 0`,
+      });
+    }
+    let colors = null;
+    let hovered = false;
+    let pressed = false;
+    let focused = false;
+    function paint(next = colors) {
+      colors = next;
+      let state = 'idle';
+      if (hovered) state = pressed ? `${kind}Active` : kind;
+      const [background, color] = colors[state];
+      setStyles(button, {
+        background,
+        color,
+        // Inside, because the button touches the edge of the window.
+        outline: focused ? `2px solid ${hovered && forcedColors.matches ? color : colors.focus}` : 'none',
+        'outline-offset': '-3px',
+      });
+    }
+    const follow = (type, change) => button.addEventListener(type, () => {
+      change();
+      paint();
+    });
+    follow('pointerenter', () => { hovered = true; });
+    follow('pointerleave', () => { hovered = false; pressed = false; });
+    follow('pointerdown', () => { pressed = true; });
+    follow('pointerup', () => { pressed = false; });
+    follow('focus', () => { focused = button.matches(':focus-visible'); });
+    follow('blur', () => { focused = false; });
+    // The pointer doesn't leave a window that is minimized, and the page isn't always told.
+    if (glyph === 'minimize') follow('click', () => { hovered = false; });
+    document.addEventListener('visibilitychange', () => {
+      hovered = false;
+      pressed = false;
+      paint();
+    });
+    return { button, draw, paint };
+  }
+
+  const minimize = createWindowButton('Minimize', 'minimize', 'hover', 2);
+  const maximize = createWindowButton('Maximize', 'maximize', 'hover', 1);
+  const closeWindow = createWindowButton('Close', 'close', 'close', 0);
+  /** Another monitor may have another scale while the page keeps its size, so `resize` isn't enough. */
+  function followScale() {
+    for (const { draw } of [minimize, maximize, closeWindow]) draw();
+    window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', followScale, { once: true });
+  }
+  followScale();
+  const windowButtons = create('div', { role: 'group', 'aria-label': 'Window' }, minimize.button, maximize.button, closeWindow.button);
+  setStyles(windowButtons, {
+    all: 'initial',
+    display: 'flex',
+    position: 'fixed',
+    top: '0',
+    right: '0',
+    'z-index': '1005',
+    'forced-color-adjust': 'none',
+    'app-region': 'no-drag',
+  });
+  /** Resizes the window. Along the other edges, the system does that outside of the page. */
+  const topEdge = create('div', { 'aria-hidden': 'true' });
+  setStyles(topEdge, {
+    all: 'initial',
+    position: 'fixed',
+    top: '0',
+    // The buttons reach up to the edge of the window.
+    right: `${CAPTION_WIDTH}px`,
+    left: '0',
+    height: `${RESIZE_EDGE}px`,
+    'z-index': '1004',
+    cursor: 'ns-resize',
+    'app-region': 'no-drag',
+  });
+
+  // Companion tells once the page is complete. Until then, a window that fills the work area
+  // most likely is maximized.
+  let maximized = window.innerWidth >= window.screen.availWidth && window.innerHeight >= window.screen.availHeight;
+
+  function showMaximized(value) {
+    maximized = value;
+    const label = maximized ? 'Restore' : 'Maximize';
+    maximize.button.setAttribute('aria-label', label);
+    maximize.button.title = label;
+    maximize.draw(maximized ? 'restore' : 'maximize');
+    // A maximized window can only be moved.
+    topEdge.style.display = maximized ? 'none' : 'block';
+  }
+  showMaximized(maximized);
+
+  /** What the page has at its top: `app`, `login`, `foreign`, or null if that isn't known yet. */
+  function findBar() {
+    if (document.querySelector('.app-sidebar, .mobile-nav, .app-header:not([hidden])')) return 'app';
+    if (document.querySelector('.app-main--centered')) return 'login';
+    if (parsed) return 'foreign';
+    const ours = (element) => element.matches('.skip-link, .app-shell');
+    return [...document.body.children].every(ours) ? null : 'foreign';
+  }
+
+  /** The kind that the page has been prepared for, and how to take that back. */
+  let bar = null;
+  let removeBar = () => {};
+
+  const barHeight = () => (bar === 'login' || bar === 'foreign' ? LOW_BAR_HEIGHT : BAR_HEIGHT);
+
+  /** The part of the page that scrolls, or null while that isn't known. */
+  function scroller() {
+    if (bar === 'foreign') return document.body;
+    return bar ? document.querySelector('.app-main') : null;
+  }
+
+  /** For pages without CreatorCrate's navigation. */
+  function addLowBar(kind) {
+    const element = create('div', { 'data-companion-bar': '' });
+    setStyles(element, {
+      all: 'initial',
+      display: 'flex',
+      'align-items': 'center',
+      position: 'fixed',
+      inset: '0 0 auto',
+      height: `${LOW_BAR_HEIGHT}px`,
+      padding: `0 ${CAPTION_WIDTH + CAPTION_GAP}px 0 1rem`,
+      'box-sizing': 'border-box',
+      overflow: 'hidden',
+      'font-family': 'system-ui, sans-serif',
+      'font-size': '0.8125rem',
+      'font-weight': '600',
+      'line-height': '1.4',
+      'white-space': 'nowrap',
+      cursor: 'default',
+      'user-select': 'none',
+      'z-index': '1003',
+      'forced-color-adjust': 'none',
+    });
+    // The login page says itself what it is.
+    if (kind === 'foreign') element.append(NAME);
+    document.documentElement.append(element);
+    return () => element.remove();
+  }
+
+  /**
+   * `body` scrolls on pages that aren't from CreatorCrate. It has to be as wide as the window then,
+   * so whatever space it had around itself goes inside.
+   */
+  function fitBody() {
+    const { body } = document;
+    const { scrollLeft, scrollTop } = body;
+    restoreStyles(body);
+    const own = getComputedStyle(body);
+    const inside = (side) => {
+      const space = parseFloat(own.getPropertyValue(`margin-${side}`)) + parseFloat(own.getPropertyValue(`padding-${side}`));
+      return `${Math.max(0, space || 0)}px`;
+    };
+    changeStyles(body, {
+      ...(own.position === 'static' && { position: 'relative' }),
+      padding: `${inside('top')} ${inside('right')} ${inside('bottom')} ${inside('left')}`,
+      margin: `${LOW_BAR_HEIGHT}px 0 0`,
+      'box-sizing': 'border-box',
+      width: 'auto',
+      'min-width': '0',
+      'max-width': 'none',
+      height: `calc(100vh - ${LOW_BAR_HEIGHT}px)`,
+      'min-height': '0',
+      'max-height': 'none',
+      overflow: 'auto',
+    });
+    body.scrollTo({ left: scrollLeft, top: scrollTop, behavior: 'instant' });
+  }
+
+  /** How wide the scroll bar next to CreatorCrate's content is. */
+  let gutter = 0;
+  /** The column that this is about. */
+  let column = null;
+  const columnSize = new ResizeObserver(() => {
+    gutter = column.offsetWidth - column.clientWidth;
+    if (bar === 'app' && !printing) fitHeader();
+  });
+
+  /** The window stays as it is, and what is below the bar scrolls. */
+  function lockPage() {
+    changeStyles(document.documentElement, { height: '100%', overflow: 'hidden', 'scrollbar-gutter': 'auto' });
+    if (bar === 'foreign') {
+      if (!changedStyles.has(document.body)) fitBody();
+      return;
+    }
+    changeStyles(document.body, { height: '100%', overflow: 'hidden' });
+    const found = scroller();
+    if (!found) return;
+    // The narrow bar takes its own place above.
+    const covered = bar === 'login' || !narrow.matches;
+    changeStyles(found, {
+      position: 'relative',
+      top: covered ? `${barHeight()}px` : '0',
+      height: `calc(100vh - ${barHeight()}px)`,
+      'min-height': '0',
+      'overflow-y': 'auto',
+      'scrollbar-color': SCROLLBAR,
+      // CreatorCrate keeps this distance to what sticks to the top, which now is below the bar.
+      '--shell-header-height': '0px',
+    });
+    // Its height is fixed now, so what is in it has to be kept from shrinking. The login page has a
+    // smaller minimum than it needs.
+    const main = found.querySelector(':scope > main');
+    if (main) changeStyles(main, { flex: '1 0 auto' });
+    if (column === found) return;
+    columnSize.disconnect();
+    column = found;
+    columnSize.observe(column);
+  }
+
+  /**
+   * CreatorCrate's header, as wide as the window so that all of it moves that. Its title stays
+   * where it was, above the content.
+   */
+  function fitHeader() {
+    const header = document.querySelector('.app-header');
+    if (!header) return;
+    const rail = 'var(--shell-sidebar-collapsed, 64px)';
+    const beside = `(100vw - ${rail} - ${gutter}px - var(--page-width, 1200px)) / 2`;
+    changeStyles(header, {
+      position: 'fixed',
+      top: '0',
+      right: '0',
+      left: rail,
+      width: 'auto',
+      'max-width': 'none',
+      height: `${BAR_HEIGHT}px`,
+      'padding-right': `${CAPTION_WIDTH + CAPTION_GAP}px`,
+      'padding-left': `calc(max(0px, ${beside}) + var(--space-xl, 1.5rem))`,
+      cursor: 'default',
+      'user-select': 'none',
+    });
+  }
+
+  /** CreatorCrate shows one of its two bars, depending on the width of the window. */
+  function fitAppBars() {
+    fitHeader();
+    const summary = document.querySelector('.mobile-nav-summary');
+    if (!summary) return;
+    // The open menu scrolls next to the page.
+    const list = document.querySelector('.mobile-nav-primary');
+    if (list) changeStyles(list, { 'scrollbar-color': SCROLLBAR });
+    changeStyles(summary, {
+      'padding-right': `${CAPTION_WIDTH + CAPTION_GAP}px`,
+      'padding-left': 'min(calc(var(--space-lg, 1rem) + 5px), 4vw)',
+      gap: '0.5rem',
+      'user-select': 'none',
+    });
+    const toggle = summary.querySelector(MENU);
+    if (toggle) setStyles(toggle, { 'app-region': 'no-drag' });
+    if (nativeDrag) {
+      // There, only the button itself still opens the menu.
+      setStyles(summary, { cursor: 'default' });
+      if (toggle) setStyles(toggle, { cursor: 'pointer' });
+    }
+  }
+
+  // CreatorCrate shows its name while one of its menus is open. Neither has the space for ours in
+  // one line, and the bars don't grow with the text, so that doesn't grow beyond their height.
+  const BRANDS = [
+    ['.app-sidebar-brand', 'min(1rem, 18px)'],
+    // Next to the logo, `Menu` and the buttons.
+    ['.mobile-nav-brand', `clamp(9px, (100vw - ${CAPTION_WIDTH + CAPTION_GAP}px - 62px - 3.7rem) / 6.5, min(1rem, 18px))`],
+  ];
+
+  function nameMenus() {
+    for (const [selector, size] of BRANDS) {
+      const brand = document.querySelector(selector);
+      // The user can give CreatorCrate another name, which then stays.
+      if (!brand || !['CreatorCrate', NAME].includes(brand.textContent.trim())) continue;
+      if (brand.textContent !== NAME) brand.textContent = NAME;
+      changeStyles(brand, { 'font-size': size, 'line-height': '1.2', 'white-space': 'normal' });
+    }
+  }
+
+  let printing = false;
+
+  /**
+   * Adds whatever is missing. Runs while the page is still arriving, so that it never is shown
+   * without a title bar.
+   */
+  function placeBar() {
+    const root = document.documentElement;
+    if (!document.body || printing) return;
+    const kind = findBar();
+    if (kind !== bar) {
+      removeBar();
+      for (const element of [...changedStyles.keys()]) restoreStyles(element);
+      bar = kind;
+      removeBar = kind === 'login' || kind === 'foreign' ? addLowBar(kind) : () => {};
+    }
+    const colors = barColors(kind === 'foreign');
+    if (kind) lockPage();
+    if (kind === 'app') {
+      fitAppBars();
+      nameMenus();
+    }
+    const lowBar = root.querySelector(':scope > [data-companion-bar]');
+    if (lowBar) {
+      const page = forcedColors.matches ? 'Canvas' : 'var(--bg, #0d0f13)';
+      setStyles(lowBar, {
+        background: kind === 'login' ? page : colors.surface,
+        color: colors.text,
+        'border-bottom': kind === 'login' ? 'none' : `1px solid ${colors.border}`,
+      });
+    }
+    for (const { paint } of [minimize, maximize, closeWindow]) paint(colors);
+    // Outside of `body`, whose content CreatorCrate may replace, and last in the tab order.
+    if (windowButtons.parentNode !== root) root.append(windowButtons);
+    if (!nativeDrag && topEdge.parentNode !== root) root.append(topEdge);
+
+    // The system moves the window by these parts, without a request. It then also takes presses
+    // on anything that lies above them, so this is only for as long as requests have to wait.
+    const byItself = !nativeDrag && !isComplete() && !document.querySelector('dialog:modal');
+    for (const element of document.querySelectorAll(BARS)) {
+      if (byItself) element.style.setProperty('app-region', 'drag');
+      else element.style.removeProperty('app-region');
+    }
+  }
+
+  // On paper, everything has to be there and not only what the window shows.
+  window.addEventListener('beforeprint', () => {
+    printing = true;
+    for (const element of [...changedStyles.keys()]) restoreStyles(element);
+    removeBar();
+    bar = null;
+    windowButtons.remove();
+    topEdge.remove();
+  });
+  window.addEventListener('afterprint', () => {
+    printing = false;
+    placeBar();
+  });
+
+  // The page's own scripts, and those below, remember how far the window was scrolled and go back
+  // there. That now has to mean the part that scrolls.
+  for (const [name, property] of [['scrollX', 'scrollLeft'], ['pageXOffset', 'scrollLeft'], ['scrollY', 'scrollTop'], ['pageYOffset', 'scrollTop']]) {
+    Object.defineProperty(window, name, { configurable: true, enumerable: true, get: () => scroller()?.[property] ?? 0 });
+  }
+  for (const name of ['scroll', 'scrollTo', 'scrollBy']) {
+    window[name] = (...parameters) => scroller()?.[name](...parameters);
+  }
+
+  // The browser does the same after a reload or when going back, but only for the window.
+  const positionKey = () => `${KEY}-scroll:${window.navigation?.currentEntry?.key ?? address()}`;
+  window.addEventListener('pagehide', () => {
+    try {
+      window.sessionStorage.setItem(positionKey(), String(window.scrollY));
+    } catch {
+      // The page then starts at its top.
+    }
+  });
+  /** Where the page was before it was loaded again, until it is there or the user scrolls. */
+  let position = 0;
+  function restorePosition() {
+    const element = scroller();
+    if (!position || !element) return;
+    element.scrollTo({ top: position, behavior: 'instant' });
+    if (Math.abs(element.scrollTop - position) < 1) position = 0;
+  }
+  function readPosition() {
+    try {
+      const [{ type }] = window.performance.getEntriesByType('navigation');
+      if (type === 'reload' || type === 'back_forward') position = Number(window.sessionStorage.getItem(positionKey())) || 0;
+    } catch {
+      // As above.
+    }
+  }
+  for (const type of ['wheel', 'pointerdown', 'keydown']) {
+    window.addEventListener(type, () => { position = 0; }, { capture: true, passive: true });
+  }
+
+  // Keys scroll whatever has the focus or was clicked, and otherwise the window. As that can't,
+  // they have to be passed on.
+  let clickedInside = false;
+  window.addEventListener('pointerdown', (event) => {
+    clickedInside = event.target instanceof Node && Boolean(scroller()?.contains(event.target));
+  }, true);
+  window.addEventListener('keydown', (event) => {
+    const element = scroller();
+    if (!element || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
+    const { activeElement } = document;
+    const nothing = !activeElement || activeElement === document.body;
+    // On a link in the menu, these keys do nothing else.
+    if (nothing ? clickedInside : activeElement.localName !== 'a' || element.contains(activeElement)) return;
+    if (document.querySelector('dialog:modal')) return;
+    const page = element.clientHeight * 0.875;
+    const distances = {
+      __proto__: null,
+      ArrowUp: -40,
+      ArrowDown: 40,
+      PageUp: -page,
+      PageDown: page,
+      ' ': event.shiftKey ? -page : page,
+      Home: -element.scrollHeight,
+      End: element.scrollHeight,
+    };
+    if (!(event.key in distances)) return;
+    event.preventDefault();
+    element.scrollBy({ top: distances[event.key] });
+  });
+
+  // Any request, even though Companion cancels it, ends a page that is still arriving: the rest
+  // of its text and its deferred scripts would be missing. Images and later scripts aren't
+  // affected. Only closing the window doesn't have to wait.
+  const isComplete = () => apply(readState, document, []) === 'complete';
+  let parsed = apply(readState, document, []) !== 'loading';
+  /** What the user has asked for in the meantime. */
+  let waiting = null;
+  // First of all, so that the page can't keep the event to itself. Not `once`, because one that the
+  // page has forged would use that up.
+  apply(addEventListener, window, ['DOMContentLoaded', (event) => {
+    if (!event.isTrusted) return;
+    parsed = true;
+    if (waiting) apply(defer, window, [changeWaiting, 0]);
+  }, true]);
+
+  function changeWaiting() {
+    const action = waiting;
+    waiting = null;
+    if (action) request(action);
+  }
+
+  function changeWindow(action) {
+    waiting = action;
+    // Not from "interactive" on, because deferred scripts may still be missing then.
+    if (parsed || isComplete()) changeWaiting();
+  }
+
+  onUserClick(minimize.button, () => changeWindow('window-minimize'));
+  onUserClick(maximize.button, () => changeWindow('window-maximize-toggle'));
+  onUserClick(closeWindow.button, () => request('window-close'));
+
+  /** The bar that `event` is about, unless it is about something in the bar that does more. */
+  function barOf(event) {
+    try {
+      const target = apply(readTarget, event, []);
+      const found = apply(closest, target, [BARS]);
+      return found && !apply(closest, target, ['a, button, input, select, textarea']) ? found : null;
+    } catch {
+      // The document itself.
+      return null;
+    }
+  }
+
+  // Where the button was pressed in the bar, until it moves far enough or is up again.
+  let pressedAt = null;
+  /** The last press has become a drag, so it isn't a click. */
+  let dragged = false;
+  apply(addEventListener, window, ['mousedown', (event) => {
+    pressedAt = null;
+    dragged = false;
+    if (!event.isTrusted || apply(readButton, event, []) !== 0) return;
+    if (apply(readTarget, event, []) === topEdge) {
+      event.preventDefault();
+      if (isComplete()) request('window-resize-n');
+      return;
+    }
+    const pressed = barOf(event);
+    if (!pressed) return;
+    pressedAt = { __proto__: null, x: apply(readX, event, []), y: apply(readY, event, []) };
+    // Like in any title bar, the focus stays where it is.
+    if (!apply(closest, pressed, ['summary'])) event.preventDefault();
+  }, true]);
+  apply(addEventListener, window, ['mousemove', (event) => {
+    if (!pressedAt || !event.isTrusted) return;
+    if (!(apply(readButtons, event, []) & 1)) {
+      pressedAt = null;
+      return;
+    }
+    const x = apply(readX, event, []) - pressedAt.x;
+    const y = apply(readY, event, []) - pressedAt.y;
+    if (x * x + y * y <= DRAG_DISTANCE * DRAG_DISTANCE) return;
+    pressedAt = null;
+    dragged = true;
+    // Where `nativeDrag` is set, the press hasn't been in a part that moves the window.
+    if (!nativeDrag && isComplete()) request('window-drag');
+  }, true]);
+  apply(addEventListener, window, ['mouseup', () => { pressedAt = null; }, true]);
+  // The logo would be dragged away otherwise.
+  apply(addEventListener, window, ['dragstart', (event) => {
+    if (barOf(event)) event.preventDefault();
+  }, true]);
+  apply(addEventListener, window, ['click', (event) => {
+    // Clicks by the keyboard have no `detail`.
+    if (dragged && event.detail > 0 && barOf(event)) event.preventDefault();
+    dragged = false;
+  }, true]);
+  apply(addEventListener, window, ['dblclick', (event) => {
+    if (nativeDrag || !event.isTrusted || apply(readButton, event, []) !== 0 || !barOf(event)) return;
+    if (!apply(closest, apply(readTarget, event, []), [MENU])) changeWindow('window-maximize-toggle');
+  }, true]);
+  for (const query of [lightColors, forcedColors, narrow]) query.addEventListener('change', placeBar);
+  window.addEventListener('load', () => {
+    placeBar();
+    // By now, the page has all of its styles.
+    if (bar === 'foreign') fitBody();
+    restorePosition();
+  });
+  window.addEventListener('resize', () => {
+    if (bar === 'foreign' && !printing) fitBody();
+  });
+
+  // ---- Navigation entry
 
   function createEntry(prefix) {
     // CreatorCrate uses the same label class in both menus.
@@ -134,7 +815,7 @@
     const link = create(
       'a',
       { class: `${prefix}-child-link`, 'data-nav-key': KEY, href: HASH },
-      createIcon(),
+      createIcon('M3 5h18v14H3zM3 9h18M7 5v4', 24, '2'),
       label,
     );
     link.addEventListener('click', (event) => {
@@ -993,15 +1674,17 @@
     }
     const content = createContent(back);
     const undo = [];
-    const setText = (selector, value) => {
-      for (const element of document.querySelectorAll(selector)) {
-        const before = element.textContent;
-        element.textContent = value;
-        undo.push(() => {
-          if (element.textContent === value) element.textContent = before;
-        });
-      }
-    };
+    // CreatorCrate may change its headings meanwhile, and then they stay as they are.
+    const headings = hasShell ? [...document.querySelectorAll('.app-section-title, .mobile-nav-section')] : [];
+    const before = headings.map((it) => it.textContent);
+    let heading = null;
+    function setHeading(text) {
+      headings.forEach((element, index) => {
+        if (heading === null || element.textContent === heading) element.textContent = text ?? before[index];
+      });
+      heading = text;
+    }
+    undo.push(() => setHeading(null));
 
     const { scrollX, scrollY } = window;
     const focused = document.activeElement;
@@ -1062,9 +1745,8 @@
 
     const { title } = document;
     undo.push(() => { document.title = title; });
-    if (hasShell) setText('.app-section-title, .mobile-nav-section', `Settings — ${TITLE}`);
 
-    view = { ...content, main, undo, hideContent, scrollY: 0, resetting: false, closing: false };
+    view = { ...content, main, undo, hideContent, setHeading, scrollY: 0, resetting: false, closing: false };
     showPage(page);
     main.append(content.element);
     hideContent();
@@ -1086,6 +1768,7 @@
     view.closing = false;
     view.pages.settings.hidden = page !== 'settings';
     view.pages.permissions.hidden = page !== 'permissions';
+    view.setHeading(page === 'permissions' ? PERMISSIONS_TITLE : TITLE);
     const place = page === 'permissions' ? `${TITLE} — ${PERMISSIONS_TITLE}` : TITLE;
     document.title = `CreatorCrate — Settings — ${place}`;
   }
@@ -1219,7 +1902,7 @@
     function open() {
       notices ??= create('div', {
         popover: 'manual',
-        style: 'position: fixed; inset: 1rem 1rem auto; width: auto; max-width: 44rem; height: auto; margin: 0 auto; padding: 0; border: 0; overflow: visible; background: none; z-index: 2147483647; pointer-events: none; display: flex; flex-direction: column; gap: 0.75rem',
+        style: `position: fixed; inset: calc(${barHeight()}px + 0.5rem) 1rem auto; width: auto; max-width: 44rem; height: auto; margin: 0 auto; padding: 0; border: 0; overflow: visible; background: none; z-index: 2147483647; pointer-events: none; display: flex; flex-direction: column; gap: 0.75rem`,
       });
       // Moving it would drop the focus.
       if (element.parentNode !== notices) notices.append(element);
@@ -1555,6 +2238,7 @@
       case 'socialTrust': return view?.socialTrust.update(detail);
       case 'savedLogin': return savedLoginChanged(detail);
       case 'linkFailed': return linkFailed(asText(detail.message));
+      case 'windowState': return showMaximized(detail.maximized === true);
       default: return undefined;
     }
   });
@@ -1584,6 +2268,7 @@
   // ---- Page life cycle
 
   function update() {
+    placeBar();
     const desktopMenu = addEntry(DESKTOP_MENU, 'app-nav');
     if (desktopMenu) fitMenu(desktopMenu);
     addEntry(MOBILE_MENU, 'mobile-nav');
@@ -1607,7 +2292,9 @@
   let started = false;
   let openAtStart = false;
   function start() {
+    if (started) return;
     started = true;
+    arriving.disconnect();
     update();
     // The menu opens and closes on hover, on focus, and while these attributes carry its
     // state over from the previous page.
@@ -1619,7 +2306,8 @@
     new MutationObserver(schedule).observe(document.documentElement, {
       childList: true,
       subtree: true,
-      attributeFilter: ['data-shell-navigation-continuity', 'data-shell-navigation-submenu'],
+      // `open` is that of dialogs.
+      attributeFilter: ['data-shell-navigation-continuity', 'data-shell-navigation-submenu', 'open'],
     });
     document.addEventListener('click', (event) => {
       if (!view || !(event.target instanceof Element) || !event.target.closest('.skip-link')) return;
@@ -1637,10 +2325,18 @@
     if (openAtStart) open();
     if (failedAtStart) linkFailed(failedAtStart);
     showOffer(null);
+    readPosition();
+    restorePosition();
   }
 
+  const arriving = new MutationObserver(placeBar);
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', start, { once: true });
+    // Called after each part of the page, before it is drawn. There may be no element yet.
+    arriving.observe(document, { childList: true, subtree: true, attributeFilter: ['open'] });
+    // Neither can the page keep this to itself, nor start it too early.
+    apply(addEventListener, window, ['DOMContentLoaded', (event) => {
+      if (event.isTrusted) start();
+    }, true]);
   } else {
     start();
   }

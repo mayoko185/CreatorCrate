@@ -13,6 +13,20 @@ pub const RESIZE_EDGE: f64 = 4.0;
 /// Higher than any header, so that a mistake of the page can't turn its content into one.
 const MAX_HEADER_HEIGHT: f64 = 96.0;
 const MAX_CONTROLS: usize = 8;
+/// From this width on, CreatorCrate shows its sidebar instead of the bar with the menu.
+const WIDE: f64 = 1024.0;
+/// The bar at the top of CreatorCrate's pages.
+const BAR_HEIGHT: f64 = 56.0;
+/// The same on pages without CreatorCrate's navigation.
+const LOW_BAR_HEIGHT: f64 = 48.0;
+/// CreatorCrate's sidebar while it is closed. Opened, it only covers more of the bar.
+const SIDEBAR_WIDTH: f64 = 64.0;
+/// The buttons that minimize, maximize and close the window, in its top right corner. What is
+/// below them moves the window.
+pub const CAPTION_WIDTH: f64 = 138.0;
+const CAPTION_HEIGHT: f64 = 32.0;
+/// The button that opens CreatorCrate's menu, left of them. Twice as wide as its text usually is.
+const MENU_WIDTH: f64 = 120.0;
 /// Browsers round the size of the viewport to whole CSS pixels.
 const ROUNDING: f64 = 1.0;
 
@@ -70,6 +84,47 @@ pub struct Layout {
     controls: Vec<Rect>,
 }
 
+/// What `main` shows. Its pages belong to a server and tell Companion nothing, so Companion has to
+/// know by itself where their header is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// CreatorCrate with its navigation.
+    App,
+    Login,
+    /// Anything else from CreatorCrate's address, like the error page of a proxy. Whatever the
+    /// page looks like, its header is only where all of the others have theirs.
+    Unknown,
+}
+
+impl Page {
+    /// `path` and `status` are those of a page from CreatorCrate's address.
+    pub fn of(path: &str, status: Option<u16>) -> Self {
+        match status {
+            Some(500..) => Self::Unknown,
+            _ if path == "/login" => Self::Login,
+            _ => Self::App,
+        }
+    }
+
+    /// `width` is that of the viewport, in CSS pixels.
+    pub fn layout(self, width: f64) -> Layout {
+        let narrow = width < WIDE;
+        let height = if self == Self::App { BAR_HEIGHT } else { LOW_BAR_HEIGHT };
+        let left = match self {
+            Self::App if narrow => 0.0,
+            Self::Login => 0.0,
+            Self::App | Self::Unknown => SIDEBAR_WIDTH,
+        };
+        let part = |x, width, height| Rect { x, y: 0.0, width, height };
+        let caption = width - CAPTION_WIDTH;
+        let mut controls = vec![part(caption, CAPTION_WIDTH, CAPTION_HEIGHT)];
+        if narrow && self != Self::Login {
+            controls.push(part(caption - MENU_WIDTH, MENU_WIDTH, height));
+        }
+        Layout { viewport_width: width, header: part(left, width - left, height), controls }
+    }
+}
+
 /// The area that the page fills, in the units in which the system reports presses.
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
@@ -111,7 +166,7 @@ impl Layout {
             return Zone::Body;
         }
         let (x, y, width) = (x / scale, y / scale, width / scale);
-        if !(0.0..width).contains(&x) || y.is_nan() || y < 0.0 {
+        if !width.is_finite() || !(0.0..width).contains(&x) || y.is_nan() || y < 0.0 {
             return Zone::Body;
         }
         if resizable && y < RESIZE_EDGE {
@@ -282,6 +337,174 @@ pub mod tests {
         for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let surface = Surface { width: 960.0, scale, resizable: true };
             assert_eq!(layout.zone(100.0, 20.0, &surface), Zone::Body);
+        }
+    }
+
+    const PAGES: [Page; 3] = [Page::App, Page::Login, Page::Unknown];
+
+    /// The zone at a point in `main`, whose width is that of its viewport.
+    fn in_main(page: Page, width: f64, resizable: bool, (x, y): (f64, f64)) -> Zone {
+        page.layout(width).zone(x, y, &Surface { width, scale: 1.0, resizable })
+    }
+
+    #[test]
+    fn the_header_of_main_depends_on_the_page() {
+        for (path, status, page) in [
+            ("/", Some(200), Page::App),
+            ("/projects/1", None, Page::App),
+            ("/projects/none", Some(404), Page::App),
+            ("/login/", Some(404), Page::App),
+            ("/login", Some(200), Page::Login),
+            ("/login", Some(401), Page::Login),
+            ("/login", None, Page::Login),
+            ("/login", Some(500), Page::Unknown),
+            ("/projects/1", Some(500), Page::Unknown),
+            ("/", Some(502), Page::Unknown),
+            ("/", Some(503), Page::Unknown),
+        ] {
+            assert_eq!(Page::of(path, status), page, "{path} {status:?}");
+        }
+        for page in PAGES {
+            for width in [480.0, 1023.0, 1024.0, 2560.0] {
+                assert!(page.layout(width).is_usable(&Margins::NONE), "{page:?} {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_main_is_moved_between_its_sidebar_and_its_buttons() {
+        for width in [1024.0, 1280.0, 1920.0, 3840.0] {
+            let zone = |x, y| in_main(Page::App, width, true, (x, y));
+            for y in [4.0, 28.0, 55.9] {
+                for x in [64.0, 300.0, width / 2.0, width - 138.1] {
+                    assert_eq!(zone(x, y), Zone::Header, "{x}, {y} of {width}");
+                }
+                for x in [0.0, 32.0, 63.9] {
+                    assert_eq!(zone(x, y), Zone::Body, "{x}, {y} of {width}");
+                }
+                // The buttons, and the free space below them.
+                let expected = if y < 32.0 { Zone::Control } else { Zone::Header };
+                for x in [width - 138.0, width - 69.0, width - 0.1] {
+                    assert_eq!(zone(x, y), expected, "{x}, {y} of {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_main_keeps_its_menu_and_its_buttons() {
+        for width in [480.0, 800.0, 1023.0, 1023.9] {
+            let zone = |x, y| in_main(Page::App, width, true, (x, y));
+            for y in [4.0, 28.0, 55.9] {
+                for x in [0.0, 32.0, width - 258.1] {
+                    assert_eq!(zone(x, y), Zone::Header, "{x}, {y} of {width}");
+                }
+                // The menu, as high as the bar.
+                for x in [width - 258.0, width - 200.0, width - 138.1] {
+                    assert_eq!(zone(x, y), Zone::Control, "{x}, {y} of {width}");
+                }
+                let expected = if y < 32.0 { Zone::Control } else { Zone::Header };
+                for x in [width - 138.0, width - 0.1] {
+                    assert_eq!(zone(x, y), expected, "{x}, {y} of {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_of_the_login_page_is_lower() {
+        for width in [480.0, 1023.0, 1024.0, 1280.0] {
+            let zone = |x, y| in_main(Page::Login, width, true, (x, y));
+            for y in [4.0, 47.9] {
+                for x in [0.0, 100.0, width - 138.1] {
+                    assert_eq!(zone(x, y), Zone::Header, "{x}, {y} of {width}");
+                }
+            }
+            for x in [width - 138.0, width - 0.1] {
+                assert_eq!(zone(x, 4.0), Zone::Control);
+                assert_eq!(zone(x, 31.9), Zone::Control);
+                assert_eq!(zone(x, 32.0), Zone::Header);
+            }
+            assert_eq!(zone(100.0, 48.0), Zone::Body);
+        }
+    }
+
+    /// Whoever throws the pointer into the corner of a maximized window hits Close.
+    #[test]
+    fn the_corner_of_a_maximized_main_is_a_button() {
+        for page in PAGES {
+            for width in [1366.0, 1920.0, 2560.0] {
+                assert_eq!(in_main(page, width, false, (width - 1.0, 0.0)), Zone::Control);
+                assert_eq!(in_main(page, width, false, (width - 139.0, 0.0)), Zone::Header);
+            }
+        }
+    }
+
+    /// The script draws what [`Page`] describes.
+    #[test]
+    fn the_title_bar_in_the_page_has_the_same_sizes() {
+        let script = include_str!("../settings_entry.js");
+        for (name, value) in [
+            ("BAR_HEIGHT", BAR_HEIGHT),
+            ("LOW_BAR_HEIGHT", LOW_BAR_HEIGHT),
+            ("CAPTION_WIDTH", CAPTION_WIDTH),
+            ("BUTTON_HEIGHT", CAPTION_HEIGHT),
+            ("BUTTON_WIDTH", CAPTION_WIDTH / 3.0),
+            ("RESIZE_EDGE", RESIZE_EDGE),
+        ] {
+            assert_eq!(script.matches(&format!("  const {name} = {value};\n")).count(), 1, "{name}");
+        }
+        assert!(script.contains(&format!("'(max-width: {}px)'", WIDE - 1.0)));
+        // They touch the corner, and the strip that resizes the window ends before them.
+        for part in [
+            "    top: '0',\n    right: '0',\n    'z-index': '1005',",
+            "    right: `${CAPTION_WIDTH}px`,\n    left: '0',\n    height: `${RESIZE_EDGE}px`,",
+        ] {
+            assert_eq!(script.matches(part).count(), 1, "{part}");
+        }
+    }
+
+    /// An error page may contain CreatorCrate's navigation or not, and Companion can't tell.
+    #[test]
+    fn on_an_unknown_page_only_what_is_a_header_everywhere_moves_the_window() {
+        for width in [480.0, 700.0, 1023.0, 1024.0, 1280.0] {
+            let mut free = 0;
+            for x in (0..width as u32).map(f64::from) {
+                for y in (0..80).map(f64::from) {
+                    let zone = |page| in_main(page, width, false, (x, y));
+                    if zone(Page::Unknown) == Zone::Header {
+                        free += 1;
+                        assert_eq!(zone(Page::App), Zone::Header, "{x}, {y} of {width}");
+                        assert_eq!(zone(Page::Login), Zone::Header, "{x}, {y} of {width}");
+                    }
+                }
+            }
+            assert!(free > 48 * 100, "the window can't be moved: {width}");
+        }
+    }
+
+    #[test]
+    fn below_its_header_main_belongs_to_the_page() {
+        for page in PAGES {
+            for width in [100.0, 480.0, 1023.0, 1024.0, 1280.0] {
+                for resizable in [true, false] {
+                    for x in [0.0, 32.0, 65.0, width / 2.0, width - 200.0, width - 1.0] {
+                        for y in [56.0, 57.0, 100.0, 700.0, 5000.0] {
+                            assert_eq!(in_main(page, width, resizable, (x, y)), Zone::Body);
+                        }
+                    }
+                    for at in [(-1.0, 20.0), (width, 20.0), (300.0, -1.0), (f64::NAN, 20.0), (300.0, f64::NAN)] {
+                        assert_eq!(in_main(page, width, resizable, at), Zone::Body);
+                    }
+                }
+                // Tauri resizes from there, unless the window is maximized.
+                assert_eq!(in_main(page, width, true, (width / 2.0, 3.9)), Zone::NorthEdge);
+            }
+            for width in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+                assert_eq!(in_main(page, width, false, (300.0, 20.0)), Zone::Body, "{width}");
+            }
+            let unscaled = Surface { width: 1280.0, scale: 0.0, resizable: false };
+            assert_eq!(page.layout(1280.0).zone(300.0, 20.0, &unscaled), Zone::Body);
         }
     }
 

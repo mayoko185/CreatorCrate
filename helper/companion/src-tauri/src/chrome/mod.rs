@@ -12,8 +12,8 @@
 //! 3. The page includes `ui/chrome.css` and `ui/chrome.js`, which use [`commands`]. The window
 //!    has to be in [`policy`], and the commands in its capability.
 //!
-//! A window whose page may not call Companion never does the third. It has to be opaque, and
-//! Companion can use [`actions`] for it instead, which are what the commands do.
+//! `main` shows pages of a server, which may not call Companion. It has to be opaque, goes through
+//! [`server`] instead of the last two steps, and Companion uses [`actions`] for it.
 //!
 //! [`geometry`] decides which presses belong to the header.
 
@@ -27,6 +27,7 @@ use tauri::{Manager, Runtime, Theme, WebviewWindow, WebviewWindowBuilder, Window
 
 use actions::FrameView;
 use geometry::{Layout, Margins, Surface, Zone};
+use server::Server;
 
 pub mod actions;
 pub mod commands;
@@ -34,6 +35,7 @@ pub mod geometry;
 #[cfg(target_os = "linux")]
 mod linux;
 mod policy;
+pub mod server;
 #[cfg(windows)]
 mod windows;
 
@@ -41,7 +43,6 @@ mod windows;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     /// The frame of the system. The only one for windows that show pages of a server.
-    #[cfg_attr(windows, allow(dead_code))]
     Opaque,
     /// Nothing at all. The page draws a card into the transparent window, and its shadow.
     #[cfg(windows)]
@@ -119,7 +120,11 @@ pub fn dialog<'a, R: Runtime, M: Manager<R>>(
 
 /// Must run on the main thread. Lasts until the window is destroyed.
 pub fn attach(window: &WebviewWindow, style: Style) -> tauri::Result<()> {
-    let frame = Arc::new(Frame::new(style));
+    attach_frame(window, Arc::new(Frame::new(style)))
+}
+
+fn attach_frame(window: &WebviewWindow, frame: Arc<Frame>) -> tauri::Result<()> {
+    let style = frame.style;
     #[cfg(windows)]
     if let Ok(handle) = window.hwnd() {
         match style {
@@ -142,8 +147,10 @@ pub fn attach(window: &WebviewWindow, style: Style) -> tauri::Result<()> {
         WindowEvent::Destroyed => app.state::<Frames>().remove(&label, &attached),
         // The page of an opaque window only has to know this when its own size has changed.
         WindowEvent::Resized(_) if style.is_card() => {
-            if let Some(window) = app.get_webview_window(&label) {
-                attached.tell_maximized(&window);
+            if let Some(window) = app.get_webview_window(&label)
+                && attached.maximized_changed(&window)
+            {
+                let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
             }
         }
         _ => {}
@@ -182,8 +189,10 @@ pub struct Frame {
     native_border: AtomicBool,
     /// The system rounds the corners of the window itself, as long as it isn't maximized.
     native_corners: AtomicBool,
-    /// When the page was told the last time.
+    /// When this was looked at the last time.
     maximized: AtomicBool,
+    /// Only if the page belongs to a server. Nothing uses `layout` then.
+    server: Option<Server>,
 }
 
 impl Frame {
@@ -195,6 +204,7 @@ impl Frame {
             native_border: AtomicBool::default(),
             native_corners: AtomicBool::default(),
             maximized: AtomicBool::default(),
+            server: None,
         }
     }
 
@@ -207,6 +217,9 @@ impl Frame {
 
     /// What a press does there. `x` and `y` are in the units of `surface`.
     fn zone(&self, x: f64, y: f64, surface: &Surface) -> Zone {
+        if let Some(server) = &self.server {
+            return server.zone(x, y, surface);
+        }
         let layout = self.layout.lock().unwrap();
         layout.as_ref().map_or(Zone::Body, |layout| layout.zone(x, y, surface))
     }
@@ -224,15 +237,18 @@ impl Frame {
         }
     }
 
-    /// Whoever maximizes or restores a window, the card in it has to change at once.
-    fn tell_maximized(&self, window: &WebviewWindow) {
-        // A minimized window comes back as it was.
-        let (Ok(maximized), Ok(false)) = (window.is_maximized(), window.is_minimized()) else {
-            return;
+    /// Whether the window has been maximized or restored since the last call, by whomever.
+    fn maximized_changed(&self, window: &WebviewWindow) -> bool {
+        self.note_maximized(window.is_maximized().ok(), window.is_minimized().ok())
+    }
+
+    /// `None` is what the system couldn't tell. A minimized window comes back as it was, whatever
+    /// it says about itself until then.
+    fn note_maximized(&self, maximized: Option<bool>, minimized: Option<bool>) -> bool {
+        let (Some(maximized), Some(false)) = (maximized, minimized) else {
+            return false;
         };
-        if self.maximized.swap(maximized, Ordering::Relaxed) != maximized {
-            let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
-        }
+        self.maximized.swap(maximized, Ordering::Relaxed) != maximized
     }
 
     /// Gives everything around the page its colours. Around a card, there is nothing to colour.
@@ -242,9 +258,12 @@ impl Frame {
         {
             return;
         }
-        // Visible until the page is there, and next to it while the window grows.
-        let (red, green, blue) = appearance.background();
-        let _ = window.set_background_color(Some(Color(red, green, blue, u8::MAX)));
+        // Visible until the page is there, and next to it while the window grows. A page of a
+        // server may count on the browser's own white, for example below black text.
+        if self.server.is_none() {
+            let (red, green, blue) = appearance.background();
+            let _ = window.set_background_color(Some(Color(red, green, blue, u8::MAX)));
+        }
         #[cfg(windows)]
         if let Ok(handle) = window.hwnd() {
             let drawn = windows::set_border(handle, appearance.border()).is_ok();
@@ -354,14 +373,14 @@ mod tests {
         assert_eq!((Style::DIALOG, Style::DIALOG.is_card()), (Style::Card, true));
         #[cfg(not(windows))]
         assert_eq!((Style::DIALOG, Style::DIALOG.is_card()), (Style::Opaque, false));
-        // For `main`, which will need it.
+        // For `main`.
         assert!(!Style::Opaque.is_card());
         assert_eq!(Style::Opaque.margins(), Margins::NONE);
     }
 
-    /// `main` shows pages of a server, which draw no header.
+    /// `main` shows pages of a server, so it never is transparent.
     #[test]
-    fn setup_and_social_poster_are_dialogs_and_main_keeps_its_title_bar() {
+    fn setup_and_social_poster_are_dialogs_and_main_is_opaque() {
         for call in [concat!("chrome::", "dialog("), concat!("chrome::", "attach(")] {
             assert_eq!(files_with(call), ["shell.rs", "social/window.rs"]);
         }
@@ -377,7 +396,16 @@ mod tests {
         );
         let main = body(SHELL, "fn load_main(");
         assert!(main.contains("WebviewWindowBuilder::new(app, MAIN,"));
-        assert!(!main.contains("chrome"));
+        assert!(main.contains("chrome::frameless(main, chrome::Style::Opaque)"));
+        assert!(main.contains("chrome::server::attach(&main, "));
+        assert_eq!(main.matches("chrome::").count(), 3);
+        // Nothing else can replace the frame of a window later.
+        assert_eq!(files_with(concat!(".set_deco", "rations(")), ["chrome/server.rs"]);
+        // It opens no other windows.
+        assert!(main.contains("NewWindowResponse::Deny"));
+        for other in [concat!("NewWindowResponse::", "Allow"), concat!("NewWindowResponse::", "Create")] {
+            assert!(files_with(other).is_empty(), "{other}");
+        }
     }
 
     /// Otherwise the user would see an empty window first.

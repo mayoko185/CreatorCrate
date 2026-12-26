@@ -109,6 +109,16 @@ impl InstallOrigin {
         self.0.origin() == url.origin()
     }
 
+    /// Whether `url` belongs to the `https` address that a reverse proxy commonly redirects the
+    /// configured `http` address to. Both use the default port of their scheme.
+    pub fn is_upgraded_to(&self, url: &Url) -> bool {
+        self.0.scheme() == "http"
+            && url.scheme() == "https"
+            && self.same_host(url)
+            && self.0.port().is_none()
+            && url.port().is_none()
+    }
+
     /// Whether `url` is on the configured host. The scheme and port are ignored because
     /// reverse proxies commonly redirect the configured address from http to https.
     pub fn same_host(&self, url: &Url) -> bool {
@@ -125,6 +135,26 @@ impl fmt::Display for InstallOrigin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_usual_switch_to_https_counts_as_an_upgrade() {
+        let upgraded = |origin: &str, url: &str| {
+            InstallOrigin::parse(origin).unwrap().is_upgraded_to(&url.parse().unwrap())
+        };
+        assert!(upgraded("http://cc.example", "https://cc.example/projects"));
+        assert!(upgraded("http://cc.example:80", "https://cc.example:443/"));
+        for (origin, url) in [
+            ("http://cc.example", "http://cc.example/"),
+            ("https://cc.example", "https://cc.example/"),
+            ("https://cc.example", "http://cc.example/"),
+            ("http://cc.example", "https://cc.example:8443/"),
+            ("http://cc.example:3000", "https://cc.example/"),
+            ("http://cc.example", "https://sub.cc.example/"),
+            ("http://cc.example", "https://evil.example/"),
+        ] {
+            assert!(!upgraded(origin, url), "{origin} {url}");
+        }
+    }
 
     fn canonical(input: &str) -> String {
         InstallOrigin::parse(input)

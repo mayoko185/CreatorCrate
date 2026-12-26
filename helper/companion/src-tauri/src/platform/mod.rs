@@ -16,10 +16,13 @@
 //!
 //! `stop_loading` ends the navigation in progress and leaves the page shown as it is.
 //!
+//! `open_in_browser` asks the operating system to open a web address in the user's browser. It may
+//! block. Only `external_links` may call it, which checks the address first.
+//!
 //! `receive_sent_messages` exists on Windows only. It lets the windows of the calling thread
 //! receive what other processes are waiting for them to receive. `is_down` and
 //! `primary_button_is_down` exist there only as well. They tell the state of the keyboard and
-//! the mouse at this moment.
+//! the mouse at this moment. `Com` is COM on the current thread, for as long as the value lives.
 
 use tauri::Url;
 
@@ -33,12 +36,13 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    forget_session, observe, on_settings_shortcut, remember_session, stop_loading,
+    forget_session, observe, on_settings_shortcut, open_in_browser, remember_session,
+    stop_loading,
 };
 #[cfg(windows)]
 pub use windows::{
-    forget_session, is_down, observe, on_settings_shortcut, primary_button_is_down,
-    receive_sent_messages, remember_session, stop_loading,
+    Com, forget_session, is_down, observe, on_settings_shortcut, open_in_browser,
+    primary_button_is_down, receive_sent_messages, remember_session, stop_loading,
 };
 
 /// Events arrive on the main thread, inside a WebView event handler.
@@ -64,6 +68,13 @@ pub enum Event {
         id: u64,
         url: Option<Url>,
         outcome: LoadOutcome,
+    },
+    /// The window shows another document from now on, which may still be loading. `None` if it no
+    /// longer shows any that works, because the process of the page has ended or hangs.
+    Shown {
+        document: Option<Url>,
+        /// `None` if it isn't known yet. The platform then never knows it at this point.
+        status: Option<u16>,
     },
     /// The latest document has been parsed.
     Ready,

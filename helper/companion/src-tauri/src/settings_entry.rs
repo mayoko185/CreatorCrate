@@ -9,7 +9,8 @@ use std::hash::{BuildHasher, RandomState};
 use serde::Serialize;
 use tauri::Url;
 
-use crate::guard;
+use crate::chrome::actions::WindowAction;
+use crate::guard::{self, MAIN};
 use crate::local_settings::{
     HandlerView, MappingChange, MappingsView, Task, TrustChange, TrustView,
 };
@@ -52,6 +53,8 @@ pub enum Request {
     /// Changes one section.
     Change(Task),
     SavedLogin(SavedLoginAction),
+    /// What the header in the page can do with `main`.
+    Window(WindowAction),
 }
 
 /// What the user can decide about their saved login. The page never sends a login: the one
@@ -88,6 +91,8 @@ pub enum Message {
     SavedLogin(SavedLoginView),
     /// An Open locally link didn't work.
     LinkFailed(Notice),
+    /// Sent to every page once it is complete, and whenever this changes.
+    WindowState { maximized: bool },
 }
 
 impl SettingsEntry {
@@ -112,6 +117,8 @@ impl SettingsEntry {
             "secret": self.key,
             "offersMappings": offers_mappings,
             "passwordStorage": PASSWORD_STORAGE,
+            // GTK moves the window, see `chrome::linux`.
+            "nativeDrag": cfg!(target_os = "linux"),
         });
         format!("(() => {{ 'use strict'; ({SCRIPT})({config}); }})();")
     }
@@ -125,16 +132,18 @@ impl SettingsEntry {
         )
     }
 
-    /// What a top-level navigation from `document` to `target` asks for, or `None` if it
-    /// doesn't come from the script. There is no `origin` before setup or during a reset.
+    /// What a top-level navigation from `document` to `target` in the window `label` asks for, or
+    /// `None` if it doesn't come from the script. There is no `origin` before setup or during a
+    /// reset.
     pub fn request(
         &self,
+        label: &str,
         origin: Option<&InstallOrigin>,
         document: Option<&Url>,
         target: &Url,
         redirected: bool,
     ) -> Option<Result<Request, Malformed>> {
-        if !guard::page_may_activate(origin, document, redirected) {
+        if label != MAIN || !guard::page_may_activate(origin, document, redirected) {
             return None;
         }
         let address = target.as_str().split('#').next()?;
@@ -170,6 +179,13 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
             return Some(Request::SavedLogin(SavedLoginAction::Dismiss(offer(seen)?)));
         }
         ("login-forget", []) => return Some(Request::SavedLogin(SavedLoginAction::Forget)),
+        ("window-minimize", []) => return Some(Request::Window(WindowAction::Minimize)),
+        ("window-maximize-toggle", []) => {
+            return Some(Request::Window(WindowAction::ToggleMaximize));
+        }
+        ("window-close", []) => return Some(Request::Window(WindowAction::Close)),
+        ("window-drag", []) => return Some(Request::Window(WindowAction::Drag)),
+        ("window-resize-n", []) => return Some(Request::Window(WindowAction::ResizeNorth)),
         ("handler-register", [seen]) => {
             let seen = serde_json::from_value(seen.as_str().into()).ok()?;
             Task::Handler(Some(seen))
@@ -236,6 +252,7 @@ mod tests {
     fn request(entry: &SettingsEntry, action: &str, rest: &str) -> Option<Result<Request, Malformed>> {
         let target = url(&format!("creatorcrate-companion:{action}?{}{rest}", entry.key));
         entry.request(
+            MAIN,
             Some(&origin("http://cc.example:3000")),
             Some(&url(PAGE)),
             &target,
@@ -337,6 +354,11 @@ mod tests {
                 "",
                 Request::Change(Task::SocialTrust(Some(TrustChange::Clear))),
             ),
+            ("window-minimize", "", Request::Window(WindowAction::Minimize)),
+            ("window-maximize-toggle", "", Request::Window(WindowAction::ToggleMaximize)),
+            ("window-close", "", Request::Window(WindowAction::Close)),
+            ("window-drag", "", Request::Window(WindowAction::Drag)),
+            ("window-resize-n", "", Request::Window(WindowAction::ResizeNorth)),
         ] {
             assert_eq!(request(&entry, action, rest), Some(Ok(expected)), "{action}");
         }
@@ -398,8 +420,27 @@ mod tests {
             // The page can withdraw trust but never grant it.
             ("social-server-add", "&https%3A%2F%2Fcc.example"),
             ("social-folder-add", "&https%3A%2F%2Fcc.example&D%3A%5Ca"),
+            // There are only five things to do with the window, and none takes a parameter.
+            ("window", ""),
+            ("window-", ""),
+            ("window-maximize", ""),
+            ("window-restore", ""),
+            ("window-fullscreen", ""),
+            ("window-destroy", ""),
+            ("window-resize", "&North"),
+            ("window-resize-s", ""),
+            ("window-resize-N", ""),
+            ("Window-close", ""),
+            ("window-close/", ""),
+            ("//window-close", ""),
+            ("window-close,window-drag", ""),
         ] {
             assert_eq!(request(&entry, action, rest), Some(Err(Malformed)), "{action} {rest}");
+        }
+        for action in WINDOW_ACTIONS {
+            for rest in ["&", "&&", "&x", "&main", "&social-1", "&10&20", "#", "#x", "&#x"] {
+                assert_eq!(request(&entry, action, rest), Some(Err(Malformed)), "{action} {rest}");
+            }
         }
         let long = |length| format!("&D%3A%5C{}", "a".repeat(length));
         assert!(request(&entry, "mapping-remove", &long(MAX_LENGTH - 100)).unwrap().is_ok());
@@ -409,15 +450,29 @@ mod tests {
         );
     }
 
+    const WINDOW_ACTIONS: [&str; 5] = [
+        "window-minimize",
+        "window-maximize-toggle",
+        "window-close",
+        "window-drag",
+        "window-resize-n",
+    ];
+
     #[test]
     fn only_the_configured_origin_can_request_anything() {
         let entry = SettingsEntry::new();
         let configured = origin("http://cc.example:3000");
-        for action in ["reset", "refresh", "mappings-clear", "login-accept", "login-dismiss", "login-forget"] {
+        let others = ["reset", "refresh", "mappings-clear", "login-accept", "login-dismiss", "login-forget"];
+        for action in others.into_iter().chain(WINDOW_ACTIONS) {
             let target = url(&format!("creatorcrate-companion:{action}?{}", entry.key));
-            let from = |origin, page: Option<&str>, redirected| {
-                entry.request(origin, page.map(url).as_ref(), &target, redirected)
+            let from_window = |label, origin, page: Option<&str>, redirected| {
+                entry.request(label, origin, page.map(url).as_ref(), &target, redirected)
             };
+            let from = |origin, page, redirected| from_window(MAIN, origin, page, redirected);
+            for label in ["setup", "social-0123456789abcdef0123456789abcdef", "Main", "main-1", ""] {
+                let found = from_window(label, Some(&configured), Some(PAGE), false);
+                assert!(found.is_none(), "{label}: {action}");
+            }
             assert!(from(Some(&configured), Some(PAGE), false).is_some());
 
             // A redirect, an unknown page, and setup or a reset that isn't complete.
@@ -459,8 +514,22 @@ mod tests {
             format!("creatorcrate-companion:{key}"),
             format!("creatorcrate-open:reset?{key}"),
             format!("https://cc.example/reset?{key}"),
-        ] {
-            let found = entry.request(Some(&configured), Some(&page), &url(&target), false);
+        ]
+        .into_iter()
+        .chain(WINDOW_ACTIONS.into_iter().flat_map(|action| {
+            [
+                format!("creatorcrate-companion:{action}"),
+                format!("creatorcrate-companion:{action}?"),
+                format!("creatorcrate-companion:{action}?{channel}"),
+                format!("creatorcrate-companion:{action}?{other_run}"),
+                format!("creatorcrate-companion:{action}?{}", &key[1..]),
+                format!("creatorcrate-companion:{action}?x&{key}"),
+                format!("creatorcrate-companion:{action}#?{key}"),
+                format!("creatorcrate-open:{action}?{key}"),
+                format!("https://cc.example/{action}?{key}"),
+            ]
+        })) {
+            let found = entry.request(MAIN, Some(&configured), Some(&page), &url(&target), false);
             assert_eq!(found, None, "{target}");
         }
     }
@@ -468,9 +537,16 @@ mod tests {
     /// Even an address with a wrong key stays inside Companion and never reaches a server.
     #[test]
     fn the_address_is_no_page_and_no_protocol_link() {
-        let address = format!("creatorcrate-companion:reset?{}", SettingsEntry::new().key);
-        assert!(!guard::main_may_navigate(&url(&address)));
-        assert!(crate::activation::Activation::parse(&address).is_err());
+        let configured = origin("https://cc.example");
+        let page = url("https://cc.example/");
+        for action in WINDOW_ACTIONS.into_iter().chain(["reset"]) {
+            let address = format!("creatorcrate-companion:{action}?{}", SettingsEntry::new().key);
+            let target = url(&address);
+            assert!(!guard::main_may_navigate(&target));
+            assert!(!guard::leaves_creatorcrate(Some(&configured), Some(&page), &target, false));
+            assert!(!guard::is_safe_for_browser(&target));
+            assert!(crate::activation::Activation::parse(&address).is_err());
+        }
     }
 
     #[test]
@@ -554,7 +630,7 @@ mod tests {
         assert_eq!(
             uses("secret"),
             [
-                "({ origin, version, channel, secret, offersMappings, passwordStorage }) => {",
+                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag }) => {",
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
             ]
         );
@@ -593,6 +669,12 @@ mod tests {
             "const readLabels = getter(HTMLButtonElement, 'labels');",
             "const readValue = getter(HTMLInputElement, 'value');",
             "const readKey = getter(KeyboardEvent, 'key');",
+            "const readState = getter(Document, 'readyState');",
+            "const readButton = getter(MouseEvent, 'button');",
+            "const readButtons = getter(MouseEvent, 'buttons');",
+            "const readX = getter(MouseEvent, 'clientX');",
+            "const readY = getter(MouseEvent, 'clientY');",
+            "const { closest } = Element.prototype;",
         ] {
             assert!(position(captured) < first_function, "{captured}");
         }
@@ -607,6 +689,9 @@ mod tests {
                 "onUserClick",
                 &[
                     "function onUserClick(button, action) {",
+                    "onUserClick(minimize.button, () => changeWindow('window-minimize'));",
+                    "onUserClick(maximize.button, () => changeWindow('window-maximize-toggle'));",
+                    "onUserClick(closeWindow.button, () => request('window-close'));",
                     "onUserClick(refresh, refreshHandler);",
                     "onUserClick(register, () => {",
                     "onUserClick(save, saveMapping);",
@@ -626,6 +711,10 @@ mod tests {
                 "request(",
                 &[
                     "function request(action, ...parameters) {",
+                    "if (action) request(action);",
+                    "onUserClick(closeWindow.button, () => request('window-close'));",
+                    "if (isComplete()) request('window-resize-n');",
+                    "if (!nativeDrag && isComplete()) request('window-drag');",
                     "request('refresh');",
                     "request(action, seen);",
                     "if (replaced === null) request('mapping-add', root, mount);",
@@ -658,6 +747,23 @@ mod tests {
                 &["onConfirm: startForget,", "function startForget() {"],
             ),
             ("onConfirm()", &["onConfirm();"]),
+            (
+                "changeWindow",
+                &[
+                    "function changeWindow(action) {",
+                    "onUserClick(minimize.button, () => changeWindow('window-minimize'));",
+                    "onUserClick(maximize.button, () => changeWindow('window-maximize-toggle'));",
+                    "if (!apply(closest, apply(readTarget, event, []), [MENU])) changeWindow('window-maximize-toggle');",
+                ],
+            ),
+            (
+                "changeWaiting",
+                &[
+                    "if (waiting) apply(defer, window, [changeWaiting, 0]);",
+                    "function changeWaiting() {",
+                    "if (parsed || isComplete()) changeWaiting();",
+                ],
+            ),
         ] {
             assert_eq!(uses(function), expected, "{function}");
         }
@@ -676,6 +782,118 @@ mod tests {
         for forbidden in ["'submit'", "'form'", "requestSubmit", ".click()", "onclick"] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
+    }
+
+    /// The title bar reacts to the user only, and its listeners come before those of the page.
+    #[test]
+    fn only_the_user_can_move_or_change_the_window() {
+        let title_bar = SCRIPT.split_once("// ---- Title bar").unwrap().1;
+        let title_bar = title_bar.split_once("// ---- Navigation entry").unwrap().0;
+        for (kind, check) in [
+            ("mousedown", "if (!event.isTrusted || apply(readButton, event, []) !== 0) return;"),
+            ("mousemove", "if (!pressedAt || !event.isTrusted) return;"),
+            ("dblclick", "if (nativeDrag || !event.isTrusted || apply(readButton, event, []) !== 0 || !barOf(event)) return;"),
+        ] {
+            let (_, listener) = title_bar
+                .split_once(&format!("apply(addEventListener, window, ['{kind}', (event) => {{\n"))
+                .unwrap_or_else(|| panic!("{kind}"));
+            let listener = listener.split_once("\n  }, true]);").unwrap().0;
+            let first = listener.find("request(").or(listener.find("changeWindow(")).unwrap();
+            assert!(listener.find(check).unwrap() < first, "{kind}");
+        }
+        // A drag starts only while the button is down, after more than four pixels.
+        for part in [
+            "if (!(apply(readButtons, event, []) & 1)) {",
+            "if (x * x + y * y <= DRAG_DISTANCE * DRAG_DISTANCE) return;",
+            "const DRAG_DISTANCE = 4;",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+    }
+
+    /// WebView2 gives up the rest of a page as soon as anything else is requested, even though
+    /// Companion cancels that.
+    #[test]
+    fn requests_for_the_window_never_cut_off_a_page_that_is_still_arriving() {
+        for part in [
+            "const isComplete = () => apply(readState, document, []) === 'complete';",
+            "let parsed = apply(readState, document, []) !== 'loading';",
+            // Before any listener of the page, which could keep the event to itself.
+            "apply(addEventListener, window, ['DOMContentLoaded', (event) => {\n    if (!event.isTrusted) return;\n    parsed = true;\n    if (waiting) apply(defer, window, [changeWaiting, 0]);\n  }, true]);",
+            "apply(addEventListener, window, ['DOMContentLoaded', (event) => {\n      if (event.isTrusted) start();\n    }, true]);",
+            // Without a request, the system moves the window meanwhile.
+            "const byItself = !nativeDrag && !isComplete() && !document.querySelector('dialog:modal');",
+        ] {
+            assert_eq!(SCRIPT.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(uses("parsed = ").len(), 2);
+        assert_eq!(uses("'DOMContentLoaded'").len(), 2);
+        // Closing doesn't have to wait, and everything else does.
+        assert_eq!(
+            uses("request('window-"),
+            [
+                "onUserClick(closeWindow.button, () => request('window-close'));",
+                "if (isComplete()) request('window-resize-n');",
+                "if (!nativeDrag && isComplete()) request('window-drag');",
+            ]
+        );
+    }
+
+    /// Error pages of proxies and of Express forbid the attribute, but never this.
+    #[test]
+    fn the_title_bar_works_under_every_policy() {
+        let title_bar = SCRIPT.split_once("// ---- Title bar").unwrap().1;
+        let title_bar = title_bar.split_once("// ---- Navigation entry").unwrap().0;
+        for forbidden in ["style:", "'style'", "cssText", "class:"] {
+            assert!(!title_bar.contains(forbidden), "{forbidden}");
+        }
+        assert!(title_bar.contains("element.style.setProperty(name, value);"));
+    }
+
+    /// Next to a scroll bar of the window, the buttons wouldn't be in its corner.
+    #[test]
+    fn the_window_never_scrolls_and_the_page_below_the_bar_does() {
+        for part in [
+            "changeStyles(document.documentElement, { height: '100%', overflow: 'hidden', 'scrollbar-gutter': 'auto' });",
+            "changeStyles(document.body, { height: '100%', overflow: 'hidden' });",
+            "'overflow-y': 'auto',",
+            "height: `calc(100vh - ${barHeight()}px)`,",
+            // CreatorCrate's scripts keep the position of the window.
+            "Object.defineProperty(window, name, { configurable: true, enumerable: true, get: () => scroller()?.[property] ?? 0 });",
+            "window[name] = (...parameters) => scroller()?.[name](...parameters);",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+    }
+
+    /// The header of a page only says which page that is.
+    #[test]
+    fn the_name_of_companion_is_only_in_the_menus_and_on_foreign_pages() {
+        assert_eq!(
+            uses("NAME"),
+            [
+                "const NAME = 'CreatorCrate Companion';",
+                "if (kind === 'foreign') element.append(NAME);",
+                "if (!brand || !['CreatorCrate', NAME].includes(brand.textContent.trim())) continue;",
+                "if (brand.textContent !== NAME) brand.textContent = NAME;",
+            ]
+        );
+        for menu in ["['.app-sidebar-brand', ", "['.mobile-nav-brand', "] {
+            assert_eq!(uses(menu).len(), 1, "{menu}");
+        }
+    }
+
+    /// Companion may send messages that the script has no use for.
+    #[test]
+    fn the_script_ignores_messages_that_it_does_not_know() {
+        assert_eq!(uses("switch (detail.type) {").len(), 1);
+        assert_eq!(uses("default: return undefined;").len(), 1);
+        // The page can forge this one, too, but only change which icon is shown.
+        assert_eq!(
+            uses("'windowState'"),
+            ["case 'windowState': return showMaximized(detail.maximized === true);"]
+        );
+        assert_eq!(uses("maximized = ").len(), 2);
     }
 
     /// The page can forge messages with objects that turn into another text on every use.
@@ -819,6 +1037,7 @@ mod tests {
             assert!(script.contains(r#""version":"0.10.0""#));
             assert!(script.contains(&format!(r#""secret":"{}""#, entry.key)));
             assert!(script.contains(r#""offersMappings":true"#));
+            assert!(script.contains(&format!(r#""nativeDrag":{}"#, cfg!(target_os = "linux"))));
         }
         let without = entry.script(&origin("https://cc.example"), false);
         assert!(without.contains(r#""offersMappings":false"#));
@@ -844,6 +1063,12 @@ mod tests {
             detail(Message::ResetFailed { message }),
             r#"{"message":"\"</script>\n","type":"resetFailed"}"#
         );
+        for maximized in [true, false] {
+            assert_eq!(
+                detail(Message::WindowState { maximized }),
+                format!(r#"{{"maximized":{maximized},"type":"windowState"}}"#)
+            );
+        }
         // The whole state, so that a new field has to be considered here.
         let snapshot = SavedLoginSnapshot {
             https_eligible: true,

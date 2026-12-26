@@ -7,6 +7,7 @@ mod connection;
 mod credentials;
 mod diagnostics;
 mod dispatch;
+mod external_links;
 mod files;
 mod guard;
 mod lifecycle;
@@ -41,6 +42,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use activation::Activations;
 use alert::Alerts;
+use external_links::ExternalLinks;
 use lifecycle::Lifecycle;
 pub use maintenance::maintain;
 use open_locally::OpenLocally;
@@ -98,6 +100,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(social_poster);
             app.manage(trust);
             app.manage(Shell::new(paths, Vault::from_environment()));
+            app.manage(ExternalLinks::from_environment());
             let handle = app.handle().clone();
             app.state::<OpenLocally>()
                 .on_failure(move |notice, external| {
@@ -233,6 +236,12 @@ mod tests {
             "plugin:event|listen",
             "plugin:event|emit",
             "plugin:window|create",
+            "plugin:window|minimize",
+            "plugin:window|toggle_maximize",
+            "plugin:window|close",
+            "plugin:window|start_dragging",
+            "plugin:window|start_resize_dragging",
+            "plugin:window|internal_toggle_maximize",
             "plugin:webview|create_webview_window",
             "plugin:path|resolve_directory",
             "plugin:app|version",
@@ -272,6 +281,7 @@ mod tests {
         ] {
             let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
             assert_eq!(capability["windows"], serde_json::json!([label]));
+            assert!(!capability["permissions"].to_string().contains(MAIN));
             assert_eq!(capability["local"], true);
             assert!(capability.get("webviews").is_none());
             assert!(capability.get("remote").is_none());

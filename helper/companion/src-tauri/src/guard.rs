@@ -68,6 +68,39 @@ pub fn page_may_activate(
     }
 }
 
+/// Whether a link followed in `main` leads out of CreatorCrate. It must not open there, but in the
+/// user's browser if [`is_safe_for_browser`].
+///
+/// A redirect doesn't count, whatever its target is: servers behind a proxy use them to switch to
+/// `https` or to a page for signing in, and later return. Nor does a link on such a page, unless it
+/// is CreatorCrate itself on the `https` address.
+pub fn leaves_creatorcrate(
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+    target: &Url,
+    redirected: bool,
+) -> bool {
+    let (Some(origin), Some(document)) = (origin, document) else {
+        return false;
+    };
+    !redirected
+        && matches!(target.scheme(), "http" | "https")
+        && (origin.is_origin_of(document) || origin.is_upgraded_to(document))
+        && !origin.is_origin_of(target)
+        && target.origin() != document.origin()
+}
+
+/// Whether the operating system may be asked to open `url`, which then is an ordinary web address
+/// and can't be mistaken for anything else on a command line.
+pub fn is_safe_for_browser(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty() && !is_reserved_host(host))
+        // Only ever used to make an address look like another one.
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.as_str().bytes().all(|byte| byte.is_ascii_graphic() && byte != b'"')
+}
+
 /// Authorises a command of `setup` by the window that called it and the page shown there.
 ///
 /// This repeats what the Tauri capability already enforces so that a capability mistake
