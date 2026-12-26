@@ -10,6 +10,7 @@ use super::*;
 use crate::activation::Activations;
 use crate::config::Loaded;
 use crate::connection::{LoadFailure, LoadOutcome};
+use crate::guard::MAIN;
 use crate::login::{State as LoginState, Suppression};
 use crate::paths::Paths;
 use crate::reset::{self, Leftover, VaultTarget};
@@ -63,6 +64,8 @@ struct Companion {
     paths: Paths,
     store: FakeStore,
     navigation: u64,
+    /// The one that everything happens in.
+    window: &'static str,
 }
 
 impl Companion {
@@ -85,6 +88,7 @@ impl Companion {
             paths,
             store,
             navigation: 0,
+            window: MAIN,
         }
     }
 
@@ -100,21 +104,23 @@ impl Companion {
 
     /// Does what the application does whenever the vault is wanted.
     fn answer(&self, wanted: bool) -> Option<Credentials> {
-        wanted.then(|| self.shell.read_vault()).flatten()
+        let (window, credentials) = wanted.then(|| self.shell.read_vault()).flatten()?;
+        assert_eq!(window, self.window);
+        Some(credentials)
     }
 
     fn request(&mut self, url: &Url) {
-        let id = self.navigation;
-        self.shell.update_login(|login, origin| login.requested(origin, id, url));
+        let (id, window) = (self.navigation, self.window);
+        self.shell.update_login(|login, origin| login.requested(window, origin, id, url));
     }
 
     fn end(&mut self, url: &Url, outcome: LoadOutcome) -> bool {
-        let id = self.navigation;
+        let (id, window) = (self.navigation, self.window);
         let (confirmed, wanted) = self
             .shell
-            .update_login(|login, origin| login.ended(origin, id, Some(url), outcome));
+            .update_login(|login, origin| login.ended(window, origin, id, Some(url), outcome));
         self.answer(wanted);
-        self.shell.load_ended_while_connected(Some(url), outcome);
+        self.shell.load_ended(window, Some(url), outcome);
         confirmed
     }
 
@@ -123,7 +129,7 @@ impl Companion {
         let url = Self::url(path);
         self.request(&url);
         self.end(&url, LoadOutcome::Responded(Some(200)));
-        self.answer(self.shell.page_ready())
+        self.answer(self.shell.page_ready(self.window))
     }
 
     fn submit(&mut self, form: &str, credentials: &Credentials) {
@@ -131,10 +137,11 @@ impl Companion {
         let url = Self::url(form);
         self.request(&url);
         let readable = self.shell.may_capture(&url);
-        self.shell.update_login(|login, origin| login.submitted(origin, &url));
+        let window = self.window;
+        self.shell.update_login(|login, origin| login.submitted(window, origin, &url));
         if readable {
             let credentials = Some(credentials.clone());
-            self.shell.update_login(|login, _| login.captured(credentials));
+            self.shell.update_login(|login, _| login.captured(window, credentials));
         }
     }
 
@@ -150,7 +157,7 @@ impl Companion {
         let page = Self::url("/login");
         self.request(&page);
         self.end(&page, LoadOutcome::Responded(Some(200)));
-        assert_eq!(self.answer(self.shell.page_ready()), None);
+        assert_eq!(self.answer(self.shell.page_ready(self.window)), None);
     }
 
     fn save(&mut self) {
@@ -207,7 +214,7 @@ fn a_login_reaches_the_vault_only_when_the_user_agrees() {
     // It is used after a restart.
     let mut app = app.relaunch().connected();
     assert_eq!(app.get("/login"), Some(login()));
-    assert_eq!(app.shell.attempt_origin(), Some(origin(HTTPS)));
+    assert_eq!(app.shell.attempt_origin(MAIN), Some(origin(HTTPS)));
     assert!(app.sign_in(&login()));
     assert_eq!(app.offer(), PendingSaveOffer::None);
 }
@@ -246,7 +253,7 @@ fn http_never_touches_the_vault() {
     app.navigation += 1;
     app.request(&page);
     app.end(&page, LoadOutcome::Responded(Some(200)));
-    assert!(!app.shell.page_ready());
+    assert!(!app.shell.page_ready(MAIN));
     assert!(app.shell.read_vault().is_none());
     assert_eq!(app.shell.accept_pending_save(), Err(SavedLoginError::NothingPending));
     let snapshot = app.shell.forget_saved_login().unwrap();
@@ -298,11 +305,11 @@ fn a_page_that_arrives_after_the_time_limit_signs_nobody_in() {
             }
             assert!(app.shell.end_connecting(attempt.id, Err(failure)));
             app.end(&page, LoadOutcome::Responded(Some(200)));
-            assert!(!app.shell.page_ready());
+            assert!(!app.shell.page_ready(MAIN));
             // The hidden page may even go on by itself.
             assert_eq!(app.get("/login"), None);
             assert!(!app.shell.may_capture(&page));
-            assert_eq!(app.shell.attempt_origin(), None);
+            assert_eq!(app.shell.attempt_origin(MAIN), None);
         }
     }
     assert_eq!(app.store.take_calls(), [""; 0]);
@@ -322,20 +329,20 @@ fn an_answer_of_the_vault_that_comes_too_late_signs_nobody_in() {
         app.navigation += 1;
         app.request(&page);
         app.end(&page, LoadOutcome::Responded(Some(200)));
-        assert!(app.shell.page_ready());
+        assert!(app.shell.page_ready(MAIN));
     };
     waiting(&mut app);
     let failed = LoadOutcome::Failed(LoadFailure::Offline);
     app.navigation += 1;
     app.request(&page);
-    assert!(app.shell.load_ended_while_connected(Some(&page), failed));
+    assert!(app.shell.load_ended(MAIN, Some(&page), failed));
     assert_eq!(app.shell.read_vault(), None);
 
     let mut app = app.connected();
     waiting(&mut app);
     app.shell.begin_reset(&Activations::default()).unwrap();
     assert_eq!(app.shell.read_vault(), None);
-    assert_eq!(app.shell.attempt_origin(), None);
+    assert_eq!(app.shell.attempt_origin(MAIN), None);
 }
 
 #[test]
@@ -348,7 +355,7 @@ fn recovery_and_another_server_wipe_what_was_submitted() {
     app.sign_in(&login());
     assert!(!holds_nothing(&app));
     let failed = LoadOutcome::Failed(LoadFailure::Offline);
-    assert!(app.shell.load_ended_while_connected(None, failed));
+    assert!(app.shell.load_ended(MAIN, None, failed));
     assert!(holds_nothing(&app));
 
     let mut app = app.connected();
@@ -1115,16 +1122,55 @@ fn the_state_of_an_attempt_is_visible_only_while_it_may_be_submitted() {
     let dir = TempDir::new("login-attempt");
     let mut app = Companion::new(&dir, HTTPS);
     app.save();
-    assert_eq!(app.shell.attempt_origin(), None);
+    assert_eq!(app.shell.attempt_origin(MAIN), None);
     assert!(app.get("/login").is_some());
-    assert!(app.shell.attempt_origin().is_some());
-    app.shell.update_login(|login, _| login.form_missing());
-    assert_eq!(app.shell.attempt_origin(), None);
+    assert!(app.shell.attempt_origin(MAIN).is_some());
+    app.shell.update_login(|login, _| login.form_missing(MAIN));
+    assert_eq!(app.shell.attempt_origin(MAIN), None);
     assert_eq!(
         app.shell.state().login.state(),
         LoginState::Suppressed(Suppression::FormChanged)
     );
     assert_eq!(app.get("/login"), None);
+}
+
+#[test]
+fn a_logout_in_any_window_is_saved_before_its_request_leaves() {
+    let dir = TempDir::new("login-logout-window");
+    let mut app = Companion::new(&dir, HTTPS);
+    app.save();
+    app.window = "main-2";
+    assert_eq!(app.get("/login"), Some(login()));
+    assert!(app.shell.attempt_origin("main-2").is_some());
+    assert_eq!(app.shell.attempt_origin(MAIN), None, "the credentials are for one window");
+
+    app.window = "main-3";
+    app.navigation += 1;
+    let target = Companion::url("/logout");
+    app.request(&target);
+    let submit = |login: &mut SavedLogin, origin: Option<&InstallOrigin>| {
+        login.submitted("main-3", origin, &target)
+    };
+    assert!(app.shell.update_login(submit).0);
+    assert!(app.config().auto_login_paused, "recorded before the server answers");
+    assert_eq!(app.shell.attempt_origin("main-2"), None);
+    let mut app = app.relaunch().connected();
+    assert!(app.snapshot().auto_login_paused && app.snapshot().has_saved_login);
+    assert_eq!(app.get("/login"), None);
+}
+
+#[test]
+fn a_logout_in_any_window_is_noted_if_the_configuration_cannot_be_written() {
+    let dir = TempDir::new("login-logout-noted-window");
+    let mut app = Companion::new(&dir, HTTPS);
+    app.save();
+    let blocked = protect_config(&app.paths);
+    app.window = "main-2";
+    app.submit("/logout", &login());
+    assert!(is_pause_noted(&app.paths));
+    let mut app = app.relaunch().connected();
+    assert_eq!(app.get("/login"), None);
+    fs::remove_dir_all(blocked).unwrap();
 }
 
 /// A click that has to wait must not answer another question than the one on screen.

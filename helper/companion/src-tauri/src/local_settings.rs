@@ -106,6 +106,30 @@ enum Field {
     LinuxMount,
 }
 
+/// For the windows in which nobody has asked for a change.
+impl HandlerView {
+    pub fn without_result(&self) -> Self {
+        Self { status: self.status, program: self.program.clone(), result: None }
+    }
+}
+
+impl MappingsView {
+    pub fn without_result(&self) -> Self {
+        Self { entries: self.entries.clone(), problem: self.problem, result: None }
+    }
+}
+
+impl TrustView {
+    pub fn without_result(&self) -> Self {
+        Self {
+            servers: self.servers.clone(),
+            folders: self.folders.clone(),
+            problem: self.problem,
+            result: None,
+        }
+    }
+}
+
 impl Outcome {
     fn success(text: &'static str) -> Self {
         Self {

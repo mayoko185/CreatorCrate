@@ -14,13 +14,13 @@ use webkit2gtk::glib::types::StaticType;
 use webkit2gtk::glib::{self, gobject_ffi};
 use webkit2gtk::{
     FormSubmissionRequest, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
-    NetworkError, PolicyDecisionExt, PolicyDecisionType, PolicyError, URIRequestExt,
-    URIResponseExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
-    UserStyleLevel, UserStyleSheet, WebResourceExt, WebView, WebViewExt, WebsiteDataManager,
-    WebsiteDataManagerExtManual, WebsiteDataTypes,
+    NavigationType, NetworkError, PolicyDecisionExt, PolicyDecisionType, PolicyError, SettingsExt,
+    URIRequestExt, URIResponseExt, UserContentInjectedFrames, UserContentManager,
+    UserContentManagerExt, UserStyleLevel, UserStyleSheet, WebResourceExt, WebView, WebViewExt,
+    WebsiteDataManager, WebsiteDataManagerExtManual, WebsiteDataTypes,
 };
 
-use super::{Event, Observer};
+use super::{Event, Observer, Shortcut};
 use crate::connection::{LoadFailure, LoadOutcome};
 use crate::guard;
 use crate::credentials::Credentials;
@@ -107,6 +107,18 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
         let target = request.uri().unwrap_or_default().to_string();
         let redirected = action.is_redirect();
         let url = Url::parse(&target).ok();
+        // The script in the page usually has opened such a link itself, and then WebKitGTK never gets
+        // here. It isn't in frames, whose links can lead out of them.
+        if let Some(url) = &url
+            && !redirected
+            && action.navigation_type() == NavigationType::LinkClicked
+            && action.is_user_gesture()
+            && wants_window(action.mouse_button(), action.modifiers())
+            && requests.opens_in_window(requested_from.document.borrow().as_ref(), url)
+        {
+            policy_decision.ignore();
+            return proceed;
+        }
         // WebKitGTK keeps the first answer, so wry's later one has no effect.
         match &url {
             Some(url) => {
@@ -206,6 +218,15 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
     Ok(())
 }
 
+/// Lets popups that no click has led to reach Companion as well, like in WebView2. It refuses them, but
+/// the script in the page asks for something that way, see `Aside` in `settings_entry`. WebKitGTK would
+/// ignore them otherwise.
+pub fn hear_of_every_popup(webview: &PlatformWebview) {
+    if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+        settings.set_javascript_can_open_windows_automatically(true);
+    }
+}
+
 /// Styles the scroll bars in `main`, which belongs to `origin`. Must run once for every `main`, whose
 /// style sheets are gone with it.
 ///
@@ -267,23 +288,74 @@ pub fn forget_session(done: impl FnOnce(bool) + Send + 'static) {
     );
 }
 
-pub fn on_settings_shortcut(
+/// Whether a click opens a link in another window, like in `settings_entry.js`: with the middle
+/// button, or together with Ctrl or Shift. Both are 0 if a script has clicked.
+fn wants_window(button: u32, modifiers: u32) -> bool {
+    use gdk::ModifierType as Key;
+
+    let pressed = Key::from_bits_truncate(modifiers);
+    match button {
+        gdk::BUTTON_MIDDLE => true,
+        gdk::BUTTON_PRIMARY => {
+            pressed.intersects(Key::CONTROL_MASK | Key::SHIFT_MASK)
+                && !pressed.intersects(Key::MOD1_MASK | Key::META_MASK | Key::SUPER_MASK)
+        }
+        _ => false,
+    }
+}
+
+pub fn on_shortcut(
     webview: &PlatformWebview,
-    activated: impl Fn() + 'static,
+    wanted: &'static [Shortcut],
+    activated: impl Fn(Shortcut) + 'static,
 ) -> Result<(), Infallible> {
+    let view = webview.inner();
+    // The key that is down. The system repeats it, and GTK doesn't tell.
+    let down = Rc::new(Cell::new(None));
+    let held = down.clone();
     // Runs before WebKitGTK's own handling, which passes the key to the page.
-    webview.inner().connect_key_press_event(move |_, event| {
+    view.connect_key_press_event(move |_, event| {
         // Leaves out Num Lock and similar states.
         let modifiers = event.state() & gtk::accelerator_get_default_mod_mask();
-        if event.keyval() == gdk::keys::constants::comma
-            && modifiers == gdk::ModifierType::CONTROL_MASK
-        {
-            activated();
-            return glib::Propagation::Stop;
+        match shortcut(event.keyval(), modifiers).filter(|found| wanted.contains(found)) {
+            Some(shortcut) => {
+                if held.replace(Some(event.hardware_keycode())) != Some(event.hardware_keycode()) {
+                    activated(shortcut);
+                }
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        }
+    });
+    let released = down.clone();
+    view.connect_key_release_event(move |_, event| {
+        if released.get() == Some(event.hardware_keycode()) {
+            released.set(None);
         }
         glib::Propagation::Proceed
     });
+    // Another window hears of the release then.
+    view.connect_focus_out_event(move |_, _| {
+        down.set(None);
+        glib::Propagation::Proceed
+    });
     Ok(())
+}
+
+fn shortcut(key: gdk::keys::Key, modifiers: gdk::ModifierType) -> Option<Shortcut> {
+    use gdk::keys::constants::{N, comma, n};
+
+    if modifiers != gdk::ModifierType::CONTROL_MASK {
+        return None;
+    }
+    // Caps Lock makes the letter a capital one.
+    if key == comma {
+        Some(Shortcut::Settings)
+    } else if key == n || key == N {
+        Some(Shortcut::NewWindow)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -425,6 +497,57 @@ mod tests {
             classify(&Error::new(PolicyError::CannotShowUri, "")),
             LoadOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn the_middle_button_ctrl_and_shift_open_links_in_another_window() {
+        // The numbers of GDK 3, which WebKitGTK passes on.
+        const SHIFT: u32 = 1;
+        const CAPS_LOCK: u32 = 1 << 1;
+        const CTRL: u32 = 1 << 2;
+        const ALT: u32 = 1 << 3;
+        const NUM_LOCK: u32 = 1 << 4;
+        const SUPER: u32 = 1 << 26;
+        const META: u32 = 1 << 28;
+        for modifiers in [0, SHIFT, CTRL, CTRL | SHIFT, ALT, META] {
+            assert!(wants_window(2, modifiers), "{modifiers}");
+        }
+        for modifiers in [SHIFT, CTRL, CTRL | SHIFT, CTRL | CAPS_LOCK, SHIFT | NUM_LOCK] {
+            assert!(wants_window(1, modifiers), "{modifiers}");
+        }
+        for modifiers in [0, CAPS_LOCK, NUM_LOCK, ALT, META, SUPER, CTRL | ALT, SHIFT | ALT, CTRL | META, SHIFT | SUPER] {
+            assert!(!wants_window(1, modifiers), "{modifiers}");
+        }
+        // No button at all, the right one, and those for going back and forward.
+        for button in [0, 3, 8, 9, u32::MAX] {
+            for modifiers in [0, SHIFT, CTRL, CTRL | SHIFT, u32::MAX] {
+                assert!(!wants_window(button, modifiers), "{button} {modifiers}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_ctrl_alone_makes_a_shortcut() {
+        use gdk::ModifierType as Key;
+        use gdk::keys::constants::{N, comma, n, w};
+
+        for (key, expected) in [
+            (comma, Some(Shortcut::Settings)),
+            (n, Some(Shortcut::NewWindow)),
+            (N, Some(Shortcut::NewWindow)),
+            (w, None),
+        ] {
+            assert_eq!(shortcut(key.clone(), Key::CONTROL_MASK), expected);
+            for others in [
+                Key::empty(),
+                Key::SHIFT_MASK,
+                Key::CONTROL_MASK | Key::SHIFT_MASK,
+                Key::CONTROL_MASK | Key::MOD1_MASK,
+                Key::CONTROL_MASK | Key::SUPER_MASK,
+            ] {
+                assert_eq!(shortcut(key.clone(), others), None);
+            }
+        }
     }
 
     /// wry's `decide-policy` handler stops later handlers, so observing depends on this.
@@ -573,11 +696,16 @@ mod tests {
         }
         // Once, and only for a new `main`.
         let shell = include_str!("../shell.rs");
-        assert_eq!(shell.matches("platform::style_scrollbars(").count(), 1);
+        assert_eq!(shell.matches("platform::style_scrollbars(").count(), 0);
         let (_, load) = shell.split_once("\nfn load_main(").unwrap();
-        let (existing, created) = load.split_once("let main = WebviewWindowBuilder::new(app, MAIN,").unwrap();
-        assert!(existing.contains("return main.navigate(url);"));
-        assert!(created.split_once("\n}\n").unwrap().0.contains("platform::style_scrollbars("));
+        let load = load.split_once("\n}\n").unwrap().0;
+        assert!(load.split_once("windows::create(").unwrap().0.contains("return main.navigate(url);"));
+        // `main`, `main-2` and all others.
+        let windows = include_str!("../shell/windows.rs");
+        assert_eq!(windows.matches("platform::style_scrollbars(").count(), 1);
+        let (_, prepare) = windows.split_once("\nfn prepare(").unwrap();
+        assert!(prepare.split_once("\n}\n").unwrap().0.contains("platform::style_scrollbars("));
+        assert_eq!(windows.matches("prepare(&window, origin)").count(), 1);
     }
 
     /// No pattern matches `about:blank`. Without any, it would work, but for every other page in `main` as
@@ -604,9 +732,9 @@ mod tests {
         // First the style sheet, then the answer.
         let (_, follow) = include_str!("../detached.rs").split_once("        WindowRequest::Style => {\n").unwrap();
         let follow = follow.split_once("WindowRequest::Show").unwrap().0;
-        assert!(follow.find("style_scrollbars(app, &dialogs, &window);").unwrap() < follow.find("Message::DialogStyled").unwrap());
+        assert!(follow.find("style_scrollbars(app, &dialogs, &parent, &window);").unwrap() < follow.find("Message::DialogStyled").unwrap());
         // WebKitGTK 2.50 uses those of `main`, 2.40 those of the window.
-        assert!(include_str!("../detached.rs").contains("for window in app.get_webview_window(MAIN).iter().chain([window]) {"));
+        assert!(include_str!("../detached.rs").contains("for window in app.get_webview_window(parent).iter().chain([window]) {"));
     }
 
     /// Deleting the files isn't enough while the network process runs.

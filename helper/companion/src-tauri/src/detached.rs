@@ -15,6 +15,10 @@
 //! one that `window.open` creates. What their header and their edges ask for is a navigation with the
 //! same key, which is refused like all others, see [`WindowRequest`]. It doesn't go through `main`,
 //! because it would end a navigation there.
+//!
+//! Every window of CreatorCrate has its own requests and dialogs. They are kept under its label, and
+//! a dialog's window belongs to the one that has opened it, its `parent`. What happens to one of them
+//! doesn't affect those of the others.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -27,7 +31,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 use crate::chrome::actions::{self, Press, ResizeDirection};
 use crate::chrome::{self, geometry::Layout};
 use crate::diagnostics::note;
-use crate::guard::{self, MAIN};
+use crate::guard;
 use crate::origin::InstallOrigin;
 use crate::settings_entry::Message;
 
@@ -174,7 +178,8 @@ struct Arm {
     until: Instant,
 }
 
-/// Decides which calls of `window.open` in `main` get a window. There is at most one open request.
+/// Decides which calls of `window.open` in one of the windows get a window. There is at most one open
+/// request.
 #[derive(Default)]
 pub struct Admission {
     /// Counts the documents that `main` has shown.
@@ -242,11 +247,23 @@ struct Open {
     closing: bool,
 }
 
-/// The dialogs that have a window, and the one that may get one next.
+/// The dialogs of one window of CreatorCrate that have a window, and the one that may get one next.
+#[derive(Default)]
+struct Parent {
+    admission: Admission,
+    open: HashMap<Nonce, Open>,
+}
+
+impl Parent {
+    fn forget_open(&mut self) -> Vec<String> {
+        self.open.drain().map(|(_, open)| open.label).collect()
+    }
+}
+
+/// One for each window of CreatorCrate that has shown a page, by its label.
 #[derive(Default)]
 pub struct DetachedDialogs {
-    admission: Mutex<Admission>,
-    open: Mutex<HashMap<Nonce, Open>>,
+    parents: Mutex<HashMap<String, Parent>>,
 }
 
 fn state(app: &AppHandle) -> tauri::State<'_, DetachedDialogs> {
@@ -263,19 +280,28 @@ fn new_label() -> String {
     format!("{LABEL_PREFIX}{:016x}{:016x}", random(), random())
 }
 
-/// `main` shows another document. Its dialogs are gone with the previous one. May run inside a
-/// WebView event handler.
-pub fn document_shown(app: &AppHandle, origin: Option<&InstallOrigin>, document: Option<&Url>) {
-    let dialogs = state(app);
-    dialogs.admission.lock().unwrap().document_shown(origin, document);
-    // Taken now, so that a window of the next document isn't among them.
-    let labels = dialogs.forget_all();
+/// The window `parent` shows another document. Its dialogs are gone with the previous one. May run
+/// inside a WebView event handler.
+pub fn document_shown(
+    app: &AppHandle,
+    parent: &str,
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+) {
+    let labels = state(app).document_shown(parent, origin, document);
     if !labels.is_empty() {
         crate::shell::on_main_thread(app, move |app| destroy(app, labels));
     }
 }
 
-/// `main` closes, hides or is reset. Must run on the main thread.
+/// The window `parent` is gone, and with it everything it has asked for. Must run on the main thread.
+pub fn parent_closed(app: &AppHandle, parent: &str) {
+    let labels = state(app).forget_parent(parent);
+    destroy(app, labels);
+}
+
+/// All windows of CreatorCrate hide or are reset, or the user has logged out. Must run on the main
+/// thread.
 pub fn close_all(app: &AppHandle) {
     let labels = state(app).forget_all();
     destroy(app, labels);
@@ -291,39 +317,105 @@ fn destroy(app: &AppHandle, labels: Vec<String>) {
 }
 
 impl DetachedDialogs {
+    /// Returns the windows to destroy. They are taken now, so that one of the next document isn't
+    /// among them.
+    fn document_shown(
+        &self,
+        parent: &str,
+        origin: Option<&InstallOrigin>,
+        document: Option<&Url>,
+    ) -> Vec<String> {
+        let mut parents = self.parents.lock().unwrap();
+        let parent = parents.entry(parent.to_owned()).or_default();
+        parent.admission.document_shown(origin, document);
+        parent.forget_open()
+    }
+
+    /// Forgets every dialog, but not which documents are shown.
     fn forget_all(&self) -> Vec<String> {
-        self.open.lock().unwrap().drain().map(|(_, open)| open.label).collect()
+        self.parents.lock().unwrap().values_mut().flat_map(Parent::forget_open).collect()
+    }
+
+    /// Forgets everything about the window `parent`. Another one may get its label.
+    fn forget_parent(&self, parent: &str) -> Vec<String> {
+        let parent = self.parents.lock().unwrap().remove(parent);
+        parent.map(|mut parent| parent.forget_open()).unwrap_or_default()
+    }
+
+    /// Returns the windows to destroy as well: the page only has one dialog at a time in a window. If
+    /// it couldn't say that it has taken back the previous one, that window is empty.
+    fn arm(&self, parent: &str, nonce: Nonce, dialog: Dialog) -> (Vec<String>, Result<(), Refusal>) {
+        let mut parents = self.parents.lock().unwrap();
+        let Some(parent) = parents.get_mut(parent) else {
+            // It has closed since.
+            return (Vec::new(), Err(Refusal::ForeignDocument));
+        };
+        (parent.forget_open(), parent.admission.arm(nonce, dialog, Instant::now()))
+    }
+
+    /// Returns the window to destroy.
+    fn cancel(&self, parent: &str, nonce: &Nonce) -> Option<String> {
+        let mut parents = self.parents.lock().unwrap();
+        let parent = parents.get_mut(parent)?;
+        parent.admission.cancel(nonce);
+        parent.open.remove(nonce).map(|open| open.label)
+    }
+
+    fn admit(
+        &self,
+        parent: &str,
+        origin: Option<&InstallOrigin>,
+        target: &Url,
+    ) -> Result<(Nonce, Dialog), Refusal> {
+        let mut parents = self.parents.lock().unwrap();
+        let parent = parents.get_mut(parent).ok_or(Refusal::NotArmed)?;
+        parent.admission.admit(origin, target, Instant::now())
+    }
+
+    fn insert(&self, parent: &str, nonce: Nonce, open: Open) {
+        self.parents.lock().unwrap().entry(parent.to_owned()).or_default().open.insert(nonce, open);
+    }
+
+    /// The window that has opened `label` with that request, and which dialog is in it. Nothing else
+    /// can be asked about `label`.
+    fn about(&self, nonce: &Nonce, label: &str) -> Option<(String, Dialog)> {
+        let parents = self.parents.lock().unwrap();
+        parents.iter().find_map(|(parent, dialogs)| {
+            let open = dialogs.open.get(nonce).filter(|open| open.label == label)?;
+            Some((parent.clone(), open.dialog))
+        })
     }
 
     /// The user closes the window `label`. The page first has to take its dialog back, and says so
     /// with [`WindowRequest::Close`]. If it doesn't, the second attempt closes the window anyway.
     fn asks_page(&self, label: &str) -> Option<Dialog> {
-        let mut open = self.open.lock().unwrap();
-        let open = open.values_mut().find(|open| open.label == label)?;
+        let mut parents = self.parents.lock().unwrap();
+        let mut open = parents.values_mut().flat_map(|parent| parent.open.values_mut());
+        let open = open.find(|open| open.label == label)?;
         (!std::mem::replace(&mut open.closing, true)).then_some(open.dialog)
     }
 
-    /// Whether `label` is the window of that request, which nothing else can be asked about.
-    fn is_about(&self, nonce: &Nonce, label: &str) -> bool {
-        self.open.lock().unwrap().get(nonce).is_some_and(|open| open.label == label)
-    }
-
-    fn dialog_of(&self, nonce: &Nonce) -> Option<Dialog> {
-        self.open.lock().unwrap().get(nonce).map(|open| open.dialog)
-    }
-
-    fn set_shown(&self, nonce: &Nonce) {
-        if let Some(open) = self.open.lock().unwrap().get_mut(nonce) {
+    fn set_shown(&self, parent: &str, nonce: &Nonce) {
+        let mut parents = self.parents.lock().unwrap();
+        if let Some(open) = parents.get_mut(parent).and_then(|parent| parent.open.get_mut(nonce)) {
             open.shown = true;
         }
     }
 
-    /// Forgets the window `label` if it still is hidden. Tells whether it was.
+    /// Forgets the window `label` if `which` says so. Tells whether it did.
+    fn forget(&self, label: &str, which: impl Fn(&Open) -> bool) -> bool {
+        let mut parents = self.parents.lock().unwrap();
+        let mut forgotten = false;
+        for parent in parents.values_mut() {
+            let before = parent.open.len();
+            parent.open.retain(|_, open| open.label != label || !which(open));
+            forgotten |= parent.open.len() < before;
+        }
+        forgotten
+    }
+
     fn forget_hidden(&self, label: &str) -> bool {
-        let mut open = self.open.lock().unwrap();
-        let before = open.len();
-        open.retain(|_, open| open.shown || open.label != label);
-        open.len() < before
+        self.forget(label, |open| !open.shown)
     }
 }
 
@@ -338,20 +430,20 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
 
 /// The window `label` is gone, for whatever reason.
 pub fn closed(app: &AppHandle, label: &str) {
-    state(app).open.lock().unwrap().retain(|_, open| open.label != label);
+    state(app).forget(label, |_| true);
 }
 
-/// `main` has called `window.open`. `None` if that isn't about a dialog. Runs where windows may be
-/// created.
+/// The window `parent` has called `window.open`. `None` if that isn't about a dialog. Runs where
+/// windows may be created.
 pub fn open(
     app: &AppHandle,
+    parent: &str,
     origin: Option<&InstallOrigin>,
     target: &Url,
     features: NewWindowFeatures,
 ) -> Option<NewWindowResponse<tauri::Wry>> {
     let dialogs = state(app);
-    let admitted = dialogs.admission.lock().unwrap().admit(origin, target, Instant::now());
-    let (nonce, dialog) = match admitted {
+    let (nonce, dialog) = match dialogs.admit(parent, origin, target) {
         Ok(admitted) => admitted,
         Err(refusal) => {
             // Everything else is a link, which never gets a window.
@@ -361,15 +453,15 @@ pub fn open(
             return None;
         }
     };
-    let window = create(app, dialog, features);
+    let window = create(app, parent, dialog, features);
     note(format_args!("detached dialog: {dialog:?} got a window: {}", window.is_ok()));
     let answer = Message::DialogOpened { dialog: dialog.id(), opened: window.is_ok() };
-    crate::shell::answer_detached(app, answer);
+    crate::shell::answer_detached(app, parent, answer);
     let window = window.ok()?;
     let label = window.label().to_owned();
     close_if_hidden(app, label.clone());
     let open = Open { label, dialog, shown: false, closing: false };
-    dialogs.open.lock().unwrap().insert(nonce, open);
+    dialogs.insert(parent, nonce, open);
     Some(NewWindowResponse::Create { window })
 }
 
@@ -390,13 +482,14 @@ fn close_if_hidden(app: &AppHandle, label: String) {
 /// The window stays hidden until the dialog is in it.
 fn create(
     app: &AppHandle,
+    parent: &str,
     dialog: Dialog,
     features: NewWindowFeatures,
 ) -> tauri::Result<WebviewWindow> {
-    let main = app.get_webview_window(MAIN).ok_or(tauri::Error::WindowNotFound)?;
+    let main = app.get_webview_window(parent).ok_or(tauri::Error::WindowNotFound)?;
     let [size, min_size] = dialog.sizes();
     let label = new_label();
-    let (asked, own_label) = (app.clone(), label.clone());
+    let (asked, own_label, own_parent) = (app.clone(), label.clone(), parent.to_owned());
     let blank = WebviewUrl::External(BLANK.parse().expect("a valid address"));
     let builder = WebviewWindowBuilder::new(app, label, blank);
     let window = chrome::dialog(builder, size, min_size)
@@ -409,7 +502,7 @@ fn create(
         .disable_drag_drop_handler()
         .general_autofill_enabled(false)
         .on_navigation(move |target| {
-            !crate::shell::takes_over_from_dialog(&asked, &own_label, target)
+            !crate::shell::takes_over_from_dialog(&asked, &own_label, &own_parent, target)
                 && guard::detached_dialog_may_navigate(target)
         })
         .on_new_window(|_, _| {
@@ -431,16 +524,14 @@ fn create(
     Ok(window)
 }
 
-/// Does what the script has asked for in `main`. Must run on the main thread, outside of WebView
-/// event handlers.
-pub fn follow(app: &AppHandle, request: Request) {
+/// Does what the script has asked for in the window `parent`. Must run on the main thread, outside of
+/// WebView event handlers.
+pub fn follow(app: &AppHandle, parent: &str, request: Request) {
     let dialogs = state(app);
     match request {
         Request::Arm { nonce, dialog } => {
-            // The page only has one dialog at a time in a window. If it couldn't say that it has taken
-            // back the previous one, that window is empty.
-            destroy(app, dialogs.forget_all());
-            let armed = dialogs.admission.lock().unwrap().arm(nonce, dialog, Instant::now());
+            let (empty, armed) = dialogs.arm(parent, nonce, dialog);
+            destroy(app, empty);
             let answer = match armed {
                 Ok(()) => Message::DialogArmed { dialog: dialog.id() },
                 Err(refusal) => {
@@ -448,12 +539,9 @@ pub fn follow(app: &AppHandle, request: Request) {
                     Message::DialogOpened { dialog: dialog.id(), opened: false }
                 }
             };
-            crate::shell::answer_detached(app, answer);
+            crate::shell::answer_detached(app, parent, answer);
         }
-        Request::Cancel(nonce) => {
-            dialogs.admission.lock().unwrap().cancel(&nonce);
-            close(app, &dialogs, &nonce);
-        }
+        Request::Cancel(nonce) => close(app, &dialogs, parent, &nonce),
     }
 }
 
@@ -461,24 +549,22 @@ pub fn follow(app: &AppHandle, request: Request) {
 /// of WebView event handlers.
 pub fn follow_window(app: &AppHandle, label: &str, nonce: &Nonce, request: WindowRequest) {
     let dialogs = state(app);
-    if !dialogs.is_about(nonce, label) {
+    let Some((parent, dialog)) = dialogs.about(nonce, label) else {
         // Usually, it was closed in the meantime.
         return;
-    }
+    };
     let Some(window) = app.get_webview_window(label) else {
         return;
     };
     let done = match request {
         WindowRequest::Style => {
             #[cfg(target_os = "linux")]
-            style_scrollbars(app, &dialogs, &window);
-            if let Some(dialog) = dialogs.dialog_of(nonce) {
-                crate::shell::answer_detached(app, Message::DialogStyled { dialog: dialog.id() });
-            }
+            style_scrollbars(app, &dialogs, &parent, &window);
+            crate::shell::answer_detached(app, &parent, Message::DialogStyled { dialog: dialog.id() });
             Ok(())
         }
         WindowRequest::Show(layout) => {
-            dialogs.set_shown(nonce);
+            dialogs.set_shown(&parent, nonce);
             chrome::set_detached_layout(&window, layout);
             let _ = window.show();
             let _ = window.set_focus();
@@ -489,8 +575,8 @@ pub fn follow_window(app: &AppHandle, label: &str, nonce: &Nonce, request: Windo
             Ok(())
         }
         WindowRequest::Close => {
-            close(app, &dialogs, nonce);
-            if let Some(main) = app.get_webview_window(MAIN) {
+            close(app, &dialogs, &parent, nonce);
+            if let Some(main) = app.get_webview_window(&parent) {
                 let _ = main.set_focus();
             }
             Ok(())
@@ -508,18 +594,24 @@ pub fn follow_window(app: &AppHandle, label: &str, nonce: &Nonce, request: Windo
 /// of the window itself. So both get them. The document in `main` belongs to the configured origin if
 /// it has one.
 #[cfg(target_os = "linux")]
-fn style_scrollbars(app: &AppHandle, dialogs: &DetachedDialogs, window: &WebviewWindow) {
-    let Some(origin) = dialogs.admission.lock().unwrap().origin.clone() else {
+fn style_scrollbars(
+    app: &AppHandle,
+    dialogs: &DetachedDialogs,
+    parent: &str,
+    window: &WebviewWindow,
+) {
+    let shown = dialogs.parents.lock().unwrap().get(parent).and_then(|it| it.admission.origin.clone());
+    let Some(origin) = shown else {
         return;
     };
-    for window in app.get_webview_window(MAIN).iter().chain([window]) {
+    for window in app.get_webview_window(parent).iter().chain([window]) {
         let origin = origin.clone();
         let _ = window.with_webview(move |webview| crate::platform::style_scrollbars(&webview, &origin));
     }
 }
 
-fn close(app: &AppHandle, dialogs: &DetachedDialogs, nonce: &Nonce) {
-    let label = dialogs.open.lock().unwrap().remove(nonce).map(|open| open.label);
+fn close(app: &AppHandle, dialogs: &DetachedDialogs, parent: &str, nonce: &Nonce) {
+    let label = dialogs.cancel(parent, nonce);
     if let Some(window) = label.and_then(|label| app.get_webview_window(&label)) {
         let _ = window.destroy();
     }
@@ -528,6 +620,7 @@ fn close(app: &AppHandle, dialogs: &DetachedDialogs, nonce: &Nonce) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::guard::MAIN;
 
     const PAGE: &str = "https://cc.example/projects/1/assets?page=2";
     const FIRST: &str = "0123456789abcdef0123456789abcdef";
@@ -800,9 +893,10 @@ pub mod tests {
     #[test]
     fn a_window_that_is_never_ready_is_given_up() {
         let dialogs = DetachedDialogs::default();
-        dialogs.open.lock().unwrap().insert(nonce(FIRST), open("dialog-1"));
-        dialogs.open.lock().unwrap().insert(nonce(SECOND), open("dialog-2"));
-        dialogs.set_shown(&nonce(SECOND));
+        dialogs.insert(MAIN, nonce(FIRST), open("dialog-1"));
+        dialogs.insert(MAIN, nonce(SECOND), open("dialog-2"));
+        dialogs.set_shown("main-2", &nonce(FIRST));
+        dialogs.set_shown(MAIN, &nonce(SECOND));
         assert!(!dialogs.forget_hidden("dialog-2") && !dialogs.forget_hidden("dialog-3"));
         assert!(dialogs.forget_hidden("dialog-1") && !dialogs.forget_hidden("dialog-1"));
         assert_eq!(dialogs.forget_all(), ["dialog-2"]);
@@ -871,19 +965,22 @@ pub mod tests {
     #[test]
     fn a_window_can_only_ask_about_itself() {
         let dialogs = DetachedDialogs::default();
-        dialogs.open.lock().unwrap().insert(nonce(FIRST), open("dialog-1"));
-        dialogs.open.lock().unwrap().insert(nonce(SECOND), open("dialog-2"));
-        assert!(dialogs.is_about(&nonce(FIRST), "dialog-1") && dialogs.is_about(&nonce(SECOND), "dialog-2"));
-        assert!(!dialogs.is_about(&nonce(FIRST), "dialog-2") && !dialogs.is_about(&nonce(SECOND), "main"));
+        dialogs.insert(MAIN, nonce(FIRST), open("dialog-1"));
+        dialogs.insert(MAIN, nonce(SECOND), open("dialog-2"));
+        let main = Some((MAIN.to_owned(), Dialog::Viewer));
+        assert_eq!(dialogs.about(&nonce(FIRST), "dialog-1"), main);
+        assert_eq!(dialogs.about(&nonce(SECOND), "dialog-2"), main);
+        assert_eq!(dialogs.about(&nonce(FIRST), "dialog-2"), None);
+        assert_eq!(dialogs.about(&nonce(SECOND), "main"), None);
         dialogs.forget_all();
-        assert!(!dialogs.is_about(&nonce(FIRST), "dialog-1"));
+        assert_eq!(dialogs.about(&nonce(FIRST), "dialog-1"), None);
     }
 
     #[test]
     fn a_page_is_asked_once_before_its_window_closes() {
         let dialogs = DetachedDialogs::default();
-        dialogs.open.lock().unwrap().insert(nonce(FIRST), open("dialog-1"));
-        dialogs.open.lock().unwrap().insert(nonce(SECOND), open("dialog-2"));
+        dialogs.insert(MAIN, nonce(FIRST), open("dialog-1"));
+        dialogs.insert(MAIN, nonce(SECOND), open("dialog-2"));
         assert_eq!(dialogs.asks_page("dialog-1"), Some(Dialog::Viewer));
         // The page hasn't answered.
         assert_eq!(dialogs.asks_page("dialog-1"), None);
@@ -892,5 +989,108 @@ pub mod tests {
         labels.sort();
         assert_eq!(labels, ["dialog-1", "dialog-2"]);
         assert!(dialogs.forget_all().is_empty());
+    }
+
+    const SECOND_WINDOW: &str = "main-2";
+
+    /// Both windows show CreatorCrate, and each has an open dialog and a request for another one.
+    fn two_windows() -> DetachedDialogs {
+        let dialogs = DetachedDialogs::default();
+        for (parent, own, other) in [(MAIN, FIRST, SECOND), (SECOND_WINDOW, SECOND, FIRST)] {
+            assert!(dialogs.document_shown(parent, Some(&origin()), Some(&url(PAGE))).is_empty());
+            let (empty, armed) = dialogs.arm(parent, nonce(own), Dialog::Viewer);
+            assert!(empty.is_empty() && armed.is_ok());
+            dialogs.insert(parent, nonce(other), open(&format!("dialog-of-{parent}")));
+        }
+        dialogs
+    }
+
+    fn admit_in(dialogs: &DetachedDialogs, parent: &str, nonce: &str) -> Result<(Nonce, Dialog), Refusal> {
+        dialogs.admit(parent, Some(&origin()), &target(nonce))
+    }
+
+    fn generation(dialogs: &DetachedDialogs, parent: &str) -> u64 {
+        dialogs.parents.lock().unwrap()[parent].admission.generation
+    }
+
+    #[test]
+    fn a_page_that_leaves_takes_only_its_own_dialogs_along() {
+        // Another page, the same one again, a foreign one, and a crash.
+        for next in [Some("https://cc.example/"), Some(PAGE), Some("https://evil.example/"), None] {
+            let dialogs = two_windows();
+            let next = next.map(url);
+            let gone = dialogs.document_shown(SECOND_WINDOW, Some(&origin()), next.as_ref());
+            assert_eq!(gone, ["dialog-of-main-2"]);
+            assert_eq!((generation(&dialogs, MAIN), generation(&dialogs, SECOND_WINDOW)), (1, 2));
+            assert_eq!(admit_in(&dialogs, SECOND_WINDOW, SECOND), Err(Refusal::StaleDocument));
+            // As if nothing had happened.
+            assert!(dialogs.about(&nonce(SECOND), "dialog-of-main").is_some());
+            assert_eq!(admit_in(&dialogs, MAIN, FIRST), Ok((nonce(FIRST), Dialog::Viewer)));
+        }
+    }
+
+    #[test]
+    fn a_window_that_closes_takes_only_its_own_dialogs_along() {
+        let dialogs = two_windows();
+        assert_eq!(dialogs.forget_parent(SECOND_WINDOW), ["dialog-of-main-2"]);
+        assert!(dialogs.forget_parent(SECOND_WINDOW).is_empty());
+        assert_eq!(admit_in(&dialogs, SECOND_WINDOW, SECOND), Err(Refusal::NotArmed));
+        // Asked for before it was gone.
+        let (_, late) = dialogs.arm(SECOND_WINDOW, nonce(SECOND), Dialog::Viewer);
+        assert_eq!(late, Err(Refusal::ForeignDocument));
+        assert_eq!(dialogs.cancel(SECOND_WINDOW, &nonce(FIRST)), None);
+        // The next window with this label starts without anything.
+        dialogs.document_shown(SECOND_WINDOW, Some(&origin()), Some(&url(PAGE)));
+        assert_eq!(admit_in(&dialogs, SECOND_WINDOW, SECOND), Err(Refusal::NotArmed));
+
+        assert!(dialogs.about(&nonce(SECOND), "dialog-of-main").is_some());
+        assert!(admit_in(&dialogs, MAIN, FIRST).is_ok());
+        assert_eq!(dialogs.forget_all(), ["dialog-of-main"]);
+    }
+
+    #[test]
+    fn no_window_can_use_what_another_one_has_asked_for() {
+        let dialogs = two_windows();
+        for (parent, foreign) in [(MAIN, SECOND), (SECOND_WINDOW, FIRST), ("main-3", FIRST)] {
+            assert_eq!(admit_in(&dialogs, parent, foreign), Err(Refusal::NotArmed), "{parent}");
+        }
+        // Nor does it take that away, close it or use it up.
+        assert_eq!(dialogs.cancel(SECOND_WINDOW, &nonce(SECOND)), None);
+        assert!(dialogs.about(&nonce(SECOND), "dialog-of-main").is_some());
+        assert_eq!(dialogs.about(&nonce(FIRST), "dialog-of-main"), None);
+        assert!(admit_in(&dialogs, MAIN, FIRST).is_ok());
+        assert_eq!(admit_in(&dialogs, SECOND_WINDOW, FIRST), Err(Refusal::NotArmed), "repeated elsewhere");
+
+        // Asking for another one only replaces the own one.
+        let dialogs = two_windows();
+        let (empty, _) = dialogs.arm(SECOND_WINDOW, nonce(FIRST), Dialog::VideoPreview);
+        assert_eq!(empty, ["dialog-of-main-2"]);
+        assert_eq!(admit_in(&dialogs, MAIN, FIRST), Ok((nonce(FIRST), Dialog::Viewer)));
+        assert_eq!(admit_in(&dialogs, SECOND_WINDOW, FIRST), Ok((nonce(FIRST), Dialog::VideoPreview)));
+        assert_eq!(dialogs.cancel(MAIN, &nonce(SECOND)).as_deref(), Some("dialog-of-main"));
+    }
+
+    #[test]
+    fn a_dialogs_window_is_closed_on_its_own() {
+        let dialogs = two_windows();
+        assert_eq!(dialogs.asks_page("dialog-of-main-2"), Some(Dialog::Viewer));
+        assert_eq!(dialogs.asks_page("dialog-of-main"), Some(Dialog::Viewer));
+        assert!(dialogs.forget("dialog-of-main-2", |_| true));
+        assert_eq!(dialogs.asks_page("dialog-of-main-2"), None);
+        assert_eq!(dialogs.forget_all(), ["dialog-of-main"]);
+        assert!(admit_in(&dialogs, SECOND_WINDOW, SECOND).is_ok(), "that was about another one");
+    }
+
+    /// Whichever window it belongs to.
+    #[test]
+    fn no_dialog_opens_windows_and_each_belongs_to_the_one_that_asked() {
+        let source = include_str!("detached.rs").split("#[cfg(test)]").next().unwrap();
+        let (_, create) = source.split_once("\nfn create(").unwrap();
+        let create = create.split_once("\n}\n").unwrap().0;
+        assert!(create.contains("app.get_webview_window(parent)"));
+        assert!(create.contains(".parent(&main)?"));
+        assert!(create.contains(".on_new_window(|_, _| {"));
+        assert_eq!(create.matches("NewWindowResponse::Deny").count(), 1);
+        assert!(!source.contains("MAIN"), "none of them is special");
     }
 }

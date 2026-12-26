@@ -1,15 +1,19 @@
 // Adds "Companion Settings" to CreatorCrate: an entry in both settings menus and the page it
 // opens, which takes the place of the current page's content. Also asks whether to save a
 // login, tells the user when an Open locally link didn't work, and turns the header of the page
-// into the title bar of the window.
+// into the title bar of the window. Links open in another window like in a browser.
 //
 // Runs in strict mode in every document of `main` before the page's own scripts, and in
-// subframes on Windows. The page gets no access to Companion. What the user asks for only
-// starts a navigation to a reserved address with `secret` in it, which Companion cancels.
-// Companion in turn sends the event `channel`.
+// subframes on Windows. WebKitGTK also runs it in the windows of dialogs, which `main` has opened.
+// The page gets no access to Companion. What the user asks for only starts a navigation to a
+// reserved address with `secret` in it, which Companion cancels, or a popup with such an address,
+// which it refuses. Companion in turn sends the event `channel`.
 //
 // `detach` is `detached.js`, which shows some of the page's dialogs in windows of their own.
 ({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach) => {
+  // The window of a dialog. In WebKitGTK, one that a page has opened something in with `_self` is its
+  // own opener.
+  if (window.opener && window.opener !== window) return;
   if (window !== window.top) return;
   if (window.location.origin !== origin) return;
 
@@ -36,8 +40,9 @@
   // Functions from before the page could replace them. Whatever leads to a request uses only
   // these, so that the page can't get hold of a callback and call it instead of the user.
   const { apply } = Reflect;
-  const { stopImmediatePropagation } = Event.prototype;
+  const { stopImmediatePropagation, preventDefault } = Event.prototype;
   const { addEventListener } = EventTarget.prototype;
+  const openPopup = window.open;
   const defer = window.setTimeout;
   const encodeText = window.encodeURIComponent;
   const hasOwn = Object.hasOwn;
@@ -52,7 +57,16 @@
   const readButtons = getter(MouseEvent, 'buttons');
   const readX = getter(MouseEvent, 'clientX');
   const readY = getter(MouseEvent, 'clientY');
-  const { closest } = Element.prototype;
+  const readControl = getter(MouseEvent, 'ctrlKey');
+  const readShift = getter(MouseEvent, 'shiftKey');
+  const readAlt = getter(MouseEvent, 'altKey');
+  const readMeta = getter(MouseEvent, 'metaKey');
+  const readHref = getter(HTMLAnchorElement, 'href');
+  const readFrame = getter(HTMLAnchorElement, 'target');
+  const readOrigin = getter(HTMLAnchorElement, 'origin');
+  const readHash = getter(HTMLAnchorElement, 'hash');
+  const { closest, getAttribute, hasAttribute } = Element.prototype;
+  const { startsWith, toLowerCase, trim } = String.prototype;
 
   // The Navigation API would show the address of a request to scripts of the page, and pages
   // with unsaved input would ask whether to leave. These listeners come first and don't read
@@ -81,15 +95,20 @@
   // it is used. So only plain texts are taken from them, each read once.
   const asText = (value) => (typeof value === 'string' ? value : '');
 
+  function addressOf(action, parameters) {
+    let destination = `creatorcrate-companion:${action}?${secret}`;
+    for (let index = 0; index < parameters.length; index += 1) {
+      destination += `&${encode(parameters[index])}`;
+    }
+    return destination;
+  }
+
   /**
    * Asks Companion for something. It answers with a message, if at all. `view` is this window, or
    * that of one of the page's dialogs.
    */
   function requestFrom(view, action, parameters) {
-    let destination = `creatorcrate-companion:${action}?${secret}`;
-    for (let index = 0; index < parameters.length; index += 1) {
-      destination += `&${encode(parameters[index])}`;
-    }
+    const destination = addressOf(action, parameters);
     requesting = true;
     try {
       // The page can replace neither `location` nor its methods.
@@ -100,6 +119,15 @@
   }
   function request(action, ...parameters) {
     requestFrom(window, action, parameters);
+  }
+
+  /**
+   * Asks with a popup that never opens. A navigation would end one that the user has begun, and a page
+   * that is still arriving. Only for what Companion accepts this way, see `Aside` in
+   * `settings_entry.rs`.
+   */
+  function requestAside(action, parameter) {
+    apply(openPopup, window, [addressOf(action, [parameter])]);
   }
 
   // The element of the current click. A label passes clicks on to its button, and not every
@@ -120,6 +148,49 @@
       if (event.isTrusted && clicked === button) action();
     }]);
   }
+
+  // ---- Links that open in another window
+  //
+  // Companion decides once more what may open. Whatever isn't handled here is left to the WebView,
+  // which asks Companion as well: links to other sites open in the browser, and nothing else does.
+
+  /** Whether the user has clicked `link` in a way that opens it in another window. */
+  function wantsWindow(event, link) {
+    const button = apply(readButton, event, []);
+    if (button === 1) return true;
+    if (button !== 0 || apply(readAlt, event, []) || apply(readMeta, event, [])) return false;
+    return apply(readControl, event, []) || apply(readShift, event, [])
+      || apply(toLowerCase, apply(readFrame, link, []), []) === '_blank';
+  }
+
+  /** Whether `link` leads to a page of CreatorCrate that a window can show. */
+  function leadsToPage(link) {
+    const written = apply(trim, apply(getAttribute, link, ['href']), []);
+    return written !== '' && written !== '#' && !apply(hasAttribute, link, ['download'])
+      && !apply(startsWith, apply(readHash, link, []), [HASH]);
+  }
+
+  /** Opens the link that `event` is about in another window, if the user wants that. */
+  function openInWindow(event) {
+    if (!event.isTrusted) return;
+    let link = null;
+    try {
+      link = apply(closest, apply(readTarget, event, []), ['a[href]']);
+      if (!link || apply(readOrigin, link, []) !== origin || !wantsWindow(event, link)) return;
+    } catch {
+      // The document itself, or a link in a drawing.
+      return;
+    }
+    if (leadsToPage(link)) {
+      apply(preventDefault, event, []);
+      requestAside('window-open', apply(readHref, link, []));
+    } else if (nativeDrag) {
+      // WebKitGTK follows it in this window, and Companion would take that for the same wish.
+      requestAside('window-stay', '');
+    }
+  }
+  // The middle button has an event of its own.
+  for (const type of ['click', 'auxclick']) apply(addEventListener, window, [type, openInWindow, true]);
 
   function create(tag, attributes, ...children) {
     const element = document.createElement(tag);
@@ -213,9 +284,6 @@
    * system if the user has a contrast theme. Until `restoreStyles`.
    */
   function markScroller(element) {
-    // WebKitGTK runs this script in the windows of `detached.js` as well. Only those have an opener,
-    // and `detached.js` marks what scrolls there.
-    if (window.opener) return;
     changeStyles(element, {
       'scrollbar-width': 'thin',
       'scrollbar-color': forcedColors.matches ? 'auto' : 'var(--border-strong, #3a4353) transparent',
@@ -1831,6 +1899,8 @@
     view = null;
     for (const { dialog } of confirmations) dialog.remove();
     element.remove();
+    // Companion may have seen the address and changed the title before this has told it anything.
+    toldTitle = null;
     for (const revert of undo.reverse()) revert();
     schedule();
   }
@@ -2295,6 +2365,53 @@
     else if (!event.repeat) close();
   }, true);
 
+  // ---- Title of the window
+  //
+  // The system shows it in the taskbar, and Companion puts its own name behind it.
+
+  /** Far more than any title has room for. */
+  const TITLE_LENGTH = 300;
+  /** What Companion was told last, or null. */
+  let toldTitle = null;
+  let titleIsDue = false;
+
+  /** CreatorCrate's and those of a proxy. */
+  function isErrorPage() {
+    const [navigation] = window.performance.getEntriesByType('navigation');
+    return navigation?.responseStatus >= 400 || Boolean(document.querySelector('.error-page'));
+  }
+
+  /** The heading of the page, or an empty text if the window should only have the name of Companion. */
+  function findTitle() {
+    if (bar !== 'app' || view || wantedPage() || isErrorPage()) return '';
+    const heading = document.querySelector('h1.app-section-title')?.textContent ?? '';
+    return (heading.trim() || document.title).slice(0, TITLE_LENGTH);
+  }
+
+  function tellTitle() {
+    titleIsDue = false;
+    const title = findTitle();
+    if (title === toldTitle) return;
+    toldTitle = title;
+    requestAside('window-title', title);
+  }
+
+  /**
+   * After something has changed, but not for each of many changes. This can't wait for the page to be
+   * drawn, which it isn't while the window is minimized.
+   */
+  function tellTitleSoon() {
+    if (titleIsDue) return;
+    titleIsDue = true;
+    apply(defer, window, [tellTitle, 150]);
+  }
+  // The page as it was, after going back. Companion has forgotten its title.
+  apply(addEventListener, window, ['pageshow', ({ persisted }) => {
+    if (!persisted) return;
+    toldTitle = null;
+    tellTitle();
+  }]);
+
   // ---- Page life cycle
 
   function update() {
@@ -2326,6 +2443,7 @@
     started = true;
     arriving.disconnect();
     update();
+    tellTitle();
     // The menu opens and closes on hover, on focus, and while these attributes carry its
     // state over from the previous page.
     for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout', 'transitionrun']) {
@@ -2333,7 +2451,10 @@
         if (event.target instanceof Element && event.target.closest('.app-sidebar')) schedule();
       });
     }
-    new MutationObserver(schedule).observe(document.documentElement, {
+    new MutationObserver(() => {
+      schedule();
+      tellTitleSoon();
+    }).observe(document.documentElement, {
       childList: true,
       subtree: true,
       // `open` is that of dialogs.
@@ -2371,5 +2492,5 @@
     start();
   }
 
-  detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete });
+  detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });
 }

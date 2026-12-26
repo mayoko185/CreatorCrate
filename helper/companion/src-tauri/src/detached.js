@@ -12,7 +12,7 @@
 // On Windows, that window is transparent and the card of the dialog floats in it. `margins` is the
 // space around the card, for its shadow: at the top, on both sides and at the bottom. On Linux, the
 // window is opaque, the card fills it, and `margins` is 0.
-({ channel, nativeDrag, margins, requestFrom, hideRequestsIn, isComplete }) => {
+({ channel, nativeDrag, margins, requestFrom, hideRequestsIn, isComplete, openInWindow }) => {
   const DIALOGS = [
     'asset-video-preview-dialog',
     'unified-viewer-dialog',
@@ -577,6 +577,8 @@
     listen(view, 'pagehide', () => {
       if (current === session) finish(session, true, true);
     });
+    // Links can open in another window from here as well, which leaves the dialog open.
+    for (const type of ['click', 'auxclick']) listen(view, type, openInWindow, true);
     // The page only ever leaves for another address in `main`.
     listen(view, 'click', (event) => {
       const link = event.target.closest?.('a[href]');

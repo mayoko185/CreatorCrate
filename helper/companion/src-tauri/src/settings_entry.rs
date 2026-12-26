@@ -1,7 +1,8 @@
 //! "Companion Settings" in CreatorCrate's own pages, and messages to them.
 //!
 //! The page can't call Companion. The script added here can only navigate to a reserved
-//! address, which Companion recognises and cancels, to ask for what [`Request`] lists.
+//! address, which Companion recognises and cancels, to ask for what [`Request`] lists. What
+//! [`Aside`] lists, it asks for with a popup that has such an address and never opens.
 //! Companion sends messages to the page by running a script in it.
 
 use std::hash::{BuildHasher, RandomState};
@@ -11,7 +12,7 @@ use tauri::Url;
 
 use crate::chrome::{self, actions::WindowAction, geometry::Margins};
 use crate::detached;
-use crate::guard::{self, MAIN};
+use crate::guard;
 use crate::local_settings::{
     HandlerView, MappingChange, MappingsView, Task, TrustChange, TrustView,
 };
@@ -37,13 +38,14 @@ const PASSWORD_STORAGE: &str = if cfg!(windows) {
 };
 /// Enough for three paths of the length that the page accepts, fully escaped.
 const MAX_LENGTH: usize = 32 * 1024;
+/// In bytes. The script sends 300 UTF-16 units at most.
+const MAX_TITLE_LENGTH: usize = 1200;
 
 pub struct SettingsEntry {
-    /// Known only to the script in the top-level page. WebKitGTK doesn't tell which frame
-    /// a navigation belongs to, and frames of other sites can navigate the top-level page.
-    key: String,
+    /// Two random functions, which make the keys, see [`Self::key_for`].
+    keys: [RandomState; 2],
     /// Names the event that carries messages to the page. Scripts of the page may learn it,
-    /// so it has to differ from the key above. All it can do is change what is shown.
+    /// so it has to differ from the keys above. All it can do is change what is shown.
     channel: String,
 }
 
@@ -56,10 +58,24 @@ pub enum Request {
     /// Changes one section.
     Change(Task),
     SavedLogin(SavedLoginAction),
-    /// What the header in the page can do with `main`.
+    /// What the header in the page can do with its own window.
     Window(WindowAction),
     /// One of the page's dialogs wants a window of its own.
     Detached(detached::Request),
+}
+
+/// What the script asks for with a popup. Unlike a navigation, that ends neither one that the user
+/// has begun nor a page that is still arriving.
+#[derive(Debug, PartialEq)]
+pub enum Aside {
+    /// The user has clicked a link in a way that opens it in another window.
+    OpenWindow(Url),
+    /// The user has clicked one like that, but it stays in this window. Only sent on Linux, right
+    /// before the WebView follows the link.
+    StayInWindow,
+    /// The heading of the page, or an empty text if it has none that belongs into the title of the
+    /// window. Comes from the page, so it can contain anything.
+    Title(String),
 }
 
 /// What the user can decide about their saved login. The page never sends a login: the one
@@ -80,7 +96,7 @@ pub enum SavedLoginAction {
 pub struct Malformed;
 
 /// Everything a page is ever told. Never add secrets, tokens or full paths of programs or
-/// failed links: the page's own scripts can listen.
+/// failed links: the page's own scripts can listen. Every window can get to hear it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Message {
@@ -111,27 +127,60 @@ pub enum Message {
     DialogMaximized { dialog: &'static str, maximized: bool },
 }
 
+impl Message {
+    /// The same for the windows in which the user hasn't asked for anything: what has changed, but not
+    /// how their request went. `None` if this isn't about something that all windows show.
+    pub fn for_others(&self) -> Option<Self> {
+        Some(match self {
+            Self::Handler(view) => Self::Handler(view.without_result()),
+            Self::Mappings(view) => Self::Mappings(view.without_result()),
+            Self::SocialHandler(view) => Self::SocialHandler(view.without_result()),
+            Self::SocialTrust(view) => Self::SocialTrust(view.without_result()),
+            Self::SavedLogin(view) => {
+                Self::SavedLogin(SavedLoginView { snapshot: view.snapshot.clone(), result: None })
+            }
+            Self::Open
+            | Self::ResetFailed { .. }
+            | Self::LinkFailed(_)
+            | Self::WindowState { .. }
+            | Self::DialogArmed { .. }
+            | Self::DialogOpened { .. }
+            | Self::DialogStyled { .. }
+            | Self::DialogCloseRequested { .. }
+            | Self::DialogMaximized { .. } => return None,
+        })
+    }
+}
+
 impl SettingsEntry {
     pub fn new() -> Self {
         let random = || RandomState::new().hash_one(SCHEME);
-        let key = || format!("{:016x}{:016x}", random(), random());
         Self {
-            key: key(),
-            channel: key(),
+            keys: [RandomState::new(), RandomState::new()],
+            channel: format!("{:016x}{:016x}", random(), random()),
         }
     }
 
-    /// The script that adds Companion Settings to pages of `origin`.
+    /// Known only to the script in the top-level page of the window `label`, and different for each
+    /// one, so that no window can ask for anything in the name of another. WebKitGTK doesn't tell
+    /// which frame a navigation belongs to, and frames of other sites can navigate the top-level
+    /// page.
+    fn key_for(&self, label: &str) -> String {
+        let [first, second] = &self.keys;
+        format!("{:016x}{:016x}", first.hash_one(label), second.hash_one(label))
+    }
+
+    /// The script that adds Companion Settings to pages of `origin` in the window `label`.
     ///
     /// Strict mode keeps its functions from the page, which could otherwise find them in
     /// `Function.caller` or `Error.prepareStackTrace` and call them itself.
-    pub fn script(&self, origin: &InstallOrigin, offers_mappings: bool) -> String {
+    pub fn script(&self, label: &str, origin: &InstallOrigin, offers_mappings: bool) -> String {
         let Margins { top, side, bottom } = chrome::Style::DIALOG.margins();
         let config = serde_json::json!({
             "origin": origin.to_string(),
             "version": env!("CARGO_PKG_VERSION"),
             "channel": self.channel,
-            "secret": self.key,
+            "secret": self.key_for(label),
             "offersMappings": offers_mappings,
             "passwordStorage": PASSWORD_STORAGE,
             // GTK moves the window, see `chrome::linux`.
@@ -158,8 +207,8 @@ impl SettingsEntry {
     }
 
     /// What a top-level navigation from `document` to `target` in the window `label` asks for, or
-    /// `None` if it doesn't come from the script. There is no `origin` before setup or during a
-    /// reset.
+    /// `None` if it doesn't come from the script in that window. There is no `origin` before setup or
+    /// during a reset.
     pub fn request(
         &self,
         label: &str,
@@ -168,35 +217,63 @@ impl SettingsEntry {
         target: &Url,
         redirected: bool,
     ) -> Option<Result<Request, Malformed>> {
-        if label != MAIN || !guard::page_may_activate(origin, document, redirected) {
+        if !guard::is_main_label(label) || !guard::page_may_activate(origin, document, redirected) {
             return None;
         }
-        self.read(target, parse)
+        self.read(label, target, parse)
     }
 
-    /// The same for a window with one of the page's dialogs. It never shows a page, so only the
-    /// script in `main` can navigate it. Nothing that `main` can ask for works from here.
+    /// The same for a popup that the page `document` in the window `label` wants to open at `target`.
+    /// Whatever this returns, that popup must not open. The two have nothing in common that can be
+    /// asked for.
+    pub fn aside(
+        &self,
+        label: &str,
+        origin: Option<&InstallOrigin>,
+        document: Option<&Url>,
+        target: &Url,
+    ) -> Option<Result<Aside, Malformed>> {
+        if !guard::is_main_label(label) || !guard::page_may_activate(origin, document, false) {
+            return None;
+        }
+        self.read(label, target, |action, parameters| match (action, parameters.as_slice()) {
+            ("window-open", [address]) => Url::parse(address).ok().map(Aside::OpenWindow),
+            ("window-stay", [nothing]) if nothing.is_empty() => Some(Aside::StayInWindow),
+            ("window-title", [title]) if title.len() <= MAX_TITLE_LENGTH => {
+                Some(Aside::Title(title.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    /// The same for a window with one of the dialogs of the page in the window `parent`. It never
+    /// shows a page, so only the script in `parent` can navigate it, with the key from there. Nothing
+    /// that `main` can ask for works from here.
     pub fn dialog_request(
         &self,
         label: &str,
+        parent: &str,
         target: &Url,
     ) -> Option<Result<(detached::Nonce, detached::WindowRequest), Malformed>> {
-        if !detached::is_label(label) {
+        if !detached::is_label(label) || !guard::is_main_label(parent) {
             return None;
         }
-        self.read(target, |action, parameters| detached::WindowRequest::parse(action, &parameters))
+        self.read(parent, target, |action, parameters| {
+            detached::WindowRequest::parse(action, &parameters)
+        })
     }
 
-    /// `None` without the right key.
+    /// `None` without the key of the window `label`.
     fn read<T>(
         &self,
+        label: &str,
         target: &Url,
         parse: impl FnOnce(&str, Vec<String>) -> Option<T>,
     ) -> Option<Result<T, Malformed>> {
         let address = target.as_str().split('#').next()?;
         let (action, parameters) = address.strip_prefix(SCHEME)?.split_once('?')?;
         let mut parameters = parameters.split('&');
-        if parameters.next() != Some(&self.key) {
+        if parameters.next() != Some(&self.key_for(label)) {
             return None;
         }
         if target.as_str().len() > MAX_LENGTH || target.fragment().is_some() {
@@ -278,8 +355,9 @@ fn offer(seen: &str) -> Option<PendingSaveOffer> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::guard::MAIN;
     use crate::open_locally::failure::Failure;
     use crate::open_locally::handler::HandlerStatus;
     use crate::shell::{ActionResult, SavedLoginError, SavedLoginSnapshot};
@@ -293,11 +371,17 @@ mod tests {
         Url::parse(value).unwrap()
     }
 
+    /// The popup with which the script in the window `label` asks for something.
+    pub fn aside_address(entry: &SettingsEntry, label: &str, action: &str, parameter: &str) -> String {
+        let parameter: String = parameter.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        format!("{SCHEME}{action}?{}&{parameter}", entry.key_for(label))
+    }
+
     const PAGE: &str = "http://cc.example:3000/projects/1?tab=files#companion-settings";
 
     /// The request in an address with the right key, from the configured page.
     fn request(entry: &SettingsEntry, action: &str, rest: &str) -> Option<Result<Request, Malformed>> {
-        let target = url(&format!("creatorcrate-companion:{action}?{}{rest}", entry.key));
+        let target = url(&format!("creatorcrate-companion:{action}?{}{rest}", entry.key_for(MAIN)));
         entry.request(
             MAIN,
             Some(&origin("http://cc.example:3000")),
@@ -511,7 +595,7 @@ mod tests {
         let configured = origin("http://cc.example:3000");
         let others = ["reset", "refresh", "mappings-clear", "login-accept", "login-dismiss", "login-forget"];
         for action in others.into_iter().chain(WINDOW_ACTIONS) {
-            let target = url(&format!("creatorcrate-companion:{action}?{}", entry.key));
+            let target = url(&format!("creatorcrate-companion:{action}?{}", entry.key_for(MAIN)));
             let from_window = |label, origin, page: Option<&str>, redirected| {
                 entry.request(label, origin, page.map(url).as_ref(), &target, redirected)
             };
@@ -546,8 +630,8 @@ mod tests {
         let entry = SettingsEntry::new();
         let configured = origin("https://cc.example");
         let page = url("https://cc.example/");
-        let (key, channel) = (&entry.key, &entry.channel);
-        let other_run = SettingsEntry::new().key;
+        let (key, channel) = (&entry.key_for(MAIN), &entry.channel);
+        let other_run = SettingsEntry::new().key_for(MAIN);
         for target in [
             "https://cc.example/".into(),
             "creatorcrate-companion:reset".into(),
@@ -581,13 +665,124 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_window_has_a_key_of_its_own_that_no_other_one_can_use() {
+        let entry = SettingsEntry::new();
+        let configured = origin("http://cc.example:3000");
+        let labels: Vec<_> = guard::main_labels().collect();
+        let keys: std::collections::HashSet<_> =
+            labels.iter().map(|label| entry.key_for(label)).collect();
+        assert_eq!(keys.len(), labels.len());
+        for (label, own) in labels.iter().zip(labels.iter().map(|label| entry.key_for(label))) {
+            assert_eq!(own, entry.key_for(label), "it stays the same for every page");
+            assert_eq!(own.len(), 32);
+            let script = entry.script(label, &configured, false);
+            for key in &keys {
+                assert_eq!(script.contains(key), *key == own, "{label}");
+            }
+        }
+
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let arm = format!("&{nonce}&unified-viewer-dialog");
+        let actions = ["reset", "refresh", "login-forget", "mappings-clear"].map(|action| (action, ""));
+        let windows = WINDOW_ACTIONS.map(|action| (action, ""));
+        for (action, rest) in actions.into_iter().chain(windows).chain([("dialog-arm", arm.as_str())]) {
+            for sender in ["main", "main-2", "main-12"] {
+                let target = url(&format!("{SCHEME}{action}?{}{rest}", entry.key_for(sender)));
+                for label in &labels {
+                    let found = entry.request(label, Some(&configured), Some(&url(PAGE)), &target, false);
+                    assert_eq!(found.is_some_and(|it| it.is_ok()), label == sender, "{sender} in {label}: {action}");
+                    if label != sender {
+                        let found = entry.request(label, Some(&configured), Some(&url(PAGE)), &target, false);
+                        assert_eq!(found, None);
+                    }
+                }
+                for foreign in ["https://evil.example/", "about:blank"] {
+                    let found = entry.request(sender, Some(&configured), Some(&url(foreign)), &target, false);
+                    assert_eq!(found, None, "{foreign}");
+                }
+                for other in [guard::SETUP, "main-13", "main-1", "social-1", "dialog-1"] {
+                    let own = url(&format!("{SCHEME}{action}?{}{rest}", entry.key_for(other)));
+                    for target in [&target, &own] {
+                        let found = entry.request(other, Some(&configured), Some(&url(PAGE)), target, false);
+                        assert_eq!(found, None, "{other}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popups_and_navigations_ask_for_different_things() {
+        let entry = SettingsEntry::new();
+        let (configured, page) = (origin("http://cc.example:3000"), url(PAGE));
+        let aside = |label: &str, address: &str| entry.aside(label, Some(&configured), Some(&page), &url(address));
+        let ask = |action: &str, parameter: &str| aside("main-3", &aside_address(&entry, "main-3", action, parameter));
+        assert_eq!(ask("window-open", "http://cc.example:3000/a?b=c&d#e"), Some(Ok(Aside::OpenWindow(url("http://cc.example:3000/a?b=c&d#e")))));
+        assert_eq!(ask("window-stay", ""), Some(Ok(Aside::StayInWindow)));
+        for title in ["", "Größe & \n \u{202e}", &"漫".repeat(400)] {
+            assert_eq!(ask("window-title", title), Some(Ok(Aside::Title(title.to_owned()))));
+        }
+        for (action, parameter) in [
+            ("window-open", ""),
+            ("window-open", "/projects"),
+            ("window-open", "http://"),
+            ("window-stay", "x"),
+            ("window-title", "漫".repeat(401).as_str()),
+            ("window-close", ""),
+            ("window-minimize", ""),
+            ("reset", ""),
+            ("login-forget", ""),
+            ("dialog-arm", "0123456789abcdef0123456789abcdef"),
+            ("", ""),
+        ] {
+            assert_eq!(ask(action, parameter), Some(Err(Malformed)), "{action}");
+        }
+        // Exactly one parameter, and a complete one.
+        let key = entry.key_for(MAIN);
+        for address in [
+            format!("{SCHEME}window-title?{key}"),
+            format!("{SCHEME}window-title?{key}&a&b"),
+            format!("{SCHEME}window-title?{key}&%FF"),
+            format!("{SCHEME}window-title?{key}&%2"),
+            format!("{SCHEME}window-title?{key}&a#b"),
+            format!("{SCHEME}window-title?{key}&{}", "a".repeat(MAX_LENGTH)),
+        ] {
+            assert_eq!(aside(MAIN, &address), Some(Err(Malformed)));
+        }
+        // None of these is a navigation.
+        for action in ["window-open", "window-stay", "window-title"] {
+            assert_eq!(request(&entry, action, "&"), Some(Err(Malformed)), "{action}");
+        }
+        // The channel that the page can learn is no key.
+        assert_eq!(aside(MAIN, &format!("{SCHEME}window-title?{}&a", entry.channel)), None);
+    }
+
+    #[test]
+    fn the_window_of_a_dialog_only_listens_to_the_window_that_opened_it() {
+        const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
+        let entry = SettingsEntry::new();
+        let close = |key: String| {
+            url(&format!("{SCHEME}dialog-close?{key}&0123456789abcdef0123456789abcdef"))
+        };
+        for parent in ["main", "main-2", "main-3"] {
+            for sender in ["main", "main-2", "main-3"] {
+                let found = entry.dialog_request(DIALOG, parent, &close(entry.key_for(sender)));
+                assert_eq!(found.is_some(), parent == sender, "{sender} for {parent}");
+            }
+        }
+        for other in [DIALOG, guard::SETUP, "main-13", ""] {
+            assert_eq!(entry.dialog_request(DIALOG, other, &close(entry.key_for(other))), None, "{other}");
+        }
+    }
+
     /// Even an address with a wrong key stays inside Companion and never reaches a server.
     #[test]
     fn the_address_is_no_page_and_no_protocol_link() {
         let configured = origin("https://cc.example");
         let page = url("https://cc.example/");
         for action in WINDOW_ACTIONS.into_iter().chain(["reset"]) {
-            let address = format!("creatorcrate-companion:{action}?{}", SettingsEntry::new().key);
+            let address = format!("creatorcrate-companion:{action}?{}", SettingsEntry::new().key_for(MAIN));
             let target = url(&address);
             assert!(!guard::main_may_navigate(&target));
             assert!(!guard::leaves_creatorcrate(Some(&configured), Some(&page), &target, false));
@@ -600,16 +795,20 @@ mod tests {
     fn every_run_uses_other_keys() {
         let keys: std::collections::HashSet<_> = (0..100)
             .map(|_| SettingsEntry::new())
-            .flat_map(|entry| [entry.key, entry.channel])
+            .flat_map(|entry| [entry.key_for(MAIN), entry.key_for("main-2"), entry.channel])
             .collect();
-        assert_eq!(keys.len(), 200);
+        assert_eq!(keys.len(), 300);
         assert!(keys.iter().all(|key| key.len() == 32));
     }
 
     #[test]
     fn the_script_checks_frame_and_origin_before_anything_else() {
         let body = SCRIPT.split_once("=> {").unwrap().1;
-        let mut statements = body.lines().map(str::trim).filter(|line| !line.is_empty());
+        let statement = |line: &&str| !line.is_empty() && !line.starts_with("//");
+        let mut statements = body.lines().map(str::trim).filter(statement);
+        // WebKitGTK also runs it in the windows of dialogs. Companion itself opens those of `main`, so
+        // they have no opener.
+        assert_eq!(statements.next(), Some("if (window.opener && window.opener !== window) return;"));
         assert_eq!(
             statements.next(),
             Some("if (window !== window.top) return;")
@@ -686,9 +885,20 @@ mod tests {
             [
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
                 "destination += `&${encode(parameters[index])}`;",
+                "return destination;",
+                "const destination = addressOf(action, parameters);",
                 "view.location.assign(destination);",
             ]
         );
+        assert_eq!(
+            uses("addressOf("),
+            [
+                "function addressOf(action, parameters) {",
+                "const destination = addressOf(action, parameters);",
+                "apply(openPopup, window, [addressOf(action, [parameter])]);",
+            ]
+        );
+        assert_eq!(uses("openPopup").len(), 2);
         // The browser reports that navigation to the page unless it is stopped.
         for part in [
             "if (requesting) apply(stopImmediatePropagation, event, []);",
@@ -703,7 +913,7 @@ mod tests {
             [
                 "function requestFrom(view, action, parameters) {",
                 "requestFrom(window, action, parameters);",
-                "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete });",
+                "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });",
             ]
         );
     }
@@ -715,7 +925,17 @@ mod tests {
         let first_function = position("function requestFrom(");
         for captured in [
             "const { apply } = Reflect;",
-            "const { stopImmediatePropagation } = Event.prototype;",
+            "const { stopImmediatePropagation, preventDefault } = Event.prototype;",
+            "const openPopup = window.open;",
+            "const readControl = getter(MouseEvent, 'ctrlKey');",
+            "const readShift = getter(MouseEvent, 'shiftKey');",
+            "const readAlt = getter(MouseEvent, 'altKey');",
+            "const readMeta = getter(MouseEvent, 'metaKey');",
+            "const readHref = getter(HTMLAnchorElement, 'href');",
+            "const readFrame = getter(HTMLAnchorElement, 'target');",
+            "const readOrigin = getter(HTMLAnchorElement, 'origin');",
+            "const readHash = getter(HTMLAnchorElement, 'hash');",
+            "const { startsWith, toLowerCase, trim } = String.prototype;",
             "const { addEventListener } = EventTarget.prototype;",
             "const defer = window.setTimeout;",
             "const encodeText = window.encodeURIComponent;",
@@ -730,7 +950,7 @@ mod tests {
             "const readButtons = getter(MouseEvent, 'buttons');",
             "const readX = getter(MouseEvent, 'clientX');",
             "const readY = getter(MouseEvent, 'clientY');",
-            "const { closest } = Element.prototype;",
+            "const { closest, getAttribute, hasAttribute } = Element.prototype;",
         ] {
             assert!(position(captured) < first_function, "{captured}");
         }
@@ -802,6 +1022,23 @@ mod tests {
                 // `createConfirmation` calls it only from `onUserClick(confirm, …)`.
                 &["onConfirm: startForget,", "function startForget() {"],
             ),
+            (
+                "requestAside",
+                &[
+                    "function requestAside(action, parameter) {",
+                    "requestAside('window-open', apply(readHref, link, []));",
+                    "requestAside('window-stay', '');",
+                    "requestAside('window-title', title);",
+                ],
+            ),
+            (
+                "openInWindow",
+                &[
+                    "function openInWindow(event) {",
+                    "for (const type of ['click', 'auxclick']) apply(addEventListener, window, [type, openInWindow, true]);",
+                    "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });",
+                ],
+            ),
             ("onConfirm()", &["onConfirm();"]),
             (
                 "changeWindow",
@@ -838,6 +1075,55 @@ mod tests {
         for forbidden in ["'submit'", "'form'", "requestSubmit", ".click()", "onclick"] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
+    }
+
+    /// A script can't make a click that counts, and nothing but a click opens a window.
+    #[test]
+    fn only_the_user_can_open_a_link_in_another_window() {
+        let (_, open) = SCRIPT.split_once("  function openInWindow(event) {\n").unwrap();
+        let open = open.split_once("\n  }\n").unwrap().0;
+        assert!(open.starts_with("    if (!event.isTrusted) return;\n"));
+        let at = |part: &str| open.find(part).unwrap_or_else(|| panic!("{part}"));
+        let asked = at("requestAside('window-open'");
+        for before in [
+            "apply(closest, apply(readTarget, event, []), ['a[href]']);",
+            "apply(readOrigin, link, []) !== origin",
+            "!wantsWindow(event, link)",
+            "if (leadsToPage(link)) {",
+            // Otherwise the WebView would follow it as well.
+            "apply(preventDefault, event, []);",
+        ] {
+            assert!(at(before) < asked, "{before}");
+        }
+        for part in [
+            "if (button === 1) return true;",
+            "if (button !== 0 || apply(readAlt, event, []) || apply(readMeta, event, [])) return false;",
+            "return apply(readControl, event, []) || apply(readShift, event, [])",
+            "|| apply(toLowerCase, apply(readFrame, link, []), []) === '_blank';",
+            "return written !== '' && written !== '#' && !apply(hasAttribute, link, ['download'])",
+            "&& !apply(startsWith, apply(readHash, link, []), [HASH]);",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        // Before any listener of the page.
+        assert!(SCRIPT.find("[type, openInWindow, true]").unwrap() < SCRIPT.find("// ---- Title bar").unwrap());
+        assert_eq!(detached_uses("openInWindow").len(), 2);
+    }
+
+    /// The page tells its heading, and Companion makes a title of it.
+    #[test]
+    fn the_window_is_named_after_the_heading_of_an_ordinary_page() {
+        let (_, find) = SCRIPT.split_once("  function findTitle() {\n").unwrap();
+        let find = find.split_once("\n  }\n").unwrap().0;
+        assert!(find.starts_with("    if (bar !== 'app' || view || wantedPage() || isErrorPage()) return '';\n"));
+        let at = |part: &str| find.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("document.querySelector('h1.app-section-title')?.textContent ?? '';") < at("heading.trim() || document.title"));
+        // When the page is there, when it is back, and after every change.
+        assert_eq!(uses("tellTitle();").len(), 2);
+        assert_eq!(uses("tellTitle, 150").len(), 1);
+        assert_eq!(uses("tellTitleSoon();").len(), 1);
+        assert_eq!(uses("const TITLE_LENGTH = 300;").len(), 1);
+        assert_eq!(MAX_TITLE_LENGTH, 300 * 4);
     }
 
     /// The title bar reacts to the user only, and its listeners come before those of the page.
@@ -949,9 +1235,8 @@ mod tests {
             ]
         );
         assert_eq!(uses("const list = document.querySelector('.mobile-nav-primary');").len(), 1);
-        // Not in the windows of detached dialogs, before anything else.
-        let (_, mark) = SCRIPT.split_once("  function markScroller(element) {\n").unwrap();
-        assert!(mark.find("if (window.opener) return;").unwrap() < mark.find("changeStyles(").unwrap());
+        // Never in the windows of detached dialogs, where this script doesn't run.
+        assert_eq!(uses("window.opener"), ["if (window.opener && window.opener !== window) return;"]);
     }
 
     /// For print, and when the page turns into another kind.
@@ -1096,7 +1381,7 @@ mod tests {
         let page = include_str!("../../ui/index.html").to_lowercase();
         assert_eq!(page.matches("any saved login in this computer’s password storage").count(), 2);
         let entry = SettingsEntry::new();
-        let script = entry.script(&origin("https://cc.example"), false);
+        let script = entry.script(MAIN, &origin("https://cc.example"), false);
         assert!(script.contains(&format!(r#""passwordStorage":"{PASSWORD_STORAGE}""#)));
     }
 
@@ -1132,7 +1417,7 @@ mod tests {
             assert_eq!(uses(part).len(), 1, "{part}");
         }
         // Never another window or document.
-        for forbidden in ["window.open(", "_blank", "<iframe", "'iframe'", "createHTMLDocument"] {
+        for forbidden in ["window.open(", "<iframe", "'iframe'", "createHTMLDocument"] {
             assert!(!SCRIPT.contains(forbidden), "{forbidden}");
         }
     }
@@ -1145,21 +1430,21 @@ mod tests {
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("https://bücher.example", "https://xn--bcher-kva.example"),
         ] {
-            let script = entry.script(&origin(configured), true);
+            let script = entry.script(MAIN, &origin(configured), true);
             assert!(script.starts_with("(() => { 'use strict'; ("));
             assert!(script.contains(&format!(r#""origin":"{expected}""#)));
             assert!(script.contains(r#""version":"0.10.0""#));
-            assert!(script.contains(&format!(r#""secret":"{}""#, entry.key)));
+            assert!(script.contains(&format!(r#""secret":"{}""#, entry.key_for(MAIN))));
             assert!(script.contains(r#""offersMappings":true"#));
             assert!(script.contains(&format!(r#""nativeDrag":{}"#, cfg!(target_os = "linux"))));
         }
-        let without = entry.script(&origin("https://cc.example"), false);
+        let without = entry.script(MAIN, &origin("https://cc.example"), false);
         assert!(without.contains(r#""offersMappings":false"#));
     }
 
     #[test]
     fn the_script_shows_three_dialogs_in_windows_of_their_own() {
-        let script = SettingsEntry::new().script(&origin("https://cc.example"), false);
+        let script = SettingsEntry::new().script(MAIN, &origin("https://cc.example"), false);
         assert!(script.contains(DETACHED_SCRIPT) && script.ends_with(")); })();"));
         for id in detached::tests::ids() {
             assert!(DETACHED_SCRIPT.contains(&format!("\n    '{id}',\n")), "{id}");
@@ -1258,7 +1543,7 @@ mod tests {
         let ask = |label: &str, document: &Url, target: &Url, redirected| {
             entry.request(label, Some(&configured), Some(document), target, redirected)
         };
-        let arm = target("dialog-arm", &entry.key, &rest);
+        let arm = target("dialog-arm", &entry.key_for(MAIN), &rest);
         assert!(ask(MAIN, &page, &arm, false).is_some());
         for refused in [
             ask(DIALOG, &page, &arm, false),
@@ -1269,19 +1554,19 @@ mod tests {
             assert_eq!(refused, None);
         }
 
-        let resize = target("dialog-resize", &entry.key, &format!("&{nonce}&NorthWest"));
+        let resize = target("dialog-resize", &entry.key_for(MAIN), &format!("&{nonce}&NorthWest"));
         assert!(matches!(
-            entry.dialog_request(DIALOG, &resize),
+            entry.dialog_request(DIALOG, MAIN, &resize),
             Some(Ok((_, detached::WindowRequest::Resize(chrome::actions::ResizeDirection::NorthWest))))
         ));
         // Only for the window itself, and only with the key.
         assert_eq!(ask(MAIN, &page, &resize, false), Some(Err(Malformed)));
         for label in [MAIN, guard::SETUP, "social-0123456789abcdef0123456789abcdef"] {
-            assert_eq!(entry.dialog_request(label, &resize), None, "{label}");
+            assert_eq!(entry.dialog_request(label, MAIN, &resize), None, "{label}");
         }
         for key in [entry.channel.as_str(), "", "0123456789abcdef0123456789abcdef"] {
             let forged = target("dialog-resize", key, &format!("&{nonce}&NorthWest"));
-            assert_eq!(entry.dialog_request(DIALOG, &forged), None, "{key}");
+            assert_eq!(entry.dialog_request(DIALOG, MAIN, &forged), None, "{key}");
         }
         for (action, rest) in [
             ("dialog-arm", rest.as_str()),
@@ -1291,11 +1576,11 @@ mod tests {
             ("login-forget", ""),
             ("dialog-close", ""),
         ] {
-            let other = target(action, &entry.key, rest);
-            assert_eq!(entry.dialog_request(DIALOG, &other), Some(Err(Malformed)), "{action}");
+            let other = target(action, &entry.key_for(MAIN), rest);
+            assert_eq!(entry.dialog_request(DIALOG, MAIN, &other), Some(Err(Malformed)), "{action}");
         }
         for other in ["https://cc.example/", "about:blank", "creatorcrate-open://open?v=2"] {
-            assert_eq!(entry.dialog_request(DIALOG, &url(other)), None, "{other}");
+            assert_eq!(entry.dialog_request(DIALOG, MAIN, &url(other)), None, "{other}");
         }
     }
 
@@ -1322,7 +1607,7 @@ mod tests {
             assert!(DETACHED_SCRIPT.contains(&format!("detail.type === '{name}'")), "{name}");
             let told = SettingsEntry::new();
             let script = told.dialog_message_script(&message);
-            assert!(script.contains(&told.channel) && !script.contains(&told.key));
+            assert!(script.contains(&told.channel) && !script.contains(&told.key_for(MAIN)));
             assert_eq!(serde_json::to_value(message).unwrap(), expected);
         }
         // `main` hears nothing while it navigates, but the user may close the window then.
@@ -1341,7 +1626,7 @@ mod tests {
                 r#"if (window === window.top && location.origin === "https://cc.example") "#
             ));
             assert!(script.contains(&entry.channel));
-            assert!(!script.contains(&entry.key));
+            assert!(guard::main_labels().all(|label| !script.contains(&entry.key_for(&label))));
             let (_, detail) = script.split_once("{ detail: ").unwrap();
             detail.strip_suffix(" }));").unwrap().to_owned()
         };

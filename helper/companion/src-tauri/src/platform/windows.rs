@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU,
-    VK_OEM_COMMA, VK_RBUTTON, VK_RWIN, VK_SHIFT,
+    VK_N, VK_OEM_COMMA, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
-use super::{Event, Observer};
+use super::{Event, Observer, Shortcut};
 use crate::connection::{LoadFailure, LoadOutcome};
 use crate::diagnostics::note;
 use crate::guard;
@@ -262,9 +262,10 @@ pub fn forget_session(done: impl FnOnce(bool) + Send + 'static) {
     done(true);
 }
 
-pub fn on_settings_shortcut(
+pub fn on_shortcut(
     webview: &PlatformWebview,
-    activated: impl Fn() + 'static,
+    wanted: &'static [Shortcut],
+    activated: impl Fn(Shortcut) + 'static,
 ) -> Result<()> {
     unsafe {
         webview.controller().add_AcceleratorKeyPressed(
@@ -275,21 +276,35 @@ pub fn on_settings_shortcut(
                 let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
                 args.KeyEventKind(&mut kind)?;
                 args.VirtualKey(&mut key)?;
+                let Some(shortcut) = shortcut(key).filter(|found| wanted.contains(found)) else {
+                    return Ok(());
+                };
                 let pressed = |key: VIRTUAL_KEY| GetKeyState(key.0.into()) < 0;
                 // AltGr counts as Ctrl+Alt and types characters.
                 if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                    && key == u32::from(VK_OEM_COMMA.0)
                     && pressed(VK_CONTROL)
                     && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(pressed)
                 {
                     args.SetHandled(true)?;
-                    activated();
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    args.PhysicalKeyStatus(&mut status)?;
+                    // The system repeats a key that stays down.
+                    if !status.WasKeyDown.as_bool() {
+                        activated(shortcut);
+                    }
                 }
                 Ok(())
             })),
             &mut 0,
         )
     }
+}
+
+/// That of a virtual key, if it is pressed together with Ctrl.
+fn shortcut(key: u32) -> Option<Shortcut> {
+    [(VK_OEM_COMMA, Shortcut::Settings), (VK_N, Shortcut::NewWindow)]
+        .into_iter()
+        .find_map(|(known, shortcut)| (u32::from(known.0) == key).then_some(shortcut))
 }
 
 fn text(read: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
@@ -412,6 +427,12 @@ mod tests {
         }
         let empty = unsafe { SHCreateMemStream(None) }.unwrap();
         assert_eq!(credentials(&empty).unwrap(), None);
+    }
+
+    #[test]
+    fn only_two_keys_belong_to_companion() {
+        let found: Vec<_> = (0..=u32::from(u8::MAX)).filter_map(|key| Some((key, shortcut(key)?))).collect();
+        assert_eq!(found, [(0x4e, Shortcut::NewWindow), (0xbc, Shortcut::Settings)]);
     }
 
     #[test]

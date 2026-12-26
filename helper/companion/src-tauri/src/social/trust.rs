@@ -218,6 +218,8 @@ pub struct TrustStore {
     paths: Paths,
     /// Held while the file is read, changed and saved.
     editing: Mutex<()>,
+    /// Called after every change that has been saved.
+    changed: Mutex<Option<Box<dyn Fn() + Send>>>,
     #[cfg(windows)]
     legacy: Box<dyn legacy::Source>,
 }
@@ -227,8 +229,20 @@ impl TrustStore {
         Self {
             paths,
             editing: Mutex::default(),
+            changed: Mutex::default(),
             #[cfg(windows)]
             legacy: Box::new(legacy),
+        }
+    }
+
+    /// `listener` is called on any thread. It must return quickly and must not use this store.
+    pub fn on_change(&self, listener: impl Fn() + Send + 'static) {
+        *self.changed.lock().unwrap() = Some(Box::new(listener));
+    }
+
+    fn notify(&self) {
+        if let Some(listener) = &*self.changed.lock().unwrap() {
+            listener();
         }
     }
 
@@ -324,7 +338,9 @@ impl TrustStore {
         // An unusable file has put off the import, which must not undo this afterwards.
         #[cfg(windows)]
         legacy::mark_completed(&self.paths).map_err(|_| TrustError::NotSaved)?;
-        files::remove(&self.paths.social_trust()).map_err(|_| TrustError::NotSaved)
+        files::remove(&self.paths.social_trust()).map_err(|_| TrustError::NotSaved)?;
+        self.notify();
+        Ok(())
     }
 
     /// Withdraws the trust in folders that were found through mappings of these Windows
@@ -346,7 +362,9 @@ impl TrustStore {
         if trusted.folders.len() == before {
             return Ok(());
         }
-        trusted.save(&self.paths).map_err(|_| TrustError::NotSaved)
+        trusted.save(&self.paths).map_err(|_| TrustError::NotSaved)?;
+        self.notify();
+        Ok(())
     }
 
     fn change(
@@ -360,7 +378,9 @@ impl TrustStore {
         }
         let mut trusted = Trusted::load(&self.paths)?;
         change(&mut trusted)?;
-        trusted.save(&self.paths).map_err(|_| TrustError::NotSaved)
+        trusted.save(&self.paths).map_err(|_| TrustError::NotSaved)?;
+        self.notify();
+        Ok(())
     }
 }
 
@@ -409,6 +429,40 @@ pub mod tests {
         ] {
             assert!(!trust.trusts_server(&server(other)), "{other}");
         }
+    }
+
+    /// Every window that shows the permissions has to hear of it, whoever has changed them.
+    #[test]
+    fn every_change_is_told_once_and_nothing_else() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = TempDir::new("trust-told");
+        let trust = store(&dir);
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        trust.on_change(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let own = server("https://cc.example");
+        let mapped = folder(r"D:\Projects\Item", Some("/mnt/a/Item"));
+        let heard = || told.swap(0, Ordering::Relaxed);
+        trust.trust_server(&own).unwrap();
+        assert_eq!(heard(), 1);
+        trust.trust_folder(&own, &mapped).unwrap();
+        assert_eq!(heard(), 1);
+        trust.forget_mounted(None).unwrap();
+        assert_eq!(heard(), 1);
+        trust.remove_server("https://cc.example").unwrap();
+        assert_eq!(heard(), 1);
+        trust.clear().unwrap();
+        assert_eq!(heard(), 1);
+        // Looking changes nothing, and neither does what fails.
+        assert!(!trust.trusts_server(&own));
+        trust.list().unwrap();
+        trust.forget_mounted(None).unwrap();
+        assert_eq!(trust.remove_server("https://cc.example"), Err(TrustError::Unknown));
+        assert_eq!(heard(), 0);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::activation::Kind;
 use crate::connection::{FailureText, LoadFailure};
 use crate::guard;
-use crate::local_settings::HandlerView;
+use crate::local_settings::{HandlerView, Task};
 use crate::open_locally::handler::HandlerStatus;
 use crate::origin::InstallOrigin;
 use crate::reset::Leftover;
@@ -185,7 +185,15 @@ async fn browser_link(
     seen: Option<HandlerStatus>,
 ) -> Result<HandlerView, CommandError> {
     let done = tauri::async_runtime::spawn_blocking(move || {
-        app.state::<Shell>().browser_link(link, seen)
+        let view = app.state::<Shell>().browser_link(link, seen);
+        if view.is_ok() && seen.is_some() {
+            // CreatorCrate may still have Companion Settings open, hidden behind `setup`.
+            shell::section_changed(&app, match link {
+                Kind::OpenLocally => Task::Handler(None),
+                Kind::SocialPoster => Task::SocialHandler(None),
+            });
+        }
+        view
     });
     match done.await {
         Ok(view) => view.map_err(|ResetInProgress| CommandError::general(RESET_FIRST)),

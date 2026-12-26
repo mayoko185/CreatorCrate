@@ -1,13 +1,28 @@
-//! Privilege boundary between the remote `main` window and Companion's local ones.
+//! Privilege boundary between the remote `main` windows and Companion's local ones.
 
 use tauri::Url;
 
 use crate::origin::InstallOrigin;
 
-/// Shows the CreatorCrate server. Holds no Tauri capability.
+/// Shows the CreatorCrate server. Holds no Tauri capability, and neither do the others of
+/// [`main_labels`].
 pub const MAIN: &str = "main";
+/// How many windows may show CreatorCrate at the same time.
+pub const MAX_MAIN_WINDOWS: usize = 12;
 /// Shows Companion's bundled UI: setup, connection recovery and the progress of a reset.
 pub const SETUP: &str = "setup";
+
+/// Those of all windows that can show CreatorCrate: `main`, `main-2`, `main-3` and so on. What the
+/// comments of Companion say about `main` holds for each of them.
+pub fn main_labels() -> impl Iterator<Item = String> {
+    let others = (2..=MAX_MAIN_WINDOWS).map(|number| format!("{MAIN}-{number}"));
+    std::iter::once(MAIN.to_owned()).chain(others)
+}
+
+/// The only place that decides which windows show CreatorCrate.
+pub fn is_main_label(label: &str) -> bool {
+    label.starts_with(MAIN) && main_labels().any(|main| main == label)
+}
 
 /// Whether `url` belongs to Companion's own bundled UI.
 ///
@@ -96,6 +111,24 @@ pub fn leaves_creatorcrate(
         && target.origin() != document.origin()
 }
 
+/// Whether a link in CreatorCrate to `target` may open in another window of Companion, because the
+/// user wants that. All others stay where they are, or go to the user's browser or another program.
+///
+/// Files that a link downloads can't be told from pages here. The script in the page can.
+pub fn may_open_in_window(origin: &InstallOrigin, target: &Url) -> bool {
+    // The origin of a `blob:` address is that of the page that made it.
+    matches!(target.scheme(), "http" | "https")
+        && target.username().is_empty()
+        && target.password().is_none()
+        && origin.is_origin_of(target)
+        && !is_companion_settings(target)
+}
+
+/// Whether `url` is for Companion Settings, which `settings_entry.js` shows in a page of CreatorCrate.
+pub fn is_companion_settings(url: &Url) -> bool {
+    url.fragment().is_some_and(|fragment| fragment.starts_with("companion-settings"))
+}
+
 /// Whether the operating system may be asked to open `url`, which then is an ordinary web address
 /// and can't be mistaken for anything else on a command line.
 pub fn is_safe_for_browser(url: &Url) -> bool {
@@ -157,9 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn only_twelve_labels_belong_to_windows_with_creatorcrate() {
+        let labels: Vec<_> = main_labels().collect();
+        assert_eq!(labels.len(), MAX_MAIN_WINDOWS);
+        assert_eq!(labels[..3], ["main", "main-2", "main-3"]);
+        assert_eq!(labels[11], "main-12");
+        assert!(labels.iter().all(|label| is_main_label(label)));
+        for other in [
+            SETUP, "", "Main", "main-", "main-0", "main-1", "main-02", "main-+2", "main-13", "main-2 ",
+            "main-2-3", "main2", "main-x", "main-social-1", "maindialog-1", "main-*",
+            "social-0123456789abcdef0123456789abcdef", "dialog-0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!is_main_label(other), "{other}");
+        }
+    }
+
+    #[test]
     fn only_setup_may_call_commands() {
         assert!(is_authorized_caller(SETUP, &local()));
-        for label in [SETUP, MAIN, "social-0123456789abcdef0123456789abcdef", "settings", ""] {
+        let others = ["social-0123456789abcdef0123456789abcdef", "settings", ""];
+        let mains: Vec<_> = main_labels().collect();
+        let mains = mains.iter().map(String::as_str);
+        for label in [SETUP].into_iter().chain(others).chain(mains) {
             if label != SETUP {
                 assert!(!is_authorized_caller(label, &local()), "{label}");
             }
@@ -230,6 +282,27 @@ mod tests {
             assert!(value == "about:blank" || !detached_dialog_may_navigate(&url(value)), "{value}");
         }
         assert!(!detached_dialog_may_navigate(&local()));
+    }
+
+    #[test]
+    fn only_pages_of_creatorcrate_open_in_another_window() {
+        let origin = InstallOrigin::parse("http://cc.example:3000").unwrap();
+        for value in ["http://cc.example:3000", "http://CC.example:3000/projects/1?a=b#c", "http://cc.example:3000/#companion"] {
+            assert!(may_open_in_window(&origin, &url(value)), "{value}");
+        }
+        for value in REMOTE.into_iter().chain([
+            "https://cc.example:3000/",
+            "http://cc.example:3001/",
+            "http://user@cc.example:3000/",
+            "http://:password@cc.example:3000/",
+            "blob:http://cc.example:3000/0123",
+            "http://cc.example:3000/#companion-settings",
+            "http://cc.example:3000/projects?a#companion-settings/social-permissions",
+            "creatorcrate-social://post?v=1",
+        ]) {
+            assert!(!may_open_in_window(&origin, &url(value)), "{value}");
+        }
+        assert!(!may_open_in_window(&origin, &local()));
     }
 
     #[test]

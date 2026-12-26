@@ -343,6 +343,7 @@ mod tests {
     const SETUP_HTML: &str = include_str!("../../../ui/index.html");
     const SETUP_JS: &str = include_str!("../../../ui/setup.js");
     const SHELL: &str = include_str!("../shell.rs");
+    const MAINS: &str = include_str!("../shell/windows.rs");
     const DETACHED: &str = include_str!("../detached.rs");
     const SOCIAL_WINDOW: &str = include_str!("../social/window.rs");
 
@@ -424,11 +425,21 @@ mod tests {
             body(SOCIAL_WINDOW, "fn prepare(")
                 .contains("attach(window, chrome::Style::DIALOG)?;")
         );
-        let main = body(SHELL, "fn load_main(");
-        assert!(main.contains("WebviewWindowBuilder::new(app, MAIN,"));
+        // `main`, `main-2` and all others.
+        let main = body(MAINS, "pub(super) fn create(");
+        assert!(main.contains("WebviewWindowBuilder::new(app, label,"));
+        assert_eq!(MAINS.matches("WebviewWindowBuilder::new(").count(), 1);
+        assert_eq!(SHELL.matches("WebviewWindowBuilder::new(").count(), 1, "that is `setup`");
         assert!(main.contains("chrome::frameless(main, chrome::Style::Opaque)"));
-        assert!(main.contains("chrome::server::attach(&main, "));
-        assert_eq!(main.matches("chrome::").count(), 3);
+        assert_eq!(main.matches("chrome::").count(), 2);
+        assert!(main.contains("prepare(&window, origin)"));
+        let prepare = body(MAINS, "\nfn prepare(");
+        assert!(prepare.contains("chrome::server::attach(window, "));
+        assert_eq!(prepare.matches("chrome::").count(), 1);
+        // They share the session, and none of them can call Companion.
+        assert!(main.contains(".data_directory(shell.paths.main_profile())"));
+        assert!(!main.contains("with_global_tauri") && !main.contains("local_profile"));
+        assert!(main.contains(".on_navigation(guard::main_may_navigate)"));
         // Nothing else can replace the frame of a window later.
         assert_eq!(files_with(concat!(".set_deco", "rations(")), ["chrome/server.rs"]);
         // It opens no other windows.
@@ -436,7 +447,7 @@ mod tests {
         assert!(files_with(concat!("NewWindowResponse::", "Allow")).is_empty());
         // Except for its dialogs, and only after a request that it can't fake.
         assert_eq!(files_with(concat!("NewWindowResponse::", "Create")), ["detached.rs"]);
-        assert!(main.contains("detached::open(&opener, origin.as_ref(), &target, features).unwrap_or_else(|| {"));
+        assert!(main.contains("detached::open(&asked, &own_label, origin.as_ref(), &target, features).unwrap_or_else(|| {"));
     }
 
     /// The card floats on Windows only, and nothing is transparent on Linux, see [`Style::DIALOG`].

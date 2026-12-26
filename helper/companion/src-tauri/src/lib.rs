@@ -38,6 +38,8 @@ use windows::core::{
     StaticComObject, imp,
 };
 
+use std::sync::Arc;
+
 use tauri::ipc::Invoke;
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -46,10 +48,12 @@ use alert::Alerts;
 use detached::DetachedDialogs;
 use external_links::ExternalLinks;
 use lifecycle::Lifecycle;
+use local_settings::Task;
 pub use maintenance::maintain;
 use open_locally::OpenLocally;
 use paths::Paths;
 use shell::Shell;
+use social::trust::TrustStore;
 use vault::Vault;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -75,6 +79,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             WindowEvent::Destroyed => {
                 shell::closed(window.app_handle(), window.label());
                 shell::end_if_unused(window.app_handle());
+            }
+            WindowEvent::Focused(true) if guard::is_main_label(window.label()) => {
+                shell::focused(window.app_handle(), window.label());
             }
             // Catches whatever has happened to the files while the user was elsewhere.
             WindowEvent::Focused(true) if window.label() == guard::SETUP => {
@@ -114,7 +121,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 });
             let handle = app.handle().clone();
             app.state::<Shell>()
-                .on_saved_login_change(move |_| shell::show_saved_login(&handle, None));
+                .on_saved_login_change(move |_| shell::show_saved_login(&handle));
+            let handle = app.handle().clone();
+            app.state::<Arc<TrustStore>>()
+                .on_change(move || shell::section_changed(&handle, Task::SocialTrust(None)));
             // `args` would panic on arguments that aren't valid Unicode.
             let arguments: Vec<_> = std::env::args_os()
                 .map(|argument| argument.to_string_lossy().into_owned())
@@ -172,7 +182,7 @@ fn context() -> tauri::Context {
 mod tests {
     use tauri::ipc::Origin;
 
-    use super::guard::{MAIN, SETUP};
+    use super::guard::{MAIN, SETUP, main_labels};
 
     /// Every session has one like it.
     const SOCIAL: &str = "social-0123456789abcdef0123456789abcdef";
@@ -239,6 +249,11 @@ mod tests {
                 );
                 assert!(!allowed(command, label, &remote), "{label}: {command}");
             }
+            for label in main_labels() {
+                for origin in [&Origin::Local, &remote] {
+                    assert!(!allowed(command, &label, origin), "{label}: {command}");
+                }
+            }
         }
         for command in [
             "plugin:event|listen",
@@ -254,9 +269,10 @@ mod tests {
             "plugin:path|resolve_directory",
             "plugin:app|version",
         ] {
-            for label in LABELS {
-                assert!(!allowed(command, label, &Origin::Local), "{command}");
-                assert!(!allowed(command, label, &remote), "{command}");
+            let mains: Vec<_> = main_labels().collect();
+            for label in LABELS.into_iter().chain(mains.iter().map(String::as_str)) {
+                assert!(!allowed(command, label, &Origin::Local), "{label}: {command}");
+                assert!(!allowed(command, label, &remote), "{label}: {command}");
             }
         }
     }
@@ -290,6 +306,10 @@ mod tests {
             let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
             assert_eq!(capability["windows"], serde_json::json!([label]));
             assert!(!capability["permissions"].to_string().contains(MAIN));
+            // Neither by its name nor by a pattern.
+            for main in main_labels() {
+                assert!(!main.starts_with(label.trim_end_matches('*')), "{main}: {label}");
+            }
             assert!(!capability.to_string().contains("dialog-"));
             assert_eq!(capability["local"], true);
             assert!(capability.get("webviews").is_none());

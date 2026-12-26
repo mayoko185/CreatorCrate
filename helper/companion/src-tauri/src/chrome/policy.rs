@@ -7,7 +7,7 @@ use crate::{guard, social};
 /// One entry for each kind of window that has its own header and whose page may ask for this.
 /// Each tells whether `label` is such a window and `url` is the page that belongs there.
 ///
-/// `main` must never be one of them, because it shows pages of a server.
+/// `main` and `main-2` to `main-12` must never be one of them, because they show pages of a server.
 const WINDOWS: [fn(&str, &Url) -> bool; 2] =
     [guard::is_authorized_caller, social::is_session_page];
 
@@ -35,7 +35,9 @@ mod tests {
         for page in ["", "index.html"] {
             assert!(may_use_chrome(SETUP, Some(&local(page))), "{page}");
         }
-        for label in [MAIN, "settings", "Setup", "setup-1", "social-*", "social-", "social-1", "main-social-1", ""] {
+        let others = ["settings", "Setup", "setup-1", "social-*", "social-", "social-1", "main-social-1", ""];
+        for label in others.map(str::to_owned).into_iter().chain(guard::main_labels()) {
+            let label = label.as_str();
             for page in ["", "index.html", "social-poster.html"] {
                 assert!(!may_use_chrome(label, Some(&local(page))), "{label}: {page}");
             }
@@ -68,7 +70,9 @@ mod tests {
         }
         // Whatever it shows, also if that is one of Companion's own pages.
         for url in [local("index.html"), local("social-poster.html"), "https://cc.example/".parse().unwrap()] {
-            assert!(!may_use_chrome(MAIN, Some(&url)), "{url}");
+            for label in guard::main_labels() {
+                assert!(!may_use_chrome(&label, Some(&url)), "{label}: {url}");
+            }
         }
         for page in ["index.html", "", "social-poster.html?a", "social-poster.html#a"] {
             assert!(!may_use_chrome(SOCIAL, Some(&local(page))), "{page}");

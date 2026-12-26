@@ -5,7 +5,13 @@
 //! cookie is `HttpOnly` and never read: a login counts as successful when the submitted
 //! form led to a page other than `/login`.
 //!
-//! One automatic attempt is allowed until the next confirmed login. Anything that casts
+//! All windows of CreatorCrate share the session, so they share this state as well. Each has its own
+//! navigations, told apart by the label of the window and the number of the navigation.
+//!
+//! One automatic attempt is allowed until the next confirmed login, in one window. The others wait
+//! for how it ends: after a login, those that show the login page load it again, see
+//! [`SavedLogin::take_refreshes`]. The server only accepts the form of the login page that it has
+//! sent last, whichever window that is in, so the attempt is made there. Anything that casts
 //! doubt on the attempt suppresses further ones, because repeating a wrong password would
 //! lock the user out through the server's throttling. After the user has logged out, only
 //! signing in by hand allows it again, even after a restart.
@@ -14,6 +20,7 @@
 //! user has answered whether to save it. A saved login isn't kept here at all. It is read
 //! from the vault for each decision that needs it, see [`SavedLogin::take_vault_request`].
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use serde::Serialize;
@@ -65,7 +72,7 @@ pub enum PendingSaveOffer {
     Update,
 }
 
-/// The latest top-level navigation, including its redirects.
+/// The latest top-level navigation of a window, including its redirects.
 struct Navigation {
     id: u64,
     form: Option<Form>,
@@ -74,6 +81,25 @@ struct Navigation {
     /// server.
     returned_to_login: bool,
     left_origin: bool,
+    /// Another window has logged in since this began, so the server may not have known that yet.
+    behind: bool,
+}
+
+/// What one of the windows does.
+#[derive(Default)]
+struct Window {
+    navigation: Option<Navigation>,
+    /// Its latest page is CreatorCrate's login page.
+    on_login: bool,
+    /// The login page has been answered but its form may not be parsed yet.
+    page_pending: bool,
+    /// Tells in which order the windows have asked for the login page. The later one is higher.
+    login_page: u64,
+    /// It was told to load the login page again. If the server still shows that, a saved login
+    /// wouldn't change it.
+    refreshed: bool,
+    /// Submitted credentials whose login isn't confirmed yet.
+    candidate: Option<Credentials>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,13 +122,15 @@ pub struct SavedLogin {
     state: State,
     /// The user logged out and hasn't signed in by hand since.
     paused: bool,
-    navigation: Option<Navigation>,
-    /// The login page has been answered but its form may not be parsed yet.
-    page_pending: bool,
-    /// The login page is shown and waits for the vault.
-    page_waiting: bool,
-    /// Submitted credentials whose login isn't confirmed yet.
-    candidate: Option<Credentials>,
+    /// The only window that Companion may be signing in with. Set exactly in [`State::Attempting`].
+    attempting_window: Option<String>,
+    windows: HashMap<String, Window>,
+    /// How often a window has asked for the login page.
+    login_pages: u64,
+    /// Those that show the login page and wait for the vault.
+    waiting: Vec<String>,
+    /// See [`Self::take_refreshes`].
+    refreshes: Vec<String>,
     /// Confirmed credentials that haven't been compared with the saved ones yet.
     confirmed: Option<Credentials>,
     offer: Option<(PendingSaveOffer, Credentials)>,
@@ -150,23 +178,40 @@ impl SavedLogin {
         self.offer.as_ref().map(|(_, credentials)| credentials)
     }
 
+    /// The window in which Companion is signing in, if any.
+    pub fn attempting_window(&self) -> Option<&str> {
+        self.attempting_window.as_deref()
+    }
+
     /// Whether credentials submitted to `url` may be read at all.
     pub fn may_capture(&self, origin: Option<&InstallOrigin>, url: &Url) -> bool {
         is_secure_login_page(origin, url)
     }
 
-    /// The login form is being sent. `None` if it couldn't be read.
+    /// `window` sends the login form. `None` if it couldn't be read.
     ///
     /// WebKitGTK reports this before the navigation, WebView2 after it.
-    pub fn captured(&mut self, credentials: Option<Credentials>) {
-        self.candidate = credentials;
+    pub fn captured(&mut self, window: &str, credentials: Option<Credentials>) {
+        self.window(window).candidate = credentials;
         self.withdraw_offer();
     }
 
-    /// A navigation starts, or redirects if `id` is that of the latest one.
-    pub fn requested(&mut self, origin: Option<&InstallOrigin>, id: u64, url: &Url) {
-        self.leave_page();
-        let navigation = match &mut self.navigation {
+    /// A navigation of `window` starts, or redirects if `id` is that of the latest one.
+    pub fn requested(
+        &mut self,
+        window: &str,
+        origin: Option<&InstallOrigin>,
+        id: u64,
+        url: &Url,
+    ) {
+        self.leave_page(window);
+        self.login_pages += u64::from(url.path() == LOGIN);
+        let latest = self.login_pages;
+        let window = self.window(window);
+        if url.path() == LOGIN {
+            window.login_page = latest;
+        }
+        let navigation = match &mut window.navigation {
             Some(navigation) if navigation.id == id => navigation,
             latest => latest.insert(Navigation {
                 id,
@@ -174,6 +219,7 @@ impl SavedLogin {
                 via_login: false,
                 returned_to_login: false,
                 left_origin: false,
+                behind: false,
             }),
         };
         navigation.via_login |= url.path() == LOGIN;
@@ -181,45 +227,85 @@ impl SavedLogin {
             navigation.returned_to_login |= url.path() == LOGIN;
             navigation.left_origin |= !origin.is_some_and(|origin| origin.is_origin_of(url));
             if navigation.returned_to_login || navigation.left_origin {
-                self.candidate = None;
+                window.candidate = None;
             }
         }
+        // It may have left a login page that others waited for.
+        self.stop_holding_back();
     }
 
-    /// The latest navigation sends a form to `url`.
-    pub fn submitted(&mut self, origin: Option<&InstallOrigin>, url: &Url) {
+    /// The latest navigation of `window` sends a form to `url`. Returns whether the user logs out
+    /// with it. That ends the session of every window.
+    pub fn submitted(&mut self, window: &str, origin: Option<&InstallOrigin>, url: &Url) -> bool {
         if !origin.is_some_and(|origin| origin.is_origin_of(url)) {
-            return;
+            return false;
         }
         let form = match url.path() {
             LOGIN => Form::Login,
             LOGOUT => Form::Logout,
-            _ => return,
+            _ => return false,
         };
-        if let Some(navigation) = &mut self.navigation {
+        if let Some(navigation) = &mut self.window(window).navigation {
             navigation.form = Some(form);
         }
-        if form == Form::Logout {
+        let logs_out = form == Form::Logout;
+        if logs_out {
             self.paused = true;
             self.suppress(Suppression::LoggedOut);
+            // A login that is still under way elsewhere must not end the pause.
+            for (label, other) in &mut self.windows {
+                if label != window {
+                    other.navigation = None;
+                }
+            }
         }
         self.withdraw_offer();
+        logs_out
     }
 
-    /// Returns whether this confirms that the user or Companion logged in.
+    /// Returns whether this confirms that the user or Companion logged in. The caller has to deal
+    /// with [`Self::take_refreshes`] in any case.
     pub fn ended(
         &mut self,
+        window: &str,
         origin: Option<&InstallOrigin>,
         id: u64,
         url: Option<&Url>,
         outcome: LoadOutcome,
     ) -> bool {
+        let confirmed = self.navigation_ended(window, origin, id, url, outcome);
+        self.stop_holding_back();
+        confirmed
+    }
+
+    fn navigation_ended(
+        &mut self,
+        window: &str,
+        origin: Option<&InstallOrigin>,
+        id: u64,
+        url: Option<&Url>,
+        outcome: LoadOutcome,
+    ) -> bool {
+        let label = window;
+        let attempting = self.attempting_window() == Some(label);
+        let window = self.window(label);
         // The end of a navigation that a newer one replaced says nothing about the newer.
-        let Some(navigation) = self.navigation.take_if(|navigation| navigation.id == id) else {
+        let Some(navigation) = window.navigation.take_if(|navigation| navigation.id == id) else {
             return false;
         };
-        let credentials = self.candidate.take();
-        let attempting = self.state == State::Attempting;
+        let credentials = window.candidate.take();
+        match outcome {
+            LoadOutcome::Responded(_) => {
+                window.on_login = url.is_some_and(|url| is_login_page(origin, url));
+                window.refreshed &= window.on_login;
+            }
+            LoadOutcome::Failed(_) => window.on_login = false,
+            // It still shows the page from before.
+            LoadOutcome::Cancelled => {}
+        }
+        if navigation.behind && window.on_login {
+            self.want_refresh(label);
+        }
 
         let LoadOutcome::Responded(status) = outcome else {
             if attempting {
@@ -245,7 +331,7 @@ impl SavedLogin {
                     self.suppress(Suppression::AuthenticationDisabled);
                 }
                 Some(200..=299) if url.path() != LOGIN && !navigation.returned_to_login => {
-                    self.confirm(credentials);
+                    self.confirm(label, credentials);
                     return true;
                 }
                 _ => self.suppress(Suppression::Unconfirmed),
@@ -256,26 +342,47 @@ impl SavedLogin {
                 self.suppress(Suppression::AuthenticationDisabled);
             }
             None => {
-                self.page_pending = status == Some(200) && is_secure_login_page(origin, url);
+                let window = self.window(label);
+                window.page_pending = status == Some(200)
+                    && is_secure_login_page(origin, url)
+                    && !window.refreshed;
             }
         }
         false
     }
 
-    /// The document of the latest navigation is complete. If it is the login page and an
+    /// The document of the latest navigation of `window` is complete. If it is the login page and an
     /// attempt is allowed, the vault is asked for the saved login.
-    pub fn page_ready(&mut self) {
-        let pending = std::mem::take(&mut self.page_pending);
+    pub fn page_ready(&mut self, window: &str) {
+        let pending = std::mem::take(&mut self.window(window).page_pending);
         if pending && self.may_attempt() {
-            self.page_waiting = true;
+            self.waiting.push(window.to_owned());
             self.vault_wanted = true;
         }
     }
 
-    /// The login page is gone, or not shown to the user.
-    pub fn leave_page(&mut self) {
-        self.page_pending = false;
-        self.page_waiting = false;
+    /// The login page in `window` is gone, or not shown to the user.
+    pub fn leave_page(&mut self, window: &str) {
+        self.window(window).page_pending = false;
+        self.waiting.retain(|waiting| waiting != window);
+    }
+
+    /// The windows that show the login page although another one has logged in since. Each is named
+    /// once for each login. The caller has to load [`page_after_login`] in them. Companion doesn't
+    /// sign in there by itself, even if the server insists on a login.
+    pub fn take_refreshes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.refreshes)
+    }
+
+    /// `window` is gone, and others are still there.
+    pub fn window_closed(&mut self, window: &str) {
+        self.leave_page(window);
+        self.windows.remove(window);
+        self.refreshes.retain(|refresh| refresh != window);
+        if self.attempting_window() == Some(window) {
+            self.suppress(Suppression::Aborted);
+        }
+        self.stop_holding_back();
     }
 
     /// Asks for what [`Knowledge`] contains.
@@ -290,13 +397,14 @@ impl SavedLogin {
     }
 
     /// `status` says whether a login could be saved now. Returns credentials at most once per
-    /// login cycle, if the login page still waits for them; the caller has to submit them with
-    /// [`submit_script`].
+    /// login cycle, if the login page of a window still waits for them; the caller has to submit
+    /// them there with [`submit_script`]. No other window gets any until that has ended. While another
+    /// login page is on its way, none does yet, because that will make the forms of all others useless.
     pub fn vault_answered(
         &mut self,
         result: Result<Option<Credentials>, VaultError>,
         status: VaultStatus,
-    ) -> Option<Credentials> {
+    ) -> Option<(String, Credentials)> {
         let available = status == VaultStatus::Available;
         self.knowledge = Knowledge {
             exists: match &result {
@@ -308,7 +416,12 @@ impl SavedLogin {
             status: Some(status),
             error: result.as_ref().err().copied(),
         };
-        let waiting = std::mem::take(&mut self.page_waiting);
+        let waiting = if self.login_page_arrives() {
+            None
+        } else {
+            let waiting = std::mem::take(&mut self.waiting);
+            waiting.into_iter().max_by_key(|label| self.window(label).login_page)
+        };
 
         if let Some(confirmed) = self.confirmed.take() {
             let offer = match &result {
@@ -323,16 +436,15 @@ impl SavedLogin {
         }
 
         let saved = result.ok().flatten()?;
-        if !waiting || !self.may_attempt() {
-            return None;
-        }
+        let window = waiting.filter(|_| self.may_attempt())?;
         self.state = State::Attempting;
-        Some(saved)
+        self.attempting_window = Some(window.clone());
+        Some((window, saved))
     }
 
-    /// [`submit_script`] did not find the expected form and submitted nothing.
-    pub fn form_missing(&mut self) {
-        if self.state == State::Attempting {
+    /// [`submit_script`] did not find the expected form in `window` and submitted nothing.
+    pub fn form_missing(&mut self, window: &str) {
+        if self.attempting_window() == Some(window) {
             self.suppress(Suppression::FormChanged);
         }
     }
@@ -354,7 +466,7 @@ impl SavedLogin {
     /// The user wants the saved login deleted. Until [`Self::forgotten`] it could still be
     /// there, so it must not be used any more.
     pub fn forget(&mut self) {
-        self.navigation = None;
+        self.forget_navigations();
         self.paused = true;
         self.suppress(Suppression::LoggedOut);
     }
@@ -386,41 +498,125 @@ impl SavedLogin {
 
     /// Wipes everything that was submitted or is waiting for an answer.
     pub fn forget_transient(&mut self) {
-        self.candidate = None;
+        for window in self.windows.values_mut() {
+            window.candidate = None;
+            window.page_pending = false;
+        }
+        self.waiting.clear();
         self.withdraw_offer();
-        self.leave_page();
     }
 
-    /// CreatorCrate is no longer shown. Whatever its last page was doing doesn't count.
+    /// CreatorCrate is no longer shown in any window. Whatever the last pages were doing doesn't
+    /// count.
     pub fn abandon(&mut self) {
         self.forget_transient();
-        self.navigation = None;
+        self.forget_navigations();
+        self.refreshes.clear();
         if self.state == State::Attempting {
             self.suppress(Suppression::Aborted);
         }
     }
 
+    fn window(&mut self, label: &str) -> &mut Window {
+        self.windows.entry(label.to_owned()).or_default()
+    }
+
+    fn forget_navigations(&mut self) {
+        for window in self.windows.values_mut() {
+            window.navigation = None;
+        }
+    }
+
+    /// Whether a window has asked for the login page and doesn't show it completely yet.
+    fn login_page_arrives(&self) -> bool {
+        self.windows.values().any(|window| {
+            let asked = |navigation: &Navigation| navigation.via_login && navigation.form.is_none();
+            window.page_pending || window.navigation.as_ref().is_some_and(asked)
+        })
+    }
+
+    /// Asks the vault again for a window that had to wait for another one, if it no longer has to.
+    /// [`Self::page_ready`] does the same if that shows the login page now.
+    fn stop_holding_back(&mut self) {
+        self.vault_wanted |= !self.waiting.is_empty() && !self.login_page_arrives();
+    }
+
+    /// Only in [`State::Armed`], so never while another window is signing in.
     fn may_attempt(&self) -> bool {
         self.state == State::Armed && !self.paused
     }
 
-    fn confirm(&mut self, credentials: Option<Credentials>) {
-        self.state = State::Armed;
+    fn confirm(&mut self, window: &str, credentials: Option<Credentials>) {
+        // If the user was faster in another window, Companion's own attempt still is under way.
+        if self.attempting_window().is_none_or(|attempting| attempting == window) {
+            self.state = State::Armed;
+            self.attempting_window = None;
+        }
         self.paused = false;
         self.confirmed = credentials.filter(vault::accepts);
         self.vault_wanted |= self.confirmed.is_some();
+
+        let mut waiting = Vec::new();
+        for (label, other) in &mut self.windows {
+            if label == window {
+                continue;
+            }
+            match &mut other.navigation {
+                // Decided when it has ended.
+                Some(navigation) => navigation.behind = true,
+                None if other.on_login => waiting.push(label.clone()),
+                None => {}
+            }
+        }
+        for label in waiting {
+            self.want_refresh(&label);
+        }
     }
 
+    fn want_refresh(&mut self, label: &str) {
+        self.leave_page(label);
+        self.window(label).refreshed = true;
+        if !self.refreshes.iter().any(|refresh| refresh == label) {
+            self.refreshes.push(label.to_owned());
+        }
+    }
+
+    /// Whichever window this is about, no other one may try either.
     fn suppress(&mut self, reason: Suppression) {
         self.state = State::Suppressed(reason);
+        self.attempting_window = None;
         self.forget_transient();
     }
 }
 
+fn is_login_page(origin: Option<&InstallOrigin>, url: &Url) -> bool {
+    url.path() == LOGIN && origin.is_some_and(|origin| origin.is_origin_of(url))
+}
+
 fn is_secure_login_page(origin: Option<&InstallOrigin>, url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.path() == LOGIN
-        && origin.is_some_and(|origin| origin.is_origin_of(url))
+    url.scheme() == "https" && is_login_page(origin, url)
+}
+
+/// What a window that shows the login page `shown` has to load once another one has logged in, or
+/// `None` if it shows something else. That is the page that the login was for. Like after a login,
+/// it must be a local one, and not that for logging in or out. Without it, the login page itself
+/// leads on.
+pub fn page_after_login(origin: &InstallOrigin, shown: &Url) -> Option<Url> {
+    if !is_login_page(Some(origin), shown) {
+        return None;
+    }
+    let next = shown.query_pairs().find(|(name, _)| name == "next").map(|(_, next)| next);
+    let next = next
+        .filter(|next| next.starts_with('/') && !next.starts_with("//"))
+        .filter(|next| !next.contains(|c: char| c == '\\' || c.is_control()))
+        .and_then(|next| origin.url().join(&next).ok())
+        .filter(|next| origin.is_origin_of(next) && ![LOGIN, LOGOUT].contains(&next.path()));
+    Some(next.unwrap_or_else(|| {
+        let mut again = shown.clone();
+        // With it, nothing would be loaded.
+        again.set_fragment(None);
+        again
+    }))
 }
 
 /// Fills in and submits CreatorCrate's own login form, so that its `_csrf` and `next`
@@ -502,6 +698,7 @@ fn push_json(script: &mut String, value: &str) {
 mod tests {
     use super::*;
     use crate::connection::LoadFailure;
+    use crate::guard::MAIN;
 
     const HTTPS: &str = "https://cc.example";
 
@@ -517,7 +714,9 @@ mod tests {
     struct Browser {
         login: SavedLogin,
         origin: Option<InstallOrigin>,
-        id: u64,
+        /// The one that everything happens in.
+        window: &'static str,
+        ids: HashMap<&'static str, u64>,
         vault: Result<Option<Credentials>, VaultError>,
         status: VaultStatus,
         reads: usize,
@@ -528,7 +727,8 @@ mod tests {
             Self {
                 login: SavedLogin::new(false),
                 origin: Some(InstallOrigin::parse(origin).unwrap()),
-                id: 0,
+                window: MAIN,
+                ids: HashMap::new(),
                 vault: Ok(saved),
                 status: VaultStatus::Available,
                 reads: 0,
@@ -547,20 +747,23 @@ mod tests {
             }
         }
 
+        fn id(&self) -> u64 {
+            self.ids.get(self.window).copied().unwrap_or_default()
+        }
+
         fn request(&mut self, path: &str) {
-            let url = self.url(path);
-            self.login.requested(self.origin.as_ref(), self.id, &url);
+            let (url, id) = (self.url(path), self.id());
+            self.login.requested(self.window, self.origin.as_ref(), id, &url);
         }
 
         fn start(&mut self, path: &str) {
-            self.id += 1;
+            *self.ids.entry(self.window).or_default() += 1;
             self.request(path);
         }
 
         fn end(&mut self, path: &str, outcome: LoadOutcome) -> bool {
-            let url = self.url(path);
-            self.login
-                .ended(self.origin.as_ref(), self.id, Some(&url), outcome)
+            let (url, id) = (self.url(path), self.id());
+            self.login.ended(self.window, self.origin.as_ref(), id, Some(&url), outcome)
         }
 
         /// Reads the vault if that is wanted, and returns the credentials to submit.
@@ -569,11 +772,13 @@ mod tests {
                 return None;
             }
             self.reads += 1;
-            self.login.vault_answered(self.vault.clone(), self.status)
+            let (window, credentials) = self.login.vault_answered(self.vault.clone(), self.status)?;
+            assert_eq!(window, self.window);
+            Some(credentials)
         }
 
         fn ready(&mut self) -> Option<Credentials> {
-            self.login.page_ready();
+            self.login.page_ready(self.window);
             self.answer()
         }
 
@@ -592,9 +797,9 @@ mod tests {
         fn send(&mut self, form: &str, credentials: &Credentials) {
             self.start(form);
             let url = self.url(form);
-            self.login.submitted(self.origin.as_ref(), &url);
+            self.login.submitted(self.window, self.origin.as_ref(), &url);
             if self.login.may_capture(self.origin.as_ref(), &url) {
-                self.login.captured(Some(credentials.clone()));
+                self.login.captured(self.window, Some(credentials.clone()));
             }
         }
 
@@ -626,7 +831,9 @@ mod tests {
 
         fn holds_nothing(&self) -> bool {
             let login = &self.login;
-            login.candidate.is_none() && login.confirmed.is_none() && login.offer.is_none()
+            login.windows.values().all(|window| window.candidate.is_none())
+                && login.confirmed.is_none()
+                && login.offer.is_none()
         }
 
         #[track_caller]
@@ -659,7 +866,7 @@ mod tests {
         let mut browser = Browser::new(HTTPS, None);
         assert_eq!(browser.login_page(), None);
         browser.send("/login", &credentials());
-        assert_eq!(browser.login.candidate, Some(credentials()));
+        assert_eq!(browser.login.windows[MAIN].candidate, Some(credentials()));
         assert_eq!(browser.login.pending_offer(), PendingSaveOffer::None);
         browser.request("/");
         assert_eq!(browser.login.pending_offer(), PendingSaveOffer::None, "not shown yet");
@@ -759,7 +966,7 @@ mod tests {
         let mut browser = Browser::saved();
         browser.start("/login");
         browser.end("/login", LoadOutcome::Responded(Some(200)));
-        browser.login.page_ready();
+        browser.login.page_ready(MAIN);
         // The user signs in before the answer.
         browser.send("/login", &credentials());
         assert_eq!(browser.answer(), None);
@@ -768,7 +975,7 @@ mod tests {
 
         browser.start("/login");
         browser.end("/login", LoadOutcome::Responded(Some(200)));
-        browser.login.page_ready();
+        browser.login.page_ready(MAIN);
         browser.login.abandon();
         assert_eq!(browser.answer(), None, "in recovery");
         assert_eq!(browser.login.state(), State::Armed);
@@ -819,7 +1026,7 @@ mod tests {
         browser.start("/login");
         browser
             .login
-            .ended(None, 1, Some(&page), LoadOutcome::Responded(Some(200)));
+            .ended(MAIN, None, 1, Some(&page), LoadOutcome::Responded(Some(200)));
         assert_eq!(browser.ready(), None);
     }
 
@@ -878,7 +1085,7 @@ mod tests {
         let mut browser = Browser::new(HTTPS, None);
         browser.send("/login", &credentials());
         browser.send("/login", &changed());
-        browser.login.captured(None);
+        browser.login.captured(MAIN, None);
         assert!(browser.end("/", LoadOutcome::Responded(Some(200))));
         assert_eq!(browser.answer(), None);
         assert!(browser.holds_nothing());
@@ -963,7 +1170,7 @@ mod tests {
     fn a_changed_form_suppresses() {
         let mut browser = Browser::saved();
         assert!(browser.login_page().is_some());
-        browser.login.form_missing();
+        browser.login.form_missing(MAIN);
         browser.assert_suppressed(Suppression::FormChanged);
     }
 
@@ -990,7 +1197,7 @@ mod tests {
             let mut browser = Browser::saved();
             assert!(browser.login_page().is_some());
             browser.send("/login", &credentials());
-            assert!(browser.login.candidate.is_some());
+            assert!(browser.login.windows[MAIN].candidate.is_some());
             assert!(!browser.end("/login", outcome));
             browser.assert_suppressed(Suppression::Aborted);
         }
@@ -1037,13 +1244,14 @@ mod tests {
         browser.send("/login", &credentials());
         let page = browser.url("/projects");
         let replaced = browser.login.ended(
+            MAIN,
             browser.origin.as_ref(),
             1,
             Some(&page),
             LoadOutcome::Cancelled,
         );
         assert!(!replaced);
-        assert!(browser.login.candidate.is_some());
+        assert!(browser.login.windows[MAIN].candidate.is_some());
         assert!(browser.end("/", LoadOutcome::Responded(Some(200))));
         browser.answer();
         assert_eq!(browser.login.offered(), Some(&credentials()));
@@ -1054,10 +1262,10 @@ mod tests {
     fn a_form_may_be_reported_before_its_navigation() {
         let mut browser = Browser::new(HTTPS, None);
         browser.login_page();
-        browser.login.captured(Some(credentials()));
+        browser.login.captured(MAIN, Some(credentials()));
         browser.start("/login");
         let target = browser.url("/login");
-        browser.login.submitted(browser.origin.as_ref(), &target);
+        browser.login.submitted(MAIN, browser.origin.as_ref(), &target);
         browser.request("/projects");
         assert!(browser.end("/projects", LoadOutcome::Responded(Some(200))));
         browser.ready();
@@ -1090,5 +1298,324 @@ mod tests {
         let offer = serde_json::to_string(&browser.login.pending_offer()).unwrap();
         assert_eq!(offer, r#""save""#);
         assert!(!format!("{:?}", browser.login.offered()).contains("someone"));
+    }
+
+    const SECOND: &str = "main-2";
+    const THIRD: &str = "main-3";
+
+    impl Browser {
+        /// Goes on in the window `window`.
+        fn turn_to(&mut self, window: &'static str) -> &mut Self {
+            self.window = window;
+            self
+        }
+
+        /// The login page is there, and the vault hasn't been asked yet.
+        fn wait_in(&mut self, window: &'static str) {
+            self.turn_to(window).start("/login");
+            self.end("/login", LoadOutcome::Responded(Some(200)));
+            self.login.page_ready(window);
+        }
+
+        fn credentials_for(&mut self) -> Option<(String, Credentials)> {
+            assert!(self.login.take_vault_request());
+            self.login.vault_answered(self.vault.clone(), self.status)
+        }
+
+        #[track_caller]
+        fn assert_latch(&self, window: Option<&str>) {
+            assert_eq!(self.login.attempting_window(), window);
+            assert_eq!(self.login.state() == State::Attempting, window.is_some());
+        }
+    }
+
+    #[test]
+    fn windows_with_the_same_navigation_number_are_told_apart() {
+        let mut browser = Browser::new(HTTPS, None);
+        browser.turn_to(MAIN).send("/login", &credentials());
+        browser.turn_to(SECOND).start("/projects");
+        assert_eq!(browser.id(), 1, "WebView2 and WebKitGTK count in each window");
+        // The end of one says nothing about the other.
+        assert!(!browser.end("/projects", LoadOutcome::Responded(Some(200))));
+        browser.turn_to(MAIN);
+        assert!(browser.login.windows[MAIN].candidate.is_some());
+        assert!(browser.end("/projects", LoadOutcome::Responded(Some(200))));
+        browser.answer();
+        assert_eq!(browser.login.offered(), Some(&credentials()));
+    }
+
+    #[test]
+    fn only_one_of_several_login_pages_gets_the_credentials() {
+        let mut browser = Browser::saved();
+        for window in [SECOND, MAIN, THIRD] {
+            browser.wait_in(window);
+        }
+        browser.assert_latch(None);
+        // The one that came last, because the server has forgotten the forms of the others.
+        assert_eq!(browser.credentials_for(), Some((THIRD.into(), credentials())));
+        browser.assert_latch(Some(THIRD));
+        // Neither the answer nor another login page starts a second attempt meanwhile.
+        browser.login.want_vault();
+        assert_eq!(browser.credentials_for(), None);
+        for window in [MAIN, SECOND] {
+            assert_eq!(browser.turn_to(window).login_page(), None);
+            browser.login.form_missing(window);
+            browser.assert_latch(Some(THIRD));
+        }
+        browser.turn_to(THIRD).post("/login", &["/projects"], 200);
+        browser.assert_latch(None);
+        assert_eq!(browser.login.state(), State::Armed);
+        let mut refreshes = browser.login.take_refreshes();
+        refreshes.sort();
+        assert_eq!(refreshes, [MAIN, SECOND]);
+        assert!(browser.login.take_refreshes().is_empty(), "once for each login");
+    }
+
+    /// The session ends for all windows at the same time. Each login page that the server sends then
+    /// makes the form of the one before it useless, so the wrong window would get a 403.
+    #[test]
+    fn an_attempt_waits_for_the_last_login_page_and_is_made_there() {
+        let mut browser = Browser::saved();
+        // Both are on their way, and the later one is there first.
+        browser.turn_to(MAIN).start("/projects");
+        browser.request("/login?next=%2Fprojects");
+        browser.turn_to(SECOND).start("/releases");
+        browser.request("/login?next=%2Freleases");
+        browser.end("/login?next=%2Freleases", LoadOutcome::Responded(Some(200)));
+        browser.login.page_ready(SECOND);
+        assert_eq!(browser.credentials_for(), None, "the other one is still arriving");
+        browser.turn_to(MAIN).end("/login?next=%2Fprojects", LoadOutcome::Responded(Some(200)));
+        assert!(!browser.login.take_vault_request(), "its form isn't there yet");
+        browser.login.page_ready(MAIN);
+        assert_eq!(browser.credentials_for(), Some((SECOND.into(), credentials())));
+        browser.assert_latch(Some(SECOND));
+
+        // The other way round.
+        let mut browser = Browser::saved();
+        browser.wait_in(MAIN);
+        browser.turn_to(SECOND).start("/login");
+        assert_eq!(browser.credentials_for(), None);
+        assert_eq!(browser.login.state(), State::Armed, "nothing was tried");
+        browser.end("/login", LoadOutcome::Responded(Some(200)));
+        browser.login.page_ready(SECOND);
+        assert_eq!(browser.credentials_for(), Some((SECOND.into(), credentials())));
+    }
+
+    #[test]
+    fn an_attempt_does_not_wait_for_a_login_page_that_never_comes() {
+        type End = fn(&mut Browser);
+        let ends: [End; 4] = [
+            |browser| browser.login.window_closed(SECOND),
+            |browser| assert!(!browser.end("/login", LoadOutcome::Failed(LoadFailure::TimedOut))),
+            |browser| assert!(!browser.end("/login", LoadOutcome::Cancelled)),
+            // Somebody else has logged in there meanwhile, as far as anybody knows.
+            |browser| {
+                browser.request("/projects");
+                browser.end("/projects", LoadOutcome::Responded(Some(200)));
+            },
+        ];
+        for end in ends {
+            let mut browser = Browser::saved();
+            browser.wait_in(MAIN);
+            browser.turn_to(SECOND).start("/login");
+            assert_eq!(browser.credentials_for(), None);
+            assert!(!browser.login.take_vault_request());
+            end(&mut browser);
+            assert_eq!(browser.credentials_for(), Some((MAIN.into(), credentials())));
+            browser.assert_latch(Some(MAIN));
+        }
+        // Another page doesn't matter.
+        let mut browser = Browser::saved();
+        browser.wait_in(MAIN);
+        browser.turn_to(SECOND).start("/projects");
+        assert_eq!(browser.credentials_for(), Some((MAIN.into(), credentials())));
+    }
+
+    #[test]
+    fn leaving_a_login_page_before_it_is_ready_lets_the_others_go_on() {
+        let mut browser = Browser::saved();
+        browser.wait_in(MAIN);
+        browser.turn_to(SECOND).start("/login");
+        browser.end("/login", LoadOutcome::Responded(Some(200)));
+        assert!(browser.login.windows[SECOND].page_pending);
+        assert_eq!(browser.credentials_for(), None, "held back");
+        assert!(!browser.login.take_vault_request());
+
+        // Loading the login page again changes nothing.
+        browser.start("/login");
+        assert!(!browser.login.take_vault_request());
+        browser.end("/login", LoadOutcome::Responded(Some(200)));
+        assert!(!browser.login.take_vault_request());
+
+        // The new page doesn't have to arrive for that.
+        browser.start("/projects");
+        assert!(!browser.login.windows[SECOND].page_pending);
+        assert_eq!(browser.credentials_for(), Some((MAIN.into(), credentials())));
+        browser.assert_latch(Some(MAIN));
+
+        // Nobody waits any more, so further navigations don't ask the vault.
+        browser.start("/releases");
+        assert!(!browser.login.take_vault_request());
+    }
+
+    #[test]
+    fn the_latch_is_released_however_the_attempt_ends() {
+        type End = fn(&mut Browser);
+        let ends: [(End, Suppression); 6] = [
+            (|browser| browser.login.window_closed(SECOND), Suppression::Aborted),
+            (|browser| browser.login.form_missing(SECOND), Suppression::FormChanged),
+            (|browser| assert!(browser.get("/projects", &[], 200).is_none()), Suppression::Aborted),
+            (|browser| assert!(!browser.post("/login", &[], 401)), Suppression::Rejected),
+            (
+                |browser| {
+                    browser.send("/login", &credentials());
+                    browser.end("/login", LoadOutcome::Failed(LoadFailure::Offline));
+                },
+                Suppression::Aborted,
+            ),
+            (|browser| browser.login.abandon(), Suppression::Aborted),
+        ];
+        for (end, reason) in ends {
+            let mut browser = Browser::saved();
+            assert!(browser.turn_to(MAIN).login_page().is_some());
+            browser.post("/login", &["/projects"], 200);
+            assert!(browser.turn_to(SECOND).login_page().is_some());
+            browser.assert_latch(Some(SECOND));
+            end(&mut browser);
+            browser.assert_latch(None);
+            // Repeating a wrong password elsewhere would lock the user out just the same.
+            for window in [MAIN, THIRD] {
+                browser.turn_to(window).assert_suppressed(reason);
+            }
+            // Signing in by hand, in whichever window, allows the next attempt.
+            assert!(browser.turn_to(THIRD).post("/login", &["/"], 200));
+            assert!(browser.login.take_refreshes().contains(&MAIN.to_owned()));
+            browser.turn_to(MAIN).get("/login", &["/"], 200);
+            assert_eq!(browser.login_page(), Some(credentials()));
+            browser.assert_latch(Some(MAIN));
+        }
+    }
+
+    #[test]
+    fn a_closed_window_leaves_the_vaults_answer_to_the_next_one() {
+        let mut browser = Browser::saved();
+        browser.wait_in(MAIN);
+        browser.wait_in(SECOND);
+        browser.login.window_closed(MAIN);
+        assert_eq!(browser.credentials_for(), Some((SECOND.into(), credentials())));
+
+        let mut browser = Browser::saved();
+        browser.wait_in(MAIN);
+        browser.login.window_closed(MAIN);
+        assert_eq!(browser.credentials_for(), None);
+        assert_eq!(browser.login.state(), State::Armed, "nothing was tried");
+        // Closing another one doesn't disturb an attempt or an offer.
+        assert!(browser.turn_to(SECOND).login_page().is_some());
+        browser.login.window_closed(THIRD);
+        browser.assert_latch(Some(SECOND));
+        browser.post_as(&changed(), "/login", &["/"], 200);
+        browser.login.window_closed(MAIN);
+        assert_eq!(browser.login.pending_offer(), PendingSaveOffer::Update);
+    }
+
+    /// Whatever they show by then, none of them signs in by itself after that.
+    #[test]
+    fn a_login_refreshes_the_other_login_pages_and_nothing_else() {
+        let mut browser = Browser::new(HTTPS, None);
+        browser.turn_to(SECOND).login_page();
+        browser.turn_to(THIRD).get("/projects", &[], 200);
+        browser.turn_to("main-4").get("https://evil.example/login", &[], 200);
+        // This one got its answer before the login, but reports it only afterwards.
+        browser.turn_to("main-5").start("/login");
+        assert!(browser.turn_to(MAIN).post("/login", &["/"], 200));
+        browser.vault = Ok(Some(credentials()));
+        assert_eq!(browser.login.take_refreshes(), [SECOND]);
+        browser.turn_to("main-5").end("/login", LoadOutcome::Responded(Some(200)));
+        assert_eq!(browser.login.take_refreshes(), ["main-5"]);
+        assert_eq!(browser.ready(), None);
+
+        for window in [SECOND, "main-5"] {
+            // The server insists on a login nevertheless. That must not go on for ever.
+            assert_eq!(browser.turn_to(window).get("/login", &[], 200), None);
+            assert!(browser.login.take_refreshes().is_empty());
+        }
+        browser.assert_latch(None);
+        // Usually it leads on, and the next expired session is an ordinary one.
+        assert_eq!(browser.turn_to(SECOND).get("/login", &["/"], 200), None);
+        assert_eq!(browser.login_page(), Some(credentials()));
+    }
+
+    #[test]
+    fn a_login_by_hand_beside_an_attempt_keeps_the_latch() {
+        let mut browser = Browser::saved();
+        assert!(browser.turn_to(MAIN).login_page().is_some());
+        browser.send("/login", &credentials());
+        browser.turn_to(SECOND).login_page();
+        assert!(browser.post("/login", &["/"], 200));
+        browser.assert_latch(Some(MAIN));
+        assert_eq!(browser.turn_to(THIRD).login_page(), None, "one attempt at a time");
+        browser.turn_to(MAIN).request("/projects");
+        assert!(browser.end("/projects", LoadOutcome::Responded(Some(200))));
+        browser.assert_latch(None);
+        assert_eq!(browser.login.state(), State::Armed);
+    }
+
+    #[test]
+    fn a_logout_in_one_window_counts_in_all_of_them() {
+        let mut browser = Browser::saved();
+        // Companion is signing in elsewhere, and the user has done so in a third window.
+        assert!(browser.turn_to(MAIN).login_page().is_some());
+        browser.send("/login", &credentials());
+        browser.turn_to(THIRD).send("/login", &changed());
+
+        browser.turn_to(SECOND).start("/logout");
+        let target = browser.url("/logout");
+        let elsewhere = Url::parse("https://evil.example/logout").unwrap();
+        let origin = browser.origin.clone();
+        assert!(!browser.login.submitted(SECOND, origin.as_ref(), &elsewhere));
+        assert!(!browser.login.is_paused());
+        assert!(browser.login.submitted(SECOND, origin.as_ref(), &target));
+        browser.assert_latch(None);
+        assert!(browser.login.is_paused() && browser.holds_nothing());
+
+        // What the others still report can't end the pause.
+        for window in [MAIN, THIRD] {
+            browser.turn_to(window);
+            assert!(!browser.end("/projects", LoadOutcome::Responded(Some(200))));
+            assert!(browser.login.is_paused());
+        }
+        browser.turn_to(SECOND).request("/login");
+        browser.end("/login", LoadOutcome::Responded(Some(200)));
+        assert_eq!(browser.ready(), None);
+        for window in [MAIN, SECOND, THIRD] {
+            browser.turn_to(window).assert_suppressed(Suppression::LoggedOut);
+        }
+    }
+
+    #[test]
+    fn a_refresh_leads_to_the_page_that_the_login_was_for() {
+        let origin = InstallOrigin::parse(HTTPS).unwrap();
+        let after = |shown: &str| {
+            let next = page_after_login(&origin, &Url::parse(shown).unwrap());
+            next.map(|url| url.to_string())
+        };
+        for (next, expected) in [
+            ("%2Fprojects%2F5%3Ftab%3Dfiles", "https://cc.example/projects/5?tab=files"),
+            ("%2F", "https://cc.example/"),
+        ] {
+            assert_eq!(after(&format!("https://cc.example/login?next={next}")).as_deref(), Some(expected));
+        }
+        // CreatorCrate refuses the same ones after a login.
+        for next in [
+            "", "projects", "%2F%2Fevil.example%2F", "%2F%5Cevil.example", "https%3A%2F%2Fevil.example%2F",
+            "%2Flogin", "%2Flogin%3Fnext%3D%252F", "%2Flogout", "%2Fa%0Ab", "%2F%09%2Fevil.example",
+        ] {
+            let page = format!("https://cc.example/login?next={next}");
+            assert_eq!(after(&format!("{page}#a")), Some(page));
+        }
+        assert_eq!(after("https://cc.example/login#a").as_deref(), Some("https://cc.example/login"));
+        for other in ["https://cc.example/projects", "https://evil.example/login", "http://cc.example/login"] {
+            assert_eq!(after(other), None, "{other}");
+        }
     }
 }

@@ -1,8 +1,9 @@
 //! Window management and the connection to the configured server.
 //!
-//! Either `main` or `setup` is visible, never both, next to any number of windows of Social
-//! Poster, which `social::window` manages. `main` is only hidden during recovery,
-//! because closing its WebView would end CreatorCrate's session cookies. It is replaced when
+//! Either CreatorCrate or `setup` is visible, never both, next to any number of windows of Social
+//! Poster, which `social::window` manages. CreatorCrate can have several windows, see [`windows`].
+//! What is said about `main` holds for each of them. They are only hidden during recovery,
+//! because closing the last WebView would end CreatorCrate's session cookies. They are replaced when
 //! the install URL changes.
 //!
 //! A launch for a link opens neither of them. `lifecycle` keeps Companion running until the link
@@ -15,16 +16,17 @@
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
 mod saved_login;
+mod windows;
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::webview::NewWindowResponse;
 use tauri::{
     AppHandle, ExitRequestApi, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    WebviewWindowBuilder,
 };
 use tokio::sync::oneshot;
 
@@ -40,7 +42,7 @@ use crate::detached;
 use crate::diagnostics::note;
 use crate::dispatch;
 use crate::external_links::{ExternalLink, ExternalLinks};
-use crate::guard::{self, MAIN, SETUP};
+use crate::guard::{self, SETUP};
 use crate::lifecycle::{Lifecycle, Verdict, Work};
 use crate::local_settings::{HandlerView, LocalSettings, Task};
 use crate::login::{self, SavedLogin};
@@ -50,7 +52,7 @@ use crate::open_locally::handler::HandlerStatus;
 use crate::open_locally::request::LinkError;
 use crate::origin::InstallOrigin;
 use crate::paths::Paths;
-use crate::platform::{self, Event};
+use crate::platform::{self, Event, Shortcut};
 use crate::reset::{self, Leftover, SignOut, VaultTarget};
 use crate::settings_entry::{Message, Request, SavedLoginAction, SettingsEntry};
 use crate::social::poster::SocialPoster;
@@ -61,6 +63,8 @@ use saved_login::Notifier;
 pub use saved_login::SavedLoginView;
 #[cfg(test)]
 pub use saved_login::{SavedLoginError, SavedLoginSnapshot};
+use windows::popup::Popup;
+use windows::{Mains, open_main_window};
 
 pub const TITLE: &str = "CreatorCrate Companion";
 /// A host that drops packets can keep the WebView waiting for minutes.
@@ -72,6 +76,9 @@ const SLOW_LOAD: Duration = Duration::from_secs(2);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For Social Poster to tell the server that its sessions are cancelled, and to close files.
 const SOCIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tells whether the page wants an answer before anything else. The page may lie, but that only decides
+/// whether Ctrl+N works in it.
+const HAS_QUESTION: &str = "document.querySelector('dialog:modal') !== null";
 
 pub struct Shell {
     paths: Paths,
@@ -103,8 +110,7 @@ struct State {
     reset_targets: Vec<VaultTarget>,
     /// See [`reset::Unfinished`]. As long as this is so, that reset can't finish.
     marker_unusable: bool,
-    /// The origin `main` was created for. Its script can't be changed afterwards.
-    main_origin: Option<InstallOrigin>,
+    mains: Mains,
     /// How many connection attempts there have been.
     attempts: u64,
     link_failure: Option<LinkFailure>,
@@ -135,9 +141,9 @@ enum Phase {
 struct Pending {
     /// Tells it from every other attempt, see [`State::attempts`].
     id: u64,
-    /// `main` has been told to load the server for this attempt. What it reports before that
-    /// belongs to an older one.
-    loading: bool,
+    /// The window that has been told to load the server for this attempt. What it reports before
+    /// that belongs to an older one, and what the others report has nothing to do with it.
+    window: Option<String>,
     /// Dropping it abandons the attempt.
     sender: oneshot::Sender<Result<(), LoadFailure>>,
 }
@@ -318,7 +324,7 @@ impl Shell {
                 pause_noted,
                 reset_targets,
                 marker_unusable,
-                main_origin: None,
+                mains: Mains::default(),
                 attempts: 0,
                 link_failure: None,
                 link_failures: 0,
@@ -520,7 +526,7 @@ impl Shell {
         let id = state.attempts;
         state.phase = Phase::Connecting(Pending {
             id,
-            loading: false,
+            window: None,
             sender,
         });
         // The window may be a new one, which numbers its navigations from the start.
@@ -534,22 +540,24 @@ impl Shell {
         })
     }
 
-    /// Returns whether `main` may load the server for the attempt `id`. If not, that attempt is
-    /// over, even if another one is under way.
-    fn begin_loading(&self, id: u64) -> bool {
-        match &mut self.state().phase {
-            Phase::Connecting(pending) if pending.id == id => {
-                pending.loading = true;
-                true
-            }
-            _ => false,
+    /// Returns the window that has to load the server for the attempt `id`, which may not exist yet.
+    /// If there is none, that attempt is over, even if another one is under way.
+    fn begin_loading(&self, id: u64) -> Option<String> {
+        let state = &mut *self.state();
+        let Phase::Connecting(pending) = &mut state.phase else {
+            return None;
+        };
+        if pending.id != id {
+            return None;
         }
+        pending.window = state.mains.to_connect();
+        pending.window.clone()
     }
 
-    /// The attempt that `main` is loading the server for.
-    fn loading(&self) -> Option<u64> {
+    /// The attempt that a window is loading the server for, and that window.
+    fn loading(&self) -> Option<(u64, String)> {
         match &self.state().phase {
-            Phase::Connecting(pending) if pending.loading => Some(pending.id),
+            Phase::Connecting(pending) => Some((pending.id, pending.window.clone()?)),
             _ => None,
         }
     }
@@ -582,6 +590,9 @@ impl Shell {
             Err(failure) => state.recover(failure),
         };
         if let Phase::Connecting(pending) = before {
+            if let Some(window) = &pending.window {
+                state.mains.set_failed(window, result.is_err());
+            }
             let _ = pending.sender.send(result);
         }
         drop(state);
@@ -589,19 +600,25 @@ impl Shell {
         true
     }
 
-    /// CreatorCrate is shown and a page has loaded or failed. Returns whether recovery begins.
-    fn load_ended_while_connected(&self, url: Option<&Url>, outcome: LoadOutcome) -> bool {
+    /// A page in `window` has loaded or failed, which isn't about a connection attempt. Returns
+    /// whether recovery begins, for all windows: they show the same server.
+    fn load_ended(&self, window: &str, url: Option<&Url>, outcome: LoadOutcome) -> bool {
         let mut state = self.state();
-        if !matches!(state.phase, Phase::Connected) {
-            return false;
-        }
         let on_configured_host = match (&state.origin, url) {
             (Some(origin), Some(url)) => origin.same_host(url),
             _ => true,
         };
         let Reaction::Fail(failure) = react_while_connected(outcome, on_configured_host) else {
+            if matches!(outcome, LoadOutcome::Responded(_)) {
+                state.mains.set_failed(window, false);
+            }
             return false;
         };
+        // Also if another one has begun recovery already, which hides this one with the others.
+        state.mains.set_failed(window, true);
+        if !matches!(state.phase, Phase::Connected) {
+            return false;
+        }
         state.recover(failure);
         drop(state);
         self.saved_login_changed();
@@ -708,6 +725,19 @@ impl Shell {
         activations.restart();
         true
     }
+
+    /// The window `label` of CreatorCrate is gone. Returns whether the caller has to call
+    /// [`read_vault`], because another login page only waited for the one in that window.
+    fn main_closed(&self, label: &str) -> bool {
+        let last = {
+            let mains = &mut self.state().mains;
+            mains.closed(label);
+            mains.latest().is_none()
+        };
+        // After the last one, nothing waits for the vault. Nobody could answer an offer any more, and
+        // Social Poster may keep Companion running for hours.
+        self.update_login(|login, _| if last { login.abandon() } else { login.window_closed(label) }).1
+    }
 }
 
 impl State {
@@ -749,10 +779,15 @@ pub fn start(app: &AppHandle, arguments: &[String]) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Opens the window that an ordinary launch leads to. `work` ends once there is one. Must run on
-/// the main thread, outside of WebView event handlers.
+/// Opens the window that an ordinary launch leads to, or brings the one forward that has opened
+/// meanwhile. `work` ends once there is one. Must run on the main thread, outside of WebView event
+/// handlers.
 fn show_home(app: &AppHandle, work: Work) -> tauri::Result<()> {
     let shell = app.state::<Shell>();
+    if let Some(window) = visible_window(app) {
+        bring_forward(&window);
+        return Ok(());
+    }
     // `closing` abandons an attempt together with its window. This is for a window that is gone
     // without that. An attempt that isn't loading yet still gets its window.
     if shell.loading().is_some() && !has_main_or_setup(app) {
@@ -769,7 +804,7 @@ fn show_home(app: &AppHandle, work: Work) -> tauri::Result<()> {
             if app.get_webview_window(SETUP).is_none() {
                 open_setup(app)?;
             }
-            switch_to(app, SETUP);
+            show_setup(app);
         }
         Home::Soon => {}
     }
@@ -800,11 +835,14 @@ async fn finish_connecting(
         update_login(app, |login, _| login.want_vault());
     }
 
-    close_outdated_main(app, &origin).await;
+    close_outdated_mains(app, &origin).await;
     on_main_thread(app, move |app| {
         // The user or a reset may have ended the attempt since. A reset closes `main` on this
         // thread, so it also catches a window that is being created right now.
-        if app.state::<Shell>().begin_loading(id) && load_main(app, &origin).is_err() {
+        if let Some(label) = app.state::<Shell>().begin_loading(id)
+            && let Err(error) = load_main(app, &label, &origin)
+        {
+            note(format_args!("{label} couldn't be opened: {error}"));
             settle(app, id, Err(LoadFailure::Unexpected));
             show_current(app);
         }
@@ -814,8 +852,9 @@ async fn finish_connecting(
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(SLOW_LOAD).await;
         on_main_thread(&slow, move |app| {
-            if app.state::<Shell>().loading() == Some(id)
-                && let Some(main) = app.get_webview_window(MAIN)
+            if let Some((loading, label)) = app.state::<Shell>().loading()
+                && loading == id
+                && let Some(main) = app.get_webview_window(&label)
             {
                 chrome::server::stop_waiting(&main);
             }
@@ -848,8 +887,12 @@ async fn finish_connecting(
 /// The page could otherwise still arrive in the hidden window. Does nothing if CreatorCrate is
 /// open after all, or if the user has already tried again.
 fn stop_hidden_load(app: &AppHandle) {
-    let idle = matches!(app.state::<Shell>().state().phase, Phase::Idle);
-    if idle && let Some(main) = app.get_webview_window(MAIN) {
+    let failed = {
+        let state = &*app.state::<Shell>();
+        let state = state.state();
+        if matches!(state.phase, Phase::Idle) { state.mains.failed() } else { Vec::new() }
+    };
+    for main in failed.iter().filter_map(|label| app.get_webview_window(label)) {
         let _ = main.with_webview(|webview| platform::stop_loading(&webview));
     }
 }
@@ -870,31 +913,82 @@ pub async fn reset(app: &AppHandle) -> Result<(), ResetError> {
     finish_reset(app, reset::PATIENCE).await
 }
 
-/// Resets because the user confirmed it in Companion Settings in `main`.
-async fn reset_from_main(app: &AppHandle, origin: &InstallOrigin) {
-    // `setup` shows an unfinished reset, and a running one needs no second answer.
-    if let Err(error @ ResetError::NotStarted) = reset(app).await
-        && let Some(main) = app.get_webview_window(MAIN)
-    {
-        let entry = &app.state::<Shell>().settings_entry;
-        let message = Message::ResetFailed {
-            message: error.message(),
-        };
-        let _ = main.eval(entry.message_script(origin, &message));
+/// Tells the page in the window `label` if it still belongs to `origin`.
+fn tell(app: &AppHandle, label: &str, origin: &InstallOrigin, message: &Message) {
+    if let Some(main) = app.get_webview_window(label) {
+        let _ = main.eval(app.state::<Shell>().settings_entry.message_script(origin, message));
     }
 }
 
-/// Does what the user asked for in Companion Settings in `main`, without making the caller,
-/// other links or other sections wait. The page then shows the result.
-fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
+/// Tells all windows what has changed, and the one that has asked for it, `label`, how that went. That
+/// comes last, because its page then says so.
+fn tell_everyone(app: &AppHandle, label: Option<&str>, origin: &InstallOrigin, message: Message) {
+    for (label, message) in addressed(app.state::<Shell>().mains(), label, message) {
+        tell(app, &label, origin, &message);
+    }
+}
+
+/// What each of the windows `mains` hears of `message`, in this order.
+fn addressed(
+    mains: Vec<String>,
+    asker: Option<&str>,
+    message: Message,
+) -> Vec<(String, Message)> {
+    let others = mains.into_iter().filter(|label| Some(label.as_str()) != asker);
+    let mut told: Vec<_> =
+        others.filter_map(|label| Some((label, message.for_others()?))).collect();
+    told.extend(asker.map(|asker| (asker.to_owned(), message)));
+    told
+}
+
+/// Does `task` in Companion Settings and shows the section in all windows. It is locked for that long, so
+/// that none of them gets to see an older state last. May block.
+fn perform(app: &AppHandle, label: Option<&str>, origin: &InstallOrigin, task: Task) {
+    let shell = app.state::<Shell>();
+    let open_locally = app.state::<OpenLocally>();
+    let trust = app.state::<Arc<TrustStore>>();
+    shell.local_settings.perform(origin, &open_locally, &trust, task, |message| {
+        tell_everyone(app, label, origin, message);
+    });
+}
+
+/// Something in a section of Companion Settings has changed without them. `task` reads it again. May be
+/// called on any thread, and while that section is locked.
+pub fn section_changed(app: &AppHandle, task: Task) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let origin = {
+            let shell = app.state::<Shell>();
+            let state = shell.state();
+            state.origin.clone().filter(|_| state.mains.latest().is_some())
+        };
+        if let Some(origin) = origin {
+            perform(&app, None, &origin, task);
+        }
+    });
+}
+
+/// Resets because the user confirmed it in Companion Settings in the window `label`.
+async fn reset_from_main(app: &AppHandle, label: &str, origin: &InstallOrigin) {
+    // `setup` shows an unfinished reset, and a running one needs no second answer.
+    if let Err(error @ ResetError::NotStarted) = reset(app).await {
+        tell(app, label, origin, &Message::ResetFailed { message: error.message() });
+    }
+}
+
+/// Does what the user asked for in Companion Settings in the window `label`, without making the
+/// caller, other links or other sections wait. The page then shows the result.
+fn follow_request(app: &AppHandle, label: &str, origin: InstallOrigin, request: Request) {
+    let (own_app, own_label) = (app.clone(), label.to_owned());
     let tasks = match request {
         Request::Reset => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move { reset_from_main(&app, &origin).await });
+            tauri::async_runtime::spawn(async move {
+                reset_from_main(&own_app, &own_label, &origin).await;
+            });
             return;
         }
         Request::SavedLogin(action) => {
-            follow_login_request(app, action);
+            follow_login_request(app, own_label, action);
             return;
         }
         Request::Refresh => {
@@ -902,7 +996,7 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
                 // The user may have unlocked it since, or deleted the login there.
                 update_login(app, |login, _| login.want_vault());
             }
-            show_saved_login(app, None);
+            show_saved_login_in(app, own_label, None);
             vec![
                 Task::Handler(None),
                 Task::Mappings(None),
@@ -912,38 +1006,29 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
         }
         Request::Change(task) => vec![task],
         Request::Detached(request) => {
-            on_main_thread(app, move |app| detached::follow(app, request));
+            on_main_thread(app, move |app| detached::follow(app, &own_label, request));
             return;
         }
         Request::Window(action) => {
             // Moving or closing a window inside of its WebView's event handler isn't allowed.
             on_main_thread(app, move |app| {
-                if let Some(main) = app.get_webview_window(MAIN)
+                if let Some(main) = app.get_webview_window(&own_label)
                     && let Err(error) = chrome::actions::perform(&main, action)
                 {
-                    note(format_args!("window: {action:?} failed: {error:?}"));
+                    note(format_args!("{own_label}: {action:?} failed: {error:?}"));
                 }
             });
             return;
         }
     };
     for task in tasks {
-        let (app, origin) = (app.clone(), origin.clone());
-        tauri::async_runtime::spawn_blocking(move || {
-            let shell = app.state::<Shell>();
-            let open_locally = app.state::<OpenLocally>();
-            let trust = app.state::<Arc<TrustStore>>();
-            shell.local_settings.perform(&origin, &open_locally, &trust, task, |message| {
-                if let Some(main) = app.get_webview_window(MAIN) {
-                    let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
-                }
-            });
-        });
+        let (app, label, origin) = (app.clone(), label.to_owned(), origin.clone());
+        tauri::async_runtime::spawn_blocking(move || perform(&app, Some(&label), &origin, task));
     }
 }
 
-/// The user has decided something about their saved login in `main`.
-fn follow_login_request(app: &AppHandle, action: SavedLoginAction) {
+/// The user has decided something about their saved login in the window `label`.
+fn follow_login_request(app: &AppHandle, label: String, action: SavedLoginAction) {
     // Before anything can replace what they saw.
     let answer = app.state::<Shell>().answer(action);
     let app = app.clone();
@@ -952,51 +1037,56 @@ fn follow_login_request(app: &AppHandle, action: SavedLoginAction) {
         if let Err(error) = result {
             note(format_args!("saved login: {action:?} failed: {error:?}"));
         }
-        show_saved_login(&app, Some(ActionResult::new(action, result)));
+        show_saved_login_in(&app, label, Some(ActionResult::new(action, result)));
     });
 }
 
-/// Tells the page in `main` whether a login is or could be saved, as it is when this runs on
-/// the main thread. So the latest call always shows the latest state.
-pub fn show_saved_login(app: &AppHandle, result: Option<ActionResult>) {
+/// The same as [`show_saved_login_in`], for all windows. So a question that was answered in one of them
+/// goes away in the others.
+pub fn show_saved_login(app: &AppHandle) {
     on_main_thread(app, |app| {
-        let shell = app.state::<Shell>();
-        let Some(main) = app.get_webview_window(MAIN) else {
-            return;
-        };
-        if let Some((origin, snapshot)) = shell.saved_login_for_main(main.url().ok().as_ref()) {
-            let message = Message::SavedLogin(SavedLoginView { snapshot, result });
-            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+        for label in app.state::<Shell>().mains() {
+            tell_saved_login(app, &label, None);
         }
     });
 }
 
-/// Tells the page in `main` whether the window is maximized, as it is when this runs on the main
-/// thread. May be called inside of window events.
-fn show_window_state(app: &AppHandle) {
-    on_main_thread(app, |app| {
-        let shell = app.state::<Shell>();
-        let Some(origin) = shell.state().origin.clone() else {
-            return;
-        };
-        if let Some(main) = app.get_webview_window(MAIN) {
-            let maximized = chrome::server::is_maximized(&main);
-            let message = Message::WindowState { maximized };
-            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
-        }
-    });
+/// Tells the page in the window `label` whether a login is or could be saved, as it is when this runs
+/// on the main thread. So the latest call always shows the latest state.
+fn show_saved_login_in(app: &AppHandle, label: String, result: Option<ActionResult>) {
+    on_main_thread(app, move |app| tell_saved_login(app, &label, result));
 }
 
-/// Tells the page in `main` whether one of its dialogs gets a window. May be called while that is
-/// being created.
-pub fn answer_detached(app: &AppHandle, message: Message) {
+/// Must run on the main thread. A second turn of it could put an older message behind a newer one.
+fn tell_saved_login(app: &AppHandle, label: &str, result: Option<ActionResult>) {
+    let document = app.get_webview_window(label).and_then(|main| main.url().ok());
+    let shown = app.state::<Shell>().saved_login_for_main(document.as_ref());
+    if let Some((origin, snapshot)) = shown {
+        tell(app, label, &origin, &Message::SavedLogin(SavedLoginView { snapshot, result }));
+    }
+}
+
+/// Tells the page in the window `label` whether that is maximized, as it is when this runs on the
+/// main thread. May be called inside of window events.
+fn show_window_state(app: &AppHandle, label: &str) {
+    let label = label.to_owned();
     on_main_thread(app, move |app| {
-        let shell = app.state::<Shell>();
-        let Some(origin) = shell.state().origin.clone() else {
-            return;
-        };
-        if let Some(main) = app.get_webview_window(MAIN) {
-            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+        let origin = app.state::<Shell>().state().origin.clone();
+        if let (Some(origin), Some(main)) = (origin, app.get_webview_window(&label)) {
+            let maximized = chrome::server::is_maximized(&main);
+            tell(app, &label, &origin, &Message::WindowState { maximized });
+        }
+    });
+}
+
+/// Tells the page in the window `label` whether one of its dialogs gets a window. May be called while
+/// that is being created.
+pub fn answer_detached(app: &AppHandle, label: &str, message: Message) {
+    let label = label.to_owned();
+    on_main_thread(app, move |app| {
+        let origin = app.state::<Shell>().state().origin.clone();
+        if let Some(origin) = origin {
+            tell(app, &label, &origin, &message);
         }
     });
 }
@@ -1013,10 +1103,11 @@ pub fn tell_dialog(app: &AppHandle, label: &str, message: Message) {
     });
 }
 
-/// What a window with one of the page's dialogs asks for. Every other navigation of it is refused
-/// anyway. Runs inside of a WebView event handler.
-pub fn takes_over_from_dialog(app: &AppHandle, label: &str, target: &Url) -> bool {
-    let Some(request) = app.state::<Shell>().settings_entry.dialog_request(label, target) else {
+/// What the window `label` with one of the dialogs of the window `parent` asks for. Every other
+/// navigation of it is refused anyway. Runs inside of a WebView event handler.
+pub fn takes_over_from_dialog(app: &AppHandle, label: &str, parent: &str, target: &Url) -> bool {
+    let shell = app.state::<Shell>();
+    let Some(request) = shell.settings_entry.dialog_request(label, parent, target) else {
         return false;
     };
     match request {
@@ -1034,12 +1125,15 @@ pub fn main_profile(app: &AppHandle) -> PathBuf {
     app.state::<Shell>().paths.main_profile()
 }
 
-/// `main` shows another page, see [`Event::Shown`]. May run inside a WebView event handler.
-fn page_shown(app: &AppHandle, document: Option<&Url>, status: Option<u16>) {
+/// The window `label` shows another page, see [`Event::Shown`]. May run inside a WebView event handler.
+fn page_shown(app: &AppHandle, label: &str, document: Option<&Url>, status: Option<u16>) {
     let origin = app.state::<Shell>().state().origin.clone();
-    detached::document_shown(app, origin.as_ref(), document);
+    detached::document_shown(app, label, origin.as_ref(), document);
     let page = page_with_header(origin.as_ref(), document, status);
-    if let Some(main) = app.get_webview_window(MAIN) {
+    let ordinary = page == Some(Page::App) && status.is_none_or(|status| status < 400);
+    app.state::<Shell>().state().mains.page_shown(label, document, ordinary);
+    windows::show_title(app, label);
+    if let Some(main) = app.get_webview_window(label) {
         chrome::server::page_shown(&main, page);
         on_main_thread(app, move |_| chrome::server::update_title_bar(&main));
     }
@@ -1128,7 +1222,8 @@ fn report_link_failure(app: &AppHandle, notice: Notice, external: bool) {
 fn show_link_failure(app: &AppHandle) {
     on_main_thread(app, |app| {
         let shell = app.state::<Shell>();
-        let main = app.get_webview_window(MAIN);
+        let origin = shell.state().origin.clone();
+        let main = origin.and_then(|origin| main_on(app, &origin));
         let document = main.as_ref().and_then(|main| main.url().ok());
         match (main, shell.link_failure_for_main(document.as_ref())) {
             (Some(main), Some((origin, notice, external))) => {
@@ -1151,12 +1246,14 @@ fn show_link_failure(app: &AppHandle) {
     });
 }
 
-/// Asks the server to end the session of the page shown in `main`.
+/// The window that was used last, of those that show a page of `origin`.
+fn main_on(app: &AppHandle, origin: &InstallOrigin) -> Option<WebviewWindow> {
+    mains(app).into_iter().find(|main| main.url().is_ok_and(|url| origin.is_origin_of(&url)))
+}
+
+/// Asks the server to end the session, which all windows share, from the page shown in one of them.
 async fn sign_out(app: &AppHandle, origin: &InstallOrigin) -> SignOut {
-    let main = app
-        .get_webview_window(MAIN)
-        .filter(|main| main.url().is_ok_and(|url| origin.is_origin_of(&url)));
-    let Some(main) = main else {
+    let Some(main) = main_on(app, origin) else {
         return SignOut::NotConnected;
     };
     let (sender, answer) = oneshot::channel();
@@ -1188,10 +1285,8 @@ async fn finish_reset(app: &AppHandle, patience: Duration) -> Result<(), ResetEr
     let social_poster = stopped.await.unwrap_or(false);
     note(format_args!("reset: Social Poster stopped: {social_poster}"));
 
-    let mut session_ended = close_window(app, MAIN).await;
-    if session_ended {
-        shell.state().main_origin = None;
-    }
+    // As long as one of them exists, the profile is in use.
+    let mut session_ended = windows::close(app, windows::uses_main_profile).await;
 
     let (sender, forgotten) = oneshot::channel();
     on_main_thread(app, move |_| {
@@ -1242,36 +1337,11 @@ fn show_reset_progress(app: &AppHandle) {
         return;
     }
     match open_setup(app) {
-        Ok(()) => switch_to(app, SETUP),
+        Ok(()) => show_setup(app),
         // Companion ends when the reset does. If something is left behind, the next launch
         // continues it.
         Err(_) => note(format_args!("the progress of the reset can't be shown")),
     }
-}
-
-/// Closes a window without asking [`closing`] and waits until its label is free. Returns
-/// whether it is gone.
-async fn close_window(app: &AppHandle, label: &'static str) -> bool {
-    let (sender, closed) = oneshot::channel();
-    on_main_thread(app, move |app| {
-        let Some(window) = app.get_webview_window(label) else {
-            let _ = sender.send(());
-            return;
-        };
-        let sender = Mutex::new(Some(sender));
-        window.on_window_event(move |event| {
-            if matches!(event, WindowEvent::Destroyed)
-                && let Some(sender) = sender.lock().unwrap().take()
-            {
-                let _ = sender.send(());
-            }
-        });
-        let _ = window.destroy();
-    });
-    matches!(
-        tokio::time::timeout(CLOSE_TIMEOUT, closed).await,
-        Ok(Ok(()))
-    )
 }
 
 /// Handles a second launch of Companion. The single-instance plugin calls this on the main thread
@@ -1307,9 +1377,15 @@ fn reopen(app: &AppHandle, arriving: Work) {
     });
 }
 
+/// The windows of CreatorCrate, also hidden ones. The one that was used last comes first.
+fn mains(app: &AppHandle) -> Vec<WebviewWindow> {
+    let labels = app.state::<Shell>().mains();
+    labels.iter().filter_map(|label| app.get_webview_window(label)).collect()
+}
+
 /// Whether one of them exists, even if it is hidden.
 fn has_main_or_setup(app: &AppHandle) -> bool {
-    [MAIN, SETUP].iter().any(|label| app.get_webview_window(label).is_some())
+    app.get_webview_window(SETUP).is_some() || !mains(app).is_empty()
 }
 
 /// Whether `main` or `setup` is there for the user. Without `setup`, a hidden `main` is only a
@@ -1328,14 +1404,17 @@ fn has_window(app: &AppHandle) -> bool {
 
 /// See [`is_open`].
 fn counts_as_open(label: &str, is_visible: impl FnOnce() -> bool) -> bool {
-    label != MAIN || is_visible()
+    !guard::is_main_label(label) || is_visible()
 }
 
+/// Of several windows of CreatorCrate the one that was used last.
 fn visible_window(app: &AppHandle) -> Option<WebviewWindow> {
-    [MAIN, SETUP]
-        .into_iter()
-        .filter_map(|label| app.get_webview_window(label))
-        .find(|window| window.is_visible().unwrap_or(false))
+    let is_visible = |label: &str| {
+        let window = app.get_webview_window(label);
+        window.is_some_and(|window| window.is_visible().unwrap_or(false))
+    };
+    let label = windows::in_use(app.state::<Shell>().mains(), is_visible)?;
+    app.get_webview_window(&label)
 }
 
 fn bring_forward(window: &WebviewWindow) {
@@ -1351,36 +1430,64 @@ pub fn call_attention(window: &WebviewWindow) {
     let _ = window.request_user_attention(Some(UserAttentionType::Informational));
 }
 
-/// Shows the window `label` in place of the other one, so that there is never more than one
-/// on screen.
-fn switch_to(app: &AppHandle, label: &str) {
-    let other = if label == MAIN { SETUP } else { MAIN };
-    if other == MAIN {
-        detached::close_all(app);
+/// Shows `setup` in place of CreatorCrate.
+fn show_setup(app: &AppHandle) {
+    detached::close_all(app);
+    // The one in front last. Otherwise the system would turn to each of the others in between, as if
+    // the user had used them.
+    for main in mains(app).iter().rev() {
+        let _ = main.hide();
     }
-    if let Some(other) = app.get_webview_window(other) {
-        let _ = other.hide();
-    }
-    if let Some(window) = app.get_webview_window(label) {
-        bring_forward(&window);
+    if let Some(setup) = app.get_webview_window(SETUP) {
+        bring_forward(&setup);
     }
 }
 
-/// Goes to Companion Settings in the visible window. Does nothing before setup is complete
-/// or during a reset, when there is no origin.
-fn open_settings(app: &AppHandle) {
-    on_main_thread(app, |app| {
-        let shell = app.state::<Shell>();
+/// Shows all windows of CreatorCrate in place of `setup`, and loads it in those that have no page
+/// since recovery began.
+fn show_mains(app: &AppHandle) {
+    if let Some(setup) = app.get_webview_window(SETUP) {
+        let _ = setup.hide();
+    }
+    let mains = mains(app);
+    for main in mains.iter().rev() {
+        if !main.is_visible().unwrap_or(true) {
+            let _ = main.show();
+        }
+    }
+    if let Some(latest) = mains.first() {
+        bring_forward(latest);
+    }
+    let (origin, failed) = {
+        let state = &mut *app.state::<Shell>().inner().state();
+        let failed = state.mains.failed();
+        for label in &failed {
+            state.mains.set_failed(label, false);
+        }
+        (state.origin.clone(), failed)
+    };
+    for main in failed.iter().filter_map(|label| app.get_webview_window(label)) {
+        if let Some(origin) = &origin {
+            let _ = main.navigate(origin.url().clone());
+        }
+    }
+}
+
+/// Goes to Companion Settings in the window `label`, where the user has asked for it. Does nothing
+/// before setup is complete or during a reset, when there is no origin.
+fn open_settings(app: &AppHandle, label: String) {
+    on_main_thread(app, move |app| {
         let connected = {
+            let shell = app.state::<Shell>();
             let state = shell.state();
             let Some(origin) = state.origin.clone() else {
                 return;
             };
             matches!(state.phase, Phase::Connected).then_some(origin)
         };
-        match (connected, app.get_webview_window(MAIN)) {
-            (Some(origin), Some(main)) => {
-                let _ = main.eval(shell.settings_entry.message_script(&origin, &Message::Open));
+        match connected {
+            Some(origin) if guard::is_main_label(&label) => {
+                tell(app, &label, &origin, &Message::Open);
             }
             _ => notify_setup(app, SetupEvent::SettingsRequested),
         }
@@ -1403,35 +1510,40 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     if detached::is_label(label) {
         return detached::closing(app, label);
     }
-    if label == MAIN {
-        // Social Poster may keep Companion running for hours.
-        update_login(app, |login, _| login.abandon());
-    }
-    if label == MAIN || label == SETUP {
-        // Only one of them is visible, so nobody waits for the attempt any more. The next launch
-        // begins another one.
+    if guard::is_main_label(label) || label == SETUP {
+        // During an attempt only one window is visible, so nobody waits for it any more. The next
+        // launch begins another one.
         app.state::<Shell>().abandon_connecting();
     }
     if label == SETUP {
-        // `main` may exist hidden. That doesn't keep Companion running, but Social Poster may,
-        // and the page would go on unseen.
+        // CreatorCrate may exist hidden. That doesn't keep Companion running, but Social Poster may,
+        // and its pages would go on unseen.
         let attempts = app.state::<Shell>().state().attempts;
         on_main_thread(app, move |app| {
             // A launch that has arrived since uses it again.
-            if app.state::<Shell>().state().attempts == attempts
-                && let Some(main) = app.get_webview_window(MAIN)
-            {
-                let _ = main.destroy();
+            let unused = app.state::<Shell>().state().attempts == attempts;
+            if unused {
+                for main in mains(app) {
+                    let _ = main.destroy();
+                }
             }
         });
     }
     true
 }
 
-/// The window `label` is gone.
+/// The user has turned to the window `label` of CreatorCrate.
+pub fn focused(app: &AppHandle, label: &str) {
+    app.state::<Shell>().state().mains.focused(label);
+}
+
+/// The window `label` is gone, for whatever reason, and its label is free.
 pub fn closed(app: &AppHandle, label: &str) {
-    if label == MAIN {
-        detached::close_all(app);
+    if guard::is_main_label(label) {
+        detached::parent_closed(app, label);
+        if app.state::<Shell>().main_closed(label) {
+            read_vault(app);
+        }
     } else if detached::is_label(label) {
         detached::closed(app, label);
     }
@@ -1511,18 +1623,36 @@ impl platform::Observer for MainObserver {
     fn takes_over(&self, document: Option<&Url>, target: &Url, redirected: bool) -> bool {
         let shell = self.app.state::<Shell>();
         let origin = shell.state().origin.clone();
+        // Only with the key of this window.
         let request =
             shell
                 .settings_entry
                 .request(&self.label, origin.as_ref(), document, target, redirected);
         match (origin, request) {
-            (Some(origin), Some(Ok(request))) => follow_request(&self.app, origin, request),
+            (Some(origin), Some(Ok(request))) => {
+                follow_request(&self.app, &self.label, origin, request);
+            }
             (_, Some(_)) => note(format_args!("Companion Settings sent a malformed request")),
             (origin, None) => {
                 return follow_external(&self.app, origin.as_ref(), document, target, redirected);
             }
         }
         true
+    }
+
+    fn opens_in_window(&self, document: Option<&Url>, target: &Url) -> bool {
+        let shell = self.app.state::<Shell>();
+        let origin = {
+            let mut state = shell.state();
+            // Whatever this link is, it is the one that the script has meant.
+            if state.mains.takes_stay(&self.label, Instant::now()) {
+                return false;
+            }
+            state.origin.clone()
+        };
+        guard::page_may_activate(origin.as_ref(), document, false)
+            && origin.is_some_and(|origin| guard::may_open_in_window(&origin, target))
+            && open_beside(&self.app, &self.label, target)
     }
 
     fn on_event(&self, event: Event) {
@@ -1534,33 +1664,47 @@ impl platform::Observer for MainObserver {
                 redirected,
             } => match Url::parse(&target) {
                 Ok(url) if guard::is_web_page(&url) => {
-                    self.update_login(|login, origin| login.requested(origin, id, &url));
+                    self.update_login(|login, origin| login.requested(&self.label, origin, id, &url));
                 }
                 Ok(url) if guard::main_may_navigate(&url) => {}
                 _ => self.follow_link(document.as_ref(), &target, redirected),
             },
             Event::Submitted { target } => {
-                self.update_login(|login, origin| login.submitted(origin, &target));
+                // Before the request leaves, this also saves that the user has logged out.
+                let logs_out = self
+                    .update_login(|login, origin| login.submitted(&self.label, origin, &target));
+                if logs_out {
+                    keep_only(&self.app, &self.label);
+                }
             }
             Event::Credentials(credentials) => {
-                self.update_login(|login, _| login.captured(credentials));
+                self.update_login(|login, _| login.captured(&self.label, credentials));
             }
             Event::Ended { id, url, outcome } => {
-                let confirmed = self
-                    .update_login(|login, origin| login.ended(origin, id, url.as_ref(), outcome));
+                let (confirmed, refreshes) = self.update_login(|login, origin| {
+                    let confirmed = login.ended(&self.label, origin, id, url.as_ref(), outcome);
+                    (confirmed, login.take_refreshes())
+                });
                 if confirmed {
-                    note(format_args!("login confirmed"));
+                    note(format_args!("login confirmed in {}", self.label));
                 }
-                on_load_ended(&self.app, url, outcome);
+                if !refreshes.is_empty() {
+                    refresh_after_login(&self.app, refreshes);
+                }
+                on_load_ended(&self.app, &self.label, url, outcome);
             }
-            Event::Shown { document, status } => page_shown(&self.app, document.as_ref(), status),
+            Event::Shown { document, status } => {
+                page_shown(&self.app, &self.label, document.as_ref(), status);
+            }
             Event::Ready => {
-                if self.app.state::<Shell>().page_ready() {
+                if self.app.state::<Shell>().page_ready(&self.label) {
                     read_vault(&self.app);
                 }
+                self.app.state::<Shell>().state().mains.page_ready(&self.label);
+                windows::show_title(&self.app, &self.label);
                 // Every page starts without knowing anything.
-                show_saved_login(&self.app, None);
-                show_window_state(&self.app);
+                show_saved_login_in(&self.app, self.label.clone(), None);
+                show_window_state(&self.app, &self.label);
                 if self.app.state::<Shell>().state().link_failure.is_some() {
                     show_link_failure(&self.app);
                 }
@@ -1576,12 +1720,7 @@ impl platform::Observer for MainObserver {
 impl MainObserver {
     fn follow_link(&self, document: Option<&Url>, target: &str, redirected: bool) {
         let origin = self.app.state::<Shell>().state().origin.clone();
-        let link = if guard::page_may_activate(origin.as_ref(), document, redirected) {
-            Activation::parse(target)
-        } else {
-            Err(activation::Rejection::UntrustedPage)
-        };
-        dispatch::deliver(&self.app, Source::Page, link);
+        follow_protocol(&self.app, origin.as_ref(), document, target, redirected);
     }
 
     fn update_login<T>(
@@ -1590,6 +1729,22 @@ impl MainObserver {
     ) -> T {
         update_login(&self.app, update)
     }
+}
+
+/// Follows a link that no WebView can show, if it is one of Companion's.
+fn follow_protocol(
+    app: &AppHandle,
+    origin: Option<&InstallOrigin>,
+    document: Option<&Url>,
+    target: &str,
+    redirected: bool,
+) {
+    let link = if guard::page_may_activate(origin, document, redirected) {
+        Activation::parse(target)
+    } else {
+        Err(activation::Rejection::UntrustedPage)
+    };
+    dispatch::deliver(app, Source::Page, link);
 }
 
 /// May run inside a WebView event handler.
@@ -1604,27 +1759,61 @@ fn update_login<T>(
     result
 }
 
+/// The user is logging out in the window `label`, which ends the session of all of them. That window
+/// goes on to the login page, and everything else closes.
+fn keep_only(app: &AppHandle, label: &str) {
+    let label = label.to_owned();
+    on_main_thread(app, move |app| {
+        detached::close_all(app);
+        let others = app.state::<Shell>().state().mains.others_than(&label);
+        for other in others.iter().filter_map(|label| app.get_webview_window(label)) {
+            let _ = other.destroy();
+        }
+    });
+}
+
+/// Another window has logged in, so the login pages in `labels` have become pointless.
+fn refresh_after_login(app: &AppHandle, labels: Vec<String>) {
+    on_main_thread(app, move |app| {
+        let origin = {
+            let shell = app.state::<Shell>();
+            let state = shell.state();
+            state.origin.clone().filter(|_| matches!(state.phase, Phase::Connected))
+        };
+        let Some(origin) = origin else {
+            return;
+        };
+        for main in labels.iter().filter_map(|label| app.get_webview_window(label)) {
+            // The user may have left it since.
+            let next = main.url().ok().and_then(|shown| login::page_after_login(&origin, &shown));
+            if let Some(next) = next {
+                let _ = main.navigate(next);
+            }
+        }
+    });
+}
+
 /// Looks up the saved login without making anything wait, and submits it if the login page
 /// still needs it then.
 fn read_vault(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(credentials) = app.state::<Shell>().read_vault() {
-            on_main_thread(&app, move |app| submit_login(app, &credentials));
+        if let Some((label, credentials)) = app.state::<Shell>().read_vault() {
+            on_main_thread(&app, move |app| submit_login(app, &label, &credentials));
         }
     });
 }
 
-fn submit_login(app: &AppHandle, credentials: &Credentials) {
-    let origin = app.state::<Shell>().attempt_origin();
-    let submitted = match (app.get_webview_window(MAIN), origin) {
+fn submit_login(app: &AppHandle, label: &str, credentials: &Credentials) {
+    let origin = app.state::<Shell>().attempt_origin(label);
+    let submitted = match (app.get_webview_window(label), origin) {
         (Some(main), Some(origin)) => {
-            let reporter = app.clone();
+            let (reporter, window) = (app.clone(), label.to_owned());
             // Tauri takes its own copy of the script, which can't be wiped.
             let script = login::submit_script(&origin, credentials);
             main.eval_with_callback(script.as_str(), move |result| {
                 if result != "true" {
-                    update_login(&reporter, |login, _| login.form_missing());
+                    update_login(&reporter, |login, _| login.form_missing(&window));
                 }
             })
             .is_ok()
@@ -1632,20 +1821,20 @@ fn submit_login(app: &AppHandle, credentials: &Credentials) {
         _ => false,
     };
     if !submitted {
-        update_login(app, |login, _| login.form_missing());
+        update_login(app, |login, _| login.form_missing(label));
     }
 }
 
-fn on_load_ended(app: &AppHandle, url: Option<Url>, outcome: LoadOutcome) {
+fn on_load_ended(app: &AppHandle, label: &str, url: Option<Url>, outcome: LoadOutcome) {
     let shell = app.state::<Shell>();
-    let loading = shell.loading();
-    if let Some(id) = loading {
+    let loading = shell.loading().filter(|(_, window)| window == label);
+    if let Some((id, _)) = loading {
         match react_while_connecting(outcome) {
             Reaction::Ignore => {}
             Reaction::Connected => settle(app, id, Ok(())),
             Reaction::Fail(failure) => settle(app, id, Err(failure)),
         }
-    } else if shell.load_ended_while_connected(url.as_ref(), outcome) {
+    } else if shell.load_ended(label, url.as_ref(), outcome) {
         on_main_thread(app, show_current);
     }
 }
@@ -1661,7 +1850,7 @@ fn show_current(app: &AppHandle) {
     };
     let setup = app.get_webview_window(SETUP);
     if connected {
-        switch_to(app, MAIN);
+        show_mains(app);
         if let Some(setup) = setup {
             let _ = setup.destroy();
         }
@@ -1673,10 +1862,10 @@ fn show_current(app: &AppHandle) {
         return;
     }
     match open_setup(app) {
-        Ok(()) => switch_to(app, SETUP),
+        Ok(()) => show_setup(app),
         // Without a recovery window nothing usable is left on screen.
         Err(_) => {
-            if let Some(main) = app.get_webview_window(MAIN) {
+            for main in mains(app) {
                 let _ = main.hide();
             }
             app.exit(1);
@@ -1697,86 +1886,97 @@ pub fn on_main_thread(app: &AppHandle, task: impl FnOnce(&AppHandle) + Send + 's
     });
 }
 
-/// Closes `main` if it was created for another origin, and waits until its label is free.
-async fn close_outdated_main(app: &AppHandle, origin: &InstallOrigin) {
-    let outdated = app
-        .state::<Shell>()
-        .state()
-        .main_origin
-        .take_if(|created_for| created_for != origin)
-        .is_some();
-    if outdated {
-        close_window(app, MAIN).await;
+/// Closes the windows that were created for another origin, and waits until their labels are free.
+async fn close_outdated_mains(app: &AppHandle, origin: &InstallOrigin) {
+    let outdated = app.state::<Shell>().state().mains.outdated(origin);
+    if !outdated.is_empty() {
+        windows::close(app, move |label| outdated.iter().any(|it| it == label)).await;
     }
 }
 
-fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
+/// Loads the server in the window `label`, which is created if there is none.
+fn load_main(app: &AppHandle, label: &str, origin: &InstallOrigin) -> tauri::Result<()> {
     let url = origin.url().clone();
     // While setup is open it reports progress, and `main` appears once it has loaded.
     let visible = app.get_webview_window(SETUP).is_none();
-    if let Some(main) = app.get_webview_window(MAIN) {
+    if let Some(main) = app.get_webview_window(label) {
         if visible {
             bring_forward(&main);
         }
         return main.navigate(url);
     }
 
-    let shell = app.state::<Shell>();
-    shell.paths.create()?;
-    let opener = app.clone();
-    let main = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url));
-    let main = chrome::frameless(main, chrome::Style::Opaque)
-        .title(TITLE)
-        .inner_size(1280.0, 860.0)
-        .min_inner_size(480.0, 400.0)
-        .center()
-        .visible(visible)
-        .data_directory(shell.paths.main_profile())
-        .initialization_script(
-            shell
-                .settings_entry
-                .script(origin, shell.local_settings.offers_mappings(origin)),
-        )
-        // Tauri's handler would send local file paths to the page and break HTML file drops.
-        .disable_drag_drop_handler()
-        // Companion offers its own saved login, and two password managers would compete.
-        .general_autofill_enabled(false)
-        .on_navigation(guard::main_may_navigate)
-        // Nothing ever opens in a window of its own, except for the dialogs in `detached`.
-        .on_new_window(move |target, features| {
-            let origin = opener.state::<Shell>().state().origin.clone();
-            detached::open(&opener, origin.as_ref(), &target, features).unwrap_or_else(|| {
-                open_new_window(&opener, target);
-                NewWindowResponse::Deny
-            })
-        })
-        .build()?;
-    shell.state().main_origin = Some(origin.clone());
-    #[cfg(target_os = "linux")]
-    {
-        let origin = origin.clone();
-        main.with_webview(move |webview| platform::style_scrollbars(&webview, &origin))?;
-    }
-    let changed = app.clone();
-    chrome::server::attach(&main, move || show_window_state(&changed))?;
-    listen_for_shortcut(&main);
-    observe_loads(&main)
+    windows::create(app, label, origin, url, visible, None)
 }
 
-/// A link in `main` asks for a window of its own.
-fn open_new_window(app: &AppHandle, target: Url) {
+/// Does what the page in the window `label` wants to open the popup `target` for, which itself never
+/// opens. May run inside of a WebView event handler.
+fn follow_popup(app: &AppHandle, label: &str, target: &Url) {
+    let shell = app.state::<Shell>();
+    let (origin, document) = {
+        let state = shell.state();
+        (state.origin.clone(), state.mains.document(label).cloned())
+    };
+    let (origin, document) = (origin.as_ref(), document.as_ref());
+    match Popup::of(&shell.settings_entry, label, origin, document, target) {
+        Popup::Window(target) => {
+            open_beside(app, label, &target);
+        }
+        Popup::Stay => shell.state().mains.stay(label, Instant::now()),
+        Popup::Title(heading) => {
+            shell.state().mains.set_heading(label, &heading);
+            windows::show_title(app, label);
+        }
+        Popup::External => {
+            follow_external(app, origin, document, target, false);
+        }
+        Popup::Protocol => follow_protocol(app, origin, document, target.as_str(), false),
+        Popup::Refused => note(format_args!("{label}: a popup was refused")),
+    }
+}
+
+/// Opens another window next to `label`, where the user has asked for it. Returns whether that is going
+/// to happen.
+fn open_beside(app: &AppHandle, label: &str, target: &Url) -> bool {
+    let opened = open_main_window(app, target, Some(label));
+    if let Err(refusal) = opened {
+        note(format_args!("{label}: no other window: {refusal:?}"));
+    }
+    opened.is_ok()
+}
+
+/// Opens another window with the start page of CreatorCrate next to the window `label`, where the user
+/// has asked for it. Does nothing while the page there has a question. May be called inside of WebView
+/// event handlers.
+fn open_home(app: &AppHandle, label: String) {
     on_main_thread(app, move |app| {
-        let document = app.get_webview_window(MAIN).and_then(|main| main.url().ok());
-        let origin = app.state::<Shell>().state().origin.clone();
-        follow_external(app, origin.as_ref(), document.as_ref(), &target, false);
+        let Some(main) = app.get_webview_window(&label) else {
+            return;
+        };
+        let asked = app.clone();
+        // Not to be called twice, whatever the WebView does.
+        let label = Mutex::new(Some(label));
+        let _ = main.eval_with_callback(HAS_QUESTION, move |answer| {
+            let Some(label) = label.lock().unwrap().take() else {
+                return;
+            };
+            let origin = asked.state::<Shell>().state().origin.clone();
+            if let Some(origin) = origin.filter(|_| answer == "false") {
+                open_beside(&asked, &label, origin.url());
+            }
+        });
     });
 }
 
-fn listen_for_shortcut(window: &WebviewWindow) {
-    let app = window.app_handle().clone();
+fn listen_for_shortcut(window: &WebviewWindow, wanted: &'static [Shortcut]) {
+    let (app, label) = (window.app_handle().clone(), window.label().to_owned());
     let _ = window.with_webview(move |webview| {
-        if platform::on_settings_shortcut(&webview, move || open_settings(&app)).is_err() {
-            note(format_args!("the settings shortcut is unavailable"));
+        let activated = move |shortcut| match shortcut {
+            Shortcut::Settings => open_settings(&app, label.clone()),
+            Shortcut::NewWindow => open_home(&app, label.clone()),
+        };
+        if platform::on_shortcut(&webview, wanted, activated).is_err() {
+            note(format_args!("the shortcuts are unavailable"));
         }
     });
 }
@@ -1786,18 +1986,25 @@ fn observe_loads(main: &WebviewWindow) -> tauri::Result<()> {
     let label = main.label().to_owned();
     main.with_webview(move |webview| {
         platform::remember_session(&webview);
-        let observed = platform::observe(&webview, MainObserver { app: app.clone(), label });
+        let observer = MainObserver { app: app.clone(), label: label.clone() };
+        if platform::observe(&webview, observer).is_ok() {
+            return;
+        }
         // Unobserved failures would leave the user on a blank page.
-        if observed.is_err()
-            && let Some(id) = app.state::<Shell>().loading()
-        {
-            settle(&app, id, Err(LoadFailure::Unexpected));
+        match app.state::<Shell>().loading() {
+            Some((id, window)) if window == label => settle(&app, id, Err(LoadFailure::Unexpected)),
+            // The other windows can go on.
+            _ => on_main_thread(&app, move |app| {
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = window.destroy();
+                }
+            }),
         }
     })
 }
 
 /// Creates the window for Companion's bundled page, which it can never leave for another
-/// site. The caller has to show it with [`switch_to`].
+/// site. The caller has to show it with [`show_setup`].
 fn open_setup(app: &AppHandle) -> tauri::Result<()> {
     let page = WebviewUrl::App("index.html".into());
     let setup = WebviewWindowBuilder::new(app, SETUP, page);
@@ -1811,7 +2018,7 @@ fn open_setup(app: &AppHandle) -> tauri::Result<()> {
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
     chrome::attach(&setup, chrome::Style::DIALOG)?;
-    listen_for_shortcut(&setup);
+    listen_for_shortcut(&setup, &[Shortcut::Settings]);
     Ok(())
 }
 
@@ -1822,6 +2029,7 @@ mod tests {
 
     use super::*;
     use crate::activation::Outcome;
+    use crate::guard::MAIN;
     use crate::social::Stuck;
     use crate::test_dir::TempDir;
     use crate::vault::fake::FakeStore;
@@ -2448,7 +2656,7 @@ mod tests {
         // Before and after `main` was told to load the server.
         for loading in [false, true] {
             if loading {
-                assert!(shell.begin_loading(old.id));
+                assert_eq!(shell.begin_loading(old.id).as_deref(), Some(MAIN));
             }
             assert!(shell.abandon_connecting());
             assert_eq!(old.receiver.try_recv(), closed, "its task ends at once, without a window");
@@ -2457,7 +2665,7 @@ mod tests {
 
             let mut new = shell.begin_connecting().unwrap();
             assert_ne!(new.id, old.id);
-            assert!(!shell.begin_loading(old.id), "it must not load anything");
+            assert_eq!(shell.begin_loading(old.id), None, "it must not load anything");
             assert_eq!(shell.loading(), None, "what main reports now isn't about the new one");
             for result in [Ok(()), Err(LoadFailure::TimedOut), Err(LoadFailure::Unexpected)] {
                 assert!(!shell.end_connecting(old.id, result));
@@ -2467,8 +2675,8 @@ mod tests {
             old = new;
         }
 
-        assert!(shell.begin_loading(old.id));
-        assert_eq!(shell.loading(), Some(old.id));
+        assert_eq!(shell.begin_loading(old.id).as_deref(), Some(MAIN));
+        assert_eq!(shell.loading(), Some((old.id, MAIN.into())));
         assert!(shell.end_connecting(old.id, Ok(())));
         assert_eq!(old.receiver.try_recv(), Ok(Ok(())));
         // Neither its own time limit nor closing the window changes that any more.
@@ -2490,7 +2698,7 @@ mod tests {
             assert_eq!(shell.loading(), None);
             assert!(matches!(shell.home(), Home::Soon));
         }
-        assert!(shell.begin_loading(attempt.id), "it still opens the window");
+        assert_eq!(shell.begin_loading(attempt.id).as_deref(), Some(MAIN), "it still opens the window");
         assert!(matches!(shell.home(), Home::Soon));
         assert_eq!(attempt.receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 

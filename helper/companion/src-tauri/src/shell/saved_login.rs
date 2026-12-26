@@ -260,15 +260,15 @@ impl Shell {
         }
     }
 
-    /// The document of `main` is complete. It only counts while CreatorCrate is shown: a page
+    /// The document of `window` is complete. It only counts while CreatorCrate is shown: a page
     /// that arrives after the time limit stays hidden and must not sign anyone in.
-    pub(super) fn page_ready(&self) -> bool {
+    pub(super) fn page_ready(&self, window: &str) -> bool {
         let connected = matches!(self.state().phase, Phase::Connected);
         let ((), wanted) = self.update_login(|login, _| {
             if connected {
-                login.page_ready();
+                login.page_ready(window);
             } else {
-                login.leave_page();
+                login.leave_page(window);
             }
         });
         wanted
@@ -280,17 +280,18 @@ impl Shell {
             && state.login.may_capture(state.origin.as_ref(), page)
     }
 
-    /// Whether credentials that [`Self::read_vault`] returned may still be submitted.
-    pub(super) fn attempt_origin(&self) -> Option<InstallOrigin> {
+    /// Whether credentials that [`Self::read_vault`] returned for `window` may still be submitted
+    /// there.
+    pub(super) fn attempt_origin(&self, window: &str) -> Option<InstallOrigin> {
         let state = self.state();
         let current = matches!(state.phase, Phase::Connected)
-            && state.login.state() == crate::login::State::Attempting;
+            && state.login.attempting_window() == Some(window);
         state.secure_origin().filter(|_| current)
     }
 
-    /// Looks up the login of the configured server. Returns it if it has to be submitted now.
-    /// May block.
-    pub(super) fn read_vault(&self) -> Option<Credentials> {
+    /// Looks up the login of the configured server. Returns it if it has to be submitted now, and
+    /// the only window where. May block.
+    pub(super) fn read_vault(&self) -> Option<(String, Credentials)> {
         let _gate = self.gate();
         let (origin, epoch) = {
             let state = self.state();
