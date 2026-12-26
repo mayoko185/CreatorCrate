@@ -7,7 +7,9 @@
 // subframes on Windows. The page gets no access to Companion. What the user asks for only
 // starts a navigation to a reserved address with `secret` in it, which Companion cancels.
 // Companion in turn sends the event `channel`.
-({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag }) => {
+//
+// `detach` is `detached.js`, which shows some of the page's dialogs in windows of their own.
+({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach) => {
   if (window !== window.top) return;
   if (window.location.origin !== origin) return;
 
@@ -59,8 +61,12 @@
   const hideRequest = (event) => {
     if (requesting) apply(stopImmediatePropagation, event, []);
   };
-  window.navigation?.addEventListener('navigate', hideRequest, true);
-  window.addEventListener('beforeunload', hideRequest, true);
+  function hideRequestsIn(view) {
+    const { navigation } = view;
+    if (navigation) apply(addEventListener, navigation, ['navigate', hideRequest, true]);
+    apply(addEventListener, view, ['beforeunload', hideRequest, true]);
+  }
+  hideRequestsIn(window);
 
   function encode(value) {
     try {
@@ -75,8 +81,11 @@
   // it is used. So only plain texts are taken from them, each read once.
   const asText = (value) => (typeof value === 'string' ? value : '');
 
-  /** Asks Companion for something. It answers with a message, if at all. */
-  function request(action, ...parameters) {
+  /**
+   * Asks Companion for something. It answers with a message, if at all. `view` is this window, or
+   * that of one of the page's dialogs.
+   */
+  function requestFrom(view, action, parameters) {
     let destination = `creatorcrate-companion:${action}?${secret}`;
     for (let index = 0; index < parameters.length; index += 1) {
       destination += `&${encode(parameters[index])}`;
@@ -84,10 +93,13 @@
     requesting = true;
     try {
       // The page can replace neither `location` nor its methods.
-      window.location.assign(destination);
+      view.location.assign(destination);
     } finally {
       requesting = false;
     }
+  }
+  function request(action, ...parameters) {
+    requestFrom(window, action, parameters);
   }
 
   // The element of the current click. A label passes clicks on to its button, and not every
@@ -2340,4 +2352,6 @@
   } else {
     start();
   }
+
+  detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete });
 }

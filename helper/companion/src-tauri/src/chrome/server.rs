@@ -93,7 +93,7 @@ pub fn attach(
     let mut frame = Frame::new(Style::Opaque);
     frame.server = Some(Server::default());
     let frame = Arc::new(frame);
-    super::attach_frame(window, frame.clone())?;
+    super::attach_frame(window, frame.clone(), |_, _| {})?;
 
     let check = {
         let window = window.clone();

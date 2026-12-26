@@ -50,14 +50,14 @@ pub enum Style {
 }
 
 impl Style {
-    /// That of Companion's dialogs.
+    /// That of Companion's dialogs, and of CreatorCrate's in windows of their own.
     #[cfg(windows)]
     pub const DIALOG: Self = Self::Card;
     #[cfg(not(windows))]
     pub const DIALOG: Self = Self::Opaque;
 
     /// The transparent space around what can be seen of the window.
-    fn margins(self) -> Margins {
+    pub fn margins(self) -> Margins {
         match self {
             Self::Opaque => Margins::NONE,
             #[cfg(windows)]
@@ -120,10 +120,40 @@ pub fn dialog<'a, R: Runtime, M: Manager<R>>(
 
 /// Must run on the main thread. Lasts until the window is destroyed.
 pub fn attach(window: &WebviewWindow, style: Style) -> tauri::Result<()> {
-    attach_frame(window, Arc::new(Frame::new(style)))
+    attach_frame(window, Arc::new(Frame::new(style)), |window, _| {
+        let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
+    })
 }
 
-fn attach_frame(window: &WebviewWindow, frame: Arc<Frame>) -> tauri::Result<()> {
+/// Takes the place of [`attach`] for a window with a dialog of CreatorCrate, which is dark whatever
+/// the system is. The window has to come from [`dialog`]. Its page can't call Companion, so
+/// `maximized` is called with the news instead, inside of window events. It is only of use for a
+/// card.
+pub fn attach_detached(
+    window: &WebviewWindow,
+    maximized: impl Fn(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    let frame = Arc::new(Frame::new(Style::DIALOG));
+    attach_frame(window, frame.clone(), move |_, now| maximized(now))?;
+    frame.show_as(window, Appearance { dark: true, contrast: false });
+    #[cfg(target_os = "linux")]
+    window.with_webview(|webview| linux::keep_position(&webview.inner()))?;
+    Ok(())
+}
+
+/// The header of the dialog in such a window is there now.
+pub fn set_detached_layout(window: &WebviewWindow, layout: Layout) {
+    if let Some(frame) = window.state::<Frames>().of(window.label()) {
+        frame.set_layout(layout);
+    }
+}
+
+/// Only a card has to know when it was maximized or restored, which `changed` is called with.
+fn attach_frame(
+    window: &WebviewWindow,
+    frame: Arc<Frame>,
+    changed: impl Fn(&WebviewWindow, bool) + Send + 'static,
+) -> tauri::Result<()> {
     let style = frame.style;
     #[cfg(windows)]
     if let Ok(handle) = window.hwnd() {
@@ -150,7 +180,7 @@ fn attach_frame(window: &WebviewWindow, frame: Arc<Frame>) -> tauri::Result<()> 
             if let Some(window) = app.get_webview_window(&label)
                 && attached.maximized_changed(&window)
             {
-                let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
+                changed(&window, attached.maximized.load(Ordering::Relaxed));
             }
         }
         _ => {}
@@ -313,6 +343,7 @@ mod tests {
     const SETUP_HTML: &str = include_str!("../../../ui/index.html");
     const SETUP_JS: &str = include_str!("../../../ui/setup.js");
     const SHELL: &str = include_str!("../shell.rs");
+    const DETACHED: &str = include_str!("../detached.rs");
     const SOCIAL_WINDOW: &str = include_str!("../social/window.rs");
 
     fn sources(directory: &Path) -> Vec<PathBuf> {
@@ -381,9 +412,8 @@ mod tests {
     /// `main` shows pages of a server, so it never is transparent.
     #[test]
     fn setup_and_social_poster_are_dialogs_and_main_is_opaque() {
-        for call in [concat!("chrome::", "dialog("), concat!("chrome::", "attach(")] {
-            assert_eq!(files_with(call), ["shell.rs", "social/window.rs"]);
-        }
+        assert_eq!(files_with(concat!("chrome::", "dialog(")), ["detached.rs", "shell.rs", "social/window.rs"]);
+        assert_eq!(files_with(concat!("chrome::", "attach(")), ["shell.rs", "social/window.rs"]);
         let setup = body(SHELL, "fn open_setup(");
         assert!(setup.contains("WebviewWindowBuilder::new(app, SETUP, page);"));
         assert!(setup.contains("dialog(setup, (600.0, 690.0), (360.0, 400.0))"));
@@ -403,9 +433,25 @@ mod tests {
         assert_eq!(files_with(concat!(".set_deco", "rations(")), ["chrome/server.rs"]);
         // It opens no other windows.
         assert!(main.contains("NewWindowResponse::Deny"));
-        for other in [concat!("NewWindowResponse::", "Allow"), concat!("NewWindowResponse::", "Create")] {
-            assert!(files_with(other).is_empty(), "{other}");
+        assert!(files_with(concat!("NewWindowResponse::", "Allow")).is_empty());
+        // Except for its dialogs, and only after a request that it can't fake.
+        assert_eq!(files_with(concat!("NewWindowResponse::", "Create")), ["detached.rs"]);
+        assert!(main.contains("detached::open(&opener, origin.as_ref(), &target, features).unwrap_or_else(|| {"));
+    }
+
+    /// The card floats on Windows only, and nothing is transparent on Linux, see [`Style::DIALOG`].
+    #[test]
+    fn detached_dialogs_have_the_frame_of_companions_own() {
+        assert_eq!(files_with(concat!("attach_", "detached(")), ["chrome/mod.rs", "detached.rs"]);
+        let create = body(DETACHED, "fn create(");
+        assert!(create.contains(concat!("chrome::", "dialog(builder, size, min_size)")));
+        assert_eq!(create.matches(".visible(false)").count(), 1);
+        for own in ["inner_size(", "min_inner_size(", "initialization_script(", "with_global_tauri"] {
+            assert!(!create.contains(own), "{own}");
         }
+        assert!(body(include_str!("mod.rs"), "pub fn attach_detached(").contains("Frame::new(Style::DIALOG)"));
+        // Shown only once the script says that the dialog is in it.
+        assert_eq!(DETACHED.matches("window.show()").count(), 1);
     }
 
     /// Otherwise the user would see an empty window first.

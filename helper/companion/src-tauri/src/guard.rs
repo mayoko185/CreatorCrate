@@ -53,6 +53,12 @@ pub fn main_may_navigate(url: &Url) -> bool {
         && !url.host_str().is_some_and(is_reserved_host)
 }
 
+/// The window of a detached dialog never shows a page. It only has the empty one that `main` has
+/// put the dialog in, and would lose that with any other.
+pub fn detached_dialog_may_navigate(url: &Url) -> bool {
+    url.scheme() == "about" && url.path() == "blank" && url.query().is_none()
+}
+
 /// Whether a protocol link followed in `main` may be acted on.
 ///
 /// `document` is the page shown at that moment. A redirect can come from any server the
@@ -213,6 +219,17 @@ mod tests {
         ] {
             assert!(main_may_navigate(&url(value)), "{value}");
         }
+    }
+
+    #[test]
+    fn the_window_of_a_dialog_shows_no_page() {
+        for value in ["about:blank", "about:blank#0123456789abcdef0123456789abcdef"] {
+            assert!(detached_dialog_may_navigate(&url(value)), "{value}");
+        }
+        for value in REMOTE.into_iter().chain(["https://cc.example/projects/1", "about:srcdoc", "about:blank?a", "blob:https://cc.example/1"]) {
+            assert!(value == "about:blank" || !detached_dialog_may_navigate(&url(value)), "{value}");
+        }
+        assert!(!detached_dialog_may_navigate(&local()));
     }
 
     #[test]

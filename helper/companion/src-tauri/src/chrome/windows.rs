@@ -16,16 +16,18 @@ use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, GetWindowRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+    ClientToScreen, CombineRgn, CreateRectRgn, GetWindowRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClientRect, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_HIDE, ShowWindow, WM_NCLBUTTONDOWN,
+    FindWindowExW, GetClientRect, GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed,
+    PostMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    WM_NCLBUTTONDOWN,
 };
 use windows::core::{Owned, w};
 
-use super::actions::ResizeDirection;
+use super::actions::{Press, ResizeDirection};
 use crate::platform::primary_button_is_down;
 
 /// Does nothing if the button is up by now. Windows would otherwise move the window until the
@@ -51,6 +53,56 @@ pub fn start_resize(window: &WebviewWindow, direction: ResizeDirection) -> tauri
             let _ = press_frame(handle, part_of_frame(direction));
         }
     })
+}
+
+/// Like [`start_drag`], but the header was pressed at `press` in the page. Windows only looks at where
+/// the pointer is by now, so everything that it has moved since would be missing.
+pub fn follow_drag(window: &WebviewWindow, press: Press) -> tauri::Result<()> {
+    let moved = window.clone();
+    window.run_on_main_thread(move || {
+        let (Ok(handle), Ok(scale)) = (moved.hwnd(), moved.scale_factor()) else {
+            return;
+        };
+        if primary_button_is_down() {
+            if let Some(place) = place_in(handle, press, scale) {
+                let _ = catch_up(handle, place);
+            }
+            let _ = press_frame(handle, HTCAPTION);
+        }
+    })
+}
+
+/// Moves the window by as much as the pointer has moved since it was at `place`. A maximized one
+/// stays: Windows restores it below the pointer.
+fn catch_up(window: HWND, place: POINT) -> windows::core::Result<()> {
+    let (mut pointer, mut area) = (POINT::default(), RECT::default());
+    // SAFETY: both outlive the calls, and the others only take values.
+    unsafe {
+        if IsZoomed(window).as_bool() {
+            return Ok(());
+        }
+        GetCursorPos(&mut pointer)?;
+        GetWindowRect(window, &mut area)?;
+        let (x, y) = (area.left + pointer.x - place.x, area.top + pointer.y - place.y);
+        SetWindowPos(window, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    }
+}
+
+/// Where a point of the page is on the screen, or `None` if it isn't in the window.
+fn place_in(window: HWND, press: Press, scale: f64) -> Option<POINT> {
+    let mut area = RECT::default();
+    // SAFETY: `area` outlives the call.
+    unsafe { GetClientRect(window, &mut area) }.ok()?;
+    let mut point = place_of(press, scale, (area.right, area.bottom))?;
+    // SAFETY: `point` outlives the call.
+    unsafe { ClientToScreen(window, &mut point) }.as_bool().then_some(point)
+}
+
+/// The physical pixel of a point in CSS pixels, if it is in an area of that size.
+fn place_of(press: Press, scale: f64, (width, height): (i32, i32)) -> Option<POINT> {
+    let (x, y) = ((press.x * scale).floor(), (press.y * scale).floor());
+    let inside = (0.0..f64::from(width)).contains(&x) && (0.0..f64::from(height)).contains(&y);
+    inside.then_some(POINT { x: x as i32, y: y as i32 })
 }
 
 fn part_of_frame(direction: ResizeDirection) -> u32 {
@@ -284,6 +336,25 @@ mod tests {
         // SAFETY: the window belongs to this thread.
         unsafe { DestroyWindow(strips) }.unwrap();
         uncover_corner(strips, 138);
+    }
+
+    #[test]
+    fn a_press_in_the_page_is_a_point_of_the_screen() {
+        let place = |x, y, scale| place_of(Press { x, y }, scale, (1048, 808)).map(|it| (it.x, it.y));
+        assert_eq!(place(100.0, 40.0, 1.0), Some((100, 40)));
+        assert_eq!(place(100.5, 40.0, 1.5), Some((150, 60)));
+        assert_eq!(place(0.0, 807.0, 1.0), Some((0, 807)));
+        for (x, y) in [
+            (-1.0, 40.0),
+            (1048.0, 40.0),
+            (100.0, 808.0),
+            (f64::NAN, 40.0),
+            (f64::INFINITY, 40.0),
+            (1e300, 1e300),
+        ] {
+            assert_eq!(place(x, y, 1.0), None, "{x}, {y}");
+        }
+        assert_eq!(place(100.0, 40.0, f64::NAN), None);
     }
 
     #[test]

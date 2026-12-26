@@ -9,7 +9,8 @@ use std::hash::{BuildHasher, RandomState};
 use serde::Serialize;
 use tauri::Url;
 
-use crate::chrome::actions::WindowAction;
+use crate::chrome::{self, actions::WindowAction, geometry::Margins};
+use crate::detached;
 use crate::guard::{self, MAIN};
 use crate::local_settings::{
     HandlerView, MappingChange, MappingsView, Task, TrustChange, TrustView,
@@ -23,6 +24,8 @@ use crate::shell::SavedLoginView;
 use crate::social::trust::FolderText;
 
 const SCRIPT: &str = include_str!("settings_entry.js");
+/// See [`detached`].
+const DETACHED_SCRIPT: &str = include_str!("detached.js");
 /// Never registered with the operating system. An `http` address wouldn't do, because
 /// WebView2 requests it from the server even if the navigation is cancelled.
 const SCHEME: &str = "creatorcrate-companion:";
@@ -45,7 +48,7 @@ pub struct SettingsEntry {
 }
 
 /// What the user can ask for in Companion Settings.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Request {
     Reset,
     /// Shows every section as it is now.
@@ -55,6 +58,8 @@ pub enum Request {
     SavedLogin(SavedLoginAction),
     /// What the header in the page can do with `main`.
     Window(WindowAction),
+    /// One of the page's dialogs wants a window of its own.
+    Detached(detached::Request),
 }
 
 /// What the user can decide about their saved login. The page never sends a login: the one
@@ -93,6 +98,15 @@ pub enum Message {
     LinkFailed(Notice),
     /// Sent to every page once it is complete, and whenever this changes.
     WindowState { maximized: bool },
+    /// These are about the element with the id `dialog`, see [`detached`]. Without its nonce,
+    /// because the page can listen.
+    DialogArmed { dialog: &'static str },
+    /// There is a window, or there won't be one.
+    DialogOpened { dialog: &'static str, opened: bool },
+    /// The user wants to close the window.
+    DialogCloseRequested { dialog: &'static str },
+    /// It was maximized or restored, by whomever.
+    DialogMaximized { dialog: &'static str, maximized: bool },
 }
 
 impl SettingsEntry {
@@ -110,6 +124,7 @@ impl SettingsEntry {
     /// Strict mode keeps its functions from the page, which could otherwise find them in
     /// `Function.caller` or `Error.prepareStackTrace` and call them itself.
     pub fn script(&self, origin: &InstallOrigin, offers_mappings: bool) -> String {
+        let Margins { top, side, bottom } = chrome::Style::DIALOG.margins();
         let config = serde_json::json!({
             "origin": origin.to_string(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -119,8 +134,9 @@ impl SettingsEntry {
             "passwordStorage": PASSWORD_STORAGE,
             // GTK moves the window, see `chrome::linux`.
             "nativeDrag": cfg!(target_os = "linux"),
+            "dialogMargins": [top, side, bottom],
         });
-        format!("(() => {{ 'use strict'; ({SCRIPT})({config}); }})();")
+        format!("(() => {{ 'use strict'; ({SCRIPT})({config}, ({DETACHED_SCRIPT})); }})();")
     }
 
     pub fn message_script(&self, origin: &InstallOrigin, message: &Message) -> String {
@@ -130,6 +146,13 @@ impl SettingsEntry {
         format!(
             "if (window === window.top && location.origin === {origin}) window.dispatchEvent(new CustomEvent({channel}, {{ detail: {detail} }}));"
         )
+    }
+
+    /// The same for a window with one of the page's dialogs. It has no origin of its own.
+    pub fn dialog_message_script(&self, message: &Message) -> String {
+        let channel = serde_json::Value::from(self.channel.as_str());
+        let detail = serde_json::json!(message);
+        format!("window.dispatchEvent(new CustomEvent({channel}, {{ detail: {detail} }}));")
     }
 
     /// What a top-level navigation from `document` to `target` in the window `label` asks for, or
@@ -146,6 +169,28 @@ impl SettingsEntry {
         if label != MAIN || !guard::page_may_activate(origin, document, redirected) {
             return None;
         }
+        self.read(target, parse)
+    }
+
+    /// The same for a window with one of the page's dialogs. It never shows a page, so only the
+    /// script in `main` can navigate it. Nothing that `main` can ask for works from here.
+    pub fn dialog_request(
+        &self,
+        label: &str,
+        target: &Url,
+    ) -> Option<Result<(detached::Nonce, detached::WindowRequest), Malformed>> {
+        if !detached::is_label(label) {
+            return None;
+        }
+        self.read(target, |action, parameters| detached::WindowRequest::parse(action, &parameters))
+    }
+
+    /// `None` without the right key.
+    fn read<T>(
+        &self,
+        target: &Url,
+        parse: impl FnOnce(&str, Vec<String>) -> Option<T>,
+    ) -> Option<Result<T, Malformed>> {
         let address = target.as_str().split('#').next()?;
         let (action, parameters) = address.strip_prefix(SCHEME)?.split_once('?')?;
         let mut parameters = parameters.split('&');
@@ -217,7 +262,7 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
             windows_root: windows_root.clone(),
         })),
         ("mappings-clear", []) => Task::Mappings(Some(MappingChange::Clear)),
-        _ => return None,
+        _ => return detached::Request::parse(action, &parameters).map(Request::Detached),
     };
     Some(Request::Change(task))
 }
@@ -630,7 +675,7 @@ mod tests {
         assert_eq!(
             uses("secret"),
             [
-                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag }) => {",
+                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach) => {",
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
             ]
         );
@@ -639,24 +684,33 @@ mod tests {
             [
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
                 "destination += `&${encode(parameters[index])}`;",
-                "window.location.assign(destination);",
+                "view.location.assign(destination);",
             ]
         );
         // The browser reports that navigation to the page unless it is stopped.
         for part in [
             "if (requesting) apply(stopImmediatePropagation, event, []);",
-            "window.navigation?.addEventListener('navigate', hideRequest, true);",
-            "window.addEventListener('beforeunload', hideRequest, true);",
+            "if (navigation) apply(addEventListener, navigation, ['navigate', hideRequest, true]);",
+            "apply(addEventListener, view, ['beforeunload', hideRequest, true]);",
+            "hideRequestsIn(window);",
         ] {
             assert_eq!(uses(part).len(), 1, "{part}");
         }
+        assert_eq!(
+            uses("requestFrom"),
+            [
+                "function requestFrom(view, action, parameters) {",
+                "requestFrom(window, action, parameters);",
+                "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete });",
+            ]
+        );
     }
 
     /// Otherwise the page could replace a function, receive a callback and call it itself.
     #[test]
     fn callbacks_that_lead_to_requests_go_only_to_functions_the_page_cannot_replace() {
         let position = |part: &str| SCRIPT.find(part).unwrap_or_else(|| panic!("{part}"));
-        let first_function = position("function request(");
+        let first_function = position("function requestFrom(");
         for captured in [
             "const { apply } = Reflect;",
             "const { stopImmediatePropagation } = Event.prototype;",
@@ -1041,6 +1095,179 @@ mod tests {
         }
         let without = entry.script(&origin("https://cc.example"), false);
         assert!(without.contains(r#""offersMappings":false"#));
+    }
+
+    #[test]
+    fn the_script_shows_three_dialogs_in_windows_of_their_own() {
+        let script = SettingsEntry::new().script(&origin("https://cc.example"), false);
+        assert!(script.contains(DETACHED_SCRIPT) && script.ends_with(")); })();"));
+        for id in detached::tests::ids() {
+            assert!(DETACHED_SCRIPT.contains(&format!("\n    '{id}',\n")), "{id}");
+        }
+        assert_eq!(DETACHED_SCRIPT.matches("-dialog',\n").count(), 3);
+        // The policy of the page holds in there, too.
+        for forbidden in ["__TAURI", "ipc", "<style", "adoptedStyleSheets", "insertRule", "cssText", "'style'", "innerHTML", "eval(", "light-dark("] {
+            assert!(!DETACHED_SCRIPT.contains(forbidden), "{forbidden}");
+        }
+        let margins = if cfg!(windows) { "[16.0,24.0,32.0]" } else { "[0.0,0.0,0.0]" };
+        assert!(script.contains(&format!(r#""dialogMargins":{margins}"#)));
+    }
+
+    /// Lines of the script for dialogs that contain `part`.
+    fn detached_uses(part: &str) -> Vec<&'static str> {
+        DETACHED_SCRIPT.lines().map(str::trim).filter(|line| line.contains(part)).collect()
+    }
+
+    /// Every request is a navigation, which ends one of the same window that is still on its way. So
+    /// closing a dialog must not make one in `main`.
+    #[test]
+    fn only_the_request_for_a_window_navigates_main() {
+        assert_eq!(
+            detached_uses("ask("),
+            [
+                "ask('dialog-arm', [session.nonce, dialog.id]);",
+                "if (!isLeaving()) ask('dialog-cancel', [session.nonce]);",
+                "else if (!isLeaving()) ask('dialog-cancel', [session.nonce]);",
+            ]
+        );
+        // It isn't asked for either while the page is about to go.
+        assert!(DETACHED_SCRIPT.contains("if (used && isComplete() && !isLeaving() && DIALOGS.includes(id)"));
+        assert!(DETACHED_SCRIPT.contains("if (!gone) tell(session, 'dialog-close', [session.nonce]);"));
+        assert_eq!(detached_uses("requestFrom(").len(), 2);
+        // The user's own link.
+        assert_eq!(detached_uses("location.assign("), ["window.location.assign(href);"]);
+    }
+
+    #[test]
+    fn a_dialog_without_a_window_opens_in_the_page() {
+        assert_eq!(detached_uses("begin(").len(), 2);
+        for part in [
+            "waitAtMost(PATIENCE.answer, () => session.armed);",
+            "waitAtMost(PATIENCE.window, () => session.view);",
+            "if (current === session && !isDone()) stayInPage(session);",
+            "if (!session.opened) stayInPage(session);",
+            "if (detail.opened !== true) stayInPage(session);",
+            "if (current === session) stayInPage(session);",
+            // Not even an error on the way leaves it in a window that nobody sees.
+            "enterWindow(session);",
+        ] {
+            assert_eq!(detached_uses(part).len(), 1, "{part}");
+        }
+        assert!(DETACHED_SCRIPT.contains(
+            "      finish(session, false);\n      dialog.removeAttribute('open');\n      openModal(dialog);"
+        ));
+        let fallback = DETACHED_SCRIPT.split_once("  function stayInPage(session) {").unwrap().1;
+        let fallback = fallback.split_once("\n  }\n").unwrap().0;
+        let at = |part: &str| fallback.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("giveUp(session);") < at("dialog.removeAttribute('open');"));
+        assert!(at("dialog.removeAttribute('open');") < at("openModal(dialog);"));
+    }
+
+    #[test]
+    fn a_window_can_be_resized_from_every_side_by_the_user_only() {
+        for (name, _) in chrome::actions::tests::DIRECTIONS {
+            assert_eq!(DETACHED_SCRIPT.matches(&format!("\n    {name}: ['")).count(), 1, "{name}");
+        }
+        assert_eq!(
+            detached_uses("'dialog-resize'"),
+            ["if (event.isTrusted && event.button === 0) tell(session, 'dialog-resize', [session.nonce, direction]);"]
+        );
+        for part in ["const RADIUS = 12;", "const OUTSIDE = 5;", "const STRIP = OUTSIDE + 1;", "const CORNER = OUTSIDE + RADIUS;"] {
+            assert_eq!(detached_uses(part).len(), 1, "{part}");
+        }
+        // Those of Companion's own dialogs.
+        let css = include_str!("../../ui/chrome.css");
+        for part in ["clip-path: path('M0 0H17V6A11 11 0 0 0 6 17H0Z');", "  width: 17px;", "  height: 6px;", "- 5px);"] {
+            assert!(css.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn main_and_the_windows_of_dialogs_can_ask_for_different_things() {
+        const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
+        let entry = SettingsEntry::new();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let rest = format!("&{nonce}&unified-viewer-dialog");
+        assert!(matches!(
+            request(&entry, "dialog-arm", &rest),
+            Some(Ok(Request::Detached(detached::Request::Arm { .. })))
+        ));
+        assert_eq!(request(&entry, "dialog-arm", &format!("&{nonce}&app-confirmation-dialog")), Some(Err(Malformed)));
+        let target = |action: &str, key: &str, rest: &str| url(&format!("creatorcrate-companion:{action}?{key}{rest}"));
+        let (configured, page) = (origin("http://cc.example:3000"), url(PAGE));
+        let ask = |label: &str, document: &Url, target: &Url, redirected| {
+            entry.request(label, Some(&configured), Some(document), target, redirected)
+        };
+        let arm = target("dialog-arm", &entry.key, &rest);
+        assert!(ask(MAIN, &page, &arm, false).is_some());
+        for refused in [
+            ask(DIALOG, &page, &arm, false),
+            ask(MAIN, &url("http://evil.example/"), &arm, false),
+            ask(MAIN, &page, &target("dialog-arm", &entry.channel, &rest), false),
+            ask(MAIN, &page, &arm, true),
+        ] {
+            assert_eq!(refused, None);
+        }
+
+        let resize = target("dialog-resize", &entry.key, &format!("&{nonce}&NorthWest"));
+        assert!(matches!(
+            entry.dialog_request(DIALOG, &resize),
+            Some(Ok((_, detached::WindowRequest::Resize(chrome::actions::ResizeDirection::NorthWest))))
+        ));
+        // Only for the window itself, and only with the key.
+        assert_eq!(ask(MAIN, &page, &resize, false), Some(Err(Malformed)));
+        for label in [MAIN, guard::SETUP, "social-0123456789abcdef0123456789abcdef"] {
+            assert_eq!(entry.dialog_request(label, &resize), None, "{label}");
+        }
+        for key in [entry.channel.as_str(), "", "0123456789abcdef0123456789abcdef"] {
+            let forged = target("dialog-resize", key, &format!("&{nonce}&NorthWest"));
+            assert_eq!(entry.dialog_request(DIALOG, &forged), None, "{key}");
+        }
+        for (action, rest) in [
+            ("dialog-arm", rest.as_str()),
+            ("dialog-cancel", &format!("&{nonce}")),
+            ("reset", ""),
+            ("window-close", ""),
+            ("login-forget", ""),
+            ("dialog-close", ""),
+        ] {
+            let other = target(action, &entry.key, rest);
+            assert_eq!(entry.dialog_request(DIALOG, &other), Some(Err(Malformed)), "{action}");
+        }
+        for other in ["https://cc.example/", "about:blank", "creatorcrate-open://open?v=2"] {
+            assert_eq!(entry.dialog_request(DIALOG, &url(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_page_learns_what_becomes_of_its_dialogs() {
+        let dialog = "unified-viewer-dialog";
+        for (message, expected) in [
+            (Message::DialogArmed { dialog }, serde_json::json!({ "type": "dialogArmed", "dialog": dialog })),
+            (
+                Message::DialogOpened { dialog, opened: true },
+                serde_json::json!({ "type": "dialogOpened", "dialog": dialog, "opened": true }),
+            ),
+            (
+                Message::DialogCloseRequested { dialog },
+                serde_json::json!({ "type": "dialogCloseRequested", "dialog": dialog }),
+            ),
+            (
+                Message::DialogMaximized { dialog, maximized: true },
+                serde_json::json!({ "type": "dialogMaximized", "dialog": dialog, "maximized": true }),
+            ),
+        ] {
+            let name = expected["type"].as_str().unwrap();
+            assert!(DETACHED_SCRIPT.contains(&format!("detail.type === '{name}'")), "{name}");
+            let told = SettingsEntry::new();
+            let script = told.dialog_message_script(&message);
+            assert!(script.contains(&told.channel) && !script.contains(&told.key));
+            assert_eq!(serde_json::to_value(message).unwrap(), expected);
+        }
+        // `main` hears nothing while it navigates, but the user may close the window then.
+        for part in ["listen(window, channel, heed);", "listen(view, channel, heed);"] {
+            assert_eq!(detached_uses(part).len(), 1, "{part}");
+        }
     }
 
     #[test]

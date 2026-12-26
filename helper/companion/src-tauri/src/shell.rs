@@ -36,6 +36,7 @@ use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
 };
 use crate::credentials::Credentials;
+use crate::detached;
 use crate::diagnostics::note;
 use crate::dispatch;
 use crate::external_links::{ExternalLink, ExternalLinks};
@@ -910,6 +911,10 @@ fn follow_request(app: &AppHandle, origin: InstallOrigin, request: Request) {
             ]
         }
         Request::Change(task) => vec![task],
+        Request::Detached(request) => {
+            on_main_thread(app, move |app| detached::follow(app, request));
+            return;
+        }
         Request::Window(action) => {
             // Moving or closing a window inside of its WebView's event handler isn't allowed.
             on_main_thread(app, move |app| {
@@ -982,9 +987,58 @@ fn show_window_state(app: &AppHandle) {
     });
 }
 
+/// Tells the page in `main` whether one of its dialogs gets a window. May be called while that is
+/// being created.
+pub fn answer_detached(app: &AppHandle, message: Message) {
+    on_main_thread(app, move |app| {
+        let shell = app.state::<Shell>();
+        let Some(origin) = shell.state().origin.clone() else {
+            return;
+        };
+        if let Some(main) = app.get_webview_window(MAIN) {
+            let _ = main.eval(shell.settings_entry.message_script(&origin, &message));
+        }
+    });
+}
+
+/// Tells the same script, but in the window `label` with a dialog. WebView2 would keep this from
+/// `main` while that navigates. May be called inside of window events.
+pub fn tell_dialog(app: &AppHandle, label: &str, message: Message) {
+    let label = label.to_owned();
+    on_main_thread(app, move |app| {
+        if let Some(window) = app.get_webview_window(&label) {
+            let script = app.state::<Shell>().settings_entry.dialog_message_script(&message);
+            let _ = window.eval(script);
+        }
+    });
+}
+
+/// What a window with one of the page's dialogs asks for. Every other navigation of it is refused
+/// anyway. Runs inside of a WebView event handler.
+pub fn takes_over_from_dialog(app: &AppHandle, label: &str, target: &Url) -> bool {
+    let Some(request) = app.state::<Shell>().settings_entry.dialog_request(label, target) else {
+        return false;
+    };
+    match request {
+        Ok((nonce, request)) => {
+            let label = label.to_owned();
+            on_main_thread(app, move |app| detached::follow_window(app, &label, &nonce, request));
+        }
+        Err(_) => note(format_args!("detached dialog: its window sent a malformed request")),
+    }
+    true
+}
+
+/// Where the WebView of `main` stores everything.
+pub fn main_profile(app: &AppHandle) -> PathBuf {
+    app.state::<Shell>().paths.main_profile()
+}
+
 /// `main` shows another page, see [`Event::Shown`]. May run inside a WebView event handler.
 fn page_shown(app: &AppHandle, document: Option<&Url>, status: Option<u16>) {
-    let page = page_with_header(app.state::<Shell>().state().origin.as_ref(), document, status);
+    let origin = app.state::<Shell>().state().origin.clone();
+    detached::document_shown(app, origin.as_ref(), document);
+    let page = page_with_header(origin.as_ref(), document, status);
     if let Some(main) = app.get_webview_window(MAIN) {
         chrome::server::page_shown(&main, page);
         on_main_thread(app, move |_| chrome::server::update_title_bar(&main));
@@ -1301,6 +1355,9 @@ pub fn call_attention(window: &WebviewWindow) {
 /// on screen.
 fn switch_to(app: &AppHandle, label: &str) {
     let other = if label == MAIN { SETUP } else { MAIN };
+    if other == MAIN {
+        detached::close_all(app);
+    }
     if let Some(other) = app.get_webview_window(other) {
         let _ = other.hide();
     }
@@ -1343,6 +1400,9 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     if matches!(app.state::<Shell>().state().phase, Phase::Resetting) {
         return false;
     }
+    if detached::is_label(label) {
+        return detached::closing(app, label);
+    }
     if label == MAIN {
         // Social Poster may keep Companion running for hours.
         update_login(app, |login, _| login.abandon());
@@ -1366,6 +1426,15 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
         });
     }
     true
+}
+
+/// The window `label` is gone.
+pub fn closed(app: &AppHandle, label: &str) {
+    if label == MAIN {
+        detached::close_all(app);
+    } else if detached::is_label(label) {
+        detached::closed(app, label);
+    }
 }
 
 /// A window has closed or the last work has ended. May be called on any thread and doesn't block.
@@ -1620,7 +1689,7 @@ fn show_current(app: &AppHandle) {
 /// Going through the async runtime matters when the caller already is on the main thread:
 /// `run_on_main_thread` would then run at once, and creating a window inside a WebView2
 /// event handler deadlocks.
-fn on_main_thread(app: &AppHandle, task: impl FnOnce(&AppHandle) + Send + 'static) {
+pub fn on_main_thread(app: &AppHandle, task: impl FnOnce(&AppHandle) + Send + 'static) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
@@ -1673,10 +1742,13 @@ fn load_main(app: &AppHandle, origin: &InstallOrigin) -> tauri::Result<()> {
         // Companion offers its own saved login, and two password managers would compete.
         .general_autofill_enabled(false)
         .on_navigation(guard::main_may_navigate)
-        // Nothing ever opens in a window of its own.
-        .on_new_window(move |target, _| {
-            open_new_window(&opener, target);
-            NewWindowResponse::Deny
+        // Nothing ever opens in a window of its own, except for the dialogs in `detached`.
+        .on_new_window(move |target, features| {
+            let origin = opener.state::<Shell>().state().origin.clone();
+            detached::open(&opener, origin.as_ref(), &target, features).unwrap_or_else(|| {
+                open_new_window(&opener, target);
+                NewWindowResponse::Deny
+            })
         })
         .build()?;
     shell.state().main_origin = Some(origin.clone());

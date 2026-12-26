@@ -24,10 +24,10 @@ impl From<tauri::Error> for ChromeError {
 }
 
 /// Where the pointer was pressed, in CSS pixels.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct Press {
-    x: f64,
-    y: f64,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// The edge or corner that follows the pointer.
@@ -127,6 +127,19 @@ pub fn start_resize(
     #[cfg(target_os = "linux")]
     {
         let _ = direction;
+        Err(ChromeError::Refused)
+    }
+}
+
+/// Windows: like [`start_drag`], but for a page that can only ask late, when the pointer has already
+/// moved on from the header. The window catches up with it. On Linux a press starts this without the
+/// page.
+pub fn follow_drag(window: &WebviewWindow, press: Press) -> Result<(), ChromeError> {
+    #[cfg(windows)]
+    return Ok(super::windows::follow_drag(window, press)?);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (window, press);
         Err(ChromeError::Refused)
     }
 }

@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod connection;
 mod credentials;
+mod detached;
 mod diagnostics;
 mod dispatch;
 mod external_links;
@@ -42,6 +43,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use activation::Activations;
 use alert::Alerts;
+use detached::DetachedDialogs;
 use external_links::ExternalLinks;
 use lifecycle::Lifecycle;
 pub use maintenance::maintain;
@@ -70,7 +72,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     api.prevent_close();
                 }
             }
-            WindowEvent::Destroyed => shell::end_if_unused(window.app_handle()),
+            WindowEvent::Destroyed => {
+                shell::closed(window.app_handle(), window.label());
+                shell::end_if_unused(window.app_handle());
+            }
             // Catches whatever has happened to the files while the user was elsewhere.
             WindowEvent::Focused(true) if window.label() == guard::SETUP => {
                 shell::local_state_changed(window.app_handle());
@@ -101,6 +106,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(trust);
             app.manage(Shell::new(paths, Vault::from_environment()));
             app.manage(ExternalLinks::from_environment());
+            app.manage(DetachedDialogs::default());
             let handle = app.handle().clone();
             app.state::<OpenLocally>()
                 .on_failure(move |notice, external| {
@@ -202,8 +208,10 @@ mod tests {
         "toggle_window_maximize",
         "close_window",
     ];
+    /// See `detached`.
+    const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
     /// The last one belonged to a window that no longer exists.
-    const LABELS: [&str; 6] = [MAIN, SETUP, SOCIAL, "settings", "social", "main-social-1"];
+    const LABELS: [&str; 7] = [MAIN, SETUP, SOCIAL, DIALOG, "settings", "social", "main-social-1"];
 
     /// Resolves access exactly as Tauri does for an incoming call, from the capabilities
     /// compiled into the application.
@@ -282,6 +290,7 @@ mod tests {
             let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
             assert_eq!(capability["windows"], serde_json::json!([label]));
             assert!(!capability["permissions"].to_string().contains(MAIN));
+            assert!(!capability.to_string().contains("dialog-"));
             assert_eq!(capability["local"], true);
             assert!(capability.get("webviews").is_none());
             assert!(capability.get("remote").is_none());

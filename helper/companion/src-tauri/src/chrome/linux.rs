@@ -19,6 +19,7 @@ use webkit2gtk::glib;
 use super::Frame;
 use super::geometry::{DoubleClick, Surface, Zone};
 use super::server::Server;
+use crate::diagnostics::note;
 
 const PRIMARY_BUTTON: u32 = 1;
 /// The name of the widget, by which it is found again.
@@ -66,6 +67,39 @@ pub fn attach(view: &WebView, frame: Arc<Frame>) {
         // The desktop has the pointer now, so the page would never hear of the release.
         glib::Propagation::Stop
     });
+}
+
+/// X11: GTK may not have heard where the desktop has put a window that was hidden at first. Tauri would
+/// then take a press anywhere in the page for one on an edge, and resize the window. This runs before
+/// Tauri's handlers. The pointer always enters or moves before it presses, and the desktop has
+/// answered by then.
+pub fn keep_position(view: &WebView) {
+    view.connect_event(|view, event| {
+        let moves = matches!(
+            event.event_type(),
+            gdk::EventType::EnterNotify | gdk::EventType::MotionNotify
+        );
+        if moves
+            && event.window() == view.window()
+            && let (Some(inside), Some(on_screen)) = (event.coords(), event.root_coords())
+            && let Some(window) = view.toplevel().and_then(|top| top.window())
+            && window.display().backend().is_x11()
+        {
+            let place = (on_screen.0 - inside.0, on_screen.1 - inside.1);
+            if !is_near(window.position(), place) {
+                // Where it really is, so this moves nothing. The answer tells GTK.
+                let (_, x, y) = window.origin();
+                window.move_(x, y);
+                note(format_args!("detached dialog: GTK didn't know where its window is"));
+            }
+        }
+        glib::Propagation::Proceed
+    });
+}
+
+/// Whether both are the same but for rounding.
+fn is_near(known: (i32, i32), place: (f64, f64)) -> bool {
+    (f64::from(known.0) - place.0).abs() <= 1.0 && (f64::from(known.1) - place.1).abs() <= 1.0
 }
 
 /// Calls `hovered` whenever the pointer moves above the header.
@@ -141,4 +175,21 @@ fn double_click(view: &WebView) -> (u32, f64) {
         let time = u32::try_from(settings.gtk_double_click_time()).unwrap_or(DOUBLE_CLICK.0);
         (time, settings.gtk_double_click_distance().into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_is_known_but_for_rounding() {
+        for place in [(420.0, 210.0), (420.5, 209.4), (419.0, 211.0)] {
+            assert!(is_near((420, 210), place), "{place:?}");
+        }
+        for place in [(422.0, 210.0), (420.0, 207.9), (0.0, 0.0), (-420.0, 210.0)] {
+            assert!(!is_near((420, 210), place), "{place:?}");
+        }
+        // What GTK believes about a window that it has never heard of again.
+        assert!(!is_near((0, 0), (420.0, 210.0)));
+    }
 }
