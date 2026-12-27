@@ -1,8 +1,8 @@
 # CreatorCrate Companion
 
-A desktop application for a CreatorCrate server, version 0.10.0. It shows CreatorCrate in a
-window of its own and adds what a browser can't do: opening project folders on this computer,
-handing files and texts of a post to other applications, and signing in with a saved login.
+A desktop application for a CreatorCrate server, version 0.11.0. It shows CreatorCrate in windows
+of its own and adds what a browser can't do: opening project folders on this computer, handing
+files and texts of a post to other applications, and signing in with a saved login.
 
 Companion is built with Rust and Tauri 2 and uses the WebView of the operating system:
 
@@ -20,11 +20,64 @@ On first launch Companion asks for the install URL, the address of the CreatorCr
 accepts `http://` and `https://` addresses without a user name, path, query or fragment, and
 stores them as `scheme://host[:port]`.
 
+Two more sections of Setup work without a server:
+
+- **Browser links** shows which application opens Companion's two kinds of links, and can
+  register Companion, repair its registration, or reclaim the links from another application.
+- **Reset app** appears if an earlier use left data that a reset would delete.
+
 If the server can't be reached, or its certificate can't be verified, Companion offers
 **Retry** and **Change Install URL**. Certificate errors can't be bypassed. A server with a
 private certificate authority works once the operating system trusts that authority.
 
 CreatorCrate's cookies and cache are kept in a WebView profile that only Companion uses.
+
+## Windows and menus
+
+### CreatorCrate
+
+Companion's windows have no title bar of the system. CreatorCrate's own header takes its place:
+drag it to move the window, double-click it to maximize. It contains the buttons to minimize,
+maximize and close. The name of Companion is in the sidebar, or in the open menu of a window that
+is less than 1024 pixels wide. The login page and other pages without that header, such as error
+pages of the server, get a lower bar. If a page can't have one at all, the window gets the title
+bar of the system.
+
+Up to 12 windows can show CreatorCrate at the same time. They share the login and Companion's
+settings, and the taskbar shows the page of each. Another one opens with:
+
+- `Ctrl`+click, `Shift`+click or a click with the middle button on a link to a page of
+  CreatorCrate, and with links that open a new tab in a browser,
+- **Open in new window** in the menu of a right click,
+- `Ctrl+N`.
+
+It opens next to the window that it comes from, a little further down and to the right. On
+Wayland the desktop decides where. A change in Companion Settings shows in all windows at once.
+
+Links to other sites and `mailto:` links open in the default applications of the system.
+
+### Dialogs, videos and pictures
+
+- **Manage Categories** opens in a window that belongs to its page. It closes together with that.
+- **Videos, pictures and comics** open in independent windows, up to eight at a time, which can be
+  minimized and maximized. They stay open when the page changes or its window closes. **View
+  details** opens the page in another window of CreatorCrate and closes the one with the video or
+  picture. With `Ctrl`, `Shift` or the middle button, both stay open. Logging out, a reset and
+  another install URL close these windows.
+
+All other dialogs, and these if there can't be a window, open in the page as in a browser.
+
+On Windows, dialogs, Setup and Social Poster are cards with rounded corners that float in a
+transparent window. On Linux, their windows are opaque and are moved by their header. The scroll
+bars look like those of CreatorCrate's dialogs everywhere.
+
+### Menu of a right click
+
+Companion leaves only what is useful in an application: editing in text fields, copying selected
+text, opening links or copying their address, and Back, Forward and Reload. Passwords can't be
+copied. Links of Companion's own can be opened but not copied, because their address can contain a
+secret. Files in Social Poster have no menu, because they are there to be dragged. The developer
+tools of the WebView are only available in debug builds.
 
 ## Companion Settings
 
@@ -36,6 +89,13 @@ screen shows the install URL, the version and **Reset app**.
 Companion Settings shows the install URL and the installed version, and contains the settings for
 the features below. Companion doesn't look for updates yet, because CreatorCrate servers don't
 offer the necessary information.
+
+## Links from the browser
+
+Companion opens two kinds of links that CreatorCrate shows in any browser: `creatorcrate-open://`
+for Open locally and `creatorcrate-social://` for Social Poster. It doesn't have to be running, and
+an install URL isn't necessary: a link opens neither CreatorCrate nor Setup, only what it is for.
+Links are refused while a reset is unfinished.
 
 ## Open locally
 
@@ -59,16 +119,17 @@ publish the post by hand:
 Companion asks before it connects to a server for the first time, and before it reads original
 files from a folder for that server. If you don't allow the folder, it downloads copies. You
 can withdraw both permissions in Companion Settings. Companion never changes original files.
+Every post has a session of its own, and its window can only reach that one.
 
 On Windows, Companion imports the permissions of OpenLocally once. It leaves those registry
 entries as they are, so that you can go back to OpenLocally.
 
 ## Saved login
 
-If the install URL begins with `https://`, Companion offers to save your login after you have
-signed in by hand. It never saves one without asking. The login is kept in Windows Credential
-Manager or, on Linux, in the Secret Service of your desktop, for example GNOME Keyring. If that
-is locked or missing, you sign in by hand as usual.
+This is optional, and only offered if the install URL begins with `https://`. After you have signed
+in by hand, Companion asks whether to save your login. It never saves one without asking. The
+login is kept in Windows Credential Manager or, on Linux, in the Secret Service of your desktop,
+for example GNOME Keyring. If that is locked or missing, you sign in by hand as usual.
 
 Companion submits a saved login only once until a login has succeeded, also if you go to other
 pages in between. A wrong password is therefore never sent repeatedly. **Forget saved login** in
@@ -96,7 +157,7 @@ How the login is handled:
 
 1. notes that a reset has begun, and stops accepting links,
 2. tries to sign you out on the server,
-3. closes Social Poster and the CreatorCrate window,
+3. closes Social Poster and all windows of CreatorCrate,
 4. deletes the saved logins, including those for earlier install URLs,
 5. deletes the settings, permissions, folder mappings, downloads, and CreatorCrate's cookies
    and cache.
@@ -118,16 +179,19 @@ links, the server's data or your project files.
 ## Which application opens the links
 
 Each of the two protocols has a registration of its own for the current user. Companion Settings
-shows which application opens the links, and can repair Companion's registration or reclaim the
-links from another application. Companion itself never changes that unless you ask for it there.
+and Setup show which application opens the links, and can repair Companion's registration or
+reclaim the links from another application. Companion itself never changes that unless you ask
+for it there.
 
 The Windows installer uses the following commands, which also work by hand. They open no window,
 work while Companion is running, and must be the only argument.
 
-| Argument | Effect on both protocols |
+| Argument | Effect |
 | --- | --- |
-| `--register-protocols` | Companion opens the links, whatever did so before. |
-| `--unregister-protocols` | Ends the registrations of this copy of Companion. Those of other applications, or of Companion in another folder, stay. Whatever opened the links before Companion is only restored in the case described below. |
+| `--register-open-protocol` | Companion opens `creatorcrate-open://` links, whatever did so before. The other protocol stays as it is. |
+| `--register-social-protocol` | The same for `creatorcrate-social://`. |
+| `--register-protocols` | The same for both protocols. |
+| `--unregister-protocols` | Ends both registrations of this copy of Companion. Those of other applications, or of Companion in another folder, stay. Whatever opened the links before Companion is only restored in the case described below. |
 
 The exit code is `0` for success, `1` if at least one protocol couldn't be changed, and `2` for
 invalid arguments, which change nothing.
@@ -137,7 +201,8 @@ invalid arguments, which change nothing.
 Companion and OpenLocally 1.3.1 can be installed side by side. They have different AppIds and
 folders, and neither installer removes the other application.
 
-- Installing or repairing Companion makes it open the links.
+- Installing or repairing Companion makes it open the links whose task is checked, see
+  [Windows](#windows).
 - Installing or repairing OpenLocally makes that open the links again. Companion Settings shows
   this and offers to reclaim them.
 - Uninstalling Companion gives the links it opens back to OpenLocally if that is still
@@ -151,12 +216,25 @@ folders, and neither installer removes the other application.
 
 The installer needs no administrator rights and installs to
 `%LOCALAPPDATA%\Programs\CreatorCrate\Companion`. It refuses to replace a newer version. If the
-WebView2 Runtime is missing, it says where to get it.
+WebView2 Runtime is missing, it says where to get it. Its AppId is
+`{CA4A10B4-166B-4012-B63B-32FC00819D40}`.
+
+Two tasks, both checked at first, decide which links Companion opens from then on: **Open
+locally** and **Social Poster**. An unchecked one leaves the registration of its protocol as it
+is. The next update starts with the same choice.
+
+To update, run the new installer. It closes Companion if necessary. Early 0.10.0 installers had no
+such tasks and always registered both protocols. When one of those is updated, a task starts
+unchecked if another application has taken over its links since, so that application keeps them.
+`/TASKS` and `/MERGETASKS` on the command line take precedence.
+
+At the end, the installer offers to start Companion, except when it is silent, repairs the same
+version, or WebView2 is missing. Close Companion before you uninstall it.
 
 ### Debian and Ubuntu
 
 ```sh
-sudo apt install ./creatorcrate-companion_0.10.0_amd64.deb
+sudo apt install ./creatorcrate-companion_0.11.0_amd64.deb
 ```
 
 The package registers Companion for `creatorcrate-open://` and `creatorcrate-social://` with
@@ -205,18 +283,37 @@ Everything except saved logins is kept in one directory:
 
 ## Security boundary
 
-- `main` shows the CreatorCrate server and is not listed in any Tauri capability, so its pages
-  can't call Companion commands or Tauri APIs. Never add it to one.
-- Companion Settings is a script that Companion adds to pages on exactly the configured install
-  URL, including scheme and port. It can only ask for something by navigating to a reserved
-  address, `creatorcrate-companion:`, with a key that changes on every start. Companion cancels
-  that navigation. The address is never sent to a server or registered with the operating
-  system.
+- `main` and `main-2` to `main-12` show the CreatorCrate server. They are not listed in any Tauri
+  capability, so their pages can't call Companion commands or Tauri APIs, and `window.__TAURI__`
+  doesn't exist there. The same applies to `dialog-*` (Manage Categories) and `media-*` (videos,
+  pictures and comics). Never add any of them to one.
+- Companion Settings and the title bar are drawn by a script that Companion adds to pages on
+  exactly the configured install URL, including scheme and port. It can only ask for something by
+  navigating to a reserved address, `creatorcrate-companion:`, or by trying to open a popup with
+  it. The address contains a key that differs for each window and changes on every start. Companion
+  cancels both. The address is never sent to a server or registered with the operating system.
+- No script of a page can open a window by itself. `dialog-*` and `media-*` never load a page.
 - `setup` and the windows of Social Poster show bundled pages and can't navigate elsewhere. Each
   kind has a capability for its own commands only, and Rust checks the caller again.
 - A link in a page counts only while that page is on the configured install URL. Links from
   other sites and from server redirects are refused.
 - Diagnostics on standard error never include a login or the parameters of a link.
+
+## Known limits
+
+- **Saved login:** Companion relies on the login page that the server sends over `https://`. Whoever
+  controls that page can read a login that is filled in there, as with any browser.
+- **Reset:** `webview/local` stays, see [Stored data](#stored-data). It belongs to Companion's own
+  pages and contains nothing of the server. To delete it as well, close Companion and delete the
+  folder.
+- **Floating cards on Windows:** the shadow is part of the window, which therefore is 16 to 32 pixels
+  larger than the card on every side. Snapping a window to an edge of the screen leaves that space
+  free. Maximizing removes it.
+- **Video on Linux:** tested with Debian 12, WebKitGTK 2.50 and GStreamer 1.22, without a display
+  or a GPU. There, playback stalls when a video with **Loop** starts again after quick seeking.
+  CreatorCrate's page has the same problem in WebKitGTK without Companion's windows. A window that
+  hangs can still be closed from the desktop.
+- **Wayland:** applications can neither choose where their windows open nor bring one to the front.
 
 ## Development
 
@@ -242,27 +339,30 @@ does so in Windows Credential Manager is ignored by default.
 
 Set `CREATORCRATE_COMPANION_DATA_DIR` to an absolute path to keep the data elsewhere. Only one
 Companion runs per user session, even with different data directories. In a debug build with that
-variable, two more replace the real registrations and password storage for tests:
-`CREATORCRATE_COMPANION_TEST_HANDLER_STORE`, a directory, and
-`CREATORCRATE_COMPANION_TEST_VAULT`, a file. Both must be absolute paths.
+variable, three more replace the real registrations, password storage and browser for tests:
+`CREATORCRATE_COMPANION_TEST_HANDLER_STORE`, a directory, `CREATORCRATE_COMPANION_TEST_VAULT`, a
+file, and `CREATORCRATE_COMPANION_TEST_BROWSER`, a file that lists the links that would have been
+opened. All must be absolute paths. Release builds ignore these three.
 
 ## Packages
 
 Both scripts build a release program from the locked dependencies and take the version from
-`src-tauri/Cargo.toml`. They never install or register anything. The packages aren't signed.
-Their output goes to `dist/`, which Git ignores.
+`src-tauri/Cargo.toml`. They never install or register anything. The same source and tools always
+result in the same package. The packages aren't signed. Their output goes to `dist/`, which Git
+ignores.
 
 ### Windows installer
 
-Requires Rust with the MSVC toolchain and [Inno Setup](https://jrsoftware.org/isdl.php) 6.3 or
-later. From the root of the repository, in PowerShell:
+Requires Rust with the MSVC toolchain and [Inno Setup](https://jrsoftware.org/isdl.php) 6.7.3 or
+later. The script refuses versions before 6.7. From the root of the repository, in PowerShell:
 
 ```powershell
 .\helper\companion\installer\build-installer.ps1
 ```
 
-This creates `dist\installer\CreatorCrate.Companion-0.10.0-x64-Setup.exe`. The parameters
-`-Offline`, `-OutputDirectory` and others are described at the top of the script.
+This creates `dist\installer\CreatorCrate.Companion-0.11.0-x64-Setup.exe`. The parameters
+`-Offline`, `-OutputDirectory`, `-ToolchainBin`, `-IsccPath` and others are described at the top of
+the script.
 
 ### Debian package
 
@@ -272,7 +372,7 @@ Requires Debian or Ubuntu on x64 with the packages above. From the root of the r
 sh helper/companion/installer/linux/build-deb.sh
 ```
 
-This creates `dist/linux/creatorcrate-companion_0.10.0_amd64.deb`. `--offline`, `--binary` and
+This creates `dist/linux/creatorcrate-companion_0.11.0_amd64.deb`. `--offline`, `--binary` and
 `--output-dir` are described by `--help`.
 
 The program needs at least the glibc of the system that it was built on, and the package says

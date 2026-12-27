@@ -1597,7 +1597,7 @@ pub mod tests {
             let script = entry.script(MAIN, &origin(configured), true);
             assert!(script.starts_with("(() => { 'use strict'; ("));
             assert!(script.contains(&format!(r#""origin":"{expected}""#)));
-            assert!(script.contains(r#""version":"0.10.0""#));
+            assert!(script.contains(r#""version":"0.11.0""#));
             assert!(script.contains(&format!(r#""secret":"{}""#, entry.key_for(MAIN))));
             assert!(script.contains(r#""offersMappings":true"#));
             assert!(script.contains(&format!(r#""nativeDrag":{}"#, cfg!(target_os = "linux"))));
